@@ -27,7 +27,13 @@ use std::time::Duration;
 pub const CONTEXT_NAME: &str = "orbstack";
 
 /// Istio CNI paths on OrbStack's k3s (values for the `cni` chart).
-pub const ISTIO_CNI_BIN_DIR: &str = "/var/lib/rancher/k3s/data/current/bin/";
+///
+/// The bin dir must be the one k3s hands its container runtime
+/// (`data/cni`), not `data/current/bin`. With the wrong one the conflist
+/// names a plugin the runtime cannot find, so it keeps the chain it loaded
+/// before Istio and never runs `istio-cni`: ambient pods then start outside
+/// the mesh and are enrolled only after their containers are up.
+pub const ISTIO_CNI_BIN_DIR: &str = "/var/lib/rancher/k3s/data/cni";
 pub const ISTIO_CNI_CONF_DIR: &str = "/var/lib/rancher/k3s/agent/etc/cni/net.d";
 
 fn home() -> Result<PathBuf, Box<dyn Error>> {
