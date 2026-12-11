@@ -4,4 +4,4 @@ kind: Configuration
 metadata:
   name: hops-ops-istio-stack
 spec:
-  package: ghcr.io/hops-ops/istio-stack:v1.4.1
+  package: ghcr.io/hops-ops/istio-stack:v1.4.3
