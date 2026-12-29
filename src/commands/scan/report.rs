@@ -91,6 +91,11 @@ pub fn markdown(result: &ScanResult) -> String {
     }
     let _ = writeln!(md, "- Terraform state: not read yet");
     let _ = writeln!(md, "- Price to move to managed mode: not set yet");
+    let _ = writeln!(
+        md,
+        "\nThe scan only reads. It is able to make {} AWS operations, all of them reads; any other operation is refused before it runs.",
+        domains::operations().count()
+    );
 
     if domains::security::SCANNED {
         let _ = writeln!(md, "\n{}", domains::security::score(&result.inventory).markdown().trim_end());
