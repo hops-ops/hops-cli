@@ -29,9 +29,11 @@
 //!   [`PROVIDER_TAGS`] to the provider.
 //!
 //! What does not fit:
-//! - a unit so deep, or with names so long, that no key gives it a resource
-//!   name of 100 characters (the Organization package names a unit
-//!   `ou-<path, lowercased, "/" as "-">`), and everything below it;
+//! - a unit nested so deep, under names so long, that the Organization
+//!   package would give a Kubernetes object a name of more than 253
+//!   characters: it names a unit `ou-<path, lowercased, "/" as "-">`, and
+//!   the Usage that orders its deletion `delete-<unit>-before-<parent>`.
+//!   And everything below such a unit;
 //! - an organization with no unit, member account or delegated
 //!   administrator: the Foundation renders an Organization only to hold one;
 //! - policies and what they are attached to: Hops has no resource for them.
@@ -87,10 +89,11 @@ const PROVIDER_TAGS: [&str; 5] = [
     "crossplane-providerconfig-kind",
 ];
 
-/// Longest resource name a unit may render (`ou-<path>`). The Organization
-/// package also renders `delete-<unit>-before-<parent unit>`, and a
-/// Kubernetes name holds 253 characters.
-const LONGEST_UNIT_RESOURCE_NAME: usize = 100;
+/// A Kubernetes object's name holds 253 characters.
+const LONGEST_NAME: usize = 253;
+
+/// An account's key is a DNS label: 63 characters at most.
+const LONGEST_ACCOUNT_KEY: usize = 63;
 
 pub type Tags = BTreeMap<String, String>;
 
@@ -417,14 +420,23 @@ pub fn collect(ctx: &Ctx) -> Inventory {
     inventory.policies = policies.into_iter().flatten().collect();
     inventory.policies.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
 
-    if let Some(note) = access_role_note(&inventory) {
-        log::warn!("{note}");
-    }
     inventory
 }
 
+/// What to tell the owner when the scan read the member accounts through
+/// another role (`--member-role`) than the one the generated provider
+/// configs assume. For the report's Notes.
+pub fn member_role_note(member_role: Option<&str>, org: &Inventory) -> Option<String> {
+    let role = member_role.filter(|role| *role != ACCESS_ROLE)?;
+    org.accounts.iter().any(|account| org.is_member(account)).then(|| {
+        format!(
+            "The scan read the member accounts through the role `{role}`. The ProviderConfig the Foundation creates for a member account assumes the role `{ACCESS_ROLE}` and no other, so that the scan could read an account does not show that its ProviderConfig will work."
+        )
+    })
+}
+
 /// What to tell the owner about the role the generated provider configs
-/// assume, when the scan saw accounts without it. For the report.
+/// assume, when the scan saw accounts without it. For the report's Notes.
 pub fn access_role_note(org: &Inventory) -> Option<String> {
     let without: Vec<String> = org
         .accounts
@@ -434,8 +446,9 @@ pub fn access_role_note(org: &Inventory) -> Option<String> {
         .collect();
     (!without.is_empty()).then(|| {
         format!(
-            "{} of the member accounts have no role named {ACCESS_ROLE}: {}. The ProviderConfig the Foundation creates for a member account assumes that role and no other, so the ones for these accounts cannot work until the role exists there and trusts the management account.",
+            "{} of the member accounts {} no role named `{ACCESS_ROLE}`: {}. The ProviderConfig the Foundation creates for a member account assumes that role and no other, so the ones for these accounts cannot work until the role exists there and trusts the management account.",
             without.len(),
+            if without.len() == 1 { "has" } else { "have" },
             without.join(", ")
         )
     })
@@ -454,6 +467,18 @@ fn stated_tags(tags: &Tags) -> Value {
 /// The resource name the Organization package gives the unit at `path`.
 fn unit_resource_name(path: &str) -> String {
     format!("ou-{}", path.replace('/', "-").to_lowercase())
+}
+
+/// The longest name the Organization package gives an object for the unit
+/// with this resource name. It names two Usages after the unit
+/// (`organization/functions/render/200-organizational-units.yaml.gotmpl`):
+/// the one that orders its deletion before `before` (its parent unit, or
+/// for a unit under the root the organization), and one for each account
+/// in it, whose key may be as long as a key gets.
+fn longest_object_name(resource_name: &str, before: &str) -> usize {
+    let own = format!("delete-{resource_name}-before-{before}").len();
+    let account = "delete--before-".len() + LONGEST_ACCOUNT_KEY + resource_name.len();
+    own.max(account)
 }
 
 /// Whether `name` can be a unit's key in a Foundation path as it stands:
@@ -477,18 +502,20 @@ fn as_key(text: &str) -> String {
 }
 
 /// The Foundation path of every unit, by unit id, or why it has none.
+/// `organization` is the name the Foundation gives the Organization.
 ///
 /// A unit's key is its name as a key ([`as_key`]: "Sandbox Area" is
 /// `Sandbox-Area`, and most names are their own key), or that with the
 /// unit's id after it, or the id alone: the first that gives a resource
-/// name no other unit has. Where the key is not the name, the name is
+/// name no other unit has, and object names Kubernetes can hold
+/// ([`longest_object_name`]). Where the key is not the name, the name is
 /// stated in `forProvider.name`.
 ///
 /// Keys are given out to units whose whole path is plain names first, then
 /// nearer the root first, then in id order. So which of two units keeps a
 /// contested key depends on the units alone, and a unit with a plain path
 /// keeps it whatever its neighbours are called.
-fn unit_paths(org: &Inventory) -> BTreeMap<&str, Result<String, String>> {
+fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, Result<String, String>> {
     let is_root = |id: &str| org.roots.iter().any(|root| root.id == id);
     let by_id: BTreeMap<&str, &Unit> = org.units.iter().map(|unit| (unit.id.as_str(), unit)).collect();
     // (some name on the way down is not a key, depth). `None` for a unit
@@ -511,9 +538,10 @@ fn unit_paths(org: &Inventory) -> BTreeMap<&str, Result<String, String>> {
     let mut taken = BTreeSet::new();
     let mut paths: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     for (_, unit) in order {
-        let parent = match paths.get(unit.parent_id.as_str()) {
-            _ if is_root(&unit.parent_id) => String::new(),
-            Some(Ok(parent)) => format!("{parent}/"),
+        // (the parent's path with its `/`, what this unit is deleted before)
+        let (parent, before) = match paths.get(unit.parent_id.as_str()) {
+            _ if is_root(&unit.parent_id) => (String::new(), organization.to_string()),
+            Some(Ok(parent)) => (format!("{parent}/"), unit_resource_name(parent)),
             _ => {
                 paths.insert(&unit.id, Err("its parent organizational unit does not fit".to_string()));
                 continue;
@@ -521,23 +549,24 @@ fn unit_paths(org: &Inventory) -> BTreeMap<&str, Result<String, String>> {
         };
         let (name, id) = (as_key(&unit.name), as_key(&unit.id));
         let both = if name.is_empty() || id.is_empty() { String::new() } else { format!("{name}-{id}") };
-        let found = [&name, &both, &id]
+        let candidates: Vec<String> = [name, both, id]
             .into_iter()
             .filter(|key| !key.is_empty())
             .map(|key| format!("{parent}{key}"))
-            .find(|path| {
-                let resource_name = unit_resource_name(path);
-                resource_name.len() <= LONGEST_UNIT_RESOURCE_NAME && !taken.contains(&resource_name)
-            });
-        let found = match found {
-            Some(path) => {
-                taken.insert(unit_resource_name(&path));
-                Ok(path)
+            .collect();
+        let length = |path: &String| longest_object_name(&unit_resource_name(path), &before);
+        let found = candidates
+            .iter()
+            .find(|path| length(path) <= LONGEST_NAME && !taken.contains(&unit_resource_name(path)));
+        let found = match (found, candidates.iter().map(length).min()) {
+            (Some(path), _) => {
+                taken.insert(unit_resource_name(path));
+                Ok(path.clone())
             }
-            None => Err(format!(
-                "no key for it gives a resource name the Organization package can use: `{}` and the ones that carry its id are taken, or longer than {LONGEST_UNIT_RESOURCE_NAME} characters",
-                unit_resource_name(&format!("{parent}{name}"))
+            (None, Some(shortest)) if shortest > LONGEST_NAME => Err(format!(
+                "it is nested too deep, under names too long, to be written: even with its id for a key, the Organization package would give a Kubernetes object for it a name of {shortest} characters, and a name holds {LONGEST_NAME}"
             )),
+            (None, _) => Err("every key there is for it gives a resource name another organizational unit already has".to_string()),
         };
         paths.insert(&unit.id, found);
     }
@@ -563,10 +592,6 @@ fn account_key_text(name: &str) -> String {
     }
 }
 
-/// What the name of the Foundation's own provider config is kept under
-/// among the account keys. No account has this id.
-const OWN_PROVIDER_CONFIG: &str = "the Foundation's own provider config";
-
 fn is_account_id(id: &str) -> bool {
     id.len() == 12 && id.chars().all(|ch| ch.is_ascii_digit())
 }
@@ -587,7 +612,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let foundation = out.foundation_ref();
     out.management_account = Some(org.management_account_id.clone());
 
-    let paths = unit_paths(org);
+    let paths = unit_paths(org, &out.name);
     let is_root = |id: &str| org.roots.iter().any(|root| root.id == id);
     let fates: Vec<(&Account, Fate)> = org
         .accounts
@@ -616,10 +641,8 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     // account after the account's key. A key that is also the name of the
     // Foundation's own provider config would name two provider configs at
     // once, so that name is taken before any account can have it.
-    if dns_label(&out.provider_config).as_deref() == Some(out.provider_config.as_str()) {
-        let own = out.provider_config.clone();
-        out.accounts.assign(OWN_PROVIDER_CONFIG, &own, "account");
-    }
+    let own_provider_config = out.provider_config.clone();
+    out.accounts.reserve(&own_provider_config);
     // Keys in account id order: two accounts that want the same key then
     // get the same keys whatever order AWS listed them in.
     let mut keyed: Vec<&Account> = fates

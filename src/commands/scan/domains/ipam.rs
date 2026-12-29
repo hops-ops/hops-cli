@@ -2090,10 +2090,9 @@ mod tests {
     #[test]
     fn an_ipam_in_an_account_outside_the_foundation_is_a_misfit() {
         let mut org = OrgBuilder::new("o-test", MANAGEMENT);
-        let root = org.root();
-        // In a unit whose name does not fit: the organization domain leaves it out.
-        let odd = org.unit(&root, "ou-odd", "Odd Name");
-        org.account(&odd, NETWORK, "Network", "network@example.com", "ACTIVE");
+        // In a unit nested too deep to name: the organization domain leaves it out.
+        let deep = org.unit_too_deep_to_name();
+        org.account(&deep, NETWORK, "Network", "network@example.com", "ACTIVE");
         let mut aws = org.build();
         quiet(&mut aws, MANAGEMENT, "us-east-1");
         install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);

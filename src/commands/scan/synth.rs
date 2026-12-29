@@ -84,6 +84,26 @@ impl OrgBuilder {
             .push(principal.to_string());
     }
 
+    /// A unit the Foundation cannot hold, so an active account in it stays
+    /// outside the Foundation: five units down (as deep as AWS lets units
+    /// nest), under names so long that the Organization package would have
+    /// to give a Kubernetes object a name of more than 253 characters, even
+    /// with the unit's id for a key. The four units above it fit. Returns
+    /// its id.
+    pub fn unit_too_deep_to_name(&mut self) -> String {
+        let mut parent = self.root();
+        for (id, name) in [
+            ("ou-demo-mergers", "Mergers-and-Acquisitions"),
+            ("ou-demo-northwind", "Northwind-Traders-International"),
+            ("ou-demo-emea", "Europe-Middle-East-and-Africa"),
+            ("ou-demo-lob", "Legacy-Line-of-Business-Applications"),
+            ("ou-demo-awaiting", "Awaiting-Migration"),
+        ] {
+            parent = self.unit(&parent, id, name);
+        }
+        parent
+    }
+
     /// Tags a unit or an account. One that is never tagged has no tags.
     pub fn tag(&mut self, resource: &str, key: &str, value: &str) {
         self.tags
@@ -247,9 +267,10 @@ impl OrgBuilder {
 
 /// The `--demo` organization: mostly tidy, with the untidy corners real
 /// organizations have (an account under the root, an OU name with a space,
-/// a closed account, tags on some units and accounts and none on others, an
-/// account that joined by invitation, a service still delegated to the
-/// closed account, which is not in the Foundation).
+/// units nested too deep to name, a closed account, tags on some units and
+/// accounts and none on others, an account that joined by invitation, a
+/// service still delegated to the closed account, which is not in the
+/// Foundation).
 pub fn acme() -> MemoryAws {
     let mut org = OrgBuilder::new("o-acme0demo1", "111111111111");
     let root = org.root();
@@ -270,12 +291,15 @@ pub fn acme() -> MemoryAws {
     org.account(&nonprod, "888888888888", "Storefront Staging", "aws+store-staging@acme.example", "ACTIVE");
     org.account(&nonprod, "999999999999", "Dev", "aws+dev@acme.example", "ACTIVE");
 
-    // Untidy corners.
+    // Untidy corners. A unit whose name cannot be a path key: it is written
+    // under a key of its own, with its name stated.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
     org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
-    // Legacy App stays outside the Foundation (its unit's name does not fit),
-    // so every domain has a case of "an account nothing generated can reach".
-    org.account(&sandbox, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
+    // Legacy App stays outside the Foundation: it came with a company that
+    // was bought, at the bottom of a tree of units too deep to name. So every
+    // domain has a case of "an account nothing generated can reach".
+    let awaiting = org.unit_too_deep_to_name();
+    org.account(&awaiting, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
     // It was invited into the organization, so AWS made no access role in it.
     org.without_access_role("131313131313");
