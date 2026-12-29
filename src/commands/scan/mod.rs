@@ -9,6 +9,7 @@ mod core;
 mod domains;
 mod report;
 mod synth;
+mod verify;
 
 #[cfg(test)]
 mod tests;
