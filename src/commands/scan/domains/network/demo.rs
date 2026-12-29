@@ -1,0 +1,581 @@
+//! Made-up networks for `hops scan --demo` and for this domain's tests.
+//!
+//! [`Site`] holds the EC2 answers of one account in one region, in the shape
+//! the `aws` CLI prints them. [`Site::layout`] adds a VPC exactly as the
+//! Network package would build it; the untidy cases start from one of those
+//! and bend it.
+//!
+//! Answer shapes follow the AWS CLI reference for `ec2 describe-*`. Not
+//! checked against a live account (this code never calls AWS):
+//! - `Ipv6Pool` is `Amazon` for an Amazon-provided IPv6 range.
+//! - A shared VPC and its subnets, route tables and internet gateway appear in
+//!   the participant account with the owner's `OwnerId`.
+
+use crate::commands::scan::aws::{AwsCall, MemoryAws};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// How [`Site::layout`] sets up NAT.
+#[derive(Clone, Copy, PartialEq)]
+pub enum NatGateways {
+    None,
+    /// One, in the first zone.
+    Single,
+    PerZone,
+}
+
+/// The EC2 answers of one account in one region.
+pub struct Site {
+    pub account: String,
+    pub region: String,
+    pub vpcs: Vec<Value>,
+    /// VPC id -> (DNS support, DNS hostnames).
+    pub dns: BTreeMap<String, (bool, bool)>,
+    pub subnets: Vec<Value>,
+    pub route_tables: Vec<Value>,
+    pub internet_gateways: Vec<Value>,
+    pub egress_only_gateways: Vec<Value>,
+    pub nat_gateways: Vec<Value>,
+    pub endpoints: Vec<Value>,
+    pub attachments: Vec<Value>,
+    pub flow_logs: Vec<Value>,
+}
+
+fn name_tag(name: &str) -> Value {
+    json!([{ "Key": "Name", "Value": name }])
+}
+
+fn route(destination_key: &str, destination: &str, target_key: &str, target: &str) -> Value {
+    let origin = if target == "local" { "CreateRouteTable" } else { "CreateRoute" };
+    json!({ destination_key: destination, target_key: target, "Origin": origin, "State": "active" })
+}
+
+/// Zone ids are dealt per account and do not follow the zone letter.
+fn zone_id(region: &str, zone: &str) -> String {
+    let short = match region {
+        "us-east-1" => "use1",
+        "eu-west-1" => "euw1",
+        _ => "demo",
+    };
+    let number = match zone {
+        "a" => 4,
+        "b" => 6,
+        "c" => 1,
+        _ => 2,
+    };
+    format!("{short}-az{number}")
+}
+
+/// Finds the item of an answer list by its id, to bend it.
+pub fn item<'v>(items: &'v mut [Value], id_key: &str, id: &str) -> &'v mut Value {
+    items
+        .iter_mut()
+        .find(|item| item[id_key] == id)
+        .unwrap_or_else(|| panic!("demo data has no {id_key} {id}"))
+}
+
+impl Site {
+    pub fn new(account: &str, region: &str) -> Self {
+        Self {
+            account: account.to_string(),
+            region: region.to_string(),
+            vpcs: Vec::new(),
+            dns: BTreeMap::new(),
+            subnets: Vec::new(),
+            route_tables: Vec::new(),
+            internet_gateways: Vec::new(),
+            egress_only_gateways: Vec::new(),
+            nat_gateways: Vec::new(),
+            endpoints: Vec::new(),
+            attachments: Vec::new(),
+            flow_logs: Vec::new(),
+        }
+    }
+
+    /// A VPC with its main route table and nothing else. Its id is `vpc-<tag>`.
+    pub fn vpc(&mut self, tag: &str, name: &str, cidr: &str) -> String {
+        let id = format!("vpc-{tag}");
+        self.vpcs.push(json!({
+            "VpcId": id,
+            "OwnerId": self.account,
+            "CidrBlock": cidr,
+            "State": "available",
+            "IsDefault": false,
+            "InstanceTenancy": "default",
+            "DhcpOptionsId": "dopt-0demo",
+            "CidrBlockAssociationSet": [{
+                "AssociationId": format!("vpc-cidr-assoc-{tag}"),
+                "CidrBlock": cidr,
+                "CidrBlockState": { "State": "associated" },
+            }],
+            "Tags": name_tag(name),
+        }));
+        self.dns.insert(id.clone(), (true, true));
+        let main = self.route_table(&id, &format!("rtb-{tag}main"), "", cidr);
+        self.route_tables.last_mut().unwrap()["Associations"] = json!([{
+            "Main": true,
+            "RouteTableAssociationId": format!("rtbassoc-{tag}main"),
+            "RouteTableId": main,
+            "AssociationState": { "State": "associated" },
+        }]);
+        id
+    }
+
+    /// A route table holding only the local route.
+    pub fn route_table(&mut self, vpc: &str, id: &str, name: &str, vpc_cidr: &str) -> String {
+        self.route_tables.push(json!({
+            "RouteTableId": id,
+            "VpcId": vpc,
+            "OwnerId": self.account,
+            "Routes": [route("DestinationCidrBlock", vpc_cidr, "GatewayId", "local")],
+            "Associations": [],
+            "PropagatingVgws": [],
+            "Tags": if name.is_empty() { json!([]) } else { name_tag(name) },
+        }));
+        id.to_string()
+    }
+
+    pub fn add_route(&mut self, table: &str, destination_key: &str, destination: &str, target_key: &str, target: &str) {
+        item(&mut self.route_tables, "RouteTableId", table)["Routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(route(destination_key, destination, target_key, target));
+    }
+
+    /// A subnet, associated with `table` unless that is empty.
+    pub fn subnet(&mut self, vpc: &str, id: &str, name: &str, zone: &str, cidr: &str, public: bool, table: &str) {
+        self.subnets.push(json!({
+            "SubnetId": id,
+            "VpcId": vpc,
+            "OwnerId": self.account,
+            "AvailabilityZone": format!("{}{zone}", self.region),
+            "AvailabilityZoneId": zone_id(&self.region, zone),
+            "CidrBlock": cidr,
+            "State": "available",
+            "MapPublicIpOnLaunch": public,
+            "AssignIpv6AddressOnCreation": false,
+            "DefaultForAz": false,
+            "Ipv6CidrBlockAssociationSet": [],
+            "Tags": name_tag(name),
+        }));
+        if !table.is_empty() {
+            self.associate(id, table);
+        }
+    }
+
+    /// Associates a subnet with a route table, replacing any association it had.
+    pub fn associate(&mut self, subnet: &str, table: &str) {
+        for other in &mut self.route_tables {
+            other["Associations"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|association| association["SubnetId"] != subnet);
+        }
+        item(&mut self.route_tables, "RouteTableId", table)["Associations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Main": false,
+                "RouteTableAssociationId": format!("rtbassoc-{}", subnet.trim_start_matches("subnet-")),
+                "RouteTableId": table,
+                "SubnetId": subnet,
+                "AssociationState": { "State": "associated" },
+            }));
+    }
+
+    /// A public NAT gateway `nat-<tag>` with one elastic IP `eipalloc-<tag>`.
+    pub fn nat_gateway(&mut self, vpc: &str, tag: &str, name: &str, subnet: &str) -> String {
+        let id = format!("nat-{tag}");
+        self.nat_gateways.push(json!({
+            "NatGatewayId": id,
+            "VpcId": vpc,
+            "SubnetId": subnet,
+            "State": "available",
+            "ConnectivityType": "public",
+            "NatGatewayAddresses": [{
+                "AllocationId": format!("eipalloc-{tag}"),
+                "NetworkInterfaceId": format!("eni-{tag}"),
+                "PrivateIp": "10.0.0.10",
+                "PublicIp": "203.0.113.10",
+                "IsPrimary": true,
+                "Status": "succeeded",
+            }],
+            "Tags": name_tag(name),
+        }));
+        id
+    }
+
+    /// A VPC exactly as the Network layout builds it: per zone a public /24
+    /// and a private /20, one public route table, a private one per zone, an
+    /// internet gateway, and NAT as asked. Ids are made from `tag`
+    /// (`subnet-<tag>puba`, `rtb-<tag>pria`, `nat-<tag>a`, ...).
+    pub fn layout(&mut self, tag: &str, name: &str, cidr: &str, zones: &[&str], nat: NatGateways) -> String {
+        let vpc = self.vpc(tag, name, cidr);
+        let octets: Vec<&str> = cidr.split('.').collect();
+        let range = |third: usize, length: u8| format!("{}.{}.{third}.0/{length}", octets[0], octets[1]);
+
+        let igw = format!("igw-{tag}");
+        self.internet_gateways.push(json!({
+            "InternetGatewayId": igw,
+            "OwnerId": self.account,
+            "Attachments": [{ "State": "available", "VpcId": vpc }],
+            "Tags": name_tag(name),
+        }));
+        let public_table = self.route_table(&vpc, &format!("rtb-{tag}pub"), &format!("{name}-public"), cidr);
+        self.add_route(&public_table, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+
+        let mut gateways = Vec::new();
+        for (index, zone) in zones.iter().enumerate() {
+            let public = format!("subnet-{tag}pub{zone}");
+            self.subnet(&vpc, &public, &format!("{name}-public-{zone}"), zone, &range(index, 24), true, &public_table);
+            if nat == NatGateways::PerZone || (nat == NatGateways::Single && index == 0) {
+                gateways.push(self.nat_gateway(&vpc, &format!("{tag}{zone}"), &format!("{name}-nat-{zone}"), &public));
+            }
+        }
+        for (index, zone) in zones.iter().enumerate() {
+            let table = self.route_table(
+                &vpc,
+                &format!("rtb-{tag}pri{zone}"),
+                &format!("{name}-private-rt-{zone}"),
+                cidr,
+            );
+            if let Some(gateway) = gateways.get(index).or(gateways.first()) {
+                self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+            }
+            self.subnet(
+                &vpc,
+                &format!("subnet-{tag}pri{zone}"),
+                &format!("{name}-private-{zone}"),
+                zone,
+                &range(16 * (index + 1), 20),
+                false,
+                &table,
+            );
+        }
+        vpc
+    }
+
+    /// Gives a [`Site::layout`] VPC an Amazon-provided IPv6 range (`prefix` is
+    /// its first 14 hex digits, as in `2600:1f18:abcd:ef`), the subnets their
+    /// /64s, an egress-only gateway `eigw-<tag>` and the IPv6 default routes.
+    pub fn dual_stack(&mut self, tag: &str, prefix: &str, zones: &[&str]) {
+        let vpc = format!("vpc-{tag}");
+        item(&mut self.vpcs, "VpcId", &vpc)["Ipv6CidrBlockAssociationSet"] = json!([{
+            "AssociationId": format!("vpc-cidr-assoc-{tag}v6"),
+            "Ipv6CidrBlock": format!("{prefix}00::/56"),
+            "Ipv6CidrBlockState": { "State": "associated" },
+            "NetworkBorderGroup": self.region,
+            "Ipv6Pool": "Amazon",
+        }]);
+        let eigw = format!("eigw-{tag}");
+        self.egress_only_gateways.push(json!({
+            "EgressOnlyInternetGatewayId": eigw,
+            "Attachments": [{ "State": "attached", "VpcId": vpc }],
+            "Tags": [],
+        }));
+        self.add_route(&format!("rtb-{tag}pub"), "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{tag}"));
+        for (index, zone) in zones.iter().enumerate() {
+            self.add_route(
+                &format!("rtb-{tag}pri{zone}"),
+                "DestinationIpv6CidrBlock",
+                "::/0",
+                "EgressOnlyInternetGatewayId",
+                &eigw,
+            );
+            for (tier, number) in [("pub", index), ("pri", index + zones.len())] {
+                let subnet = item(&mut self.subnets, "SubnetId", &format!("subnet-{tag}{tier}{zone}"));
+                subnet["AssignIpv6AddressOnCreation"] = json!(true);
+                subnet["Ipv6CidrBlockAssociationSet"] = json!([{
+                    "AssociationId": format!("subnet-cidr-assoc-{tag}{tier}{zone}"),
+                    "Ipv6CidrBlock": format!("{prefix}{number:02x}::/64"),
+                    "Ipv6CidrBlockState": { "State": "associated" },
+                }]);
+            }
+        }
+    }
+
+    /// The default VPC AWS puts in every region: three public subnets on the
+    /// main route table, and an internet gateway.
+    pub fn default_vpc(&mut self, tag: &str) -> String {
+        let id = self.vpc(tag, "", "172.31.0.0/16");
+        let vpc = item(&mut self.vpcs, "VpcId", &id);
+        vpc["IsDefault"] = json!(true);
+        vpc["Tags"] = json!([]);
+        let igw = format!("igw-{tag}");
+        self.internet_gateways.push(json!({
+            "InternetGatewayId": igw,
+            "OwnerId": self.account,
+            "Attachments": [{ "State": "available", "VpcId": id }],
+            "Tags": [],
+        }));
+        self.add_route(&format!("rtb-{tag}main"), "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+        for (index, zone) in ["a", "b", "c"].iter().enumerate() {
+            let subnet = format!("subnet-{tag}{zone}");
+            self.subnet(&id, &subnet, "", zone, &format!("172.31.{}.0/20", index * 16), true, "");
+            let subnet = item(&mut self.subnets, "SubnetId", &subnet);
+            subnet["DefaultForAz"] = json!(true);
+            subnet["Tags"] = json!([]);
+        }
+        id
+    }
+
+    /// Puts a tag on every resource of the site that carries tags.
+    pub fn tag_everything(&mut self, key: &str, value: &str) {
+        let lists = [
+            &mut self.vpcs,
+            &mut self.subnets,
+            &mut self.route_tables,
+            &mut self.internet_gateways,
+            &mut self.egress_only_gateways,
+            &mut self.nat_gateways,
+        ];
+        for item in lists.into_iter().flatten() {
+            item["Tags"].as_array_mut().unwrap().push(json!({ "Key": key, "Value": value }));
+        }
+    }
+
+    /// What `owner` shows a participant account of a VPC it shares: the VPC
+    /// and the named subnets, still carrying the owner's `OwnerId`.
+    pub fn share_from(&mut self, owner: &Site, vpc: &str, subnets: &[&str]) {
+        self.vpcs
+            .extend(owner.vpcs.iter().filter(|item| item["VpcId"] == vpc).cloned());
+        self.subnets.extend(
+            owner
+                .subnets
+                .iter()
+                .filter(|item| subnets.iter().any(|id| item["SubnetId"] == *id))
+                .cloned(),
+        );
+    }
+
+    fn call(&self, operation: &str) -> AwsCall {
+        AwsCall::new("ec2", operation).account(&self.account).region(&self.region)
+    }
+
+    /// Adds the site's answers to `aws`.
+    pub fn install(&self, aws: &mut MemoryAws) {
+        for (operation, key, items) in [
+            ("describe-vpcs", "Vpcs", &self.vpcs),
+            ("describe-subnets", "Subnets", &self.subnets),
+            ("describe-route-tables", "RouteTables", &self.route_tables),
+            ("describe-internet-gateways", "InternetGateways", &self.internet_gateways),
+            (
+                "describe-egress-only-internet-gateways",
+                "EgressOnlyInternetGateways",
+                &self.egress_only_gateways,
+            ),
+            ("describe-nat-gateways", "NatGateways", &self.nat_gateways),
+            ("describe-vpc-endpoints", "VpcEndpoints", &self.endpoints),
+            (
+                "describe-transit-gateway-vpc-attachments",
+                "TransitGatewayVpcAttachments",
+                &self.attachments,
+            ),
+            ("describe-flow-logs", "FlowLogs", &self.flow_logs),
+        ] {
+            aws.answer(self.call(operation), json!({ key: items }));
+        }
+        for (vpc, (support, hostnames)) in &self.dns {
+            for (attribute, key, value) in [
+                ("enableDnsSupport", "EnableDnsSupport", support),
+                ("enableDnsHostnames", "EnableDnsHostnames", hostnames),
+            ] {
+                aws.answer(
+                    self.call("describe-vpc-attribute")
+                        .arg("--vpc-id", vpc)
+                        .arg("--attribute", attribute),
+                    json!({ "VpcId": vpc, key: { "Value": value } }),
+                );
+            }
+        }
+    }
+}
+
+/// Accounts of `synth::acme()` that a scan looks inside.
+const ACCOUNTS: &[&str] = &[
+    "111111111111",
+    "222222222222",
+    "333333333333",
+    "444444444444",
+    "555555555555",
+    "666666666666",
+    "777777777777",
+    "888888888888",
+    "999999999999",
+    "121212121212",
+    "131313131313",
+];
+
+const ZONES: &[&str] = &["a", "b", "c"];
+
+/// Networks for the demo organization, in `us-east-1` and `eu-west-1`.
+///
+/// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway, with none,
+/// one of them dual-stack, one in the management account, two with the same
+/// name, one whose name is not Kubernetes-safe. Untidy: six VPCs that do not
+/// fit, each for a different reason, and adopted VPCs carrying pieces the
+/// package has no place for.
+pub fn demo(aws: &mut MemoryAws) {
+    let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
+    for account in ACCOUNTS {
+        for region in ["us-east-1", "eu-west-1"] {
+            sites.insert((*account, region), Site::new(account, region));
+        }
+    }
+    let mut at = |account: &'static str, region: &'static str| sites.remove(&(account, region)).unwrap();
+    let mut done = Vec::new();
+
+    // Management account: a tidy VPC, next to the default VPC nobody removed.
+    let mut site = at("111111111111", "us-east-1");
+    site.layout("0a110001", "tools", "10.1.0.0/16", ZONES, NatGateways::Single);
+    site.default_vpc("0a1d0001");
+    done.push(site);
+
+    // Log Archive: DNS hostnames were never turned on.
+    let mut site = at("222222222222", "us-east-1");
+    let vpc = site.layout("0a220001", "log-archive", "10.2.0.0/16", ZONES, NatGateways::None);
+    site.dns.insert(vpc, (true, false));
+    done.push(site);
+
+    // Audit: only the default VPC here, and a private-only VPC in Europe.
+    let mut site = at("333333333333", "us-east-1");
+    site.default_vpc("0a3d0001");
+    done.push(site);
+    let mut site = at("333333333333", "eu-west-1");
+    let vpc = site.vpc("0e330001", "audit-private", "10.3.0.0/16");
+    for (index, zone) in ["a", "b"].iter().enumerate() {
+        let table = site.route_table(&vpc, &format!("rtb-0e330001pri{zone}"), "", "10.3.0.0/16");
+        let cidr = format!("10.3.{}.0/20", 16 * (index + 1));
+        site.subnet(&vpc, &format!("subnet-0e330001pri{zone}"), "audit", zone, &cidr, false, &table);
+    }
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-0e330001",
+        "ResourceId": vpc,
+        "TrafficType": "ALL",
+        "LogDestinationType": "s3",
+        "LogDestination": "arn:aws:s3:::acme-flow-logs",
+        "FlowLogStatus": "ACTIVE",
+        "Tags": [],
+    }));
+    done.push(site);
+
+    // Network account: two VPCs both called "core". The American one has no
+    // NAT, reaches the rest through a transit gateway, carries a second IPv4
+    // range, and shares its private subnets with Storefront Prod.
+    let mut network = at("444444444444", "us-east-1");
+    let core = network.layout("0a440001", "core", "10.40.0.0/16", ZONES, NatGateways::None);
+    item(&mut network.vpcs, "VpcId", &core)["CidrBlockAssociationSet"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "AssociationId": "vpc-cidr-assoc-0a440001second",
+            "CidrBlock": "100.64.0.0/16",
+            "CidrBlockState": { "State": "associated" },
+        }));
+    network.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-0a440001",
+        "TransitGatewayId": "tgw-0a440001",
+        "VpcId": core,
+        "VpcOwnerId": "444444444444",
+        "State": "available",
+        "SubnetIds": ["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"],
+        "Tags": [],
+    }));
+    for zone in ZONES {
+        network.add_route(&format!("rtb-0a440001pri{zone}"), "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-0a440001");
+    }
+    let mut site = at("444444444444", "eu-west-1");
+    site.layout("0e440001", "core", "10.41.0.0/16", &["a", "b"], NatGateways::Single);
+    done.push(site);
+
+    // Shared Services: built with a common Terraform module; its subnet
+    // ranges are not the ones the layout computes.
+    let mut site = at("555555555555", "us-east-1");
+    site.layout("0a550001", "shared", "10.50.0.0/16", ZONES, NatGateways::Single);
+    for (index, zone) in ZONES.iter().enumerate() {
+        item(&mut site.subnets, "SubnetId", &format!("subnet-0a550001pub{zone}"))["CidrBlock"] =
+            json!(format!("10.50.{}.0/24", 101 + index));
+        item(&mut site.subnets, "SubnetId", &format!("subnet-0a550001pri{zone}"))["CidrBlock"] =
+            json!(format!("10.50.{}.0/24", 1 + index));
+    }
+    done.push(site);
+
+    // Storefront Prod: tidy, NAT per zone, every piece tagged alike. It also
+    // sees the Network account's private subnets, shared through RAM.
+    let mut site = at("666666666666", "us-east-1");
+    site.layout("0a660001", "storefront-prod", "10.10.0.0/16", ZONES, NatGateways::PerZone);
+    site.tag_everything("env", "prod");
+    site.tag_everything("team", "storefront");
+    site.default_vpc("0a6d0001");
+    site.share_from(&network, &core, &["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"]);
+    done.push(site);
+    done.push(network);
+
+    // Data Prod: tidy and dual-stack, with an S3 gateway endpoint and a flow log.
+    let mut site = at("777777777777", "us-east-1");
+    let vpc = site.layout("0a770001", "data-prod", "10.20.0.0/16", ZONES, NatGateways::Single);
+    site.dual_stack("0a770001", "2600:1f18:abcd:ef", ZONES);
+    site.endpoints.push(json!({
+        "VpcEndpointId": "vpce-0a770001s3",
+        "VpcEndpointType": "Gateway",
+        "VpcId": vpc,
+        "ServiceName": "com.amazonaws.us-east-1.s3",
+        "State": "available",
+        "RouteTableIds": ["rtb-0a770001pria", "rtb-0a770001prib", "rtb-0a770001pric"],
+        "OwnerId": "777777777777",
+        "Tags": [],
+    }));
+    for zone in ZONES {
+        site.add_route(&format!("rtb-0a770001pri{zone}"), "DestinationPrefixListId", "pl-63a5400a", "GatewayId", "vpce-0a770001s3");
+    }
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-0a770001",
+        "ResourceId": vpc,
+        "TrafficType": "ALL",
+        "LogDestinationType": "cloud-watch-logs",
+        "LogGroupName": "/vpc/data-prod",
+        "DeliverLogsPermissionArn": "arn:aws:iam::777777777777:role/flow-logs",
+        "FlowLogStatus": "ACTIVE",
+        "Tags": [],
+    }));
+    done.push(site);
+
+    // Storefront Staging: two zones, a name that is not Kubernetes-safe, its
+    // one NAT gateway in the second zone, and a route table nobody uses.
+    let mut site = at("888888888888", "eu-west-1");
+    let vpc = site.layout("0e880001", "Storefront Staging (EU)", "10.30.0.0/16", &["a", "b"], NatGateways::None);
+    let gateway = site.nat_gateway(&vpc, "0e880001b", "staging-nat", "subnet-0e880001pubb");
+    for zone in ["a", "b"] {
+        site.add_route(&format!("rtb-0e880001pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", &gateway);
+    }
+    site.route_table(&vpc, "rtb-0e880001old", "old-experiment", "10.30.0.0/16");
+    done.push(site);
+
+    // Dev: a second public subnet in one zone; and in Europe, private subnets
+    // that all share one route table.
+    let mut site = at("999999999999", "us-east-1");
+    let vpc = site.layout("0a990001", "dev", "10.90.0.0/16", ZONES, NatGateways::Single);
+    site.subnet(&vpc, "subnet-0a990001dmz", "dev-dmz", "a", "10.90.200.0/24", true, "rtb-0a990001pub");
+    done.push(site);
+    let mut site = at("999999999999", "eu-west-1");
+    site.layout("0e990001", "dev-eu", "10.91.0.0/16", &["a", "b"], NatGateways::Single);
+    site.associate("subnet-0e990001prib", "rtb-0e990001pria");
+    site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e990001prib");
+    done.push(site);
+
+    // Sandbox (its organizational unit does not fit the Foundation): only a default VPC.
+    let mut site = at("121212121212", "us-east-1");
+    site.default_vpc("0a1c0001");
+    done.push(site);
+
+    // Legacy App sits directly under the organization root, so its otherwise
+    // tidy VPC has no Foundation account to live under.
+    let mut site = at("131313131313", "us-east-1");
+    site.layout("0a130001", "legacy-app", "10.130.0.0/16", ZONES, NatGateways::Single);
+    done.push(site);
+
+    // Every account and region left has no VPC at all.
+    for site in done.iter().chain(sites.values()) {
+        site.install(aws);
+    }
+}
