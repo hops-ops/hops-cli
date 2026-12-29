@@ -98,6 +98,9 @@ const TABLE: &[Row] = &[
     is("aws_organizations_account", "organizations:account", &["{id}"]),
     // `<account id>/<service principal>`.
     is("aws_organizations_delegated_administrator", "organizations:delegated-administrator", &["{id}"]),
+    is("aws_organizations_policy", "organizations:policy", &["{id}"]),
+    // `<target id>:<policy id>`.
+    is("aws_organizations_policy_attachment", "organizations:policy-attachment", &["{target_id}:{policy_id}"]),
     is("aws_vpc", "ec2:vpc", &["{id}"]),
     is("aws_default_vpc", "ec2:vpc", &["{id}"]),
     is("aws_vpc_ipv4_cidr_block_association", "ec2:vpc-cidr-block-association", &["{id}"]),
@@ -1454,6 +1457,8 @@ mod tests {
             ("aws_organizations_organizational_unit", json!({ "id": "ou-ab12-cdefgh34", "name": "Workloads", "parent_id": "r-ab12" }), "organizations:organizational-unit", "ou-ab12-cdefgh34".into()),
             ("aws_organizations_account", json!({ "id": "222222222222", "name": "prod", "email": "prod@example.com" }), "organizations:account", "222222222222".into()),
             ("aws_organizations_delegated_administrator", json!({ "id": "333333333333/guardduty.amazonaws.com", "account_id": "333333333333", "service_principal": "guardduty.amazonaws.com" }), "organizations:delegated-administrator", "333333333333/guardduty.amazonaws.com".into()),
+            ("aws_organizations_policy", json!({ "id": "p-0a1b2c3d", "arn": "arn:aws:organizations::111111111111:policy/o-abc123/service_control_policy/p-0a1b2c3d", "name": "guardrails", "type": "SERVICE_CONTROL_POLICY" }), "organizations:policy", "p-0a1b2c3d".into()),
+            ("aws_organizations_policy_attachment", json!({ "id": "r-ab12:p-0a1b2c3d", "policy_id": "p-0a1b2c3d", "target_id": "r-ab12" }), "organizations:policy-attachment", "r-ab12:p-0a1b2c3d".into()),
             ("aws_vpc", json!({ "id": "vpc-0a1", "owner_id": "222222222222" }), "ec2:vpc", "vpc-0a1".into()),
             ("aws_default_vpc", json!({ "id": "vpc-0default" }), "ec2:vpc", "vpc-0default".into()),
             ("aws_vpc_ipv4_cidr_block_association", json!({ "id": "vpc-cidr-assoc-0a1", "vpc_id": "vpc-0a1", "cidr_block": "100.64.0.0/16" }), "ec2:vpc-cidr-block-association", "vpc-cidr-assoc-0a1".into()),
@@ -2376,6 +2381,8 @@ mod tests {
             ("ec2:route", "the ledger has a route of its own only when it does not fit, and nothing imports those"),
             ("ec2:vpc-endpoint", "no package imports one, so the registry has no kind for it"),
             ("ec2:vpc-cidr-block-association", "no package imports one, so the registry has no kind for it"),
+            ("organizations:policy", "no package imports one, so the registry has no kind for it"),
+            ("organizations:policy-attachment", "no generated XR imports one, so the registry has no kind for it"),
         ];
         let result = demo();
         let mut vouched: BTreeMap<&str, usize> = BTreeMap::new();
