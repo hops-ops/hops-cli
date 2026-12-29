@@ -21,6 +21,7 @@
 use crate::commands::scan::aws::{AwsCall, MemoryAws};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 
 /// Where the IPv6 range [`Site::ipv6`] gives a VPC comes from.
 #[derive(Clone, Copy, PartialEq)]
@@ -318,9 +319,22 @@ impl Site {
     /// Gives a [`Site::listed`] VPC an Amazon-provided IPv6 /56 (`prefix` as
     /// in [`Site::ipv6`]) the way the package does for listed subnets: the
     /// range on the VPC, the IPv6 default routes, an egress-only gateway
-    /// `eigw-<tag>` when there is a private route table, and no range on any
-    /// subnet.
-    pub fn listed_ipv6(&mut self, tag: &str, prefix: &str) {
+    /// `eigw-<tag>` when there is a private route table, and a /64 on each
+    /// subnet named in `subnets`: (the end of its id as in `puba`, the number
+    /// of its /64, whether it assigns IPv6 addresses on creation).
+    pub fn listed_ipv6(&mut self, tag: &str, prefix: &str, subnets: &[(&str, u8, bool)]) {
+        for (subnet, number, assign) in subnets {
+            // As EC2 writes a range: no leading zeros, zero groups left out.
+            let range: Ipv6Addr = format!("{prefix}{number:02x}::").parse().expect("prefix is 14 hex digits");
+            let subnet_id = format!("subnet-{tag}{subnet}");
+            let subnet = item(&mut self.subnets, "SubnetId", &subnet_id);
+            subnet["AssignIpv6AddressOnCreation"] = json!(assign);
+            subnet["Ipv6CidrBlockAssociationSet"] = json!([{
+                "AssociationId": format!("subnet-cidr-assoc-{tag}{}", subnet_id.rsplit(tag).next().unwrap_or_default()),
+                "Ipv6CidrBlock": format!("{range}/64"),
+                "Ipv6CidrBlockState": { "State": "associated" },
+            }]);
+        }
         let vpc = format!("vpc-{tag}");
         item(&mut self.vpcs, "VpcId", &vpc)["Ipv6CidrBlockAssociationSet"] = json!([{
             "AssociationId": format!("vpc-cidr-assoc-{tag}v6"),
@@ -590,13 +604,15 @@ pub fn demo(aws: &mut MemoryAws) {
     site.default_vpc("0a1d0001");
     done.push(site);
 
-    // Log Archive: DNS hostnames were never turned on.
+    // Log Archive: DNS hostnames were never turned on, which a network says
+    // with `vpc.forProvider.enableDnsHostnames: false`.
     let mut site = at("222222222222", "us-east-1");
     let vpc = site.layout("0a220001", "log-archive", "10.2.0.0/16", ZONES, NatGateways::None);
     site.dns.insert(vpc, (true, false));
     done.push(site);
 
-    // Audit: only the default VPC here, and a private-only VPC in Europe.
+    // Audit: only the default VPC here, and in Europe a VPC with only the
+    // private subnets of the layout (`subnetLayout.public.enabled: false`).
     let mut site = at("333333333333", "us-east-1");
     site.default_vpc("0a3d0001");
     done.push(site);
@@ -627,8 +643,8 @@ pub fn demo(aws: &mut MemoryAws) {
     network.ipv6(PLATFORM, "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
     network.tag_everything("ipam", "acme");
     // "edge" has a public IPv6 range from an IPAM pool. A Foundation network
-    // cannot ask for one, and a Network of its own cannot list subnets that
-    // have a part of the VPC's IPv6 range, as these do.
+    // cannot ask for one, so the layout it fits is written as a Network of
+    // its own (`ipam.ipv6Gua`).
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
 
@@ -713,7 +729,8 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(site);
     // In Europe, a VPC a Network built from an explicit subnets list: a
     // public subnet in zone a only, private ones in a and b, one NAT gateway,
-    // and an IPv6 range that no subnet has a part of.
+    // and an Amazon-provided IPv6 range each subnet has a /64 of. Only the
+    // subnet in zone b assigns IPv6 addresses on creation.
     let mut site = at("777777777777", "eu-west-1");
     site.listed(
         "0e770001",
@@ -722,7 +739,7 @@ pub fn demo(aws: &mut MemoryAws) {
         &[(true, "a", "10.21.0.0/24"), (false, "a", "10.21.16.0/20"), (false, "b", "10.21.32.0/20")],
         true,
     );
-    site.listed_ipv6("0e770001", "2a05:d018:abc:de");
+    site.listed_ipv6("0e770001", "2a05:d018:abc:de", &[("puba", 0, false), ("pria", 1, false), ("prib", 2, true)]);
     done.push(site);
 
     // Storefront Staging: two zones, a name that is not Kubernetes-safe, its
@@ -736,8 +753,9 @@ pub fn demo(aws: &mut MemoryAws) {
     site.route_table(&vpc, "rtb-0e880001old", "old-experiment", "10.30.0.0/16");
     done.push(site);
 
-    // Dev: a second public subnet in one zone; and in Europe, private subnets
-    // that all share one route table.
+    // Dev: a second public subnet in one zone, which only a subnets list can
+    // say; and in Europe, private subnets that all share one route table,
+    // which nothing can.
     let mut site = at("999999999999", "us-east-1");
     let vpc = site.layout("0a990001", "dev", "10.90.0.0/16", ZONES, NatGateways::Single);
     site.subnet(&vpc, "subnet-0a990001dmz", "dev-dmz", "a", "10.90.200.0/24", true, "rtb-0a990001pub");
