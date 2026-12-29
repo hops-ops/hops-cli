@@ -56,6 +56,10 @@ pub use collect::collect;
 // Unused until `synth::acme()` calls it.
 pub use demo::demo;
 pub use map::map;
+pub(crate) use map::{
+    addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
+    provider_resource, role_resource,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,7 +116,12 @@ pub struct Cluster {
     pub status: String,
     pub version: String,
     pub role_arn: String,
+    /// The API server URL. Not a secret; the compositions wait for it before
+    /// they render what needs a running cluster.
+    pub endpoint: String,
     pub subnet_ids: Vec<String>,
+    /// The security group EKS made for the cluster.
+    pub cluster_security_group_id: String,
     /// `None` when the answer did not say; never assumed.
     pub endpoint_public_access: Option<bool>,
     pub endpoint_private_access: Option<bool>,

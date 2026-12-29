@@ -43,7 +43,8 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    role_name, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Role, Tags,
+    role_name, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Role,
+    Tags,
 };
 use crate::commands::scan::core::{dns_label, observe_only, Manifest, MapCtx, Names, Resource};
 use crate::commands::scan::domains;
@@ -259,7 +260,10 @@ fn or_none(text: &str) -> &str {
     }
 }
 
-fn cluster_resource(cluster: &Cluster) -> Resource {
+// How the ledger identifies each kind of resource. The plan check's
+// synthesizers (`verify/live/eks.rs`) return the same identities.
+
+pub(crate) fn cluster_resource(cluster: &Cluster) -> Resource {
     child("eks:cluster", &cluster.arn, &cluster.name, cluster)
 }
 
@@ -270,19 +274,28 @@ fn child(kind: &str, id: &str, name: &str, cluster: &Cluster) -> Resource {
         .in_region(&cluster.region)
 }
 
-fn addon_resource(cluster: &Cluster, addon: &Addon) -> Resource {
+pub(crate) fn addon_resource(cluster: &Cluster, addon: &Addon) -> Resource {
     child("eks:addon", &addon.arn, &format!("{}/{}", cluster.name, addon.name), cluster)
 }
 
-fn role_resource(role: &Role) -> Resource {
+pub(crate) fn entry_resource(cluster: &Cluster, entry: &AccessEntry) -> Resource {
+    child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster)
+}
+
+pub(crate) fn nodegroup_resource(cluster: &Cluster, nodegroup: &NodeGroup) -> Resource {
+    let name = format!("{}/{}", cluster.name, nodegroup.name);
+    child("eks:nodegroup", &nodegroup.arn, &name, cluster)
+}
+
+pub(crate) fn role_resource(role: &Role) -> Resource {
     Resource::new("iam:role", &role.arn).named(&role.name).in_account(&role.account)
 }
 
-fn key_resource(key: &Key) -> Resource {
+pub(crate) fn key_resource(key: &Key) -> Resource {
     Resource::new("kms:key", &key.arn).in_account(&key.account).in_region(&key.region)
 }
 
-fn provider_resource(provider: &OidcProvider) -> Resource {
+pub(crate) fn provider_resource(provider: &OidcProvider) -> Resource {
     Resource::new("iam:oidc-provider", &provider.arn).in_account(&provider.account)
 }
 
@@ -480,11 +493,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.leave(addon_resource(cluster, addon), out_of_scope, reason);
         }
         for entry in &cluster.access_entries {
-            self.leave(
-                child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster),
-                out_of_scope,
-                reason,
-            );
+            self.leave(entry_resource(cluster, entry), out_of_scope, reason);
         }
         // Roles only the cluster XR could have imported. One that a node
         // group or pod identity association of the cluster uses is theirs.
@@ -530,8 +539,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     /// nothing can be generated for.
     fn leave_separate(&mut self, cluster: &Cluster, out_of_scope: bool, reason: &str) {
         for nodegroup in &cluster.nodegroups {
-            let name = format!("{}/{}", cluster.name, nodegroup.name);
-            self.leave(child("eks:nodegroup", &nodegroup.arn, &name, cluster), out_of_scope, reason);
+            self.leave(nodegroup_resource(cluster, nodegroup), out_of_scope, reason);
         }
         for association in &cluster.pod_identities {
             self.leave(association_resource(cluster, association), out_of_scope, reason);
@@ -775,7 +783,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let mut node_entry = false;
         let mut entries = Vec::new();
         for entry in &cluster.access_entries {
-            let resource = child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster);
+            let resource = entry_resource(cluster, entry);
             let Some(policies) = &entry.policies else {
                 why.push(format!(
                     "the scan could not read the access policies of {}",
@@ -1180,12 +1188,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         cluster_type: &str,
         provider_config: &str,
     ) {
-        let resource = child(
-            "eks:nodegroup",
-            &nodegroup.arn,
-            &format!("{}/{}", cluster.name, nodegroup.name),
-            cluster,
-        );
+        let resource = nodegroup_resource(cluster, nodegroup);
         if !matches!(nodegroup.status.as_str(), "ACTIVE" | "UPDATING" | "DEGRADED") {
             let reason = format!("its status is {}; only running node groups are imported", or_none(&nodegroup.status));
             self.leave(resource, true, &reason);
@@ -1566,7 +1569,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     }
 }
 
-fn association_resource(cluster: &Cluster, association: &PodIdentityAssociation) -> Resource {
+pub(crate) fn association_resource(cluster: &Cluster, association: &PodIdentityAssociation) -> Resource {
     let name = format!(
         "{}/{}/{}",
         cluster.name, association.namespace, association.service_account
