@@ -90,8 +90,11 @@ pub fn markdown(result: &ScanResult) -> String {
         let _ = writeln!(md, "- {what}: {state}");
     }
     let _ = writeln!(md, "- Terraform state: not read yet");
-    let _ = writeln!(md, "- Security score: not computed yet");
     let _ = writeln!(md, "- Price to move to managed mode: not set yet");
+
+    if domains::security::SCANNED {
+        let _ = writeln!(md, "\n{}", domains::security::score(&result.inventory).markdown().trim_end());
+    }
 
     let misfits: Vec<&Entry> = result
         .ledger
@@ -165,6 +168,7 @@ pub fn json(result: &ScanResult) -> Value {
             "planChecked": false,
         },
         "kinds": kinds,
+        "securityScore": domains::security::score(&result.inventory),
         "coverage": domains::coverage()
             .iter()
             .map(|(what, scanned)| json!({ "what": what, "scanned": scanned }))

@@ -42,19 +42,12 @@
 
 mod calls;
 mod collect;
-// `demo` and `score` are called by nothing but tests until `demo` is wired
-// into `synth::acme()` and `score` into the report. Drop the three `allow`s
-// then.
-#[allow(dead_code)]
 mod demo;
-#[allow(dead_code)]
 mod score;
 
 pub use collect::collect;
-#[allow(unused_imports)]
 pub use demo::demo;
-#[allow(unused_imports)]
-pub use score::{score, Score};
+pub use score::score;
 
 use crate::commands::scan::core::MapCtx;
 use serde::{Deserialize, Serialize};
@@ -264,6 +257,7 @@ mod tests {
 
     fn options() -> ScanOptions<'static> {
         ScanOptions {
+            only: vec!["security".to_string()],
             name: "acme",
             namespace: "default",
             provider_config: "default",

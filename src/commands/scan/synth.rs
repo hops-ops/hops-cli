@@ -202,5 +202,7 @@ pub fn acme() -> MemoryAws {
     // Each scanned domain adds its own made-up resources.
     super::domains::ecr::demo(&mut aws);
     super::domains::ipam::demo(&mut aws);
+    super::domains::identity_center::demo(&mut aws);
+    super::domains::security::demo(&mut aws);
     aws
 }

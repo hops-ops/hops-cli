@@ -745,6 +745,7 @@ mod tests {
 
     fn options() -> ScanOptions<'static> {
         ScanOptions {
+            only: vec!["ecr".to_string()],
             name: "acme",
             namespace: "default",
             provider_config: "default",
@@ -952,6 +953,7 @@ mod tests {
             );
         }
         let discover = ScanOptions {
+            only: vec!["ecr".to_string()],
             regions: Vec::new(),
             ..options()
         };
@@ -1252,6 +1254,7 @@ mod tests {
 
     fn one_region() -> ScanOptions<'static> {
         ScanOptions {
+            only: vec!["ecr".to_string()],
             regions: vec!["us-east-1".to_string()],
             ..options()
         }

@@ -11,6 +11,7 @@ const REGION: &str = "eu-central-1";
 
 fn options(regions: &[&str]) -> ScanOptions<'static> {
     ScanOptions {
+        only: vec!["identity_center".to_string()],
         name: "acme",
         namespace: "default",
         provider_config: "default",

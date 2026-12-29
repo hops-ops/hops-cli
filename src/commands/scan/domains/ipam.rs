@@ -1193,6 +1193,7 @@ mod tests {
 
     fn options(regions: &[&str]) -> ScanOptions<'static> {
         ScanOptions {
+            only: vec!["ipam".to_string()],
             name: "acme",
             namespace: "default",
             provider_config: "default",

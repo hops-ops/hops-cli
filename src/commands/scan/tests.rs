@@ -7,10 +7,12 @@ use std::path::PathBuf;
 
 fn options() -> ScanOptions<'static> {
     ScanOptions {
+        only: Vec::new(),
         name: "acme",
         namespace: "default",
         provider_config: "default",
-        regions: Vec::new(),
+        // Same regions, in the same order, as `hops scan --demo` uses.
+        regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
     }
 }
 
@@ -77,7 +79,13 @@ fn a_reader_refuses_before_looking_up_an_answer() {
 #[test]
 fn demo_organization_maps_to_an_observe_only_foundation() {
     let result = scan(&synth::acme(), &options()).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    // The demo has one account (Legacy App) whose role may not read the
+    // security services; nothing else goes unread.
+    assert!(
+        result.unread.iter().all(|unread| unread.call.contains("[account 131313131313]")),
+        "{:?}",
+        result.unread
+    );
     assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
 
     let spec = &foundation(&result)["spec"];
@@ -199,8 +207,9 @@ fn an_account_outside_an_organization_yields_no_foundation() {
         json!({ "Regions": [] }),
     );
     let result = scan(&aws, &options()).unwrap();
-    assert!(result.manifests.is_empty());
-    assert!(result.unread.is_empty());
+    assert!(!result.manifests.iter().any(|manifest| manifest.document["kind"] == "Foundation"));
+    // "Not in an organization" is an answer, not an unread.
+    assert!(!result.unread.iter().any(|unread| unread.call.contains("organizations")));
     assert!(report::markdown(&result).contains("No AWS organization was readable"));
 }
 

@@ -58,6 +58,11 @@ pub struct ScanArgs {
     #[arg(long, conflicts_with_all = ["profile", "member_role", "account_profiles", "record"])]
     pub demo: bool,
 
+    /// Scan only these parts (repeatable): identity_center, ipam, network,
+    /// eks, ecr, security. The organization is always read.
+    #[arg(long = "only", value_name = "PART")]
+    pub only: Vec<String>,
+
     /// Name of the generated Foundation
     #[arg(long, default_value = "foundation")]
     pub name: String,
@@ -84,10 +89,18 @@ pub(crate) struct ScanOptions<'a> {
     pub namespace: &'a str,
     pub provider_config: &'a str,
     pub regions: Vec<String>,
+    /// Domains to scan besides the organization. Empty means all of them.
+    pub only: Vec<String>,
 }
 
+const DOMAIN_NAMES: &[&str] = &["identity_center", "ipam", "network", "eks", "ecr", "security"];
+
 pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
+    if let Some(unknown) = args.only.iter().find(|name| !DOMAIN_NAMES.contains(&name.as_str())) {
+        return Err(format!("--only {unknown}: choose from {}", DOMAIN_NAMES.join(", ")).into());
+    }
     let options = ScanOptions {
+        only: args.only.clone(),
         name: &args.name,
         namespace: &args.namespace,
         provider_config: &args.provider_config,
@@ -158,12 +171,24 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
         caller: &caller,
         organization: &organization,
     };
-    let identity_center = domains::identity_center::collect(&ctx, &scope);
-    let ipam = domains::ipam::collect(&ctx, &scope);
-    let network = domains::network::collect(&ctx, &scope);
-    let eks = domains::eks::collect(&ctx, &scope);
-    let ecr = domains::ecr::collect(&ctx, &scope);
-    let security = domains::security::collect(&ctx, &scope);
+    let wanted = |name: &str| options.only.is_empty() || options.only.iter().any(|only| only == name);
+    // A domain that is not wanted reads nothing and keeps an empty inventory,
+    // which its `map` turns into nothing.
+    macro_rules! collect {
+        ($domain:ident) => {
+            if wanted(stringify!($domain)) {
+                domains::$domain::collect(&ctx, &scope)
+            } else {
+                Default::default()
+            }
+        };
+    }
+    let identity_center = collect!(identity_center);
+    let ipam = collect!(ipam);
+    let network = collect!(network);
+    let eks = collect!(eks);
+    let ecr = collect!(ecr);
+    let security = collect!(security);
     let inventory = Inventory {
         caller,
         organization,
