@@ -118,8 +118,20 @@ fn check_with(
     keep: &dyn Fn(&serde_json::Value) -> bool,
 ) -> PlanReport {
     let inventory = &result.inventory;
-    let at_provider =
-        |resource: &serde_json::Value, siblings: &[serde_json::Value]| plan::observed_at_provider(resource, siblings, inventory);
+    // The Foundation's own provider config, as the scan wrote it.
+    let ambiguous = result
+        .manifests
+        .iter()
+        .find(|manifest| manifest.document["kind"] == "Foundation")
+        .and_then(|foundation| foundation.document["spec"]["providerConfigRef"]["name"].as_str())
+        .and_then(|own| {
+            let member_account = live::ambiguous_provider_config(inventory, own)?;
+            Some(plan::Ambiguous { provider_config: own.to_string(), member_account })
+        });
+    let ambiguous = ambiguous.as_ref();
+    let at_provider = |resource: &serde_json::Value, siblings: &[serde_json::Value]| {
+        plan::observed_at_provider(resource, siblings, inventory, ambiguous)
+    };
     let driver = Driver {
         packages,
         renderer,
@@ -142,7 +154,7 @@ fn check_with(
         .iter()
         .map(|(owner, resource)| references::Rendered { owner, resource })
         .collect();
-    let context = plan::Context { inventory, pool: &pool, packages };
+    let context = plan::Context { inventory, pool: &pool, packages, ambiguous };
     let xrs = expansions
         .iter()
         .map(|(manifest, expansion)| plan::xr_plan(&manifest.path, expansion, &context))
@@ -479,6 +491,27 @@ mod tests {
         );
         assert!(account.differences[0].note.as_deref().unwrap().contains("no resolver for it is known"));
         assert_eq!(account.differences[1].live, Some(json!("aws+logs@acme.example")));
+    }
+
+    #[test]
+    fn a_provider_config_named_like_a_member_account_proves_nothing() {
+        let mut scan = demo_scan();
+        scan.manifests[0].document["spec"]["providerConfigRef"]["name"] = json!("log-archive");
+        let mut resources = every_outcome();
+        for resource in &mut resources {
+            resource["spec"]["providerConfigRef"] = json!({ "name": "log-archive", "kind": "ProviderConfig" });
+        }
+        // One that uses another provider config is judged as ever.
+        resources[1]["spec"]["providerConfigRef"]["name"] = json!("default");
+        let report = check_fixed(&scan, resources);
+        assert_eq!(status_of(&report, "ou-security"), Status::AdoptedExact);
+        let organization = report.xrs[0].resources.iter().find(|resource| resource.name == "acme").unwrap();
+        assert_eq!(organization.status, Status::CouldNotCheck);
+        assert_eq!(
+            organization.detail,
+            "which account it is in is not known: provider config `log-archive` is the Foundation's own and also the one the Foundation creates for member account 222222222222"
+        );
+        assert_eq!(report.headline.exact, 1);
     }
 
     #[test]

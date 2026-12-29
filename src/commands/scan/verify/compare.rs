@@ -7,11 +7,19 @@
 //!
 //! The rules (the whole normalization; there is nothing else):
 //! - **Objects** are compared key by key, over the rendered keys only.
-//! - **`tags`** (a key named `tags`, at any depth) is one value, not an
-//!   object of fields: AWS replaces the whole map. So a live tag the
-//!   composition does not set is a difference too (it would be removed).
-//!   Live tags whose key starts with `aws:` are ignored: AWS owns them and
-//!   nobody can set or remove them.
+//! - **Maps** are one value, not an object of fields: the provider sends
+//!   the whole map, so a live entry the composition does not set is a
+//!   difference too (it would be removed). A map is a key named `tags`, at
+//!   any depth (in a nested block or a list item too), and every object the
+//!   kind's registry entry names in `sets` (`resourceTags`, `labels`): a
+//!   map is a set of entries. A rendered object that is neither is a block,
+//!   compared key by key; the two cannot be told apart without the
+//!   provider's schema, which is why a kind declares its maps.
+//!   Under a key named `tags`, live entries whose key starts with `aws:`
+//!   are ignored: AWS owns them and nobody can set or remove them. A
+//!   declared map gets no such allowance.
+//! - **`tagsAll`** is never compared: the provider computes it (the tags
+//!   plus the provider config's default tags) and no composition can set it.
 //! - **Lists** are compared in order and by length, except the lists the
 //!   kind's registry entry names as sets, which are compared as multisets.
 //! - **Scalars**: a number and a string are the same when the string is
@@ -65,9 +73,17 @@ pub struct Difference {
     pub note: Option<String>,
 }
 
+/// What a managed resource's `spec.forProvider` sets that is not known to
+/// equal `live`. `sets` is the kind's (`live::Kind`). For the domains' tests
+/// of their kinds; the check itself goes through [`differences_at`].
+#[cfg(test)]
+pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
+    differences_at("spec.forProvider", for_provider, live, sets)
+}
+
 /// `root` is where `parameters` sits in the managed resource:
 /// `spec.forProvider` or `spec.initProvider`.
-pub fn differences(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
+pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
     let mut walk = Walk { sets, unread: live.unread, found: Vec::new() };
     walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
@@ -148,11 +164,19 @@ impl Walk<'_> {
         }
     }
 
+    /// A field's value.
     fn value(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         let is_tags = schema.rsplit('.').next() == Some("tags");
-        if let (true, Value::Object(tags)) = (is_tags, rendered) {
-            return self.tags(path, schema, tags, live);
+        if let (true, Value::Object(map)) = (is_tags || self.sets.contains(&schema), rendered) {
+            return self.map(path, schema, map, live, is_tags);
         }
+        self.item(path, schema, rendered, live);
+    }
+
+    /// A field's value that is not a map, or one item of a list. An item
+    /// has its list's `schema`, and an object there is a block: `sets`
+    /// names the list, not a map.
+    fn item(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         if is_empty(rendered) && live.is_none_or(is_empty) {
             return;
         }
@@ -164,7 +188,7 @@ impl Walk<'_> {
                     let path = child_path(path, key);
                     if is_reference(key) {
                         self.note(&path, value, None, Why::Reference);
-                    } else {
+                    } else if key != "tagsAll" {
                         let live = live.and_then(|live| live.get(key));
                         self.value(&path, &child_schema(schema, key), value, live);
                     }
@@ -183,7 +207,7 @@ impl Walk<'_> {
                     self.note(path, rendered, live, Why::Differs);
                 } else {
                     for (index, (item, live_item)) in items.iter().zip(live_items).enumerate() {
-                        self.value(&format!("{path}[{index}]"), schema, item, Some(live_item));
+                        self.item(&format!("{path}[{index}]"), schema, item, Some(live_item));
                     }
                 }
             }
@@ -199,7 +223,9 @@ impl Walk<'_> {
         }
     }
 
-    fn tags(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>) {
+    /// A map the provider replaces whole. `aws_owned`: live `aws:` entries
+    /// are nobody's to set or remove.
+    fn map(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>, aws_owned: bool) {
         let empty = Map::new();
         let live_tags = match live {
             None | Some(Value::Null) => &empty,
@@ -219,7 +245,7 @@ impl Walk<'_> {
             }
         }
         for (key, live_value) in live_tags {
-            if !tags.contains_key(key) && !key.starts_with("aws:") {
+            if !tags.contains_key(key) && !(aws_owned && key.starts_with("aws:")) {
                 self.note(&child_path(path, key), &Value::Null, Some(live_value), Why::Differs);
             }
         }
@@ -235,7 +261,7 @@ impl Walk<'_> {
         items.iter().all(|item| {
             let found = unmatched.iter().position(|live_item| {
                 let mut probe = Walk { sets: self.sets, unread: self.unread, found: Vec::new() };
-                probe.value("", schema, item, Some(live_item));
+                probe.item("", schema, item, Some(live_item));
                 probe.found.is_empty()
             });
             found.map(|index| unmatched.swap_remove(index)).is_some()
@@ -261,7 +287,7 @@ mod tests {
     fn only_fields_the_composition_sets_are_compared() {
         let rendered = json!({ "name": "Prod", "parentId": "r-1" });
         let observed = live(json!({ "name": "Prod", "parentId": "r-1", "arn": "arn:aws:...", "id": "ou-1" }));
-        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]), Vec::new());
+        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
     }
 
     #[test]
@@ -269,7 +295,7 @@ mod tests {
         let rendered = json!({ "name": "log-archive", "email": "a@example.com" });
         let observed = live(json!({ "name": "Log Archive", "email": "a@example.com" }));
         assert_eq!(
-            differences("spec.forProvider", &rendered, &observed, &[]),
+            differences(&rendered, &observed, &[]),
             vec![Difference {
                 path: "spec.forProvider.name".to_string(),
                 rendered: json!("log-archive"),
@@ -284,7 +310,7 @@ mod tests {
     fn nested_objects_and_ordered_lists_are_compared_in_place() {
         let rendered = json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/8" }, { "port": 80 }] });
         let observed = live(json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/16", "id": "x" }, { "port": 80 }] }));
-        let found = differences("spec.forProvider", &rendered, &observed, &[]);
+        let found = differences(&rendered, &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].cidr", Why::Differs)]);
     }
 
@@ -292,36 +318,36 @@ mod tests {
     fn list_order_matters_unless_the_kind_says_it_is_a_set() {
         let rendered = json!({ "principals": ["b", "a"], "zones": ["b", "a"] });
         let observed = live(json!({ "principals": ["a", "b"], "zones": ["a", "b"] }));
-        let found = differences("spec.forProvider", &rendered, &observed, &["principals"]);
+        let found = differences(&rendered, &observed, &["principals"]);
         assert_eq!(paths(&found), vec![("spec.forProvider.zones[0]", Why::Differs), ("spec.forProvider.zones[1]", Why::Differs)]);
     }
 
     #[test]
     fn a_set_differs_by_membership_and_by_count() {
         let observed = live(json!({ "types": ["SCP"] }));
-        let more = differences("spec.forProvider", &json!({ "types": ["SCP", "TAG"] }), &observed, &["types"]);
+        let more = differences(&json!({ "types": ["SCP", "TAG"] }), &observed, &["types"]);
         assert_eq!(more.len(), 1);
         assert_eq!(more[0].path, "spec.forProvider.types");
         assert_eq!(more[0].live, Some(json!(["SCP"])));
         // A multiset: a duplicate is not the same as one.
         let twice = live(json!({ "types": ["SCP", "SCP"] }));
-        assert_eq!(differences("spec.forProvider", &json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(), 1);
-        assert_eq!(differences("spec.forProvider", &json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]), Vec::new());
+        assert_eq!(differences(&json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(), 1);
+        assert_eq!(differences(&json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]), Vec::new());
     }
 
     #[test]
     fn a_set_of_objects_matches_each_rendered_item_to_its_own_live_item() {
         let rendered = json!({ "route": [{ "cidr": "0.0.0.0/0", "gateway": "igw-1" }, { "cidr": "10.0.0.0/8" }] });
         let same = live(json!({ "route": [{ "cidr": "10.0.0.0/8", "gateway": "local" }, { "cidr": "0.0.0.0/0", "gateway": "igw-1" }] }));
-        assert_eq!(differences("spec.forProvider", &rendered, &same, &["route"]), Vec::new());
+        assert_eq!(differences(&rendered, &same, &["route"]), Vec::new());
         let other = live(json!({ "route": [{ "cidr": "10.0.0.0/8" }, { "cidr": "0.0.0.0/0", "gateway": "igw-2" }] }));
-        assert_eq!(paths(&differences("spec.forProvider", &rendered, &other, &["route"])), vec![("spec.forProvider.route", Why::Differs)]);
+        assert_eq!(paths(&differences(&rendered, &other, &["route"])), vec![("spec.forProvider.route", Why::Differs)]);
     }
 
     #[test]
     fn a_shorter_or_longer_list_is_one_difference() {
         let observed = live(json!({ "zones": ["a", "b"] }));
-        let found = differences("spec.forProvider", &json!({ "zones": ["a"] }), &observed, &[]);
+        let found = differences(&json!({ "zones": ["a"] }), &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.zones", Why::Differs)]);
     }
 
@@ -333,7 +359,7 @@ mod tests {
             "cost-center": "42",
             "aws:cloudformation:stack-name": "legacy",
         } }));
-        let found = differences("spec.forProvider", &rendered, &observed, &[]);
+        let found = differences(&rendered, &observed, &[]);
         assert_eq!(
             found,
             vec![
@@ -360,11 +386,66 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_map_is_one_value_like_tags_but_keeps_aws_entries() {
+        let rendered = json!({ "resourceTags": {}, "block": { "a": 1 } });
+        let observed = live(json!({
+            "resourceTags": { "team": "data", "aws:created-by": "x" },
+            "block": { "a": 1, "b": 2 },
+        }));
+        // Undeclared, both are blocks: only what is rendered is compared.
+        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
+        let found = differences(&rendered, &observed, &["resourceTags"]);
+        assert_eq!(
+            paths(&found),
+            vec![
+                ("spec.forProvider.resourceTags.team", Why::Differs),
+                ("spec.forProvider.resourceTags[aws:created-by]", Why::Differs),
+            ]
+        );
+        // Declared by its path, so not a map of the same name elsewhere.
+        let nested = json!({ "rule": [{ "resourceTags": {} }] });
+        let observed = live(json!({ "rule": [{ "resourceTags": { "team": "data" } }] }));
+        assert_eq!(differences(&nested, &observed, &["resourceTags"]), Vec::new());
+        let found = differences(&nested, &observed, &["rule.resourceTags"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].resourceTags.team", Why::Differs)]);
+    }
+
+    #[test]
+    fn tags_in_nested_blocks_are_maps_and_tags_all_is_never_compared() {
+        let rendered = json!({
+            "tagsAll": { "team": "platform" },
+            "tagSpecifications": [{ "resourceType": "instance", "tags": {}, "tagsAll": { "x": "y" } }],
+            "launchTemplate": { "tags": { "team": "platform" } },
+        });
+        let observed = live(json!({
+            "tagsAll": { "team": "data", "default": "tag" },
+            "tagSpecifications": [{ "resourceType": "instance", "tags": { "team": "data" } }],
+            "launchTemplate": { "tags": { "team": "platform", "aws:eks:cluster-name": "core" } },
+        }));
+        let found = differences(&rendered, &observed, &[]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications[0].tags.team", Why::Differs)]);
+        // Inside a set too: the item with other tags is not the same item.
+        let found = differences(&rendered, &observed, &["tagSpecifications"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications", Why::Differs)]);
+    }
+
+    #[test]
+    fn a_list_named_tags_or_named_as_a_set_holds_blocks_not_maps() {
+        // Tags as a list of blocks (an Auto Scaling group's), and a set of blocks.
+        let rendered = json!({ "tags": [{ "key": "team" }], "rule": [{ "port": 80 }] });
+        let observed = live(json!({
+            "tags": [{ "key": "team", "value": "data", "propagateAtLaunch": true }],
+            "rule": [{ "port": 80, "id": "r-1" }],
+        }));
+        assert_eq!(differences(&rendered, &observed, &["rule", "tags"]), Vec::new());
+    }
+
+    #[test]
     fn empty_rendered_tags_still_remove_live_tags() {
         let observed = live(json!({ "tags": { "team": "data" } }));
-        let found = differences("spec.forProvider", &json!({ "tags": {} }), &observed, &[]);
+        let found = differences(&json!({ "tags": {} }), &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.tags.team", Why::Differs)]);
-        assert_eq!(differences("spec.forProvider", &json!({ "tags": {} }), &live(json!({})), &[]), Vec::new());
+        assert_eq!(differences(&json!({ "tags": {} }), &live(json!({})), &[]), Vec::new());
     }
 
     #[test]
@@ -372,7 +453,7 @@ mod tests {
         let rendered = json!({ "tags": { "a": "1" }, "roleName": "Admin", "nested": { "deep": true } });
         let mut observed = live(json!({}));
         observed.unread = &["tags", "nested"];
-        let found = differences("spec.forProvider", &rendered, &observed, &[]);
+        let found = differences(&rendered, &observed, &[]);
         assert_eq!(
             paths(&found),
             vec![
@@ -387,14 +468,14 @@ mod tests {
     fn numbers_booleans_and_their_exact_text_are_the_same() {
         let rendered = json!({ "duration": "3600", "port": 443, "ratio": 3600.0, "enabled": "true", "flag": false });
         let observed = live(json!({ "duration": 3600, "port": "443", "ratio": 3600, "enabled": true, "flag": "false" }));
-        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]), Vec::new());
+        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
     }
 
     #[test]
     fn nothing_else_is_coerced() {
         let rendered = json!({ "account": 12345678901u64, "name": "prod", "count": "1.0", "on": "True" });
         let observed = live(json!({ "account": "012345678901", "name": "Prod", "count": 1, "on": true }));
-        let found = differences("spec.forProvider", &rendered, &observed, &[]);
+        let found = differences(&rendered, &observed, &[]);
         assert_eq!(found.len(), 4, "{found:?}");
         assert!(found.iter().all(|difference| difference.why == Why::Differs));
     }
@@ -402,13 +483,13 @@ mod tests {
     #[test]
     fn empty_equals_absent_but_false_and_zero_do_not() {
         let rendered = json!({ "principals": [], "description": "", "options": {}, "nothing": null, "enabled": false, "count": 0 });
-        let found = differences("spec.forProvider", &rendered, &live(json!({ "principals": [] })), &[]);
+        let found = differences(&rendered, &live(json!({ "principals": [] })), &[]);
         assert_eq!(
             paths(&found),
             vec![("spec.forProvider.count", Why::NoLiveValue), ("spec.forProvider.enabled", Why::NoLiveValue)]
         );
         // Empty against something is still a difference.
-        let found = differences("spec.forProvider", &json!({ "principals": [], "description": "" }), &live(json!({ "principals": ["a"], "description": "x" })), &[]);
+        let found = differences(&json!({ "principals": [], "description": "" }), &live(json!({ "principals": ["a"], "description": "x" })), &[]);
         assert_eq!(found.len(), 2);
     }
 
@@ -419,7 +500,7 @@ mod tests {
             "rule": [{ "groupIdRef": { "name": "sg" } }],
             "subnetIdRefs": [{ "name": "a" }],
         });
-        let found = differences("spec.forProvider", &rendered, &live(json!({ "rule": [{}] })), &[]);
+        let found = differences(&rendered, &live(json!({ "rule": [{}] })), &[]);
         assert_eq!(
             paths(&found),
             vec![
@@ -434,6 +515,6 @@ mod tests {
     fn a_value_of_another_shape_differs() {
         let rendered = json!({ "a": { "b": 1 }, "c": [1], "d": "x" });
         let observed = live(json!({ "a": "text", "c": "text", "d": { "x": 1 } }));
-        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]).len(), 3);
+        assert_eq!(differences(&rendered, &observed, &[]).len(), 3);
     }
 }
