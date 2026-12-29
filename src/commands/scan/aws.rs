@@ -22,7 +22,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Operation prefixes that never mutate AWS state.
@@ -199,10 +200,21 @@ enum Credentials {
     Session(String, String, String),
 }
 
+/// Runs `aws <args>` with these credentials in this region: [`run_aws`],
+/// or a stand-in for it in tests.
+type Runner = dyn Fn(&Credentials, Option<&str>, &[&str]) -> Result<Value, AwsError> + Send + Sync;
+
+/// Reads may come from several threads at once. The reader does not limit
+/// how many: the scan does (see `Ctx::for_each_parallel`).
 pub struct LiveAws {
     config: LiveAwsConfig,
+    run: Box<Runner>,
     caller: Mutex<Option<(String, String)>>, // (account id, partition)
-    sessions: Mutex<HashMap<String, SessionCredentials>>,
+    /// Account id -> its assumed-role session. One lock per account, held
+    /// while the role is assumed: threads that ask for the same account at
+    /// the same moment wait for one session instead of each assuming the
+    /// role, and no other account waits for it.
+    sessions: Mutex<HashMap<String, Arc<Mutex<Option<SessionCredentials>>>>>,
 }
 
 /// Assumed-role sessions last one hour; refresh with a margin.
@@ -212,13 +224,17 @@ impl LiveAws {
     pub fn new(config: LiveAwsConfig) -> Self {
         Self {
             config,
+            run: Box::new(run_aws),
             caller: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
         }
     }
 
     fn caller(&self) -> Result<(String, String), AwsError> {
-        if let Some(caller) = self.caller.lock().unwrap().clone() {
+        // Held across the read, so threads that ask at the same moment make
+        // one call between them.
+        let mut caller = self.caller.lock().unwrap();
+        if let Some(caller) = caller.clone() {
             return Ok(caller);
         }
         let identity = self.call(&AwsCall::new("sts", "get-caller-identity"))?;
@@ -235,7 +251,7 @@ impl LiveAws {
                 "sts get-caller-identity returned no Account",
             ));
         }
-        *self.caller.lock().unwrap() = Some((account.clone(), partition.clone()));
+        *caller = Some((account.clone(), partition.clone()));
         Ok((account, partition))
     }
 
@@ -259,54 +275,67 @@ impl LiveAws {
             ));
         };
 
-        let mut sessions = self.sessions.lock().unwrap();
-        let fresh = sessions
-            .get(account)
-            .is_some_and(|session| session.obtained.elapsed() < SESSION_REFRESH_AFTER);
-        if !fresh {
-            // AssumeRole is the one call outside the allowlist. It changes
-            // nothing in AWS, and the session policy caps the session at
-            // ReadOnlyAccess whatever the role itself allows.
-            let role_arn = format!("arn:{partition}:iam::{account}:role/{role}");
-            let policy = format!("arn={}", read_only_policy_arn(&partition));
-            let answer = run_aws(
-                &Credentials::Profile(self.config.profile.clone()),
-                None,
-                &[
-                    "sts",
-                    "assume-role",
-                    "--role-arn",
-                    &role_arn,
-                    "--role-session-name",
-                    "hops-scan",
-                    "--policy-arns",
-                    &policy,
-                    "--duration-seconds",
-                    "3600",
-                ],
-            )?;
-            let field = |name: &str| -> Result<String, AwsError> {
-                answer["Credentials"][name]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| AwsError::new("CliError", format!("assume-role answer has no {name}")))
-            };
-            sessions.insert(
-                account.to_string(),
-                SessionCredentials {
-                    access_key_id: field("AccessKeyId")?,
-                    secret_access_key: field("SecretAccessKey")?,
-                    session_token: field("SessionToken")?,
-                    obtained: Instant::now(),
-                },
-            );
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .entry(account.to_string())
+            .or_default()
+            .clone();
+        let mut session = session.lock().unwrap();
+        if session
+            .as_ref()
+            .is_some_and(|session| session.obtained.elapsed() >= SESSION_REFRESH_AFTER)
+        {
+            *session = None;
         }
-        let session = &sessions[account];
+        let session = match &mut *session {
+            Some(session) => session,
+            // A role that could not be assumed leaves nothing behind: the
+            // next read of the account tries again.
+            none => none.insert(self.assume_role(account, &partition, role)?),
+        };
         Ok(Credentials::Session(
             session.access_key_id.clone(),
             session.secret_access_key.clone(),
             session.session_token.clone(),
         ))
+    }
+
+    fn assume_role(&self, account: &str, partition: &str, role: &str) -> Result<SessionCredentials, AwsError> {
+        // AssumeRole is the one call outside the allowlist. It changes
+        // nothing in AWS, and the session policy caps the session at
+        // ReadOnlyAccess whatever the role itself allows.
+        let role_arn = format!("arn:{partition}:iam::{account}:role/{role}");
+        let policy = format!("arn={}", read_only_policy_arn(partition));
+        let answer = (self.run)(
+            &Credentials::Profile(self.config.profile.clone()),
+            None,
+            &[
+                "sts",
+                "assume-role",
+                "--role-arn",
+                &role_arn,
+                "--role-session-name",
+                "hops-scan",
+                "--policy-arns",
+                &policy,
+                "--duration-seconds",
+                "3600",
+            ],
+        )?;
+        let field = |name: &str| -> Result<String, AwsError> {
+            answer["Credentials"][name]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| AwsError::new("CliError", format!("assume-role answer has no {name}")))
+        };
+        Ok(SessionCredentials {
+            access_key_id: field("AccessKeyId")?,
+            secret_access_key: field("SecretAccessKey")?,
+            session_token: field("SessionToken")?,
+            obtained: Instant::now(),
+        })
     }
 }
 
@@ -320,7 +349,7 @@ impl AwsReader for LiveAws {
         let result = self.credentials_for(call).and_then(|credentials| {
             let mut args: Vec<&str> = vec![&call.service, &call.operation];
             args.extend(call.args.iter().map(String::as_str));
-            run_aws(&credentials, call.region.as_deref(), &args)
+            (self.run)(&credentials, call.region.as_deref(), &args)
         });
         if let Some(root) = &self.config.record {
             // A transcript that cannot be written is a failed recording, and a
@@ -413,7 +442,16 @@ pub fn write_transcript(
         error: result.as_ref().err().cloned(),
     };
     let text = serde_json::to_string_pretty(&transcript).map_err(std::io::Error::other)?;
-    fs::write(path, text + "\n")
+    // Written under a name of its own and then moved into place, so that two
+    // threads recording the same call leave one whole answer, never parts of
+    // both, and a reader never finds half a file.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let unique = format!("{}.{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed));
+    let unfinished = path.with_extension(format!("{unique}.tmp"));
+    fs::write(&unfinished, text + "\n")?;
+    fs::rename(&unfinished, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&unfinished);
+    })
 }
 
 /// Answers from a directory written by `--record` (or by a fixture generator).
@@ -452,6 +490,10 @@ impl AwsReader for ReplayAws {
 #[derive(Default)]
 pub struct MemoryAws {
     answers: HashMap<PathBuf, (AwsCall, Result<Value, AwsError>)>,
+    /// When set, a call with no answer gets an empty answer ("nothing there")
+    /// instead of `NotRecorded`. Made-up organizations set this so one
+    /// domain's test data does not have to answer every other domain's reads.
+    pub quiet: bool,
 }
 
 impl MemoryAws {
@@ -478,7 +520,143 @@ impl AwsReader for MemoryAws {
         ensure_read_only(&call.service, &call.operation)?;
         match self.answers.get(&call.transcript_path()) {
             Some((_, result)) => result.clone(),
+            None if self.quiet => Ok(json!({})),
             None => Err(AwsError::new("NotRecorded", format!("no answer for {call}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+    use std::thread;
+
+    const MANAGEMENT: &str = "100000000001";
+
+    /// A `LiveAws` that assumes `scanner` in member accounts, with a stand-in
+    /// for the `aws` CLI that keeps every command line it was given.
+    struct Fake {
+        live: LiveAws,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            let ran = Arc::new(Mutex::new(Vec::new()));
+            let seen = ran.clone();
+            let mut live = LiveAws::new(LiveAwsConfig {
+                member_role: Some("scanner".to_string()),
+                ..LiveAwsConfig::default()
+            });
+            live.run = Box::new(move |credentials, _region, args| {
+                seen.lock().unwrap().push(args.join(" "));
+                // As slow as it takes for every waiting thread to pile up.
+                thread::sleep(Duration::from_millis(20));
+                match (args[0], args[1], credentials) {
+                    ("sts", "get-caller-identity", Credentials::Profile(None)) => Ok(json!({
+                        "Account": MANAGEMENT,
+                        "Arn": format!("arn:aws:iam::{MANAGEMENT}:user/scan"),
+                    })),
+                    ("sts", "assume-role", Credentials::Profile(None)) => {
+                        let account = args[3].split(':').nth(4).unwrap();
+                        Ok(json!({ "Credentials": {
+                            "AccessKeyId": format!("key-{account}"),
+                            "SecretAccessKey": "secret",
+                            "SessionToken": "token",
+                        }}))
+                    }
+                    // A member account is only ever read with its own session.
+                    ("ec2", "describe-vpcs", Credentials::Session(key, _, _)) => Ok(json!({ "ReadWith": key })),
+                    _ => Err(AwsError::new("Unexpected", args.join(" "))),
+                }
+            });
+            Self { live, ran }
+        }
+
+        /// Reads the VPCs of `account` from `threads` threads at one moment.
+        fn read_at_once(&self, account: &str, threads: usize) {
+            let start = Barrier::new(threads);
+            thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        start.wait();
+                        let call = AwsCall::new("ec2", "describe-vpcs").account(account).region("us-east-1");
+                        assert_eq!(self.live.call(&call), Ok(json!({ "ReadWith": format!("key-{account}") })));
+                    });
+                }
+            });
+        }
+
+        fn ran(&self, prefix: &str) -> Vec<String> {
+            let ran = self.ran.lock().unwrap();
+            ran.iter().filter(|line| line.starts_with(prefix)).cloned().collect()
+        }
+    }
+
+    #[test]
+    fn threads_asking_for_one_account_at_once_assume_its_role_once() {
+        let fake = Fake::new();
+        fake.read_at_once("200000000002", 16);
+        assert_eq!(
+            fake.ran("sts assume-role"),
+            ["sts assume-role --role-arn arn:aws:iam::200000000002:role/scanner --role-session-name hops-scan \
+              --policy-arns arn=arn:aws:iam::aws:policy/ReadOnlyAccess --duration-seconds 3600"]
+        );
+        assert_eq!(fake.ran("sts get-caller-identity").len(), 1);
+        assert_eq!(fake.ran("ec2 describe-vpcs").len(), 16);
+
+        // The session is kept, and another account gets one of its own.
+        fake.read_at_once("200000000002", 4);
+        fake.read_at_once("300000000003", 4);
+        assert_eq!(fake.ran("sts assume-role").len(), 2);
+        assert_eq!(fake.ran("sts get-caller-identity").len(), 1);
+    }
+
+    #[test]
+    fn a_role_that_cannot_be_assumed_is_tried_again_by_the_next_read() {
+        let mut fake = Fake::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+        let run = std::mem::replace(&mut fake.live.run, Box::new(|_, _, _| Ok(json!({}))));
+        fake.live.run = Box::new(move |credentials, region, args| {
+            if args[1] == "assume-role" && counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(AwsError::new("AccessDenied", "not authorized to perform: sts:AssumeRole"));
+            }
+            run(credentials, region, args)
+        });
+        let call = AwsCall::new("ec2", "describe-vpcs").account("200000000002").region("us-east-1");
+        assert_eq!(fake.live.call(&call).unwrap_err().code, "AccessDenied");
+        assert!(fake.live.call(&call).is_ok());
+        assert!(fake.live.call(&call).is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn threads_recording_one_call_at_once_leave_one_whole_transcript() {
+        let root = std::env::temp_dir().join(format!("hops-scan-test-{}", uuid::Uuid::new_v4()));
+        let call = AwsCall::new("ec2", "describe-vpcs").account("200000000002").region("us-east-1");
+        // Long enough that a write takes more than one system call.
+        let answers: Vec<Value> = (0..8).map(|writer| json!({ "Vpcs": vec![writer; 20_000] })).collect();
+        let path = root.join(call.transcript_path());
+        thread::scope(|scope| {
+            for answer in &answers {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        write_transcript(&root, &call, &Ok(answer.clone())).unwrap();
+                        // Whatever is there at any moment is one writer's whole answer.
+                        let transcript: Transcript = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                        assert!(answers.contains(&transcript.response.unwrap()));
+                    }
+                });
+            }
+        });
+        let left: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [path.file_name().unwrap()], "only the transcript is left behind");
+        fs::remove_dir_all(root).unwrap();
     }
 }

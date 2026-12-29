@@ -7,8 +7,10 @@
 //! - An OU is addressed by a path of its names; each name must match
 //!   `[a-zA-Z0-9-]+`. An OU whose name has a space or underscore does not fit,
 //!   and neither does anything below it.
-//! - An account must sit inside an OU. An account directly under the root has
-//!   no place in the model.
+//! - An account sits inside an OU (`ou: <path>`) or, with no `ou`, directly
+//!   under the root. The latter needs the `aws-organization` and
+//!   `aws-foundation` packages from their `feat/root-level-accounts` branches
+//!   or a release that includes them; older releases drop such an account.
 //! - The management account is not an `Account`: the Foundation reaches it
 //!   through its own provider config.
 
@@ -136,43 +138,47 @@ pub fn collect(ctx: &Ctx) -> Inventory {
     }
 
     // Breadth-first, so parents are always pushed before their children.
+    // Level by level: the parents of one level are read side by side.
     let mut next = 0;
     while next < queue.len() {
-        let (parent_id, parent_path) = queue[next].clone();
-        next += 1;
-
-        let accounts = ctx.read(
-            AwsCall::new("organizations", "list-accounts-for-parent").arg("--parent-id", &parent_id),
-        );
-        for account in items(&accounts, "Accounts") {
-            inventory.accounts.push(Account {
-                id: text(account, "Id"),
-                name: text(account, "Name"),
-                email: text(account, "Email"),
-                status: text(account, "Status"),
-                parent_id: parent_id.clone(),
-            });
-        }
-
-        let units = ctx.read(
-            AwsCall::new("organizations", "list-organizational-units-for-parent")
-                .arg("--parent-id", &parent_id),
-        );
-        for unit in items(&units, "OrganizationalUnits") {
-            let id = text(unit, "Id");
-            let name = text(unit, "Name");
-            let path = if parent_path.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent_path}/{name}")
-            };
-            queue.push((id.clone(), path.clone()));
-            inventory.units.push(Unit {
-                id,
-                name,
-                parent_id: parent_id.clone(),
-                path,
-            });
+        let level = queue[next..].to_vec();
+        next = queue.len();
+        let read = ctx.for_each_parallel(level, |ctx, (parent_id, parent_path)| {
+            let accounts = ctx.read(
+                AwsCall::new("organizations", "list-accounts-for-parent").arg("--parent-id", &parent_id),
+            );
+            let units = ctx.read(
+                AwsCall::new("organizations", "list-organizational-units-for-parent")
+                    .arg("--parent-id", &parent_id),
+            );
+            (parent_id, parent_path, accounts, units)
+        });
+        for (parent_id, parent_path, accounts, units) in read {
+            for account in items(&accounts, "Accounts") {
+                inventory.accounts.push(Account {
+                    id: text(account, "Id"),
+                    name: text(account, "Name"),
+                    email: text(account, "Email"),
+                    status: text(account, "Status"),
+                    parent_id: parent_id.clone(),
+                });
+            }
+            for unit in items(&units, "OrganizationalUnits") {
+                let id = text(unit, "Id");
+                let name = text(unit, "Name");
+                let path = if parent_path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+                queue.push((id.clone(), path.clone()));
+                inventory.units.push(Unit {
+                    id,
+                    name,
+                    parent_id: parent_id.clone(),
+                    path,
+                });
+            }
         }
     }
 
@@ -187,12 +193,18 @@ pub fn collect(ctx: &Ctx) -> Inventory {
     inventory.service_principals.sort();
 
     let admins = ctx.read(AwsCall::new("organizations", "list-delegated-administrators"));
-    for admin in items(&admins, "DelegatedAdministrators") {
-        let account_id = text(admin, "Id");
+    let admins: Vec<String> = items(&admins, "DelegatedAdministrators")
+        .iter()
+        .map(|admin| text(admin, "Id"))
+        .collect();
+    let delegated = ctx.for_each_parallel(admins, |ctx, account_id| {
         let services = ctx.read(
             AwsCall::new("organizations", "list-delegated-services-for-account")
                 .arg("--account-id", &account_id),
         );
+        (account_id, services)
+    });
+    for (account_id, services) in delegated {
         for service in items(&services, "DelegatedServices") {
             inventory.delegated_admins.push(DelegatedAdmin {
                 account_id: account_id.clone(),
@@ -277,10 +289,14 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             out.ledger
                 .out_of_scope(resource, format!("account status is {}", account.status));
         } else if root_ids.contains(&account.parent_id.as_str()) {
-            out.ledger.misfit(
-                resource,
-                "sits directly under the organization root; a Foundation account must be inside an organizational unit",
-            );
+            // An account with no `ou` is placed directly under the root.
+            let name = out.accounts.assign(&account.id, &account.name, "account");
+            out.ledger.adopted(resource, &foundation, "spec.accounts");
+            accounts.push(json!({
+                "name": name,
+                "email": account.email,
+                "externalName": account.id,
+            }));
         } else if let Some(Some(path)) = unit_paths.get(account.parent_id.as_str()) {
             let name = out.accounts.assign(&account.id, &account.name, "account");
             out.ledger.adopted(resource, &foundation, "spec.accounts");

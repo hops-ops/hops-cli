@@ -4,8 +4,21 @@
 use super::aws::{AwsCall, AwsError, AwsReader};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+
+/// Threads the scan may run for every read it may have in flight.
+///
+/// A thread is a place in the work, and most of the time it waits: for its
+/// turn to read, or for the items it handed out. With one thread per read, a
+/// thread that becomes free is not put to use until some other thread comes
+/// back for its next item, and reads go unmade meanwhile. Measured on the
+/// made-up organization with 8 reads in flight: 5.9 times faster than one
+/// read at a time with 1 thread per read, 6.5 with 2, 6.9 with 4, and no
+/// more with 8.
+const THREADS_PER_READ: usize = 4;
 
 /// Region asked which regions an account has enabled. Correct for the
 /// commercial partition; GovCloud and China need a different one.
@@ -20,59 +33,243 @@ pub struct Unread {
     pub message: String,
 }
 
-pub struct Ctx<'a> {
-    pub aws: &'a dyn AwsReader,
+/// An [`Unread`] and where it goes in the list of them.
+struct Note {
+    /// The place of the context that noted it, then its number in that
+    /// context. Sorting by this gives the order a scan that reads one thing at
+    /// a time notes them in, whichever thread got its answer first.
+    place: Vec<u32>,
+    unread: Unread,
+    /// Set when this is an account's regions that could not be listed. The
+    /// listing is read once and every context that asks notes the failure;
+    /// only the first in the order is kept, which is where a scan that reads
+    /// one thing at a time makes the read.
+    regions_of: Option<String>,
+}
+
+/// An account's enabled regions, or why they could not be listed.
+type Regions = Result<Vec<String>, Unread>;
+
+/// What all the contexts of one scan share.
+struct Shared {
     /// Regions the user asked for. Empty means "every region enabled in the
-    /// account"; use [`Ctx::regions`] rather than reading this directly.
+    /// account".
     chosen_regions: Vec<String>,
-    enabled_regions: Mutex<BTreeMap<String, Vec<String>>>,
-    unread: Mutex<Vec<Unread>>,
+    /// Account id -> its regions. The cell makes threads that ask about the
+    /// same account at the same moment wait for one read.
+    enabled_regions: Mutex<BTreeMap<String, Arc<OnceLock<Regions>>>>,
+    notes: Mutex<Vec<Note>>,
+    /// How many more reads may be in flight. This is what limits how hard
+    /// the scan leans on AWS (and how many `aws` processes run), whatever
+    /// the number of threads.
+    free_reads: Mutex<usize>,
+    read_freed: Condvar,
+    /// How many more threads [`Ctx::for_each_parallel`] may start. Never
+    /// waited for: with none to spare, work runs on the thread that has it.
+    spare_threads: Mutex<usize>,
+}
+
+/// The right to have one read in flight, given back when dropped.
+struct ReadInFlight<'s>(&'s Shared);
+
+/// The right to run one more thread, given back when dropped.
+struct SpareThread<'s>(&'s Shared);
+
+impl Shared {
+    /// Waits until fewer reads are in flight than the scan may have.
+    fn read_in_flight(&self) -> ReadInFlight<'_> {
+        let mut free = self.free_reads.lock().unwrap();
+        while *free == 0 {
+            free = self.read_freed.wait(free).unwrap();
+        }
+        *free -= 1;
+        ReadInFlight(self)
+    }
+
+    fn spare_thread(&self) -> Option<SpareThread<'_>> {
+        let mut spare = self.spare_threads.lock().unwrap();
+        (*spare > 0).then(|| {
+            *spare -= 1;
+            SpareThread(self)
+        })
+    }
+}
+
+impl Drop for ReadInFlight<'_> {
+    fn drop(&mut self) {
+        *self.0.free_reads.lock().unwrap() += 1;
+        self.0.read_freed.notify_one();
+    }
+}
+
+impl Drop for SpareThread<'_> {
+    fn drop(&mut self) {
+        *self.0.spare_threads.lock().unwrap() += 1;
+    }
+}
+
+/// What domains read AWS through.
+///
+/// A context is one place in the scan's order of work. It can be sent to
+/// another thread but not shared between threads (the `Cell` sees to that), so
+/// work that runs side by side cannot note failed reads in the same place:
+/// each piece gets a context of its own from [`Ctx::for_each_parallel`] or
+/// [`Ctx::fork`].
+///
+/// The list of failed reads is ordered by place, not by time. A place is the
+/// path of numbers that leads to it: a context numbers its notes and its
+/// forks as it makes them, and a fork's place is its parent's place followed
+/// by its own number. One thread at a time uses a context, so the numbers
+/// depend only on what the code does with the answers it gets, never on
+/// which thread was faster.
+pub struct Ctx<'a> {
+    /// Private: every read goes through [`Ctx::call`], which limits how many
+    /// are in flight.
+    aws: &'a dyn AwsReader,
+    shared: Arc<Shared>,
+    place: Vec<u32>,
+    /// The number of this context's next note or fork.
+    next: Cell<u32>,
 }
 
 impl<'a> Ctx<'a> {
+    /// A context that reads one thing at a time, unless
+    /// [`Ctx::concurrency`] says otherwise.
     pub fn new(aws: &'a dyn AwsReader, regions: Vec<String>) -> Self {
         Self {
             aws,
-            chosen_regions: regions,
-            enabled_regions: Mutex::new(BTreeMap::new()),
-            unread: Mutex::new(Vec::new()),
+            shared: Arc::new(Shared {
+                chosen_regions: regions,
+                enabled_regions: Mutex::new(BTreeMap::new()),
+                notes: Mutex::new(Vec::new()),
+                free_reads: Mutex::new(1),
+                read_freed: Condvar::new(),
+                spare_threads: Mutex::new(0),
+            }),
+            place: Vec::new(),
+            next: Cell::new(0),
         }
+    }
+
+    /// Lets the scan have up to `concurrency` reads in flight, over this
+    /// context and all its forks together. With 1 everything runs on the
+    /// calling thread, in order. Set before any work is started.
+    pub fn concurrency(self, concurrency: usize) -> Self {
+        *self.shared.free_reads.lock().unwrap() = concurrency.max(1);
+        *self.shared.spare_threads.lock().unwrap() = concurrency.saturating_sub(1) * THREADS_PER_READ;
+        self
+    }
+
+    /// Makes the call once the scan may have another read in flight.
+    fn call(&self, call: &AwsCall) -> Result<Value, AwsError> {
+        let _in_flight = self.shared.read_in_flight();
+        self.aws.call(call)
+    }
+
+    fn next_place(&self) -> Vec<u32> {
+        let number = self.next.get();
+        self.next.set(number + 1);
+        let mut place = self.place.clone();
+        place.push(number);
+        place
+    }
+
+    /// A context whose failed reads are listed here: after what this context
+    /// noted so far and before what it notes from now on, whenever the fork
+    /// is used. Work that has to wait for something else takes its fork at
+    /// the point where a scan that reads one thing at a time does that work.
+    pub fn fork(&self) -> Ctx<'a> {
+        Ctx {
+            aws: self.aws,
+            shared: self.shared.clone(),
+            place: self.next_place(),
+            next: Cell::new(0),
+        }
+    }
+
+    /// Runs `f` on every item and returns the results in the order of
+    /// `items`. Items run side by side while the scan has threads to spare
+    /// and in order on this thread when it has none, so nesting is safe.
+    ///
+    /// Each item gets a fork of this context, taken in the order of `items`,
+    /// so the unread list does not depend on which item finished first. `f`
+    /// must not depend on another item having run: all that the items share
+    /// is what `f` can borrow, which the compiler limits to `Sync` data.
+    pub fn for_each_parallel<I: Send, T: Send>(&self, items: Vec<I>, f: impl Fn(&Ctx<'a>, I) -> T + Sync) -> Vec<T> {
+        self.for_each_placed(items.into_iter().map(|item| (self.fork(), item)).collect(), f)
+    }
+
+    /// [`Ctx::for_each_parallel`] for items that each come with the context
+    /// to run in: a fork taken earlier, at the item's place in the order of
+    /// work, when the items were found among other work.
+    pub fn for_each_placed<I: Send, T: Send>(
+        &self,
+        tasks: Vec<(Ctx<'a>, I)>,
+        f: impl Fn(&Ctx<'a>, I) -> T + Sync,
+    ) -> Vec<T> {
+        let batch = Batch {
+            shared: &self.shared,
+            results: Mutex::new(tasks.iter().map(|_| None).collect()),
+            queue: Mutex::new(tasks.into_iter().enumerate()),
+            f,
+        };
+        // A panic in `f` on any thread comes out of `scope` as a panic.
+        thread::scope(|scope| batch.work(scope));
+        let results = batch.results.into_inner().unwrap();
+        results.into_iter().map(|result| result.expect("every item ran")).collect()
+    }
+
+    /// Runs `f(context, account, region)` for every region of every account,
+    /// side by side, and returns the results in account then region order.
+    pub fn for_each_region<T: Send>(&self, accounts: Vec<String>, f: impl Fn(&Ctx<'a>, &str, &str) -> T + Sync) -> Vec<T> {
+        let by_account = self.for_each_parallel(accounts, |ctx, account| {
+            ctx.for_each_parallel(ctx.regions(&account), |ctx, region| f(ctx, &account, &region))
+        });
+        by_account.into_iter().flatten().collect()
     }
 
     /// Regions to look in for regional resources of `account`: the ones the
     /// user chose, or else every region enabled in that account. Empty when
-    /// the account's regions could not be read (already noted as unread).
+    /// the account's regions could not be read (noted as unread).
     pub fn regions(&self, account: &str) -> Vec<String> {
-        if !self.chosen_regions.is_empty() {
-            return self.chosen_regions.clone();
+        if !self.shared.chosen_regions.is_empty() {
+            return self.shared.chosen_regions.clone();
         }
-        if let Some(regions) = self.enabled_regions.lock().unwrap().get(account) {
-            return regions.clone();
-        }
-        // Without --all-regions this lists exactly the regions enabled for the account.
-        let answer = self.read(
-            AwsCall::new("ec2", "describe-regions")
-                .account(account)
-                .region(DISCOVERY_REGION),
-        );
-        let mut regions: Vec<String> = answer
-            .as_ref()
-            .and_then(|answer| answer["Regions"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|region| region["RegionName"].as_str().map(str::to_string))
-            .collect();
-        regions.sort();
-        self.enabled_regions
+        let cell = self
+            .shared
+            .enabled_regions
             .lock()
             .unwrap()
-            .insert(account.to_string(), regions.clone());
-        regions
+            .entry(account.to_string())
+            .or_default()
+            .clone();
+        let regions = cell.get_or_init(|| {
+            // Without --all-regions this lists exactly the regions enabled for the account.
+            let call = AwsCall::new("ec2", "describe-regions")
+                .account(account)
+                .region(DISCOVERY_REGION);
+            let answer = self.call(&call).map_err(|error| unread(&call, &error))?;
+            let mut regions: Vec<String> = answer["Regions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|region| region["RegionName"].as_str().map(str::to_string))
+                .collect();
+            regions.sort();
+            Ok(regions)
+        });
+        match regions {
+            Ok(regions) => regions.clone(),
+            Err(unread) => {
+                self.note(unread.clone(), Some(account));
+                Vec::new()
+            }
+        }
     }
 
     /// Reads and returns the answer, or records the failure and returns `None`.
     pub fn read(&self, call: AwsCall) -> Option<Value> {
-        match self.aws.call(&call) {
+        match self.call(&call) {
             Ok(value) => Some(value),
             Err(error) => {
                 self.note_unread(&call, &error);
@@ -85,19 +282,74 @@ impl<'a> Ctx<'a> {
     /// expected answer (for example "this account is not in an organization").
     /// The caller decides whether to call [`Ctx::note_unread`].
     pub fn try_read(&self, call: &AwsCall) -> Result<Value, AwsError> {
-        self.aws.call(call)
+        self.call(call)
     }
 
     pub fn note_unread(&self, call: &AwsCall, error: &AwsError) {
-        self.unread.lock().unwrap().push(Unread {
-            call: call.to_string(),
-            code: error.code.clone(),
-            message: error.message.clone(),
-        });
+        self.note(unread(call, error), None);
     }
 
+    fn note(&self, unread: Unread, regions_of: Option<&str>) {
+        let note = Note {
+            place: self.next_place(),
+            unread,
+            regions_of: regions_of.map(str::to_string),
+        };
+        self.shared.notes.lock().unwrap().push(note);
+    }
+
+    /// Every failed read of the scan so far, in the order a scan that reads
+    /// one thing at a time notes them in.
     pub fn unread(&self) -> Vec<Unread> {
-        self.unread.lock().unwrap().clone()
+        let mut notes = self.shared.notes.lock().unwrap();
+        notes.sort_by(|a, b| a.place.cmp(&b.place));
+        let mut listed = BTreeSet::new();
+        notes
+            .iter()
+            .filter(|note| note.regions_of.as_ref().is_none_or(|account| listed.insert(account)))
+            .map(|note| note.unread.clone())
+            .collect()
+    }
+}
+
+fn unread(call: &AwsCall, error: &AwsError) -> Unread {
+    Unread {
+        call: call.to_string(),
+        code: error.code.clone(),
+        message: error.message.clone(),
+    }
+}
+
+/// The items of one [`Ctx::for_each_parallel`], shared by the threads on it.
+struct Batch<'s, 'a, I, T, F> {
+    shared: &'s Shared,
+    queue: Mutex<std::iter::Enumerate<std::vec::IntoIter<(Ctx<'a>, I)>>>,
+    results: Mutex<Vec<Option<T>>>,
+    f: F,
+}
+
+impl<'a, I: Send, T: Send, F: Fn(&Ctx<'a>, I) -> T + Sync> Batch<'_, 'a, I, T, F> {
+    /// Takes items until none are left. Before each, starts a thread to help
+    /// when more items wait and the scan has a thread to spare: a thread
+    /// another batch gave back is picked up at the next item.
+    fn work<'scope, 'env>(&'env self, scope: &'scope thread::Scope<'scope, 'env>) {
+        loop {
+            let (task, more) = {
+                let mut queue = self.queue.lock().unwrap();
+                (queue.next(), queue.len() > 0)
+            };
+            let Some((index, (ctx, item))) = task else {
+                return;
+            };
+            if let Some(spare) = more.then(|| self.shared.spare_thread()).flatten() {
+                scope.spawn(move || {
+                    let _spare = spare;
+                    self.work(scope);
+                });
+            }
+            let result = (self.f)(&ctx, item);
+            self.results.lock().unwrap()[index] = Some(result);
+        }
     }
 }
 

@@ -45,6 +45,10 @@ pub struct Caller {
 pub struct Scope<'a> {
     pub caller: &'a Caller,
     pub organization: &'a organization::Inventory,
+    /// What the IPAM domain collected, for the network domain, which is read
+    /// after it. `None` for every other domain (they are read at the same
+    /// time as IPAM), and when IPAM is not scanned at all.
+    pub ipam: Option<&'a ipam::Inventory>,
 }
 
 impl Scope<'_> {

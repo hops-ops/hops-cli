@@ -1,0 +1,1515 @@
+//! Networks: VPCs and what hangs off them, mapped onto `Foundation.spec.networks`
+//! or, where that cannot hold them, onto `Network` XRs of their own.
+//!
+//! A Foundation network renders one `Network` XR (`xrs/aws/network`), and the
+//! Foundation only passes the *layout* form of that package down (`vpc`,
+//! `subnetLayout`, `nat`, `internetGateway`, `egressOnlyInternetGateway`,
+//! `routeTables`, and of `ipam` only `ipv4` and `ipv6Ula`), never an explicit
+//! `subnets` list. So a live VPC becomes a Foundation network when the layout
+//! explains it and the Foundation can say it. When not, but a Network can
+//! state it exactly (with an explicit `subnets` list, or with the layout and
+//! an IPv6 range from a public IPAM pool), it is written as a `Network` of its
+//! own at `networks/<account>/<region>/<name>.yaml`, reached through the
+//! account's ProviderConfig. A VPC is written one way or the other, never
+//! both. `layout.rs` holds the rules of both forms.
+//!
+//! Package versions. What is written is exact for the Network package on its
+//! branch `feat/scan-import-network` (head b9ef817; not released when this
+//! was written) and the Foundation package on `feat/scan-import`. The
+//! released Network package (`origin/main` 83f4e72) renders these differently,
+//! so under it they plan changes or import nothing:
+//! - `subnets[].ipv6` (a listed subnet's /64 and whether it assigns): ignored.
+//! - `vpc.forProvider.enableDnsSupport` / `enableDnsHostnames: false` and
+//!   `subnetLayout.public.enabled` / `private.enabled: false`: turned back
+//!   into `true`.
+//! - An association keyed by subnet name (written only for a second subnet of
+//!   a tier in one zone): not looked up. `<tier>-<zone>` keys, which is what
+//!   every other association gets, are read by both.
+//! - The first layout /64 of an IPv6 range whose fourth group is zero is
+//!   spelled `...:0::/64`, which is not how EC2 reports it.
+//!
+//! A manifest with none of these (a layout with both tiers and DNS on, or
+//! listed subnets without IPv6 ranges, one per tier and zone) is the same for
+//! both versions.
+//!
+//! What is read, per account and region: VPCs first. The rest (subnets, route
+//! tables, gateways, NAT gateways, endpoints, transit gateway attachments,
+//! flow logs, and the two DNS attributes of each VPC) is read only where the
+//! account owns a VPC that is not the default one, because nothing else could
+//! be mapped there. Last, for the regions where that was the case, what each
+//! IPAM pool of the scanned IPAMs has given out (`pools.rs`), because EC2 does
+//! not say which pool a VPC's range came from.
+//!
+//! Ranges from IPAM pools:
+//! - A VPC whose IPv4 range a pool lists is written with `ipam.ipv4` (the pool
+//!   and the length of the range) and without `vpc.cidr`, the way a network
+//!   built from a pool is written. The pool is named by `poolRef` when the
+//!   Foundation's own IPAM holds it and by `poolId` when it does not. With
+//!   `poolRef` the Foundation renders the network only once its IPAM reports
+//!   the pool's id.
+//! - A VPC whose IPv6 range is a private one from a pool is written with
+//!   `ipam.ipv6Ula` in the same way. "Private" is the pool's scope, not the
+//!   look of the address.
+//! - Subnets that all took their range from one pool are written with
+//!   `subnetLayout.ipv4PoolId` (and `ipv6PoolId`, `ipv6NetmaskLength`), by
+//!   id: the layout has no reference by name for these.
+//! - A public IPv6 range from a pool cannot be a Foundation network: the
+//!   Foundation does not pass `ipam.ipv6Gua` on. Such a VPC is always a
+//!   Network of its own, in the layout form when it fits that and with listed
+//!   subnets otherwise. An IPv6 range from a pool the scan cannot name stays
+//!   a misfit in either form: IPAM was not scanned, the allocations could not
+//!   be read, or no pool of a scanned IPAM lists the range (its IPAM is
+//!   outside the scan: owned by an account, or homed in a region, that was
+//!   not scanned).
+//! - When IPAM was not scanned, a pool's allocations could not be read, or no
+//!   pool lists a VPC's IPv4 range, the range is written out as `vpc.cidr`.
+//!   EC2 never reports the pool of an IPv4 range, so this describes the live
+//!   VPC equally well.
+//! - Why naming the pool plans no change (read from the provider's source,
+//!   not tried on a cluster): the VPC resource then states the pool id and a
+//!   netmask length and no range. The provider does not read the IPv4 pool
+//!   back from EC2 and ignores a differing range once a netmask length is
+//!   stated; for IPv6 it keeps the stated pool when EC2 answers `IPAM Managed`
+//!   and derives the netmask length from the live range. So only the netmask
+//!   lengths can differ, and they are written from the live ranges.
+//!
+//! A Network of its own:
+//! - Is named after the VPC's `Name` tag as it is. The package names and tags
+//!   what it renders after the XR (`<name>-public`, `<name>-private-rt-a`,
+//!   `<name>-nat-a`), so a VPC that a Network of that name built keeps its
+//!   names. Its subnets are listed as `<name>-<tier>-<zone>`.
+//! - Never takes a name the Foundation gives one of its networks' XRs
+//!   (`<foundation>-<network>`): both live in one namespace, and so do the
+//!   resources they render.
+//! - With listed subnets, states the VPC's IPv4 range and every subnet's
+//!   ranges as they are, also when they came from an IPAM pool (see
+//!   `layout.rs`). A subnet's IPv6 /64 is written as EC2 reports it, with
+//!   whether the subnet assigns addresses from it.
+//! - Names an IPAM pool by its id (`ipam.ipv6Ula`, `ipam.ipv6Gua`, and in the
+//!   layout form `ipam.ipv4`): a Network has no reference to a pool by name.
+//!
+//! In either kind of network:
+//! - DNS support and DNS hostnames are written under `vpc.forProvider` when
+//!   they are off; on is what a Network does unasked.
+//! - A VPC with subnets of one tier only, where the layout puts them, is a
+//!   layout with the other tier turned off; a VPC with no subnets at all is
+//!   one with both off.
+//!
+//! How resources are accounted for:
+//! - A VPC that fits: the VPC, each subnet, route table, subnet association,
+//!   internet gateway, egress-only gateway, NAT gateway and its elastic IP are
+//!   adopted, each with its external name, under `Foundation/<name>` or
+//!   `Network/<name>`.
+//! - A VPC that does not fit: the VPC says why; its pieces are misfits that
+//!   point at the VPC.
+//! - Pieces the package has no place for are misfits one by one, and the VPC
+//!   is still adopted without them: VPC endpoints, existing transit gateway
+//!   attachments and flow logs (the package can create but not import them),
+//!   secondary IPv4 ranges, unused extra route tables, NAT gateways in an
+//!   arrangement a Network does not have, gateways of a tier the VPC has no
+//!   subnet of, and extra routes.
+//! - Routes are part of their route table, not resources of their own. The
+//!   default routes the package renders must be there for a VPC to fit. Any
+//!   other route becomes an `ec2:route` misfit so it is not dropped silently;
+//!   it does not make the route table differ from what the package renders,
+//!   since the package never lists routes inside a route table. `local` routes
+//!   and routes a gateway VPC endpoint put there are skipped (the endpoint's
+//!   own entry stands for them).
+//! - A route table's `Main` association is how AWS marks the main table, not a
+//!   resource. The main route table AWS creates with every VPC is out of scope
+//!   when no subnet uses it.
+//! - The default VPC of a region is out of scope together with everything in
+//!   it: AWS creates it, nobody lays it out deliberately, and its shape (public
+//!   subnets only, all on the main route table) is not one a Network has.
+//! - Resources shared into an account through RAM carry the owner's `OwnerId`
+//!   and are counted in the owner only. When the owner is outside the scan,
+//!   they are out of scope.
+//!
+//! Assumptions:
+//! - The `aws` CLI returns whole lists (it pages itself).
+//! - `describe-nat-gateways`, `describe-egress-only-internet-gateways` and
+//!   `describe-flow-logs` answers carry no owner. They are taken to list only
+//!   the account's own resources; should one show up in a second account, it
+//!   is still counted once (first account wins).
+//! - An elastic IP is known only through the NAT gateway that uses it;
+//!   addresses on instances or lying unused are not read.
+//! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
+//!   would be merged into every network this writes. In particular a
+//!   `networkDefaults.subnetLayout.public` or `.private` (which the XRD then
+//!   defaults to `enabled: true`) is merged under a network's own
+//!   `enabled: false` with sprig `merge`, which may put `true` back; with no
+//!   `networkDefaults` there is nothing to merge and `false` is passed on.
+//! - The Network XR is named `<foundation>-<network>` and that name is also a
+//!   label value, so both together must stay within 63 characters. Names are
+//!   cut to leave room for a Foundation name; a very long one can still
+//!   overflow.
+//! - Nothing but this domain writes `Network` XRs into the namespace, and the
+//!   Foundation names its networks' XRs `<foundation>-<network>` (read from
+//!   the Foundation package).
+//! - `describe-vpcs` gives `InstanceTenancy`; a VPC without it is taken to
+//!   have the default tenancy. Other settings of a VPC or subnet that a
+//!   Network cannot state are not read and so not checked: a VPC's network
+//!   address usage metrics, a subnet's DNS64, resource-name DNS records and
+//!   private DNS hostname type.
+//!
+//! Known difference from live that this cannot remove: the package always adds
+//! its own tags (`Name`, `hops.ops.com.ai/*`, `kubernetes.io/role/*`). `tags`
+//! is set to the tags every adopted piece carries, which is exact for a VPC
+//! Hops built and never adds a tag a piece does not have.
+
+mod demo;
+mod layout;
+mod pools;
+#[cfg(test)]
+mod tests;
+
+pub use demo::{demo, demo_allocations};
+
+use super::{ipam, Scope};
+use crate::commands::scan::aws::{AwsCall, AwsError};
+use crate::commands::scan::core::{dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource};
+use layout::{Bundle, Form, Ipv4, Ipv6, Nat, Plan};
+use pools::{PoolAllocations, Pools};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const SCANNED: bool = true;
+
+pub const OPERATIONS: &[(&str, &str)] = &[
+    ("ec2", "describe-vpcs"),
+    ("ec2", "describe-vpc-attribute"),
+    ("ec2", "describe-subnets"),
+    ("ec2", "describe-route-tables"),
+    ("ec2", "describe-internet-gateways"),
+    ("ec2", "describe-egress-only-internet-gateways"),
+    ("ec2", "describe-nat-gateways"),
+    ("ec2", "describe-vpc-endpoints"),
+    ("ec2", "describe-transit-gateway-vpc-attachments"),
+    ("ec2", "describe-flow-logs"),
+    ("ec2", "get-ipam-pool-allocations"),
+];
+
+type Tags = BTreeMap<String, String>;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Inventory {
+    /// One entry per account and region whose VPC list could be read.
+    pub regions: Vec<RegionScan>,
+    /// False when the scan did not read IPAM (`--only` without `ipam`); which
+    /// pool a range came from is then unknown.
+    #[serde(default)]
+    pub ipam_scanned: bool,
+    /// What the IPAM pools of the scanned regions gave to VPCs and subnets.
+    #[serde(default)]
+    pub pool_allocations: Vec<PoolAllocations>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RegionScan {
+    pub account: String,
+    pub region: String,
+    pub vpcs: Vec<Vpc>,
+    /// False when only `vpcs` was read (nothing here could be mapped).
+    pub pieces_read: bool,
+    /// Reads of pieces that got no usable answer. While this is not empty the
+    /// scan cannot tell whether a VPC here fits.
+    pub unread: Vec<String>,
+    pub subnets: Vec<Subnet>,
+    pub route_tables: Vec<RouteTable>,
+    pub internet_gateways: Vec<Gateway>,
+    pub egress_only_gateways: Vec<Gateway>,
+    pub nat_gateways: Vec<NatGateway>,
+    pub endpoints: Vec<Endpoint>,
+    pub transit_gateway_attachments: Vec<TransitGatewayAttachment>,
+    pub flow_logs: Vec<FlowLog>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Vpc {
+    pub id: String,
+    pub owner_id: String,
+    /// The primary IPv4 range.
+    pub cidr: String,
+    pub secondary_cidrs: Vec<CidrAssociation>,
+    pub ipv6: Vec<Ipv6Block>,
+    pub is_default: bool,
+    /// `None` when the attribute was not or could not be read.
+    pub dns_support: Option<bool>,
+    pub dns_hostnames: Option<bool>,
+    /// `default`, `dedicated` or `host`.
+    #[serde(default)]
+    pub tenancy: String,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CidrAssociation {
+    pub id: String,
+    pub cidr: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Ipv6Block {
+    pub cidr: String,
+    /// `Amazon` for an Amazon-provided range, `IPAM Managed` for one from an
+    /// IPAM pool (whichever pool), otherwise the id of an address pool. The
+    /// CLI reference only calls this "the ID of the IPv6 address pool"; the
+    /// first two are what real answers carry.
+    pub pool: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Subnet {
+    pub id: String,
+    pub owner_id: String,
+    pub vpc_id: String,
+    /// Zone name (`us-east-1a`). The zone id (`use1-az4`) names a different
+    /// physical zone in every account and says nothing about the letter.
+    pub zone: String,
+    pub zone_id: String,
+    pub cidr: String,
+    pub ipv6_cidrs: Vec<String>,
+    pub map_public_ip: bool,
+    pub assign_ipv6: bool,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RouteTable {
+    pub id: String,
+    pub owner_id: String,
+    pub vpc_id: String,
+    pub routes: Vec<Route>,
+    pub associations: Vec<Association>,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Route {
+    /// An IPv4 or IPv6 range, or a prefix list id.
+    pub destination: String,
+    /// Id of what the route points at, `local`, or empty when unrecognised.
+    pub target: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Association {
+    pub id: String,
+    pub subnet_id: Option<String>,
+    /// Set for an edge association (a gateway routed through this table).
+    pub gateway_id: Option<String>,
+    pub main: bool,
+}
+
+/// An internet gateway or an egress-only internet gateway.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Gateway {
+    pub id: String,
+    /// Empty for egress-only gateways: AWS does not report their owner.
+    pub owner_id: String,
+    pub vpc_ids: Vec<String>,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NatGateway {
+    pub id: String,
+    pub vpc_id: String,
+    pub subnet_id: String,
+    pub state: String,
+    /// `public` or `private`.
+    pub connectivity: String,
+    /// One gateway for every zone of the VPC, rather than one in a subnet.
+    pub regional: bool,
+    /// Allocation ids of its elastic IPs.
+    pub allocation_ids: Vec<String>,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub id: String,
+    pub owner_id: String,
+    pub vpc_id: String,
+    pub service: String,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TransitGatewayAttachment {
+    pub id: String,
+    pub transit_gateway_id: String,
+    pub vpc_id: String,
+    pub vpc_owner_id: String,
+    pub tags: Tags,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FlowLog {
+    pub id: String,
+    /// The VPC, subnet or network interface it records.
+    pub resource_id: String,
+    pub tags: Tags,
+}
+
+impl RegionScan {
+    /// Resources without an owner in the answer are taken to be the account's own.
+    fn owns(&self, owner_id: &str) -> bool {
+        owner_id.is_empty() || owner_id == self.account
+    }
+}
+
+fn text(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_string()
+}
+
+fn list<'v>(value: &'v Value, key: &str) -> &'v [Value] {
+    value[key].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn tags(value: &Value) -> Tags {
+    list(value, "Tags")
+        .iter()
+        .map(|tag| (text(tag, "Key"), text(tag, "Value")))
+        .collect()
+}
+
+/// AWS keeps blocks that were removed in the list for a while; only blocks
+/// that are associated (or carry no state at all) count.
+fn associated(block: &Value, state_key: &str) -> bool {
+    block[state_key]["State"].as_str().is_none_or(|state| state == "associated")
+}
+
+fn gone(value: &Value) -> bool {
+    value["State"].as_str().is_some_and(|state| state.eq_ignore_ascii_case("deleted"))
+}
+
+fn parse_vpc(value: &Value) -> Vpc {
+    let cidr = text(value, "CidrBlock");
+    Vpc {
+        id: text(value, "VpcId"),
+        owner_id: text(value, "OwnerId"),
+        secondary_cidrs: list(value, "CidrBlockAssociationSet")
+            .iter()
+            .filter(|block| associated(block, "CidrBlockState") && block["CidrBlock"] != cidr.as_str())
+            .map(|block| CidrAssociation {
+                id: text(block, "AssociationId"),
+                cidr: text(block, "CidrBlock"),
+            })
+            .collect(),
+        ipv6: list(value, "Ipv6CidrBlockAssociationSet")
+            .iter()
+            .filter(|block| associated(block, "Ipv6CidrBlockState"))
+            .map(|block| Ipv6Block {
+                cidr: text(block, "Ipv6CidrBlock"),
+                pool: text(block, "Ipv6Pool"),
+            })
+            .collect(),
+        cidr,
+        is_default: value["IsDefault"].as_bool().unwrap_or(false),
+        dns_support: None,
+        dns_hostnames: None,
+        tenancy: text(value, "InstanceTenancy"),
+        tags: tags(value),
+    }
+}
+
+fn parse_subnet(value: &Value) -> Subnet {
+    Subnet {
+        id: text(value, "SubnetId"),
+        owner_id: text(value, "OwnerId"),
+        vpc_id: text(value, "VpcId"),
+        zone: text(value, "AvailabilityZone"),
+        zone_id: text(value, "AvailabilityZoneId"),
+        cidr: text(value, "CidrBlock"),
+        ipv6_cidrs: list(value, "Ipv6CidrBlockAssociationSet")
+            .iter()
+            .filter(|block| associated(block, "Ipv6CidrBlockState"))
+            .map(|block| text(block, "Ipv6CidrBlock"))
+            .collect(),
+        map_public_ip: value["MapPublicIpOnLaunch"].as_bool().unwrap_or(false),
+        assign_ipv6: value["AssignIpv6AddressOnCreation"].as_bool().unwrap_or(false),
+        tags: tags(value),
+    }
+}
+
+/// Keys of a route that can hold its target, most specific first.
+const ROUTE_TARGETS: &[&str] = &[
+    "GatewayId",
+    "NatGatewayId",
+    "EgressOnlyInternetGatewayId",
+    "TransitGatewayId",
+    "VpcPeeringConnectionId",
+    "LocalGatewayId",
+    "CarrierGatewayId",
+    "CoreNetworkArn",
+    "NetworkInterfaceId",
+    "InstanceId",
+];
+
+fn parse_route_table(value: &Value) -> RouteTable {
+    let optional = |value: &Value, key: &str| value[key].as_str().map(str::to_string);
+    RouteTable {
+        id: text(value, "RouteTableId"),
+        owner_id: text(value, "OwnerId"),
+        vpc_id: text(value, "VpcId"),
+        routes: list(value, "Routes")
+            .iter()
+            .map(|route| Route {
+                destination: ["DestinationCidrBlock", "DestinationIpv6CidrBlock", "DestinationPrefixListId"]
+                    .iter()
+                    .find_map(|key| route[*key].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                target: ROUTE_TARGETS
+                    .iter()
+                    .find_map(|key| route[*key].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect(),
+        associations: list(value, "Associations")
+            .iter()
+            .map(|association| Association {
+                id: text(association, "RouteTableAssociationId"),
+                subnet_id: optional(association, "SubnetId"),
+                gateway_id: optional(association, "GatewayId"),
+                main: association["Main"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+        tags: tags(value),
+    }
+}
+
+fn parse_gateway(value: &Value, id_key: &str) -> Gateway {
+    Gateway {
+        id: text(value, id_key),
+        owner_id: text(value, "OwnerId"),
+        vpc_ids: list(value, "Attachments")
+            .iter()
+            .filter_map(|attachment| attachment["VpcId"].as_str().map(str::to_string))
+            .collect(),
+        tags: tags(value),
+    }
+}
+
+fn parse_nat_gateway(value: &Value) -> NatGateway {
+    NatGateway {
+        id: text(value, "NatGatewayId"),
+        vpc_id: text(value, "VpcId"),
+        subnet_id: text(value, "SubnetId"),
+        state: text(value, "State"),
+        // NAT gateways older than the private kind report no connectivity type.
+        connectivity: value["ConnectivityType"].as_str().unwrap_or("public").to_string(),
+        regional: value["AvailabilityMode"] == "regional",
+        allocation_ids: list(value, "NatGatewayAddresses")
+            .iter()
+            .filter_map(|address| address["AllocationId"].as_str().map(str::to_string))
+            .collect(),
+        tags: tags(value),
+    }
+}
+
+pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
+    let mut inventory = Inventory {
+        ipam_scanned: scope.ipam.is_some(),
+        ..Inventory::default()
+    };
+    let regions = ctx.for_each_region(scope.accounts(), collect_region);
+    inventory.regions = regions.into_iter().flatten().collect();
+    if let Some(ipam) = scope.ipam {
+        // Only where a VPC could be mapped does it matter which pool gave what.
+        let regions: BTreeSet<&str> = inventory
+            .regions
+            .iter()
+            .filter(|scan| scan.pieces_read)
+            .map(|scan| scan.region.as_str())
+            .collect();
+        inventory.pool_allocations = pools::collect(ctx, ipam, &regions);
+    }
+    inventory
+}
+
+/// Reads one list. `None` when the read failed. An item without its id cannot
+/// be accounted for, so it is reported and the list counts as not fully read.
+fn read_list(ctx: &Ctx, call: AwsCall, key: &str, id_key: &str, unread: &mut Vec<String>) -> Option<Vec<Value>> {
+    let Some(answer) = ctx.read(call.clone()) else {
+        unread.push(call.operation);
+        return None;
+    };
+    let (items, broken): (Vec<&Value>, Vec<&Value>) =
+        list(&answer, key).iter().partition(|item| item[id_key].is_string());
+    if !broken.is_empty() {
+        ctx.note_unread(
+            &call,
+            &AwsError::new("UnexpectedShape", format!("{} of {key} have no {id_key}", broken.len())),
+        );
+        unread.push(call.operation);
+    }
+    // What AWS still lists as deleted is not there any more.
+    Some(items.into_iter().filter(|item| !gone(item)).cloned().collect())
+}
+
+/// `None` when not even the VPC list could be read (already noted as unread).
+fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> {
+    let call = |operation: &str| AwsCall::new("ec2", operation).account(account).region(region);
+    let mut unread = Vec::new();
+
+    let mut scan = RegionScan {
+        account: account.to_string(),
+        region: region.to_string(),
+        vpcs: read_list(ctx, call("describe-vpcs"), "Vpcs", "VpcId", &mut unread)?
+            .iter()
+            .map(parse_vpc)
+            .collect(),
+        ..RegionScan::default()
+    };
+    let buildable = |vpc: &Vpc| !vpc.is_default && (vpc.owner_id.is_empty() || vpc.owner_id == account);
+    if !scan.vpcs.iter().any(buildable) {
+        scan.unread = unread;
+        return Some(scan);
+    }
+    scan.pieces_read = true;
+
+    let mut pieces = |operation: &str, key: &str, id_key: &str| -> Vec<Value> {
+        read_list(ctx, call(operation), key, id_key, &mut unread).unwrap_or_default()
+    };
+    scan.subnets = pieces("describe-subnets", "Subnets", "SubnetId").iter().map(parse_subnet).collect();
+    scan.route_tables = pieces("describe-route-tables", "RouteTables", "RouteTableId")
+        .iter()
+        .map(parse_route_table)
+        .collect();
+    scan.internet_gateways = pieces("describe-internet-gateways", "InternetGateways", "InternetGatewayId")
+        .iter()
+        .map(|gateway| parse_gateway(gateway, "InternetGatewayId"))
+        .collect();
+    scan.egress_only_gateways = pieces(
+        "describe-egress-only-internet-gateways",
+        "EgressOnlyInternetGateways",
+        "EgressOnlyInternetGatewayId",
+    )
+    .iter()
+    .map(|gateway| parse_gateway(gateway, "EgressOnlyInternetGatewayId"))
+    .collect();
+    scan.nat_gateways = pieces("describe-nat-gateways", "NatGateways", "NatGatewayId")
+        .iter()
+        .map(parse_nat_gateway)
+        .collect();
+    scan.endpoints = pieces("describe-vpc-endpoints", "VpcEndpoints", "VpcEndpointId")
+        .iter()
+        .map(|endpoint| Endpoint {
+            id: text(endpoint, "VpcEndpointId"),
+            owner_id: text(endpoint, "OwnerId"),
+            vpc_id: text(endpoint, "VpcId"),
+            service: text(endpoint, "ServiceName"),
+            tags: tags(endpoint),
+        })
+        .collect();
+    scan.transit_gateway_attachments = pieces(
+        "describe-transit-gateway-vpc-attachments",
+        "TransitGatewayVpcAttachments",
+        "TransitGatewayAttachmentId",
+    )
+    .iter()
+    .map(|attachment| TransitGatewayAttachment {
+        id: text(attachment, "TransitGatewayAttachmentId"),
+        transit_gateway_id: text(attachment, "TransitGatewayId"),
+        vpc_id: text(attachment, "VpcId"),
+        vpc_owner_id: text(attachment, "VpcOwnerId"),
+        tags: tags(attachment),
+    })
+    .collect();
+    scan.flow_logs = pieces("describe-flow-logs", "FlowLogs", "FlowLogId")
+        .iter()
+        .map(|flow_log| FlowLog {
+            id: text(flow_log, "FlowLogId"),
+            resource_id: text(flow_log, "ResourceId"),
+            tags: tags(flow_log),
+        })
+        .collect();
+
+    // `describe-vpcs` does not say whether DNS support and hostnames are on,
+    // and a network states both.
+    let buildable_vpcs: Vec<&mut Vpc> = scan.vpcs.iter_mut().filter(|vpc| buildable(vpc)).collect();
+    ctx.for_each_parallel(buildable_vpcs, |ctx, vpc| {
+        let attribute = |name: &str, key: &str| {
+            ctx.read(call("describe-vpc-attribute").arg("--vpc-id", &vpc.id).arg("--attribute", name))
+                .and_then(|answer| answer[key]["Value"].as_bool())
+        };
+        vpc.dns_support = attribute("enableDnsSupport", "EnableDnsSupport");
+        vpc.dns_hostnames = attribute("enableDnsHostnames", "EnableDnsHostnames");
+    });
+
+    unread.sort();
+    unread.dedup();
+    scan.unread = unread;
+    Some(scan)
+}
+
+/// The ledger, plus a note of what was entered, so that a resource AWS lists
+/// in two accounts is entered once.
+struct Books<'o> {
+    out: &'o mut MapCtx,
+    entered: BTreeSet<(String, String)>,
+}
+
+/// One live resource about to be entered in the ledger.
+struct Piece<'s> {
+    scan: &'s RegionScan,
+    kind: &'static str,
+    id: &'s str,
+    tags: Option<&'s Tags>,
+}
+
+impl<'s> Piece<'s> {
+    fn new(scan: &'s RegionScan, kind: &'static str, id: &'s str) -> Self {
+        Self { scan, kind, id, tags: None }
+    }
+
+    fn tagged(mut self, tags: &'s Tags) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+}
+
+impl Books<'_> {
+    fn enter(&mut self, piece: &Piece) -> Resource {
+        self.entered.insert((piece.scan.region.clone(), piece.id.to_string()));
+        let resource = Resource::new(piece.kind, piece.id)
+            .in_account(&piece.scan.account)
+            .in_region(&piece.scan.region);
+        match piece.tags.and_then(|tags| tags.get("Name")) {
+            Some(name) if !name.is_empty() => resource.named(name),
+            _ => resource,
+        }
+    }
+
+    fn entered(&self, scan: &RegionScan, id: &str) -> bool {
+        self.entered.contains(&(scan.region.clone(), id.to_string()))
+    }
+
+    /// `xr` is the XR that imports the piece (`Foundation/acme`, `Network/shared`).
+    fn adopted(&mut self, piece: Piece, xr: &str, path: String) {
+        let resource = self.enter(&piece);
+        self.out.ledger.adopted(resource, xr, &path);
+    }
+
+    fn misfit(&mut self, piece: Piece, reason: impl Into<String>) {
+        let resource = self.enter(&piece);
+        self.out.ledger.misfit(resource, reason);
+    }
+
+    fn out_of_scope(&mut self, piece: Piece, reason: impl Into<String>) {
+        let resource = self.enter(&piece);
+        self.out.ledger.out_of_scope(resource, reason);
+    }
+}
+
+/// What became of a VPC, as far as its pieces are concerned.
+enum Fate {
+    Adopted,
+    Misfit,
+    Default,
+}
+
+/// Names handed out while mapping.
+#[derive(Default)]
+struct Naming {
+    /// The Foundation's networks, unique within it.
+    networks: Names,
+    /// `Network` XRs in the namespace: the ones the Foundation renders for its
+    /// networks, and the ones written on their own.
+    xrs: Names,
+}
+
+pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
+    let scans = &inventory.network.regions;
+    let scanned: BTreeSet<&str> = scans.iter().map(|scan| scan.account.as_str()).collect();
+    let pools = Pools::new(
+        inventory.network.ipam_scanned,
+        &inventory.ipam,
+        &inventory.network.pool_allocations,
+        ipam::pool_refs(out),
+    );
+
+    // What becomes of every VPC is decided before anything is written, because
+    // a Network of its own may not take the name of an XR the Foundation
+    // renders, and those are known only once every VPC has been looked at.
+    // `None` is a default VPC.
+    let mut verdicts = Vec::new();
+    for scan in scans {
+        let mut vpcs: Vec<&Vpc> = scan.vpcs.iter().filter(|vpc| scan.owns(&vpc.owner_id)).collect();
+        // Sorted, so names given on a clash do not depend on the order AWS answers in.
+        vpcs.sort_by(|a, b| a.id.cmp(&b.id));
+        for vpc in vpcs {
+            let bundle = Bundle::of(scan, vpc);
+            let verdict = (!vpc.is_default).then(|| verdict(out, scan, &bundle, &pools));
+            verdicts.push((scan, bundle, verdict));
+        }
+    }
+    let mut naming = Naming::default();
+    for (scan, bundle, verdict) in &verdicts {
+        if let Some(Ok((_, plan))) = verdict {
+            if !plan.own() {
+                let name = network_name(&mut naming.networks, &out.name, scan, bundle.vpc);
+                naming.xrs.assign(&format!("foundation/{name}"), &format!("{}-{name}", out.name), "network");
+            }
+        }
+    }
+
+    let mut networks = Vec::new();
+    let mut books = Books {
+        out,
+        entered: BTreeSet::new(),
+    };
+
+    // First every VPC in the account that owns it, with its pieces.
+    for (scan, bundle, verdict) in &verdicts {
+        let fate = match verdict {
+            None => {
+                default_vpc(&mut books, scan, bundle);
+                Fate::Default
+            }
+            Some(Ok((reach, plan))) => {
+                networks.extend(adopt(&mut books, &mut naming, scan, bundle, plan, &pools, reach));
+                Fate::Adopted
+            }
+            Some(Err(reason)) => {
+                reject(&mut books, scan, bundle, reason);
+                Fate::Misfit
+            }
+        };
+        unplaceable(&mut books, scan, bundle, &fate);
+    }
+
+    // Then whatever is left: shared in from elsewhere, or belonging to no VPC here.
+    for scan in scans {
+        strays(&mut books, scan, &scanned);
+    }
+
+    if !networks.is_empty() {
+        out.foundation.insert("networks".to_string(), Value::Array(networks));
+    }
+}
+
+/// How generated manifests reach an account.
+struct Reach {
+    /// Its Foundation account name. `None` for the management account and for
+    /// a lone account, which a Foundation network reaches without naming one.
+    account: Option<String>,
+    /// The ProviderConfig a Network of its own uses there.
+    provider_config: String,
+}
+
+/// `Err` is why nothing generated can hold a VPC in `account`.
+fn reach(out: &MapCtx, account: &str) -> Result<Reach, String> {
+    let provider_config = out.provider_config_for(account).ok_or_else(|| {
+        format!("is in account {account}, which is not one of the Foundation's accounts, so no generated Network can reach it")
+    })?;
+    let member = out.management_account.as_deref().is_some_and(|management| management != account);
+    Ok(Reach {
+        account: if member { out.accounts.get(account).map(str::to_string) } else { None },
+        provider_config,
+    })
+}
+
+fn verdict<'a>(
+    out: &MapCtx,
+    scan: &'a RegionScan,
+    bundle: &Bundle<'a>,
+    pools: &Pools,
+) -> Result<(Reach, Plan<'a>), String> {
+    let reach = reach(out, &scan.account)?;
+    if !scan.unread.is_empty() {
+        return Err(format!(
+            "the scan could not read everything in {} ({}), so it cannot tell whether this VPC fits a Network",
+            scan.region,
+            scan.unread.join(", ")
+        ));
+    }
+    Ok((reach, layout::classify(&scan.region, bundle, pools)?))
+}
+
+/// The name of the network within the Foundation.
+///
+/// Prefers the VPC's `Name` tag, without a leading `<foundation>-`: the
+/// Network XR is named `<foundation>-<network>`, so for a VPC a Foundation of
+/// this name built, this gives back the name it was built under.
+fn network_name(names: &mut Names, foundation: &str, scan: &RegionScan, vpc: &Vpc) -> String {
+    let wanted = vpc.tags.get("Name").map(String::as_str).unwrap_or_default();
+    let wanted = wanted.strip_prefix(&format!("{foundation}-")).unwrap_or(wanted);
+    // Room for `<foundation>-` in front and for the id `Names` adds on a clash.
+    let room = 63usize.saturating_sub(foundation.len() + 1 + 7).max(1);
+    let wanted: String = dns_label(wanted).unwrap_or_default().chars().take(room).collect();
+    names.assign(&format!("{}/{}", scan.region, vpc.id), &wanted, "vpc")
+}
+
+/// The name of a Network written on its own: the VPC's `Name` tag as it is,
+/// because the package names and tags everything it renders after the XR.
+/// `xrs` must already hold the names of the XRs the Foundation renders.
+fn standalone_name(xrs: &mut Names, scan: &RegionScan, vpc: &Vpc) -> String {
+    let wanted = vpc.tags.get("Name").map(String::as_str).unwrap_or_default();
+    // The name is also a label value (63 characters); room for the id `Names`
+    // adds on a clash.
+    let wanted: String = dns_label(wanted).unwrap_or_default().chars().take(63 - 7).collect();
+    xrs.assign(&format!("{}/{}", scan.region, vpc.id), &wanted, "vpc")
+}
+
+/// Tag keys the Network package sets itself; never passed in as `tags`.
+/// `aws:` tags are set by AWS and cannot be written at all.
+fn package_owns_tag(key: &str) -> bool {
+    key == "Name"
+        || key.starts_with("hops.ops.com.ai/")
+        || key.starts_with("kubernetes.io/role/")
+        || key.starts_with("aws:")
+}
+
+/// The tags every one of these resources carries with the same value.
+fn common_tags(sets: &[&Tags]) -> Map<String, Value> {
+    let Some((first, rest)) = sets.split_first() else {
+        return Map::new();
+    };
+    first
+        .iter()
+        .filter(|(key, value)| !package_owns_tag(key) && rest.iter().all(|tags| tags.get(*key) == Some(*value)))
+        .map(|(key, value)| (key.clone(), json!(value)))
+        .collect()
+}
+
+/// Writes a VPC that fits and enters each of its pieces. Gives back the
+/// Foundation network, or nothing when the VPC became a Network of its own
+/// (its manifest is then already with the others).
+fn adopt<'a>(
+    books: &mut Books,
+    naming: &mut Naming,
+    scan: &'a RegionScan,
+    bundle: &Bundle<'a>,
+    plan: &Plan<'a>,
+    pools: &Pools,
+    reach: &Reach,
+) -> Option<Value> {
+    let vpc = bundle.vpc;
+    let listed = matches!(plan.form, Form::Listed);
+    let own = plan.own();
+    // The XR that imports the pieces, and where in it this VPC is written.
+    let (name, xr, root) = if own {
+        let name = standalone_name(&mut naming.xrs, scan, vpc);
+        let xr = format!("Network/{name}");
+        (name, xr, "spec".to_string())
+    } else {
+        let name = network_name(&mut naming.networks, &books.out.name, scan, vpc);
+        let root = format!("spec.networks[{name}]");
+        (name, books.out.foundation_ref(), root)
+    };
+    let at = |path: &str| format!("{root}.{path}");
+    let mut tagged: Vec<&Tags> = vec![&vpc.tags];
+
+    books.adopted(Piece::new(scan, "ec2:vpc", &vpc.id).tagged(&vpc.tags), &xr, at("vpc.externalName"));
+    if let Some(igw) = plan.igw {
+        tagged.push(&igw.tags);
+        books.adopted(
+            Piece::new(scan, "ec2:internet-gateway", &igw.id).tagged(&igw.tags),
+            &xr,
+            at("internetGateway.externalName"),
+        );
+    }
+
+    // The layout form imports subnets by key, the listed form on each item.
+    let mut subnet_names = Map::new();
+    let mut subnets = Vec::new();
+    let mut table_names = Map::new();
+    let mut association_names = Map::new();
+    for (tier, zone, key, slot) in plan.slots() {
+        let subnet = slot.subnet;
+        tagged.push(&subnet.tags);
+        // Associations are imported under `<tier>-<zone>`; a further subnet of
+        // a tier in a zone under its own name (`layout.rs`, L7).
+        let mut association_key = key.clone();
+        let path = if listed {
+            let item = format!("{name}-{key}");
+            if key != format!("{tier}-{zone}") {
+                association_key.clone_from(&item);
+            }
+            let mut listing = json!({
+                "name": item,
+                "externalName": subnet.id,
+                "managementPolicies": observe_only(),
+                "cidr": subnet.cidr,
+                "availabilityZone": zone,
+                "public": tier == "public",
+            });
+            // `classify` lets a listed subnet have one IPv6 range at most.
+            if let Some(cidr) = subnet.ipv6_cidrs.first() {
+                let field = plan.ipv6.listed_field();
+                listing["ipv6"] = json!({ field: cidr, "assignAddressOnCreation": subnet.assign_ipv6 });
+            }
+            subnets.push(listing);
+            format!("subnets[{item}].externalName")
+        } else {
+            subnet_names.insert(key.clone(), json!(subnet.id));
+            format!("subnetLayout.externalNames.{key}")
+        };
+        association_names.insert(association_key.clone(), json!(slot.association));
+        books.adopted(Piece::new(scan, "ec2:subnet", &subnet.id).tagged(&subnet.tags), &xr, at(&path));
+        books.adopted(
+            Piece::new(scan, "ec2:route-table-association", slot.association),
+            &xr,
+            at(&format!("routeTables.associationExternalNames.{association_key}")),
+        );
+    }
+    for (key, table) in plan.tables() {
+        tagged.push(&table.tags);
+        table_names.insert(key.clone(), json!(table.id));
+        books.adopted(
+            Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags),
+            &xr,
+            at(&format!("routeTables.externalNames.{key}")),
+        );
+        let rendered = plan.routes(&key);
+        for route in &table.routes {
+            let by_package = rendered
+                .iter()
+                .any(|(destination, target)| *destination == route.destination && *target == route.target);
+            // A gateway endpoint adds and removes its own routes.
+            if by_package || route.target == "local" || route.target.starts_with("vpce-") {
+                continue;
+            }
+            let id = format!("{}/{}", table.id, route.destination);
+            let target = if route.target.is_empty() { "an unrecognised target" } else { &route.target };
+            books.misfit(
+                Piece::new(scan, "ec2:route", &id),
+                format!(
+                    "sends {} to {target}; a Network's route tables hold only its own default routes, so this route stays outside the manifests. Route table {} itself is adopted as it is.",
+                    route.destination, table.id
+                ),
+            );
+        }
+    }
+
+    let mut network = Map::new();
+    if own {
+        network.insert("region".to_string(), json!(scan.region));
+        network.insert(
+            "providerConfigRef".to_string(),
+            json!({ "name": reach.provider_config, "kind": "ProviderConfig" }),
+        );
+    } else {
+        network.insert("name".to_string(), json!(name));
+        if let Some(account) = &reach.account {
+            network.insert("account".to_string(), json!(account));
+        }
+        network.insert("region".to_string(), json!(scan.region));
+    }
+    network.insert("managementPolicies".to_string(), observe_only());
+
+    let mut vpc_spec = json!({
+        "externalName": vpc.id,
+        "managementPolicies": observe_only(),
+    });
+    // Both are on unless said otherwise; `classify` lets only a VPC whose
+    // settings are known through.
+    let mut for_provider = Map::new();
+    for (key, setting) in [("enableDnsSupport", vpc.dns_support), ("enableDnsHostnames", vpc.dns_hostnames)] {
+        if setting == Some(false) {
+            for_provider.insert(key.to_string(), json!(false));
+        }
+    }
+    if !for_provider.is_empty() {
+        vpc_spec["forProvider"] = Value::Object(for_provider);
+    }
+    // A range from a pool is stated as the pool and its length, never as the
+    // range. A Foundation network may name one of the Foundation's own pools;
+    // a Network of its own gives the pool's id and has to say `enabled`.
+    let from_pool = |pool: &str, netmask: u8| {
+        if own {
+            json!({ "enabled": true, "poolId": pool, "netmaskLength": netmask })
+        } else {
+            let (key, value) = pools.reference(pool);
+            json!({ key: value, "netmaskLength": netmask })
+        }
+    };
+    let mut ipam_spec = Map::new();
+    match &plan.ipv4 {
+        // The listed form cannot take its IPv4 range from a pool (`layout.rs`).
+        Ipv4::Pool { pool, netmask } if !listed => {
+            ipam_spec.insert("ipv4".to_string(), from_pool(pool, *netmask));
+        }
+        Ipv4::Stated | Ipv4::Pool { .. } => vpc_spec["cidr"] = json!(vpc.cidr),
+    }
+    match &plan.ipv6 {
+        Ipv6::None => {}
+        Ipv6::Amazon => vpc_spec["ipv6"] = json!({ "amazonProvided": { "enabled": true } }),
+        // A public pool is only ever written in a Network of its own.
+        Ipv6::Pool { pool, netmask, public } => {
+            let kind = if *public { "ipv6Gua" } else { "ipv6Ula" };
+            ipam_spec.insert(kind.to_string(), from_pool(pool, *netmask));
+        }
+    }
+    if !ipam_spec.is_empty() {
+        network.insert("ipam".to_string(), Value::Object(ipam_spec));
+    }
+    if let Some(eigw) = plan.eigw {
+        tagged.push(&eigw.tags);
+        network.insert(
+            "egressOnlyInternetGateway".to_string(),
+            json!({ "externalName": eigw.id, "managementPolicies": observe_only() }),
+        );
+        books.adopted(
+            Piece::new(scan, "ec2:egress-only-internet-gateway", &eigw.id).tagged(&eigw.tags),
+            &xr,
+            at("egressOnlyInternetGateway.externalName"),
+        );
+    }
+    network.insert("vpc".to_string(), vpc_spec);
+    match &plan.form {
+        Form::Listed => {
+            network.insert("subnets".to_string(), Value::Array(subnets));
+        }
+        Form::Layout {
+            public_netmask,
+            private_netmask,
+            subnet_ipv4_pool,
+            subnet_ipv6_pool,
+        } => {
+            // A tier the VPC has no subnet of is turned off.
+            let tier = |netmask: &Option<u8>| match netmask {
+                Some(netmask) => json!({ "enabled": true, "netmaskLength": netmask }),
+                None => json!({ "enabled": false }),
+            };
+            let mut subnet_layout = json!({
+                "public": tier(public_netmask),
+                "private": tier(private_netmask),
+            });
+            // With no subnets at all the zones do not matter, and an empty
+            // list would only fall back to the package's default.
+            if !plan.zones.is_empty() {
+                subnet_layout["availabilityZones"] = json!(plan.zones);
+                subnet_layout["externalNames"] = Value::Object(subnet_names);
+                subnet_layout["managementPolicies"] = observe_only();
+            }
+            if let Some(pool) = subnet_ipv4_pool {
+                subnet_layout["ipv4PoolId"] = json!(pool);
+            }
+            if let Some((pool, netmask)) = subnet_ipv6_pool {
+                subnet_layout["ipv6PoolId"] = json!(pool);
+                subnet_layout["ipv6NetmaskLength"] = json!(netmask);
+            }
+            network.insert("subnetLayout".to_string(), subnet_layout);
+        }
+    }
+    if let Some(igw) = plan.igw {
+        network.insert(
+            "internetGateway".to_string(),
+            json!({ "externalName": igw.id, "managementPolicies": observe_only() }),
+        );
+    }
+    // A VPC without subnets has no route tables a Network renders.
+    if !table_names.is_empty() {
+        network.insert(
+            "routeTables".to_string(),
+            json!({
+                "externalNames": table_names,
+                "associationExternalNames": association_names,
+                "managementPolicies": observe_only(),
+            }),
+        );
+    }
+
+    let nat = match &plan.nat {
+        Nat::Placed { strategy, single, by_zone } => {
+            let mut nat_names = Map::new();
+            let mut eip_names = Map::new();
+            for (zone, gateway) in by_zone {
+                tagged.push(&gateway.tags);
+                nat_names.insert(zone.clone(), json!(gateway.id));
+                books.adopted(
+                    Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags),
+                    &xr,
+                    at(&format!("nat.externalNames.{zone}")),
+                );
+                // `classify` places a NAT gateway only when it has exactly one address.
+                for allocation in &gateway.allocation_ids {
+                    eip_names.insert(zone.clone(), json!(allocation));
+                    books.adopted(
+                        Piece::new(scan, "ec2:elastic-ip", allocation),
+                        &xr,
+                        at(&format!("nat.eipExternalNames.{zone}")),
+                    );
+                }
+            }
+            let mut nat = json!({
+                "enabled": true,
+                "strategy": strategy,
+                "externalNames": nat_names,
+                "eipExternalNames": eip_names,
+                "managementPolicies": observe_only(),
+            });
+            if let Some(single) = single {
+                // The first zone is where the one gateway goes unless told otherwise.
+                if plan.zones.first() != Some(single) {
+                    nat["singleAzSuffix"] = json!(single);
+                }
+                let additional: Vec<&String> = by_zone.keys().filter(|zone| *zone != single).collect();
+                if !additional.is_empty() {
+                    nat["additionalAzSuffixes"] = json!(additional);
+                }
+            }
+            nat
+        }
+        other => {
+            if let Nat::Unplaced(why) = other {
+                let reason = format!(
+                    "{why}, so the Network cannot hold this VPC's NAT gateways. VPC {} is adopted without them.",
+                    vpc.id
+                );
+                for gateway in &bundle.nats {
+                    nat_gateway(books, scan, gateway, &reason);
+                }
+            }
+            // `strategy: None` keeps NAT off even if Foundation defaults turn `enabled` on.
+            json!({ "enabled": false, "strategy": "None" })
+        }
+    };
+    network.insert("nat".to_string(), nat);
+
+    let tags = common_tags(&tagged);
+    if !tags.is_empty() {
+        network.insert("tags".to_string(), Value::Object(tags));
+    }
+
+    // Pieces of the VPC a Network has no slot for.
+    let without = format!("VPC {} is adopted without it.", vpc.id);
+    for table in &bundle.route_tables {
+        if plan.table_key(&table.id).is_some() {
+            edge_associations(books, scan, table, &without);
+            continue;
+        }
+        let piece = Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags);
+        if table.associations.iter().any(|association| association.main) {
+            books.out_of_scope(
+                piece,
+                "the VPC's main route table, which AWS creates with the VPC; no subnet uses it and the Network leaves it alone",
+            );
+        } else {
+            books.misfit(
+                piece,
+                format!("no subnet uses this route table, and a Network has no place for an extra one. {without}"),
+            );
+        }
+        edge_associations(books, scan, table, &without);
+    }
+    for gateway in &bundle.igws {
+        if plan.igw.is_none_or(|igw| igw.id != gateway.id) {
+            let why = if plan.igw.is_some() {
+                "a second internet gateway on the VPC; a Network has one"
+            } else {
+                "the VPC has no public subnet, and a Network only has an internet gateway when it has one"
+            };
+            books.misfit(
+                Piece::new(scan, "ec2:internet-gateway", &gateway.id).tagged(&gateway.tags),
+                format!("{why}. {without}"),
+            );
+        }
+    }
+    for gateway in &bundle.eigws {
+        if plan.eigw.is_none_or(|eigw| eigw.id != gateway.id) {
+            let why = if plan.eigw.is_some() {
+                "a second egress-only internet gateway on the VPC; a Network has one"
+            } else if matches!(plan.ipv6, Ipv6::None) {
+                "the VPC has no IPv6 range, and a Network only has an egress-only internet gateway when it does"
+            } else {
+                "the VPC has no private subnet, and a Network only has an egress-only internet gateway for private subnets"
+            };
+            books.misfit(
+                Piece::new(scan, "ec2:egress-only-internet-gateway", &gateway.id).tagged(&gateway.tags),
+                format!("{why}. {without}"),
+            );
+        }
+    }
+
+    if !own {
+        return Some(Value::Object(network));
+    }
+    // Filed like the other XRs outside the Foundation: under the account's
+    // Foundation name, `management`, or the id of an account that has neither.
+    let account = match &reach.account {
+        Some(name) => name.clone(),
+        None if books.out.management_account.as_deref() == Some(scan.account.as_str()) => "management".to_string(),
+        None => scan.account.clone(),
+    };
+    let namespace = books.out.namespace.clone();
+    books.out.manifests.push(Manifest {
+        path: format!("networks/{account}/{}/{name}.yaml", scan.region),
+        document: json!({
+            "apiVersion": "aws.hops.ops.com.ai/v1alpha1",
+            "kind": "Network",
+            "metadata": { "name": name, "namespace": namespace },
+            "spec": Value::Object(network),
+        }),
+    });
+    None
+}
+
+fn nat_gateway(books: &mut Books, scan: &RegionScan, gateway: &NatGateway, reason: &str) {
+    books.misfit(Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags), reason);
+    for allocation in &gateway.allocation_ids {
+        books.misfit(Piece::new(scan, "ec2:elastic-ip", allocation), reason);
+    }
+}
+
+/// Edge associations (a gateway routed through a table) exist in no layout.
+fn edge_associations(books: &mut Books, scan: &RegionScan, table: &RouteTable, without: &str) {
+    for association in &table.associations {
+        if let Some(gateway) = &association.gateway_id {
+            books.misfit(
+                Piece::new(scan, "ec2:route-table-association", &association.id),
+                format!(
+                    "routes gateway {gateway} through route table {}; a Network only associates subnets. {without}",
+                    table.id
+                ),
+            );
+        }
+    }
+}
+
+/// Enters a VPC that does not fit, and its pieces as misfits pointing at it.
+fn reject(books: &mut Books, scan: &RegionScan, bundle: &Bundle, reason: &str) {
+    let vpc = bundle.vpc;
+    books.misfit(Piece::new(scan, "ec2:vpc", &vpc.id).tagged(&vpc.tags), reason);
+    let because = format!(
+        "its VPC {} does not fit a Network, so nothing in it can be adopted (see that VPC's entry)",
+        vpc.id
+    );
+
+    for subnet in &bundle.subnets {
+        books.misfit(Piece::new(scan, "ec2:subnet", &subnet.id).tagged(&subnet.tags), &because);
+    }
+    let every_subnet_has_a_table = bundle.subnets.iter().all(|subnet| {
+        bundle
+            .route_tables
+            .iter()
+            .flat_map(|table| &table.associations)
+            .any(|association| association.subnet_id.as_deref() == Some(subnet.id.as_str()))
+    });
+    for table in &bundle.route_tables {
+        let piece = Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags);
+        let main = table.associations.iter().any(|association| association.main);
+        let used = table.associations.iter().any(|association| !association.main);
+        if main && !used && every_subnet_has_a_table {
+            books.out_of_scope(
+                piece,
+                "the VPC's main route table, which AWS creates with the VPC; no subnet uses it",
+            );
+        } else {
+            books.misfit(piece, &because);
+        }
+        for association in table.associations.iter().filter(|association| !association.main) {
+            books.misfit(Piece::new(scan, "ec2:route-table-association", &association.id), &because);
+        }
+    }
+    for gateway in &bundle.igws {
+        books.misfit(
+            Piece::new(scan, "ec2:internet-gateway", &gateway.id).tagged(&gateway.tags),
+            &because,
+        );
+    }
+    for gateway in &bundle.eigws {
+        books.misfit(
+            Piece::new(scan, "ec2:egress-only-internet-gateway", &gateway.id).tagged(&gateway.tags),
+            &because,
+        );
+    }
+    for gateway in &bundle.nats {
+        nat_gateway(books, scan, gateway, &because);
+    }
+}
+
+/// The default VPC and everything in it is left alone.
+fn default_vpc(books: &mut Books, scan: &RegionScan, bundle: &Bundle) {
+    let vpc = bundle.vpc;
+    let reason = if scan.pieces_read {
+        "the region's default VPC, which AWS creates; nobody lays it out deliberately and its shape is not one a Network has"
+    } else {
+        "the region's default VPC, which AWS creates; nobody lays it out deliberately and its shape is not one a Network has. Nothing else here could be mapped, so its subnets and gateway were not read"
+    };
+    books.out_of_scope(Piece::new(scan, "ec2:vpc", &vpc.id).tagged(&vpc.tags), reason);
+    let because = format!("belongs to the default VPC {}, which is out of scope", vpc.id);
+
+    for subnet in &bundle.subnets {
+        books.out_of_scope(Piece::new(scan, "ec2:subnet", &subnet.id).tagged(&subnet.tags), &because);
+    }
+    for table in &bundle.route_tables {
+        books.out_of_scope(Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags), &because);
+        for association in table.associations.iter().filter(|association| !association.main) {
+            books.out_of_scope(Piece::new(scan, "ec2:route-table-association", &association.id), &because);
+        }
+    }
+    for gateway in &bundle.igws {
+        books.out_of_scope(
+            Piece::new(scan, "ec2:internet-gateway", &gateway.id).tagged(&gateway.tags),
+            &because,
+        );
+    }
+    for gateway in &bundle.eigws {
+        books.out_of_scope(
+            Piece::new(scan, "ec2:egress-only-internet-gateway", &gateway.id).tagged(&gateway.tags),
+            &because,
+        );
+    }
+    for gateway in &bundle.nats {
+        books.out_of_scope(Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags), &because);
+        for allocation in &gateway.allocation_ids {
+            books.out_of_scope(Piece::new(scan, "ec2:elastic-ip", allocation), &because);
+        }
+    }
+}
+
+/// Pieces no Network can hold, whatever the VPC looks like.
+fn unplaceable(books: &mut Books, scan: &RegionScan, bundle: &Bundle, fate: &Fate) {
+    let vpc = bundle.vpc;
+    let default = format!("belongs to the default VPC {}, which is out of scope", vpc.id);
+    let after = match fate {
+        Fate::Adopted => format!(" VPC {} is adopted without it.", vpc.id),
+        Fate::Misfit | Fate::Default => String::new(),
+    };
+    let mut enter = |piece: Piece, reason: String| match fate {
+        Fate::Default => books.out_of_scope(piece, &default),
+        Fate::Adopted | Fate::Misfit => books.misfit(piece, format!("{reason}{after}")),
+    };
+
+    for association in &vpc.secondary_cidrs {
+        enter(
+            Piece::new(scan, "ec2:vpc-cidr-block-association", &association.id),
+            format!(
+                "a second IPv4 range ({}) on VPC {}; a Network holds one IPv4 range.",
+                association.cidr, vpc.id
+            ),
+        );
+    }
+    for endpoint in scan.endpoints.iter().filter(|endpoint| endpoint.vpc_id == vpc.id) {
+        enter(
+            Piece::new(scan, "ec2:vpc-endpoint", &endpoint.id).tagged(&endpoint.tags),
+            format!("VPC endpoint for {}; the Network package has no VPC endpoints.", endpoint.service),
+        );
+    }
+    for attachment in scan
+        .transit_gateway_attachments
+        .iter()
+        .filter(|attachment| attachment.vpc_id == vpc.id)
+    {
+        enter(
+            Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags),
+            format!(
+                "attaches VPC {} to transit gateway {}; the Network package can create such an attachment but has no way to import an existing one.",
+                vpc.id, attachment.transit_gateway_id
+            ),
+        );
+    }
+    for flow_log in &scan.flow_logs {
+        let piece = Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags);
+        if flow_log.resource_id == vpc.id {
+            enter(
+                piece,
+                format!(
+                    "flow log of VPC {}; the Network package can create a flow log but has no way to import an existing one.",
+                    vpc.id
+                ),
+            );
+        } else if bundle.subnets.iter().any(|subnet| subnet.id == flow_log.resource_id) {
+            enter(
+                piece,
+                format!(
+                    "flow log of subnet {}; a Network only has a flow log for the whole VPC.",
+                    flow_log.resource_id
+                ),
+            );
+        }
+    }
+}
+
+/// Enters a resource no VPC of this account claimed. `owner` is empty where
+/// AWS reports none; `vpc` is empty for a gateway attached to nothing.
+fn stray(books: &mut Books, scanned: &BTreeSet<&str>, piece: Piece, owner: &str, vpc: &str) {
+    let scan = piece.scan;
+    if books.entered(scan, piece.id) {
+        return;
+    }
+    if !scan.owns(owner) {
+        // Counted in the owner's account, when the scan reads that account.
+        if !scanned.contains(owner) {
+            books.out_of_scope(
+                piece,
+                format!(
+                    "shared into account {} by account {owner}, which this scan did not read",
+                    scan.account
+                ),
+            );
+        }
+    } else if vpc.is_empty() {
+        books.misfit(piece, "is not attached to any VPC; a Network only holds what belongs to its VPC");
+    } else {
+        books.misfit(
+            piece,
+            format!(
+                "belongs to {vpc}, which is not in a VPC account {} owns; a Network only holds pieces that live in the VPC's own account",
+                scan.account
+            ),
+        );
+    }
+}
+
+/// Everything in this account and region that no VPC of the account claimed.
+fn strays(books: &mut Books, scan: &RegionScan, scanned: &BTreeSet<&str>) {
+    let first = |ids: &[String]| ids.first().cloned().unwrap_or_default();
+
+    for vpc in &scan.vpcs {
+        stray(books, scanned, Piece::new(scan, "ec2:vpc", &vpc.id).tagged(&vpc.tags), &vpc.owner_id, &vpc.id);
+    }
+    for subnet in &scan.subnets {
+        let piece = Piece::new(scan, "ec2:subnet", &subnet.id).tagged(&subnet.tags);
+        stray(books, scanned, piece, &subnet.owner_id, &subnet.vpc_id);
+    }
+    for table in &scan.route_tables {
+        let piece = Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags);
+        stray(books, scanned, piece, &table.owner_id, &table.vpc_id);
+    }
+    for gateway in &scan.internet_gateways {
+        let piece = Piece::new(scan, "ec2:internet-gateway", &gateway.id).tagged(&gateway.tags);
+        stray(books, scanned, piece, &gateway.owner_id, &first(&gateway.vpc_ids));
+    }
+    for gateway in &scan.egress_only_gateways {
+        let piece = Piece::new(scan, "ec2:egress-only-internet-gateway", &gateway.id).tagged(&gateway.tags);
+        stray(books, scanned, piece, "", &first(&gateway.vpc_ids));
+    }
+    for gateway in &scan.nat_gateways {
+        let piece = Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags);
+        stray(books, scanned, piece, "", &gateway.vpc_id);
+        for allocation in &gateway.allocation_ids {
+            stray(books, scanned, Piece::new(scan, "ec2:elastic-ip", allocation), "", &gateway.vpc_id);
+        }
+    }
+    for endpoint in &scan.endpoints {
+        let piece = Piece::new(scan, "ec2:vpc-endpoint", &endpoint.id).tagged(&endpoint.tags);
+        stray(books, scanned, piece, &endpoint.owner_id, &endpoint.vpc_id);
+    }
+    for attachment in &scan.transit_gateway_attachments {
+        // The transit gateway's owner sees every attachment; the VPC's owner counts it.
+        let piece = Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags);
+        stray(books, scanned, piece, &attachment.vpc_owner_id, &attachment.vpc_id);
+    }
+    for flow_log in &scan.flow_logs {
+        let piece = Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags);
+        if flow_log.resource_id.starts_with("vpc-") || flow_log.resource_id.starts_with("subnet-") {
+            stray(books, scanned, piece, "", &flow_log.resource_id);
+        } else if !books.entered(scan, &flow_log.id) {
+            books.out_of_scope(
+                piece,
+                format!(
+                    "records {}, which is not a VPC or a subnet; outside what a Network describes",
+                    flow_log.resource_id
+                ),
+            );
+        }
+    }
+}

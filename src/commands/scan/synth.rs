@@ -80,6 +80,7 @@ impl OrgBuilder {
 
     pub fn build(self) -> MemoryAws {
         let mut aws = MemoryAws::default();
+        aws.quiet = true;
         aws.answer(
             AwsCall::new("sts", "get-caller-identity"),
             json!({
@@ -130,6 +131,20 @@ impl OrgBuilder {
                 "Id": id, "Status": "ACTIVE",
             })).collect::<Vec<_>>() }),
         );
+        // Every account answers which regions it has enabled.
+        for accounts in self.accounts.values() {
+            for account in accounts {
+                let id = account["Id"].as_str().unwrap_or_default();
+                aws.answer(
+                    AwsCall::new("ec2", "describe-regions").account(id).region("us-east-1"),
+                    json!({ "Regions": DEMO_REGIONS.iter().map(|region| json!({
+                        "RegionName": region,
+                        "Endpoint": format!("ec2.{region}.amazonaws.com"),
+                        "OptInStatus": "opt-in-not-required",
+                    })).collect::<Vec<_>>() }),
+                );
+            }
+        }
         for (account, principals) in &self.delegations {
             aws.answer(
                 AwsCall::new("organizations", "list-delegated-services-for-account")
@@ -169,7 +184,9 @@ pub fn acme() -> MemoryAws {
     // Untidy corners.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
     org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
-    org.account(&root, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
+    // Legacy App stays outside the Foundation (its unit's name does not fit),
+    // so every domain has a case of "an account nothing generated can reach".
+    org.account(&sandbox, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
 
     for principal in [
@@ -183,5 +200,13 @@ pub fn acme() -> MemoryAws {
     org.delegate("444444444444", "ipam.amazonaws.com");
     org.delegate("121212121212", "sso.amazonaws.com");
 
-    org.build()
+    let mut aws = org.build();
+    // Each scanned domain adds its own made-up resources.
+    super::domains::ecr::demo(&mut aws);
+    super::domains::ipam::demo(&mut aws);
+    super::domains::identity_center::demo(&mut aws);
+    super::domains::network::demo(&mut aws);
+    super::domains::eks::demo(&mut aws);
+    super::domains::security::demo(&mut aws);
+    aws
 }
