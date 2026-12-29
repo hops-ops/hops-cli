@@ -273,7 +273,7 @@ mod tests {
     }
 
     /// Subjects with `outcome` for `check`, sorted.
-    fn outcomes<'s>(score: &'s Score, check: &str, outcome: Outcome) -> Vec<&'s str> {
+    fn outcomes<'s>(score: &'s super::score::Score, check: &str, outcome: Outcome) -> Vec<&'s str> {
         let mut subjects: Vec<&str> = score
             .checks
             .iter()
