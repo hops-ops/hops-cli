@@ -159,14 +159,18 @@ pub struct Encryption {
 }
 
 /// The three parts of EKS Auto Mode. `compute` decides which package fits.
+/// Each is `None` when `describe-cluster` answered without its block
+/// (`computeConfig`, `storageConfig.blockStorage`,
+/// `kubernetesNetworkConfig.elasticLoadBalancing`): off, like `false`, but
+/// the provider then reports no block either.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoMode {
-    pub compute: bool,
+    pub compute: Option<bool>,
     pub node_pools: Vec<String>,
     pub node_role_arn: String,
-    pub block_storage: bool,
-    pub load_balancing: bool,
+    pub block_storage: Option<bool>,
+    pub load_balancing: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -276,6 +280,8 @@ pub struct Role {
     pub account: String,
     pub name: String,
     pub arn: String,
+    /// `Path` of `get-role`; what its ARN holds when the answer had none.
+    pub path: String,
     /// The trust policy document, as JSON.
     pub trust_policy: Value,
     pub permissions_boundary: Option<String>,
@@ -345,7 +351,7 @@ fn role_name<'a>(arn: &'a str, account: &str) -> Option<&'a str> {
 
 /// The path of the IAM role `arn` names: `/` unless it has one, else the
 /// text between `role` and the name, with both slashes.
-pub(crate) fn role_path(arn: &str) -> &str {
+fn role_path(arn: &str) -> &str {
     let resource = arn.split_once(":role").map_or("", |(_, resource)| resource);
     match resource.rfind('/') {
         Some(last) if resource.starts_with('/') => &resource[..=last],

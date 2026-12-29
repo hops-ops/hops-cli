@@ -77,7 +77,7 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    role_name, role_path, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider,
+    role_name, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider,
     PodIdentityAssociation, Policy, Role, Tags,
 };
 use crate::commands::scan::core::{observe_only, Manifest, MapCtx, Names, Resource};
@@ -174,9 +174,8 @@ fn role_stated(role: &Role) -> Option<Map<String, Value>> {
     let mut stated = Map::new();
     stated.insert("assumeRolePolicy".to_string(), json!(role.trust_policy.to_string()));
     stated.insert("tags".to_string(), stated_tags(&role.tags));
-    let path = role_path(&role.arn);
-    if path != "/" {
-        stated.insert("path".to_string(), json!(path));
+    if role.path != "/" {
+        stated.insert("path".to_string(), json!(role.path));
     }
     if let Some(boundary) = &role.permissions_boundary {
         stated.insert("permissionsBoundary".to_string(), json!(boundary));
@@ -399,7 +398,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     }
 
     fn cluster(&mut self, cluster: &'a Cluster) {
-        let kind = if cluster.auto_mode.compute { "AutoEKSCluster" } else { "EKSCluster" };
+        let kind = if cluster.auto_mode.compute == Some(true) { "AutoEKSCluster" } else { "EKSCluster" };
         // The manifest is named after the Hops tag the cluster carries, when
         // it has one.
         let label = hops_name(&cluster.tags, kind).unwrap_or(&cluster.name).to_string();
@@ -619,13 +618,18 @@ impl<'a, 'o> Mapper<'a, 'o> {
             let mode = &cluster.auto_mode;
             stated.insert(
                 "computeConfig".to_string(),
-                json!({ "enabled": mode.compute, "nodePools": mode.node_pools, "nodeRoleArn": mode.node_role_arn }),
+                json!({ "enabled": true, "nodePools": mode.node_pools, "nodeRoleArn": mode.node_role_arn }),
             );
+            // A block EKS did not answer is stated empty: the provider holds
+            // none, and the template would write `enabled: true`.
             stated.insert(
                 "kubernetesNetworkConfig".to_string(),
-                json!({ "elasticLoadBalancing": { "enabled": mode.load_balancing } }),
+                mode.load_balancing.map_or_else(|| json!({}), |enabled| json!({ "elasticLoadBalancing": { "enabled": enabled } })),
             );
-            stated.insert("storageConfig".to_string(), json!({ "blockStorage": { "enabled": mode.block_storage } }));
+            stated.insert(
+                "storageConfig".to_string(),
+                mode.block_storage.map_or_else(|| json!({}), |enabled| json!({ "blockStorage": { "enabled": enabled } })),
+            );
         } else {
             match cluster.ip_family.as_str() {
                 "" | "ipv4" => {}

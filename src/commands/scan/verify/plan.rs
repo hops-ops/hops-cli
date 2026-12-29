@@ -2,7 +2,7 @@
 //! against the live resource it imports, and the headline number that
 //! follows from it.
 
-use super::compare::{differences_at, Difference, Why, WriteOnly, PROVIDER_TAGS};
+use super::compare::{differences_at, Difference, Why, WriteOnly, OPENID_URL_ASSUMED, PROVIDER_TAGS};
 use super::expand::{label, Composed, Expansion};
 use super::identity::{self, identify, needed, rule_of, Identity};
 use super::live::{importers_of, kind_of, Kind, Live};
@@ -907,9 +907,11 @@ impl PlanReport {
 - **References.** A field set through a `*Ref` or `*Selector` is resolved within the resources this plan rendered, to what the provider's resolver would copy.\n\
 - **Policy documents** are compared by meaning, as the provider's diff suppression does (hashicorp/awspolicyequivalence v1.8.0): whitespace, key order, statement order, a single value or a list of one, the letter case of `Effect`, and an account id or that account's root ARN as a principal make no difference. Which fields are policy documents is declared per kind.\n\
 - **Parameters AWS never returns** are not compared: the provider starts an import from the spec's parameters and reads back only what AWS returns, so it plans nothing for them. They are listed below with the value the package sets.\n\
+- {openid_url}\n\
 - **The provider's own tags** ({tags}) are ignored on both sides of every tag comparison: the provider writes them, no composition does. What happens to them is stated below.\n\
 - **Tags and other maps** are replaced whole, so a live entry the composition does not set is a difference; live `aws:` tags are ignored. Lists are compared in order unless the kind declares them a set.",
             source = identity::SOURCE,
+            openid_url = OPENID_URL_ASSUMED,
             tags = PROVIDER_TAGS.map(|tag| format!("`{tag}`")).join(", "),
         );
 

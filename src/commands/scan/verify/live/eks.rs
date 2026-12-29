@@ -83,10 +83,18 @@
 //!   JSON text. The text is the document AWS returned, compact, with keys in
 //!   order; it is not rewritten to look like a template's (the comparison
 //!   reads both as documents).
-//! - The provider reports an OIDC provider's `url` without its scheme and
-//!   treats a configured `https://` as no difference
-//!   (`suppressOpenIDURL`, `internal/service/iam/diff.go`). IAM accepts no
-//!   other scheme, so the URL is synthesized with it.
+//! - An OIDC provider's `url` is reported as IAM returns it, without a
+//!   scheme: the provider stores `output.Url` as it is
+//!   (`internal/service/iam/openid_connect_provider.go:143`). A spec has to
+//!   say `https://`; that the two are the same is the provider's
+//!   `suppressOpenIDURL` (`:70`, `internal/service/iam/diff.go:12`),
+//!   declared `openid-url:url` on the `Kind` line.
+//! - A cluster's `computeConfig`, `storageConfig` and
+//!   `kubernetesNetworkConfig.elasticLoadBalancing` are reported only when
+//!   `describe-cluster` answered them: the provider's flatteners return
+//!   nothing for a block EKS leaves out
+//!   (`internal/service/eks/cluster.go:1754`, `:1911`, `:2016`), and
+//!   `enabled: false` for one that is there and off.
 //! - A cluster has at most one encryption configuration (EKS allows no
 //!   more); the first is reported.
 //! - Tags are reported whole, the provider's own `crossplane-*` tags and
@@ -94,14 +102,38 @@
 //!   provider's read does with the second
 //!   (`internal/provider/sdkv2/tags_interceptor.go:102` of
 //!   upbound/terraform-provider-aws at 70894c6370d2).
-//! - A role's `path` is the one in its ARN. The provider reads a role by
-//!   name alone, so a spec that states no path finds the role and plans to
-//!   replace it under `/`: the path is reported so that this is a difference.
+//! - A role's `path` is `Path` of `get-role`, as the provider stores it
+//!   (`resourceRoleFlatten`, `internal/service/iam/role.go:752`). The
+//!   provider reads a role by name alone, so a spec that states no path
+//!   finds the role and plans to replace it under `/`: the path is reported
+//!   so that this is a difference.
+//!
+//! # What is not from an AWS answer
+//! Checked against each kind's read function in
+//! upbound/terraform-provider-aws at 70894c6370d2 (`internal/service/`):
+//! - `region`, everywhere: the region the scan read the resource in. The
+//!   provider's is the spec's own parameter, and a resource is only looked
+//!   up in the region its spec names.
+//! - `id`, everywhere: the provider's identifier, never a parameter.
+//! - `RolePolicyAttachment` `role` and `policyArn`: the two halves of the
+//!   external name, once the role is found with that policy attached. The
+//!   provider's read sets neither (`iam/role_policy_attachment.go:76-100`);
+//!   it keeps what the import gave it.
+//! - `AccessPolicyAssociation` `clusterName`, `principalArn` and
+//!   `policyArn`: likewise the parts of the identifier
+//!   (`eks/access_policy_association.go:158-161`); the access entry and its
+//!   policy are found by them in what the scan read.
+//! - `Alias` `arn`: its key's ARN with `alias/<name>` for `key/<id>`; the
+//!   provider has `AliasArn` of `list-aliases` (`kms/alias.go:215`), which
+//!   the scan does not keep. Not a parameter. `targetKeyId` is the id of the
+//!   key the alias was listed under, as `TargetKeyId` is (`:219`).
+//! - A node group's taint without a value has `value: ""`, as the provider
+//!   writes it (`eks/node_group.go:1290`).
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
-    policy_resource, provider_resource, role_path, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation,
+    policy_resource, provider_resource, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation,
     Role,
 };
 use crate::commands::scan::domains::Inventory;
@@ -137,7 +169,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: IAM,
         kind: "OpenIDConnectProvider",
         ledger: "iam:oidc-provider",
-        sets: &["clientIdList"],
+        sets: &["clientIdList", "openid-url:url"],
         live: oidc_provider,
     },
     Kind {
@@ -257,7 +289,7 @@ fn role(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<
         at_provider: known(json!({
             "id": role.name,
             "arn": role.arn,
-            "path": role_path(&role.arn),
+            "path": (!role.path.is_empty()).then_some(&role.path),
             "assumeRolePolicy": (!role.trust_policy.is_null()).then(|| role.trust_policy.to_string()),
             "permissionsBoundary": role.permissions_boundary,
             "managedPolicyArns": role.attached_policies,
@@ -321,7 +353,7 @@ fn oidc_provider(inventory: &Inventory, external_name: &str, _: &Value) -> Optio
         at_provider: json!({
             "id": provider.arn,
             "arn": provider.arn,
-            "url": format!("https://{}", provider.url),
+            "url": provider.url,
             "clientIdList": provider.client_ids,
             "thumbprintList": provider.thumbprints,
             "tags": provider.tags,
@@ -415,16 +447,16 @@ fn cluster(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opti
                 "endpointPrivateAccess": cluster.endpoint_private_access,
                 "publicAccessCidrs": cluster.public_access_cidrs,
             })),
-            "kubernetesNetworkConfig": {
+            "kubernetesNetworkConfig": known(json!({
                 "ipFamily": cluster.ip_family,
-                "elasticLoadBalancing": { "enabled": auto.load_balancing },
-            },
-            "computeConfig": {
-                "enabled": auto.compute,
+                "elasticLoadBalancing": auto.load_balancing.map(|enabled| json!({ "enabled": enabled })),
+            })),
+            "computeConfig": auto.compute.map(|enabled| json!({
+                "enabled": enabled,
                 "nodePools": auto.node_pools,
                 "nodeRoleArn": auto.node_role_arn,
-            },
-            "storageConfig": { "blockStorage": { "enabled": auto.block_storage } },
+            })),
+            "storageConfig": auto.block_storage.map(|enabled| json!({ "blockStorage": { "enabled": enabled } })),
             "encryptionConfig": encryption,
             "enabledClusterLogTypes": cluster.enabled_log_types,
             "upgradePolicy": { "supportType": cluster.upgrade_support_type },
@@ -526,7 +558,7 @@ fn node_group(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
     let taints: Vec<Value> = group
         .taints
         .iter()
-        .map(|taint| known(json!({ "key": taint.key, "value": taint.value, "effect": taint.effect })))
+        .map(|taint| json!({ "key": taint.key, "value": taint.value.as_deref().unwrap_or_default(), "effect": taint.effect }))
         .collect();
     Some(Live {
         resource: nodegroup_resource(cluster, group),
@@ -774,7 +806,15 @@ mod tests {
             })
         );
         assert_eq!(observed["kubernetesNetworkConfig"]["ipFamily"], "ipv4");
-        assert_eq!(observed["computeConfig"]["enabled"], false);
+        // A block the answer has and is off is reported off; one it does not
+        // have is not reported, as the provider reports none.
+        assert_eq!(observed["kubernetesNetworkConfig"]["elasticLoadBalancing"], json!({ "enabled": false }));
+        assert!(observed.get("computeConfig").is_none() && observed.get("storageConfig").is_none());
+        let off = json!({ "computeConfig": { "enabled": false }, "kubernetesNetworkConfig": { "elasticLoadBalancing": { "enabled": false } } });
+        assert_eq!(
+            differing("Cluster", &data, off),
+            [at("computeConfig.enabled", Why::NoLiveValue)]
+        );
         // The provider's own tags are live tags like any other.
         assert_eq!(observed["tags"]["crossplane-name"], "data");
         // No API returns it, so there is nothing to report.
@@ -1028,11 +1068,15 @@ mod tests {
         let provider = oidc_provider(inventory, arn, &data).expect("the OIDC provider");
         assert_eq!(provider.resource.kind, "iam:oidc-provider");
         assert_eq!(provider.at_provider["id"], *arn);
+        // The cluster names its issuer with the scheme; IAM returns the
+        // provider's URL without, and so does the provider.
         let issuer = cluster(inventory, "data", &data).unwrap().at_provider["identity"][0]["oidc"][0]["issuer"].clone();
-        assert_eq!(provider.at_provider["url"], issuer);
+        let issuer = issuer.as_str().unwrap();
+        assert!(issuer.starts_with("https://oidc.eks.eu-west-1.amazonaws.com/id/"));
+        assert_eq!(provider.at_provider["url"], issuer.trim_start_matches("https://"));
         assert_eq!(provider.at_provider["clientIdList"], json!(["sts.amazonaws.com"]));
         assert_eq!(provider.at_provider["thumbprintList"], json!(["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"]));
-        assert!(oidc_provider(inventory, issuer.as_str().unwrap(), &data).is_none());
+        assert!(oidc_provider(inventory, issuer, &data).is_none());
     }
 
     #[test]
@@ -1256,7 +1300,16 @@ mod tests {
             "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
             "url": format!("https://{}", provider.url),
         });
-        assert_eq!(differing("OpenIDConnectProvider", &live, for_provider), none);
+        // The URL differs by its scheme alone, which the provider's
+        // `suppressOpenIDURL` does not count: the kind declares it.
+        assert_eq!(live.at_provider["url"], provider.url);
+        assert_eq!(differing("OpenIDConnectProvider", &live, for_provider.clone()), none);
+        assert_eq!(
+            differences(&for_provider, &live, &["clientIdList"]).into_iter().map(|found| found.path).collect::<Vec<_>>(),
+            ["spec.forProvider.url"]
+        );
+        let elsewhere = json!({ "url": format!("https://{}", provider.url.replace("eu-west-1", "us-east-1")) });
+        assert_eq!(differing("OpenIDConnectProvider", &live, elsewhere), [at("url", Why::Differs)]);
 
         // eks-cluster 60-access: an entry the spec lists, and the node role's once its reference is the ARN.
         let admin = "arn:aws:iam::777777777777:role/platform-admin";

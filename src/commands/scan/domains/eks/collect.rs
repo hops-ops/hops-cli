@@ -7,7 +7,7 @@
 //! as "unknown", never as "nothing there".
 
 use super::{
-    role_name, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
+    role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
     LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation, Policy, RemoteAccess, Role, Scaling, Tags, Taint,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
@@ -151,6 +151,11 @@ fn children<T: Send>(
     all_read
 }
 
+/// `enabled` of a block of the answer; `None` when the block is not there.
+fn enabled(block: &Value) -> Option<bool> {
+    block.is_object().then(|| block["enabled"] == true)
+}
+
 fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster> {
     let eks = |operation: &str| call("eks", operation, account, Some(region));
     let of_cluster = |operation: &str| eks(operation).arg("--cluster-name", name);
@@ -196,13 +201,15 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
         // Shape to verify: `computeConfig`, `storageConfig.blockStorage` and
         // `kubernetesNetworkConfig.elasticLoadBalancing` as in the CLI
         // reference. Whether a cluster that never had Auto Mode omits them or
-        // answers `enabled: false` is not certain; both read as off here.
+        // answers `enabled: false` is not certain; both read as off, and
+        // which of the two it was is kept. A block without `enabled` is off,
+        // as the provider reads it (`aws.ToBool`).
         auto_mode: AutoMode {
-            compute: compute["enabled"] == true,
+            compute: enabled(compute),
             node_pools: texts(&compute["nodePools"]),
             node_role_arn: text(compute, "nodeRoleArn"),
-            block_storage: live["storageConfig"]["blockStorage"]["enabled"] == true,
-            load_balancing: network["elasticLoadBalancing"]["enabled"] == true,
+            block_storage: enabled(&live["storageConfig"]["blockStorage"]),
+            load_balancing: enabled(&network["elasticLoadBalancing"]),
         },
         upgrade_support_type: text(&live["upgradePolicy"], "supportType"),
         oidc_issuer: text(&live["identity"]["oidc"], "issuer"),
@@ -392,10 +399,12 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
         let attached_policies = list(ctx, iam("list-attached-role-policies", name), "AttachedPolicies")
             .map(|policies| policies.iter().map(|policy| text(policy, "PolicyArn")).collect());
         let inline_policies = if inline { inline_policies(ctx, account, name) } else { None };
+        let arn = some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:iam::{account}:role/{name}"));
         Some(Role {
             account: account.to_string(),
             name: name.to_string(),
-            arn: some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:iam::{account}:role/{name}")),
+            path: some_text(&live, "Path").unwrap_or_else(|| role_path(&arn).to_string()),
+            arn,
             trust_policy: live["AssumeRolePolicyDocument"].clone(),
             permissions_boundary: some_text(&live["PermissionsBoundary"], "PermissionsBoundaryArn"),
             tags: tag_list(&live["Tags"]),

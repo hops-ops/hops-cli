@@ -1725,6 +1725,69 @@ fn an_auto_mode_cluster_states_what_the_package_would_fix() {
     assert!(private.spec(&cluster_path("auto"))["forProvider"].get("vpcConfig").is_none());
 }
 
+/// The inventory keeps whether `describe-cluster` answered each Auto Mode
+/// block: the provider reports none for one EKS left out, and `false` for
+/// one that is there and off.
+#[test]
+fn an_auto_mode_block_eks_did_not_answer_is_not_read_as_false() {
+    let mode = |run: &Run, name: &str| {
+        let mode = &run.inventory.clusters.iter().find(|cluster| cluster.name == name).expect("the cluster").auto_mode;
+        (mode.compute, mode.block_storage, mode.load_balancing)
+    };
+    let off = run(|fake| {
+        standard(fake, REGION, "old", |cluster, _| {
+            if let Some(network) = cluster["kubernetesNetworkConfig"].as_object_mut() {
+                network.remove("elasticLoadBalancing");
+            }
+        });
+        standard(fake, OTHER_REGION, "new", |cluster, _| {
+            cluster["computeConfig"] = json!({ "enabled": false });
+            cluster["storageConfig"] = json!({ "blockStorage": { "enabled": false } });
+        });
+    });
+    assert_eq!(mode(&off, "old"), (None, None, None));
+    assert_eq!(mode(&off, "new"), (Some(false), Some(false), Some(false)));
+    // Off either way: both are an EKSCluster.
+    for name in ["old", "new"] {
+        assert!(matches!(off.state("eks:cluster", name), Disposition::Adopted { xr, .. } if xr == &format!("EKSCluster/{name}")));
+    }
+
+    let on = run(|fake| {
+        auto(fake, REGION, "auto", |cluster, _| {
+            if let Some(answer) = cluster.as_object_mut() {
+                answer.remove("storageConfig");
+            }
+            cluster["kubernetesNetworkConfig"]["elasticLoadBalancing"] = json!({});
+        });
+    });
+    // A block without `enabled` is off, as the provider reads it.
+    assert_eq!(mode(&on, "auto"), (Some(true), None, Some(false)));
+    // What the template would write `true` for is stated as it was answered;
+    // a block that was not, empty, which is what the provider holds.
+    let stated = &on.spec(&cluster_path("auto"))["forProvider"];
+    assert_eq!(stated["storageConfig"], json!({}));
+    assert_eq!(stated["kubernetesNetworkConfig"], json!({ "elasticLoadBalancing": { "enabled": false } }));
+}
+
+/// A role's path is `Path` of `get-role`; what its ARN holds only when the
+/// answer has none.
+#[test]
+fn a_role_path_is_the_one_get_role_answers() {
+    let arn = format!("arn:aws:iam::{ACCOUNT}:role/team/app-controlplane");
+    let path_with = |answered: Value| {
+        let run = run(|fake| {
+            standard(fake, REGION, "app", |cluster, _| cluster["roleArn"] = json!(arn));
+            fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], answered);
+        });
+        let role = run.inventory.roles.iter().find(|role| role.name == "app-controlplane").expect("the cluster role");
+        (role.path.clone(), run.spec(&cluster_path("app"))["iam"]["controlPlaneRole"]["forProvider"]["path"].clone())
+    };
+    assert_eq!(path_with(json!({ "Arn": arn, "Path": "/team/" })), ("/team/".to_string(), json!("/team/")));
+    assert_eq!(path_with(json!({ "Arn": arn, "Path": null })), ("/team/".to_string(), json!("/team/")));
+    // Under `/` nothing is stated: it is what the provider assumes.
+    assert_eq!(path_with(json!({ "Path": null })), ("/".to_string(), Value::Null));
+}
+
 fn run_plain_auto() -> Run {
     let run = run(|fake| auto(fake, REGION, "auto", |_, _| {}));
     run.clean();
