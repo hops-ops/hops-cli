@@ -21,10 +21,15 @@
 //! - **Empty is absent**: a rendered `null`, `""`, `[]` or `{}` equals a live
 //!   field that is absent or empty. The providers' Terraform layer cannot
 //!   tell these apart. A rendered `false` or `0` is not empty.
-//! - **References** (`...Ref`, `...Refs`, `...Selector`) are resolved by
-//!   Crossplane at run time against other objects in the cluster. The plan
-//!   check does not resolve them, so each is reported as unchecked and its
-//!   resource is not counted as exact.
+//! - **References** (`...Ref`, `...Refs`, `...Selector`) are resolved
+//!   before the comparison, within the rendered set (`references.rs`); the
+//!   field they fill is then compared like any other. One that could not be
+//!   resolved is still here: it is reported as unchecked, with the reason,
+//!   and its resource is not counted as exact.
+//! - **`spec.initProvider`** is compared by the same rules as
+//!   `spec.forProvider`. An import never applies it, but once the resource
+//!   is managed the provider does, so a value there that is not the live
+//!   one is a planned change waiting.
 //! - A rendered field with no live value is a difference. It says "not read
 //!   by the scan" when the kind's synthesizer declares the field unread, and
 //!   "no live value" otherwise.
@@ -42,7 +47,7 @@ pub enum Why {
     NoLiveValue,
     /// The composition sets it; the scan does not read it, so it cannot be compared.
     NotRead,
-    /// Set through a reference the plan check does not resolve.
+    /// Set through a reference the plan check could not resolve.
     Reference,
 }
 
@@ -55,11 +60,16 @@ pub struct Difference {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Value>,
     pub why: Why,
+    /// For an unresolved reference: why it could not be resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
+/// `root` is where `parameters` sits in the managed resource:
+/// `spec.forProvider` or `spec.initProvider`.
+pub fn differences(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
     let mut walk = Walk { sets, unread: live.unread, found: Vec::new() };
-    walk.value("spec.forProvider", "", for_provider, Some(&live.at_provider));
+    walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
     walk.found.sort_by(|a, b| a.path.cmp(&b.path));
     walk.found
@@ -124,6 +134,7 @@ impl Walk<'_> {
             rendered: rendered.clone(),
             live: live.cloned(),
             why,
+            note: None,
         });
     }
 
@@ -250,7 +261,7 @@ mod tests {
     fn only_fields_the_composition_sets_are_compared() {
         let rendered = json!({ "name": "Prod", "parentId": "r-1" });
         let observed = live(json!({ "name": "Prod", "parentId": "r-1", "arn": "arn:aws:...", "id": "ou-1" }));
-        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
+        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]), Vec::new());
     }
 
     #[test]
@@ -258,12 +269,13 @@ mod tests {
         let rendered = json!({ "name": "log-archive", "email": "a@example.com" });
         let observed = live(json!({ "name": "Log Archive", "email": "a@example.com" }));
         assert_eq!(
-            differences(&rendered, &observed, &[]),
+            differences("spec.forProvider", &rendered, &observed, &[]),
             vec![Difference {
                 path: "spec.forProvider.name".to_string(),
                 rendered: json!("log-archive"),
                 live: Some(json!("Log Archive")),
                 why: Why::Differs,
+                note: None,
             }]
         );
     }
@@ -272,7 +284,7 @@ mod tests {
     fn nested_objects_and_ordered_lists_are_compared_in_place() {
         let rendered = json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/8" }, { "port": 80 }] });
         let observed = live(json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/16", "id": "x" }, { "port": 80 }] }));
-        let found = differences(&rendered, &observed, &[]);
+        let found = differences("spec.forProvider", &rendered, &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].cidr", Why::Differs)]);
     }
 
@@ -280,36 +292,36 @@ mod tests {
     fn list_order_matters_unless_the_kind_says_it_is_a_set() {
         let rendered = json!({ "principals": ["b", "a"], "zones": ["b", "a"] });
         let observed = live(json!({ "principals": ["a", "b"], "zones": ["a", "b"] }));
-        let found = differences(&rendered, &observed, &["principals"]);
+        let found = differences("spec.forProvider", &rendered, &observed, &["principals"]);
         assert_eq!(paths(&found), vec![("spec.forProvider.zones[0]", Why::Differs), ("spec.forProvider.zones[1]", Why::Differs)]);
     }
 
     #[test]
     fn a_set_differs_by_membership_and_by_count() {
         let observed = live(json!({ "types": ["SCP"] }));
-        let more = differences(&json!({ "types": ["SCP", "TAG"] }), &observed, &["types"]);
+        let more = differences("spec.forProvider", &json!({ "types": ["SCP", "TAG"] }), &observed, &["types"]);
         assert_eq!(more.len(), 1);
         assert_eq!(more[0].path, "spec.forProvider.types");
         assert_eq!(more[0].live, Some(json!(["SCP"])));
         // A multiset: a duplicate is not the same as one.
         let twice = live(json!({ "types": ["SCP", "SCP"] }));
-        assert_eq!(differences(&json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(), 1);
-        assert_eq!(differences(&json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]), Vec::new());
+        assert_eq!(differences("spec.forProvider", &json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(), 1);
+        assert_eq!(differences("spec.forProvider", &json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]), Vec::new());
     }
 
     #[test]
     fn a_set_of_objects_matches_each_rendered_item_to_its_own_live_item() {
         let rendered = json!({ "route": [{ "cidr": "0.0.0.0/0", "gateway": "igw-1" }, { "cidr": "10.0.0.0/8" }] });
         let same = live(json!({ "route": [{ "cidr": "10.0.0.0/8", "gateway": "local" }, { "cidr": "0.0.0.0/0", "gateway": "igw-1" }] }));
-        assert_eq!(differences(&rendered, &same, &["route"]), Vec::new());
+        assert_eq!(differences("spec.forProvider", &rendered, &same, &["route"]), Vec::new());
         let other = live(json!({ "route": [{ "cidr": "10.0.0.0/8" }, { "cidr": "0.0.0.0/0", "gateway": "igw-2" }] }));
-        assert_eq!(paths(&differences(&rendered, &other, &["route"])), vec![("spec.forProvider.route", Why::Differs)]);
+        assert_eq!(paths(&differences("spec.forProvider", &rendered, &other, &["route"])), vec![("spec.forProvider.route", Why::Differs)]);
     }
 
     #[test]
     fn a_shorter_or_longer_list_is_one_difference() {
         let observed = live(json!({ "zones": ["a", "b"] }));
-        let found = differences(&json!({ "zones": ["a"] }), &observed, &[]);
+        let found = differences("spec.forProvider", &json!({ "zones": ["a"] }), &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.zones", Why::Differs)]);
     }
 
@@ -321,7 +333,7 @@ mod tests {
             "cost-center": "42",
             "aws:cloudformation:stack-name": "legacy",
         } }));
-        let found = differences(&rendered, &observed, &[]);
+        let found = differences("spec.forProvider", &rendered, &observed, &[]);
         assert_eq!(
             found,
             vec![
@@ -329,19 +341,19 @@ mod tests {
                     path: "spec.forProvider.tags.cost-center".to_string(),
                     rendered: Value::Null,
                     live: Some(json!("42")),
-                    why: Why::Differs,
+                    why: Why::Differs, note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags.team".to_string(),
                     rendered: json!("platform"),
                     live: Some(json!("data")),
-                    why: Why::Differs,
+                    why: Why::Differs, note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags[hops.ops.com.ai/managed]".to_string(),
                     rendered: json!("true"),
                     live: None,
-                    why: Why::NoLiveValue,
+                    why: Why::NoLiveValue, note: None,
                 },
             ]
         );
@@ -350,9 +362,9 @@ mod tests {
     #[test]
     fn empty_rendered_tags_still_remove_live_tags() {
         let observed = live(json!({ "tags": { "team": "data" } }));
-        let found = differences(&json!({ "tags": {} }), &observed, &[]);
+        let found = differences("spec.forProvider", &json!({ "tags": {} }), &observed, &[]);
         assert_eq!(paths(&found), vec![("spec.forProvider.tags.team", Why::Differs)]);
-        assert_eq!(differences(&json!({ "tags": {} }), &live(json!({})), &[]), Vec::new());
+        assert_eq!(differences("spec.forProvider", &json!({ "tags": {} }), &live(json!({})), &[]), Vec::new());
     }
 
     #[test]
@@ -360,7 +372,7 @@ mod tests {
         let rendered = json!({ "tags": { "a": "1" }, "roleName": "Admin", "nested": { "deep": true } });
         let mut observed = live(json!({}));
         observed.unread = &["tags", "nested"];
-        let found = differences(&rendered, &observed, &[]);
+        let found = differences("spec.forProvider", &rendered, &observed, &[]);
         assert_eq!(
             paths(&found),
             vec![
@@ -375,14 +387,14 @@ mod tests {
     fn numbers_booleans_and_their_exact_text_are_the_same() {
         let rendered = json!({ "duration": "3600", "port": 443, "ratio": 3600.0, "enabled": "true", "flag": false });
         let observed = live(json!({ "duration": 3600, "port": "443", "ratio": 3600, "enabled": true, "flag": "false" }));
-        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
+        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]), Vec::new());
     }
 
     #[test]
     fn nothing_else_is_coerced() {
         let rendered = json!({ "account": 12345678901u64, "name": "prod", "count": "1.0", "on": "True" });
         let observed = live(json!({ "account": "012345678901", "name": "Prod", "count": 1, "on": true }));
-        let found = differences(&rendered, &observed, &[]);
+        let found = differences("spec.forProvider", &rendered, &observed, &[]);
         assert_eq!(found.len(), 4, "{found:?}");
         assert!(found.iter().all(|difference| difference.why == Why::Differs));
     }
@@ -390,13 +402,13 @@ mod tests {
     #[test]
     fn empty_equals_absent_but_false_and_zero_do_not() {
         let rendered = json!({ "principals": [], "description": "", "options": {}, "nothing": null, "enabled": false, "count": 0 });
-        let found = differences(&rendered, &live(json!({ "principals": [] })), &[]);
+        let found = differences("spec.forProvider", &rendered, &live(json!({ "principals": [] })), &[]);
         assert_eq!(
             paths(&found),
             vec![("spec.forProvider.count", Why::NoLiveValue), ("spec.forProvider.enabled", Why::NoLiveValue)]
         );
         // Empty against something is still a difference.
-        let found = differences(&json!({ "principals": [], "description": "" }), &live(json!({ "principals": ["a"], "description": "x" })), &[]);
+        let found = differences("spec.forProvider", &json!({ "principals": [], "description": "" }), &live(json!({ "principals": ["a"], "description": "x" })), &[]);
         assert_eq!(found.len(), 2);
     }
 
@@ -407,7 +419,7 @@ mod tests {
             "rule": [{ "groupIdRef": { "name": "sg" } }],
             "subnetIdRefs": [{ "name": "a" }],
         });
-        let found = differences(&rendered, &live(json!({ "rule": [{}] })), &[]);
+        let found = differences("spec.forProvider", &rendered, &live(json!({ "rule": [{}] })), &[]);
         assert_eq!(
             paths(&found),
             vec![
@@ -422,6 +434,6 @@ mod tests {
     fn a_value_of_another_shape_differs() {
         let rendered = json!({ "a": { "b": 1 }, "c": [1], "d": "x" });
         let observed = live(json!({ "a": "text", "c": "text", "d": { "x": 1 } }));
-        assert_eq!(differences(&rendered, &observed, &[]).len(), 3);
+        assert_eq!(differences("spec.forProvider", &rendered, &observed, &[]).len(), 3);
     }
 }
