@@ -40,6 +40,7 @@ mod apply;
 mod check;
 mod install;
 mod kube;
+pub mod limits;
 mod mutations;
 
 pub use self::mutations::OPERATIONS;

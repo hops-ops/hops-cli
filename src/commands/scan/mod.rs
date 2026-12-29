@@ -377,7 +377,8 @@ pub(crate) fn scan_with(
     }
     manifests.extend(out.manifests);
 
-    let notes = domains::organization::access_role_note(&inventory.organization).into_iter().collect();
+    let mut notes: Vec<String> = domains::organization::access_role_note(&inventory.organization).into_iter().collect();
+    notes.extend(cluster::limits::notes(&out.ledger));
     Ok(ScanResult {
         inventory,
         manifests,
