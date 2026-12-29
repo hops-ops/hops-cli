@@ -4,7 +4,10 @@
 
 use super::compare::{differences, Difference, Why};
 use super::expand::{label, Composed, Expansion};
+use super::identity::{self, identify, rule_of, Identity};
 use super::live::{importers_of, kind_of, Live};
+use super::packages::Packages;
+use super::references::{Rendered, Resolver};
 use super::packages::group_of;
 use super::render::RESOURCE_NAME_ANNOTATION;
 use crate::commands::scan::core::{Disposition, Ledger, Resource};
@@ -14,7 +17,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-const EXTERNAL_NAME_ANNOTATION: &str = "crossplane.io/external-name";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,12 +29,13 @@ pub enum Status {
     /// Not a resource of an AWS provider (a Kubernetes object, a Helm
     /// release): it writes to a cluster, which this check cannot see.
     OutsideAws,
-    /// An AWS kind with no entry in the registry yet.
+    /// Not established: an AWS kind with no entry in the registry yet, or a
+    /// resource whose identifier could not be worked out. `detail` says which.
     CouldNotCheck,
-    /// Renders no external name, so this check cannot tell what it would
-    /// import. Some provider kinds derive their identity from the fields
-    /// they are given and need none; which do is not modelled here.
-    NoExternalName,
+    /// AWS assigns this kind's identifier and the package renders no
+    /// external name, so the provider could not find the live resource: a
+    /// gap in the package.
+    WouldNotFind,
     /// Its external name is not a live resource the scan saw. With `Create`
     /// allowed it would make one; observe-only, it would never become ready.
     WouldCreate,
@@ -50,8 +53,13 @@ pub struct ResourcePlan {
     pub kind: String,
     pub name: String,
     pub resource_name: String,
+    /// What the provider would look it up by: the rendered annotation, or
+    /// the identifier `identity` derives. Absent when that is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_name: Option<String>,
+    /// Where the package's templates write this kind, `<file>:<line>`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub template: Vec<String>,
     pub management_policies: Vec<String>,
     pub status: Status,
     /// Why, for every status but adopted-exact.
@@ -105,7 +113,7 @@ pub struct Totals {
     pub adopted_with_differences: usize,
     pub outside_aws: usize,
     pub could_not_check: usize,
-    pub no_external_name: usize,
+    pub would_not_find: usize,
     pub would_create: usize,
     pub not_observe_only: usize,
     pub render_passes: usize,
@@ -153,38 +161,56 @@ pub struct PlanReport {
     pub imported_but_not_adopted: Vec<Unledgered>,
 }
 
-pub fn external_name(resource: &Value) -> Option<&str> {
-    resource["metadata"]["annotations"][EXTERNAL_NAME_ANNOTATION]
-        .as_str()
-        .filter(|name| !name.is_empty())
-}
-
 /// True for the API groups of AWS providers (`ec2.aws.m.upbound.io`).
 pub fn is_aws(group: &str) -> bool {
     group.split('.').any(|part| part == "aws")
 }
 
-/// The live resource a rendered managed resource imports, or why there is none.
-fn imported(resource: &Value, inventory: &Inventory) -> Result<(Live, &'static [&'static str]), (Status, String)> {
+/// What the comparison of one managed resource needs besides the resource.
+pub struct Context<'a> {
+    pub inventory: &'a Inventory,
+    /// Every managed resource the plan rendered: references resolve among them.
+    pub pool: &'a [Rendered<'a>],
+    pub packages: &'a Packages,
+}
+
+/// The live resource a rendered managed resource imports, or why there is
+/// none. `resource` has its references resolved.
+fn imported(
+    resource: &Value,
+    inventory: &Inventory,
+) -> Result<(String, Live, &'static [&'static str]), (Status, String, Option<String>)> {
     let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
     let kind = resource["kind"].as_str().unwrap_or_default();
-    let Some(external_name) = external_name(resource) else {
-        return Err((
-            Status::NoExternalName,
-            "renders no external name, so what it would import is unknown".to_string(),
-        ));
+    let external_name = match identify(resource) {
+        Identity::Found(name) => name,
+        Identity::Unfindable => {
+            let source = rule_of(group, kind)
+                .map(|rule| format!(" ({} line {}: `{}` is `{}`)", identity::SOURCE, rule.line, rule.terraform, rule.how))
+                .unwrap_or_default();
+            return Err((
+                Status::WouldNotFind,
+                format!(
+                    "would not find the live resource: the package renders no external name and the provider cannot derive one{source}"
+                ),
+                None,
+            ));
+        }
+        Identity::Unknown(why) => return Err((Status::CouldNotCheck, format!("its identifier is not known: {why}"), None)),
     };
     let Some(known) = kind_of(group, kind) else {
         return Err((
             Status::CouldNotCheck,
             format!("no plan check is registered for {kind}.{group}"),
+            Some(external_name),
         ));
     };
-    match (known.live)(inventory, external_name, resource) {
-        Some(live) => Ok((live, known.sets)),
+    match (known.live)(inventory, &external_name, resource) {
+        Some(live) => Ok((external_name, live, known.sets)),
         None => Err((
             Status::WouldCreate,
             format!("the scan saw no live {kind} with the id `{external_name}`"),
+            Some(external_name),
         )),
     }
 }
@@ -192,14 +218,21 @@ fn imported(resource: &Value, inventory: &Inventory) -> Result<(Live, &'static [
 /// What the cluster would observe as `status.atProvider` of a rendered
 /// managed resource: the live resource it imports. A resource outside AWS is
 /// assumed applied as rendered, since this check cannot see the cluster.
-pub fn observed_at_provider(resource: &Value, inventory: &Inventory) -> Option<Value> {
+///
+/// `siblings` are the resources its XR rendered in the same pass; a
+/// reference to a resource another XR composes is not resolved here (it is
+/// when the finished plan is judged), so a resource identified only through
+/// one is not observed ready while expanding.
+pub fn observed_at_provider(resource: &Value, siblings: &[Value], inventory: &Inventory) -> Option<Value> {
     if !is_aws(group_of(resource["apiVersion"].as_str().unwrap_or_default())) {
         return Some(resource["spec"]["forProvider"].clone());
     }
-    imported(resource, inventory).ok().map(|(live, _)| live.at_provider)
+    let pool: Vec<Rendered> = siblings.iter().map(|resource| Rendered { owner: "", resource }).collect();
+    let resolved = Resolver { inventory, pool: &pool }.resolve(resource, "");
+    imported(&resolved.resource, inventory).ok().map(|(_, live, _)| live.at_provider)
 }
 
-pub fn evaluate(resource: &Value, inventory: &Inventory, owner: &str) -> ResourcePlan {
+pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &Context) -> ResourcePlan {
     let api_version = resource["apiVersion"].as_str().unwrap_or_default();
     // Crossplane's default when the field is absent is every action.
     let management_policies: Vec<String> = match resource["spec"]["managementPolicies"].as_array() {
@@ -218,7 +251,8 @@ pub fn evaluate(resource: &Value, inventory: &Inventory, owner: &str) -> Resourc
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        external_name: external_name(resource).map(str::to_string),
+        external_name: None,
+        template,
         management_policies,
         status: Status::AdoptedExact,
         detail: String::new(),
@@ -232,18 +266,37 @@ pub fn evaluate(resource: &Value, inventory: &Inventory, owner: &str) -> Resourc
         plan.detail = format!("{policies}; it writes to a cluster, not to AWS");
         return plan;
     }
-    match imported(resource, inventory) {
-        Ok((live, sets)) => {
-            plan.differences = differences(&resource["spec"]["forProvider"], &live, sets);
+    let resolver = Resolver { inventory: context.inventory, pool: context.pool };
+    let resolved = resolver.resolve(resource, owner);
+    match imported(&resolved.resource, context.inventory) {
+        Ok((external_name, live, sets)) => {
+            plan.external_name = Some(external_name);
+            for root in ["forProvider", "initProvider"] {
+                let parameters = &resolved.resource["spec"][root];
+                if parameters.is_object() {
+                    plan.differences
+                        .extend(differences(&format!("spec.{root}"), parameters, &live, sets));
+                }
+            }
+            for difference in &mut plan.differences {
+                difference.note = resolved.unresolved.get(&difference.path).cloned();
+            }
             plan.live = Some(live.resource);
             if !plan.differences.is_empty() {
                 plan.status = Status::AdoptedWithDifferences;
                 plan.detail = format!("{} of the fields it sets are not known to equal live", plan.differences.len());
             }
         }
-        Err((status, detail)) => {
+        Err((status, detail, external_name)) => {
             plan.status = status;
             plan.detail = detail;
+            // An identifier that could not be derived usually waits on a reference.
+            if external_name.is_none() && status == Status::CouldNotCheck {
+                for (path, why) in &resolved.unresolved {
+                    let _ = write!(plan.detail, "; `{path}` is unresolved: {why}");
+                }
+            }
+            plan.external_name = external_name;
         }
     }
     // The worst finding wins, and keeps what was learned on the way to it.
@@ -258,26 +311,46 @@ pub fn evaluate(resource: &Value, inventory: &Inventory, owner: &str) -> Resourc
     plan
 }
 
-pub fn xr_plan(manifest: &str, expansion: &Expansion, inventory: &Inventory) -> XrPlan {
+/// Every managed resource an expansion rendered, with the XRs that compose
+/// it: the pool references resolve in.
+pub fn rendered<'a>(expansion: &'a Expansion, owner: &str, into: &mut Vec<(String, &'a Value)>) {
+    for composed in &expansion.composed {
+        match composed {
+            Composed::Managed(resource) => into.push((owner.to_string(), resource)),
+            Composed::Xr(resource, child) => rendered(child, &format!("{owner} > {}", label(resource)), into),
+            Composed::Other(_) => {}
+        }
+    }
+}
+
+pub fn xr_plan(manifest: &str, expansion: &Expansion, context: &Context) -> XrPlan {
     let mut plan = XrPlan {
         xr: label(&expansion.xr),
         manifest: manifest.to_string(),
         ..XrPlan::default()
     };
     let owner = plan.xr.clone();
-    collect(expansion, &owner, inventory, &mut plan);
+    collect(expansion, &owner, context, &mut plan);
     plan
 }
 
-fn collect(expansion: &Expansion, owner: &str, inventory: &Inventory, plan: &mut XrPlan) {
+fn collect(expansion: &Expansion, owner: &str, context: &Context, plan: &mut XrPlan) {
     plan.render_passes += expansion.passes;
     plan.problems
         .extend(expansion.problems.iter().map(|problem| format!("{owner}: {problem}")));
     for composed in &expansion.composed {
         match composed {
-            Composed::Managed(resource) => plan.resources.push(evaluate(resource, inventory, owner)),
+            Composed::Managed(resource) => {
+                let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
+                let kind = resource["kind"].as_str().unwrap_or_default();
+                let template = match context.packages.find(&expansion.xr) {
+                    Ok(Some(package)) if is_aws(group) => package.renders(group, kind),
+                    _ => Vec::new(),
+                };
+                plan.resources.push(evaluate(resource, owner, template, context));
+            }
             Composed::Xr(resource, child) => {
-                collect(child, &format!("{owner} > {}", label(resource)), inventory, plan);
+                collect(child, &format!("{owner} > {}", label(resource)), context, plan);
             }
             Composed::Other(_) => plan.other_objects += 1,
         }
@@ -316,10 +389,10 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
     let importers = importers_of(ledger);
     if importers.is_empty() {
         return format!(
-            "no managed resource kind is registered as importing {ledger}, so the check cannot tell whether {xr} renders one (of its {} managed resources, {} could not be checked and {} have no external name)",
+            "no managed resource kind is registered as importing {ledger}, so the check cannot tell whether {xr} renders one (of its {} managed resources, {} could not be checked and {} would not be found)",
             rendered.len(),
             count(Status::CouldNotCheck),
-            count(Status::NoExternalName)
+            count(Status::WouldNotFind)
         );
     }
     let kinds = importers.join(" or ");
@@ -336,10 +409,20 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
             "{xr} rendered no {kinds}: its composition has no managed resource for this import, or renders it only after something this check did not observe ready{gate}"
         );
     }
-    if of_kind.iter().all(|resource| resource.status == Status::NoExternalName) {
-        return format!("{xr} renders {kinds} without an external name ({} of them)", of_kind.len());
+    let of = |status: Status| of_kind.iter().filter(|resource| resource.status == status).count();
+    let (unfindable, unknown) = (of(Status::WouldNotFind), of(Status::CouldNotCheck));
+    let mut parts = Vec::new();
+    match of_kind.len() - unfindable - unknown {
+        0 => {}
+        others => parts.push(format!("{others} with another id")),
     }
-    format!("{xr} rendered {} {kinds}, none of them with this id", of_kind.len())
+    if unfindable > 0 {
+        parts.push(format!("{unfindable} without an external name, which the provider could not find"));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} whose identifier could not be worked out"));
+    }
+    format!("{xr} rendered {} {kinds}, none known to be this one: {}", of_kind.len(), parts.join(", "))
 }
 
 pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
@@ -355,13 +438,14 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
                 Status::AdoptedWithDifferences => &mut report.totals.adopted_with_differences,
                 Status::OutsideAws => &mut report.totals.outside_aws,
                 Status::CouldNotCheck => &mut report.totals.could_not_check,
-                Status::NoExternalName => &mut report.totals.no_external_name,
+                Status::WouldNotFind => &mut report.totals.would_not_find,
                 Status::WouldCreate => &mut report.totals.would_create,
                 Status::NotObserveOnly => &mut report.totals.not_observe_only,
             };
             *count += 1;
-            if resource.status == Status::CouldNotCheck {
-                let kind = format!("{}.{}", resource.kind, group_of(&resource.api_version));
+            let group = group_of(&resource.api_version);
+            if resource.status == Status::CouldNotCheck && kind_of(group, &resource.kind).is_none() {
+                let kind = format!("{}.{group}", resource.kind);
                 *report.unchecked_kinds.entry(kind).or_default() += 1;
             }
             if let Some(live) = &resource.live {
@@ -472,6 +556,11 @@ impl PlanReport {
                 first.owner,
                 first.detail
             );
+            let templates: std::collections::BTreeSet<&String> =
+                resources.iter().flat_map(|resource| &resource.template).collect();
+            for template in templates {
+                let _ = writeln!(md, "  - `{template}`");
+            }
         }
     }
 
@@ -523,7 +612,7 @@ impl PlanReport {
             ("Adopted, nothing would change", totals.adopted_exact),
             ("Adopted, with differences", totals.adopted_with_differences),
             ("Imports nothing the scan saw", totals.would_create),
-            ("No external name", totals.no_external_name),
+            ("Would not find the live resource", totals.would_not_find),
             ("Not observe-only", totals.not_observe_only),
             ("Could not be checked", totals.could_not_check),
             ("Outside AWS", totals.outside_aws),
@@ -568,9 +657,9 @@ impl PlanReport {
         );
         self.list(
             md,
-            "No external name",
-            "These render no external name, so this check cannot tell which live resource they would import, if any. A provider derives the identity of some kinds from their fields; that is not modelled, so none of these counts as adopted.",
-            Status::NoExternalName,
+            "Would not find the live resource",
+            "A gap in the package: AWS assigns the identifier of these kinds, the package renders no external name for them, and the provider has nothing to derive one from. Each counts against the figure.",
+            Status::WouldNotFind,
         );
 
         // One row per kind and field: an organization with two hundred
@@ -614,11 +703,14 @@ impl PlanReport {
             }
         }
 
+        self.list(
+            md,
+            "Could not be checked",
+            "Not established either way. A resource of a kind with no entry in the plan check is neither compared nor observed ready, so anything rendered only after it is missing.",
+            Status::CouldNotCheck,
+        );
         if !self.unchecked_kinds.is_empty() {
-            let _ = writeln!(
-                md,
-                "\n### Could not be checked\n\nThe plan check has no entry for these kinds yet, so their resources are neither compared nor observed ready, and anything rendered only after them is missing.\n"
-            );
+            let _ = writeln!(md, "\nKinds with no entry in the plan check yet:\n");
             for (kind, count) in &self.unchecked_kinds {
                 let _ = writeln!(md, "- `{kind}`: {count}");
             }
