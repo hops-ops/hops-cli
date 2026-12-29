@@ -1,7 +1,8 @@
-use super::demo::{demo, item, NatGateways, Site};
+use super::demo::{item, Ipv6Range, NatGateways, Site};
 use super::OPERATIONS;
 use crate::commands::scan::aws::{AwsCall, MemoryAws, ReplayAws};
 use crate::commands::scan::core::{Disposition, Entry, Unread};
+use crate::commands::scan::domains::ipam;
 use crate::commands::scan::synth::{self, OrgBuilder};
 use crate::commands::scan::{scan, ScanOptions, ScanResult};
 use serde_json::{json, Value};
@@ -11,8 +12,13 @@ const REGION: &str = "us-east-1";
 const ZONES: &[&str] = &["a", "b", "c"];
 
 fn options(regions: &[&str]) -> ScanOptions<'static> {
+    only(&["network"], regions)
+}
+
+/// A scan of the named domains (and the organization, which is always read).
+fn only(domains: &[&str], regions: &[&str]) -> ScanOptions<'static> {
     ScanOptions {
-        only: vec!["network".to_string()],
+        only: domains.iter().map(|domain| domain.to_string()).collect(),
         name: "acme",
         namespace: "default",
         provider_config: "default",
@@ -277,6 +283,56 @@ fn nat_strategy_is_read_from_where_the_gateways_are() {
 }
 
 #[test]
+fn one_nat_gateway_for_all_zones_may_sit_in_any_zone_with_spare_ones_beside_it() {
+    let route_all_to = |site: &mut Site, gateway: &str| {
+        for zone in ZONES {
+            site.add_route(&format!("rtb-1pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+        }
+    };
+
+    // The one gateway is in the second zone: the layout is told which.
+    let mut site = tidy(NatGateways::None);
+    site.nat_gateway("vpc-1", "x", "nat", "subnet-1pubb");
+    route_all_to(&mut site, "nat-x");
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(
+        network(&result, "main")["nat"],
+        json!({
+            "enabled": true,
+            "strategy": "SingleAz",
+            "singleAzSuffix": "b",
+            "externalNames": { "b": "nat-x" },
+            "eipExternalNames": { "b": "eipalloc-x" },
+            "managementPolicies": ["Observe"],
+        })
+    );
+    assert_eq!(adopted_at(&result, "nat-x"), "spec.networks[main].nat.externalNames.b");
+    // The routes to it are the layout's own.
+    assert_eq!(counts(&result), (20, 0, 1));
+
+    // In the first zone nothing needs saying.
+    let nat = network(&scan_site(&tidy(NatGateways::Single)), "main")["nat"].clone();
+    assert!(nat.get("singleAzSuffix").is_none() && nat.get("additionalAzSuffixes").is_none(), "{nat}");
+
+    // A gateway in every zone, and every route table uses the one in c: the
+    // other two are the layout's additional gateways.
+    let mut site = tidy(NatGateways::None);
+    for zone in ZONES {
+        site.nat_gateway("vpc-1", zone, "nat", &format!("subnet-1pub{zone}"));
+    }
+    route_all_to(&mut site, "nat-c");
+    let result = scan_site(&site);
+    clean(&result);
+    let nat = network(&result, "main")["nat"].clone();
+    assert_eq!(nat["strategy"], "SingleAz");
+    assert_eq!(nat["singleAzSuffix"], "c");
+    assert_eq!(nat["additionalAzSuffixes"], json!(["a", "b"]));
+    assert_eq!(nat["externalNames"], json!({ "a": "nat-a", "b": "nat-b", "c": "nat-c" }));
+    assert_eq!(counts(&result), (24, 0, 1));
+}
+
+#[test]
 fn netmask_lengths_are_taken_from_the_subnets() {
     let mut site = site();
     site.layout("1", "main", "10.9.0.0/16", &["a"], NatGateways::None);
@@ -336,6 +392,16 @@ fn a_dual_stack_vpc_must_follow_the_ipv6_layout_too() {
     });
     assert!(unassigned.contains("does not assign IPv6 addresses on creation"), "{unassigned}");
 
+    // A subnet with a range of its own where the VPC has none to cut it from
+    // is not something AWS allows; the scan still says so plainly.
+    let mut site = tidy(NatGateways::None);
+    item(&mut site.subnets, "SubnetId", "subnet-1pria")["AssignIpv6AddressOnCreation"] = json!(true);
+    let stray = misfit(&scan_site(&site), "vpc-1").to_string();
+    assert!(
+        stray.contains("private subnet subnet-1pria in us-east-1a assigns IPv6 addresses on creation; its VPC has no IPv6 range"),
+        "{stray}"
+    );
+
     let no_route = reason(&|site| {
         item(&mut site.route_tables, "RouteTableId", "rtb-1prib")["Routes"]
             .as_array_mut()
@@ -344,11 +410,15 @@ fn a_dual_stack_vpc_must_follow_the_ipv6_layout_too() {
     });
     assert!(no_route.contains("private route table in us-east-1b (rtb-1prib) does not send ::/0"), "{no_route}");
 
+    // A range the organization brought to AWS itself.
     let pool = reason(&|site| {
         item(&mut site.vpcs, "VpcId", "vpc-1")["Ipv6CidrBlockAssociationSet"][0]["Ipv6Pool"] =
-            json!("ipam-pool-0abc");
+            json!("ipv6pool-ec2-0abc");
     });
-    assert!(pool.contains("only maps Amazon-provided IPv6 ranges so far"), "{pool}");
+    assert!(
+        pool.contains("comes from address pool \"ipv6pool-ec2-0abc\", which is neither Amazon's nor an IPAM pool"),
+        "{pool}"
+    );
 
     // A range AWS still lists as disassociated is not a range of the VPC.
     let mut site = tidy(NatGateways::None);
@@ -560,24 +630,25 @@ fn nat_gateways_outside_the_layout_are_misfits_and_the_vpc_is_adopted_without_th
         assert!(matches!(entry(&result, "vpc-1").disposition, Disposition::Adopted { .. }));
         result
     };
-    let route_all_to = |site: &mut Site, gateway: &str| {
-        for zone in ZONES {
-            site.add_route(&format!("rtb-1pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
-        }
-    };
-
-    // One NAT gateway, but in the second zone.
+    // Two NAT gateways for three zones, and no route table uses either.
     let result = unplaced(&|site| {
-        site.nat_gateway("vpc-1", "x", "nat", "subnet-1pubb");
-        route_all_to(site, "nat-x");
+        site.nat_gateway("vpc-1", "x", "nat", "subnet-1puba");
+        site.nat_gateway("vpc-1", "y", "nat", "subnet-1pubb");
     });
-    let reason = misfit(&result, "nat-x");
-    assert!(
-        reason.contains("the only NAT gateway is in us-east-1b, and with one NAT gateway the Network layout puts it in the first zone (us-east-1a)"),
-        "{reason}"
-    );
+    let reason = misfit(&result, "nat-y");
+    assert!(reason.contains("there are 2 NAT gateways for 3 zone(s)"), "{reason}");
+    assert!(reason.contains("neither all send 0.0.0.0/0 to the same one nor each to the one in their own zone"), "{reason}");
     assert!(reason.ends_with("VPC vpc-1 is adopted without them."), "{reason}");
-    assert_eq!(misfit(&result, "eipalloc-x"), reason);
+    assert_eq!(misfit(&result, "eipalloc-y"), reason);
+
+    // One NAT gateway, but one private route table goes elsewhere.
+    let result = unplaced(&|site| {
+        site.nat_gateway("vpc-1", "x", "nat", "subnet-1puba");
+        site.add_route("rtb-1pria", "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-x");
+        site.add_route("rtb-1prib", "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-x");
+        site.add_route("rtb-1pric", "DestinationCidrBlock", "0.0.0.0/0", "TransitGatewayId", "tgw-1");
+    });
+    assert!(misfit(&result, "nat-x").contains("there is 1 NAT gateway for 3 zone(s)"));
     // The routes to it are not the layout's, so they are reported too.
     let route = misfit(&result, "rtb-1pria/0.0.0.0/0");
     assert!(route.contains("sends 0.0.0.0/0 to nat-x"), "{route}");
@@ -585,22 +656,16 @@ fn nat_gateways_outside_the_layout_are_misfits_and_the_vpc_is_adopted_without_th
     assert_eq!(entry(&result, "rtb-1pria/0.0.0.0/0").resource.kind, "ec2:route");
     assert_eq!(counts(&result), (18, 5, 1));
 
-    // Two NAT gateways for three zones.
+    // One per zone, but two zones use each other's.
     let result = unplaced(&|site| {
-        site.nat_gateway("vpc-1", "x", "nat", "subnet-1puba");
-        site.nat_gateway("vpc-1", "y", "nat", "subnet-1pubb");
+        for zone in ZONES {
+            site.nat_gateway("vpc-1", zone, "nat", &format!("subnet-1pub{zone}"));
+        }
+        for (zone, gateway) in [("a", "nat-b"), ("b", "nat-a"), ("c", "nat-c")] {
+            site.add_route(&format!("rtb-1pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+        }
     });
-    assert!(misfit(&result, "nat-y").contains("there are 2 NAT gateways for 3 zones"));
-
-    // In the first zone, but one private route table goes elsewhere.
-    let result = unplaced(&|site| {
-        site.nat_gateway("vpc-1", "x", "nat", "subnet-1puba");
-        site.add_route("rtb-1pria", "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-x");
-        site.add_route("rtb-1prib", "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-x");
-        site.add_route("rtb-1pric", "DestinationCidrBlock", "0.0.0.0/0", "TransitGatewayId", "tgw-1");
-    });
-    assert!(misfit(&result, "nat-x")
-        .contains("the private route table of us-east-1c does not send 0.0.0.0/0 to NAT gateway nat-x"));
+    assert!(misfit(&result, "nat-a").contains("there are 3 NAT gateways for 3 zone(s)"));
 
     // A private NAT gateway, one in a private subnet, one with two addresses, one that failed.
     let result = unplaced(&|site| {
@@ -1015,13 +1080,461 @@ fn thin_and_odd_answers_do_not_crash_the_scan() {
 }
 
 // ---------------------------------------------------------------------------
+// Ranges from IPAM pools
+// ---------------------------------------------------------------------------
+
+/// The account that owns the demo IPAM (`ipam::demo`), and three of its pools
+/// whose locale is us-east-1: the regional IPv4 pool, its nameless child, the
+/// private IPv6 pool and the public IPv6 pool.
+const NETWORK: &str = "444444444444";
+const USE1: &str = "ipam-pool-0a1b2c3d4e5f6a7bb";
+const USE1_CHILD: &str = "ipam-pool-0a1b2c3d4e5f6a7bd";
+const ULA_USE1: &str = "ipam-pool-0a1b2c3d4e5f6a7bf";
+const PUBLIC_V6: &str = "ipam-pool-0a1b2c3d4e5f6a7b4";
+
+/// An organization whose Network account owns the demo IPAM. Calls nobody
+/// answered fail, so a read made in the wrong place shows.
+fn ipam_org() -> MemoryAws {
+    let mut org = OrgBuilder::new("o-test", ACCOUNT);
+    let root = org.root();
+    let unit = org.unit(&root, "ou-infra", "Infrastructure");
+    org.account(&unit, NETWORK, "Network", "network@example.com", "ACTIVE");
+    let mut aws = org.build();
+    ipam::demo(&mut aws);
+    aws.quiet = false;
+    // The management account has no VPCs.
+    site().install(&mut aws);
+    aws
+}
+
+fn allocations_of(pool: &str) -> AwsCall {
+    AwsCall::new("ec2", "get-ipam-pool-allocations")
+        .account(NETWORK)
+        .region(REGION)
+        .arg("--ipam-pool-id", pool)
+}
+
+/// What a pool says it gave to a VPC or subnet of the Network account.
+fn given(kind: &str, id: &str, cidr: &str) -> Value {
+    json!({
+        "Cidr": cidr,
+        "IpamPoolAllocationId": format!("ipam-pool-alloc-{id}"),
+        "ResourceId": id,
+        "ResourceType": kind,
+        "ResourceRegion": REGION,
+        "ResourceOwner": NETWORK,
+    })
+}
+
+/// Says what each pool gave out; the pools not named gave out nothing.
+fn give(aws: &mut MemoryAws, gave: &[(&str, Vec<Value>)]) {
+    for pool in [USE1, USE1_CHILD, ULA_USE1, PUBLIC_V6] {
+        let allocations = gave.iter().find(|(id, _)| *id == pool).map(|(_, list)| list.clone()).unwrap_or_default();
+        aws.answer(allocations_of(pool), json!({ "IpamPoolAllocations": allocations }));
+    }
+}
+
+/// `vpc-1` in the Network account, laid out the way a Network lays out a VPC
+/// with a private IPv6 range: 10.0.0.0/16 and fd7a:c3e0:1210:1200::/56.
+fn pooled() -> Site {
+    let mut site = Site::new(NETWORK, REGION);
+    site.layout("1", "main", "10.0.0.0/16", ZONES, NatGateways::Single);
+    site.ipv6("1", "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
+    site
+}
+
+fn both_ranges() -> Vec<(&'static str, Vec<Value>)> {
+    vec![
+        (USE1, vec![given("vpc", "vpc-1", "10.0.0.0/16")]),
+        (ULA_USE1, vec![given("vpc", "vpc-1", "fd7a:c3e0:1210:1200::/56")]),
+    ]
+}
+
+fn scan_pooled(site: &Site, gave: &[(&str, Vec<Value>)]) -> ScanResult {
+    let mut aws = ipam_org();
+    site.install(&mut aws);
+    give(&mut aws, gave);
+    scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap()
+}
+
+#[test]
+fn ranges_from_ipam_pools_are_written_as_the_pool_and_a_length() {
+    let result = scan_pooled(&pooled(), &both_ranges());
+    clean(&result);
+    let network = network(&result, "main");
+    assert_eq!(network["account"], "network");
+    assert_eq!(
+        network["ipam"],
+        json!({
+            "ipv4": { "poolRef": "use1", "netmaskLength": 16 },
+            "ipv6Ula": { "poolRef": "ula-use1", "netmaskLength": 56 },
+        })
+    );
+    // Neither range is written out, and nothing says "Amazon-provided".
+    assert_eq!(network["vpc"], json!({ "externalName": "vpc-1", "managementPolicies": ["Observe"] }));
+    // The subnets' ranges are computed from the VPC's, so no pool is named for them.
+    assert_eq!(
+        network["subnetLayout"],
+        json!({
+            "availabilityZones": ["a", "b", "c"],
+            "public": { "enabled": true, "netmaskLength": 24 },
+            "private": { "enabled": true, "netmaskLength": 20 },
+            "externalNames": {
+                "public-a": "subnet-1puba", "public-b": "subnet-1pubb", "public-c": "subnet-1pubc",
+                "private-a": "subnet-1pria", "private-b": "subnet-1prib", "private-c": "subnet-1pric",
+            },
+            "managementPolicies": ["Observe"],
+        })
+    );
+    assert_eq!(network["egressOnlyInternetGateway"]["externalName"], "eigw-1");
+    // 20 as for any tidy VPC with one NAT gateway, plus the egress-only gateway.
+    assert_eq!(counts(&result), (21, 0, 1));
+
+    // Asked in the account that owns the IPAM and in each pool's locale, and
+    // only for pools of a region with a VPC to map: the global pools have no
+    // locale, and the Ireland pool is not in us-east-1.
+    let read: Vec<(&str, &str, &str)> = result
+        .inventory
+        .network
+        .pool_allocations
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool.account.as_str(), pool.region.as_str()))
+        .collect();
+    let mut wanted = vec![
+        (USE1, NETWORK, REGION),
+        (USE1_CHILD, NETWORK, REGION),
+        (ULA_USE1, NETWORK, REGION),
+        (PUBLIC_V6, NETWORK, REGION),
+    ];
+    let mut found = read.clone();
+    found.sort();
+    wanted.sort();
+    assert_eq!(found, wanted);
+}
+
+#[test]
+fn a_pool_the_foundation_does_not_hold_is_named_by_its_id() {
+    // The Foundation's IPAM cannot take a pool whose CIDRs it could not read.
+    let mut aws = ipam_org();
+    pooled().install(&mut aws);
+    give(&mut aws, &both_ranges());
+    aws.fail(
+        AwsCall::new("ec2", "get-ipam-pool-cidrs")
+            .account(NETWORK)
+            .region(REGION)
+            .arg("--ipam-pool-id", ULA_USE1),
+        "UnauthorizedOperation",
+        "You are not authorized.",
+    );
+    let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
+    clean(&result);
+    assert_eq!(
+        network(&result, "main")["ipam"],
+        json!({
+            "ipv4": { "poolRef": "use1", "netmaskLength": 16 },
+            "ipv6Ula": { "poolId": ULA_USE1, "netmaskLength": 56 },
+        })
+    );
+}
+
+#[test]
+fn only_the_range_a_pool_lists_for_this_vpc_counts_as_from_that_pool() {
+    let ipam = |gave: Vec<Value>| {
+        let mut site = Site::new(NETWORK, REGION);
+        site.layout("1", "main", "10.0.0.0/16", ZONES, NatGateways::None);
+        let result = scan_pooled(&site, &[(USE1, gave)]);
+        clean(&result);
+        network(&result, "main")
+    };
+    let written_out = json!({ "cidr": "10.0.0.0/16", "externalName": "vpc-1", "managementPolicies": ["Observe"] });
+
+    // Nothing listed: the range is written out, as for any VPC.
+    let network = ipam(vec![]);
+    assert!(network.get("ipam").is_none());
+    assert_eq!(network["vpc"], written_out);
+
+    // Another VPC, another range, another region, another account, another kind of holder.
+    let other = |key: &str, value: &str| {
+        let mut allocation = given("vpc", "vpc-1", "10.0.0.0/16");
+        allocation[key] = json!(value);
+        allocation
+    };
+    for allocation in [
+        other("ResourceId", "vpc-2"),
+        other("Cidr", "10.0.0.0/17"),
+        other("ResourceRegion", "eu-west-1"),
+        other("ResourceOwner", "100000000001"),
+        other("ResourceType", "custom"),
+        other("ResourceType", "subnet"),
+    ] {
+        let network = ipam(vec![allocation.clone()]);
+        assert!(network.get("ipam").is_none(), "{allocation}");
+        assert_eq!(network["vpc"], written_out, "{allocation}");
+    }
+
+    // An answer that leaves region and owner out still names the VPC and its range.
+    let mut thin = given("vpc", "vpc-1", "10.0.0.0/16");
+    thin.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "ResourceRegion" | "ResourceOwner"));
+    assert_eq!(ipam(vec![thin])["ipam"], json!({ "ipv4": { "poolRef": "use1", "netmaskLength": 16 } }));
+
+    // Odd items are passed over.
+    let network = ipam(vec![json!("junk"), json!({ "ResourceType": "vpc" }), json!({ "Cidr": 5, "ResourceId": [] })]);
+    assert!(network.get("ipam").is_none());
+}
+
+#[test]
+fn without_ipam_scanned_no_pool_is_guessed() {
+    let mut aws = ipam_org();
+    let mut site = pooled();
+    // A second VPC with only its IPv4 range from a pool.
+    site.layout("2", "plain", "10.5.0.0/16", ZONES, NatGateways::None);
+    site.install(&mut aws);
+    let mut gave = both_ranges();
+    gave[0].1.push(given("vpc", "vpc-2", "10.5.0.0/16"));
+    give(&mut aws, &gave);
+
+    // With IPAM both name their pools.
+    let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
+    assert_eq!(network(&result, "plain")["ipam"], json!({ "ipv4": { "poolRef": "use1", "netmaskLength": 16 } }));
+    assert!(network(&result, "main").get("ipam").is_some());
+
+    // Without it nothing was read about pools, and nothing is said about them.
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    clean(&result);
+    assert!(!result.inventory.network.ipam_scanned);
+    assert!(result.inventory.network.pool_allocations.is_empty());
+    let reason = misfit(&result, "vpc-1");
+    assert_eq!(
+        reason,
+        "its IPv6 range fd7a:c3e0:1210:1200::/56 comes from an IPAM pool, and which pool is unknown because IPAM was not scanned (--only left it out); a Network names the pool it takes its range from"
+    );
+    assert!(misfit(&result, "subnet-1pria").contains("its VPC vpc-1 does not fit"));
+    // EC2 never says where an IPv4 range came from: it is written out.
+    let plain = network(&result, "plain");
+    assert!(plain.get("ipam").is_none());
+    assert_eq!(plain["vpc"]["cidr"], "10.5.0.0/16");
+}
+
+#[test]
+fn an_ipam_ipv6_range_the_scan_cannot_place_is_a_misfit() {
+    let ipv4 = (USE1, vec![given("vpc", "vpc-1", "10.0.0.0/16")]);
+
+    // No pool of the IPAM that was read lists the range.
+    let result = scan_pooled(&pooled(), &[ipv4.clone()]);
+    clean(&result);
+    assert!(networks(&result).is_empty());
+    let reason = misfit(&result, "vpc-1");
+    assert!(
+        reason.contains("no IPAM pool this scan read lists it, so the pool belongs to an IPAM outside the scan (owned by an account, or homed in a region, that was not scanned)"),
+        "{reason}"
+    );
+
+    // The pool that might list it could not be asked.
+    let mut aws = ipam_org();
+    pooled().install(&mut aws);
+    give(&mut aws, &[ipv4.clone()]);
+    aws.fail(allocations_of(ULA_USE1), "UnauthorizedOperation", "You are not authorized.");
+    let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
+    let unread = unread(&result);
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert!(unread[0].call.contains("get-ipam-pool-allocations") && unread[0].call.contains(ULA_USE1));
+    let reason = misfit(&result, "vpc-1");
+    assert!(
+        reason.contains(&format!("the scan could not read what {ULA_USE1} gave out, so it cannot tell which pool")),
+        "{reason}"
+    );
+
+    // A public range from a pool: a Network could hold it, a Foundation network cannot ask for it.
+    let mut site = Site::new(NETWORK, REGION);
+    site.layout("1", "main", "10.0.0.0/16", ZONES, NatGateways::None);
+    site.ipv6("1", "2600:1f28:3d:c1", ZONES, Ipv6Range::PublicPool);
+    let result = scan_pooled(&site, &[ipv4, (PUBLIC_V6, vec![given("vpc", "vpc-1", "2600:1f28:3d:c100::/56")])]);
+    clean(&result);
+    assert_eq!(
+        misfit(&result, "vpc-1"),
+        format!("its IPv6 range 2600:1f28:3d:c100::/56 is a public one from IPAM pool {PUBLIC_V6}. The Network package can take such a range (ipam.ipv6Gua), but a Foundation network passes only ipam.ipv4 and ipam.ipv6Ula on to it")
+    );
+    assert_eq!(counts(&result), (0, 19, 1));
+}
+
+#[test]
+fn a_private_ipv6_range_gives_only_the_private_subnets_a_range() {
+    let reason = |bend: &dyn Fn(&mut Site)| {
+        let mut site = pooled();
+        bend(&mut site);
+        let result = scan_pooled(&site, &both_ranges());
+        clean(&result);
+        assert!(networks(&result).is_empty());
+        misfit(&result, "vpc-1").to_string()
+    };
+    let block = |cidr: &str| json!([{ "Ipv6CidrBlock": cidr, "Ipv6CidrBlockState": { "State": "associated" } }]);
+
+    // Laid out as for an Amazon-provided range: public subnets numbered first.
+    let public = reason(&|site| {
+        let subnet = item(&mut site.subnets, "SubnetId", "subnet-1puba");
+        subnet["Ipv6CidrBlockAssociationSet"] = block("fd7a:c3e0:1210:1203::/64");
+        subnet["AssignIpv6AddressOnCreation"] = json!(true);
+    });
+    assert!(
+        public.contains("public subnet subnet-1puba in us-east-1a has IPv6 range fd7a:c3e0:1210:1203::/64; the VPC's IPv6 range is a private one from an IPAM pool, and the Network layout then gives only the private subnets an IPv6 range"),
+        "{public}"
+    );
+
+    // Private subnets are numbered from 0.
+    let moved = reason(&|site| {
+        item(&mut site.subnets, "SubnetId", "subnet-1prib")["Ipv6CidrBlockAssociationSet"] = block("fd7a:c3e0:1210:1204::/64");
+    });
+    assert!(moved.contains("the Network layout computes fd7a:c3e0:1210:1201::/64"), "{moved}");
+
+    let unassigned = reason(&|site| {
+        item(&mut site.subnets, "SubnetId", "subnet-1pric")["AssignIpv6AddressOnCreation"] = json!(false);
+    });
+    assert!(unassigned.contains("private subnet subnet-1pric does not assign IPv6 addresses on creation"), "{unassigned}");
+
+    // The egress-only gateway and its routes belong to any IPv6 range.
+    let no_route = reason(&|site| {
+        item(&mut site.route_tables, "RouteTableId", "rtb-1pria")["Routes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|route| route["DestinationIpv6CidrBlock"] != "::/0");
+    });
+    assert!(no_route.contains("private route table in us-east-1a (rtb-1pria) does not send ::/0"), "{no_route}");
+}
+
+/// [`pooled`], with every subnet's ranges taken from pools instead of computed:
+/// IPv4 from the regional pool's child, IPv6 from the private pool. (In real
+/// life both would be planning pools made for the VPC; any pool the scan
+/// knows does for the classifier.) Returns the site and what the pools gave.
+fn planned() -> (Site, Vec<(&'static str, Vec<Value>)>) {
+    let mut site = pooled();
+    let mut gave = both_ranges();
+    gave.push((USE1_CHILD, Vec::new()));
+    let mut number = 0;
+    for (tier, base, step, length) in [("pub", 4, 1, 24), ("pri", 64, 16, 20)] {
+        for (index, zone) in ZONES.iter().enumerate() {
+            let id = format!("subnet-1{tier}{zone}");
+            let ipv4 = format!("10.0.{}.0/{length}", base + step * index);
+            let ipv6 = format!("fd7a:c3e0:1210:12a{number}::/64");
+            number += 1;
+            let subnet = item(&mut site.subnets, "SubnetId", &id);
+            subnet["CidrBlock"] = json!(ipv4);
+            subnet["AssignIpv6AddressOnCreation"] = json!(true);
+            subnet["Ipv6CidrBlockAssociationSet"] =
+                json!([{ "Ipv6CidrBlock": ipv6, "Ipv6CidrBlockState": { "State": "associated" } }]);
+            gave[2].1.push(given("subnet", &id, &ipv4));
+            gave[1].1.push(given("subnet", &id, &ipv6));
+        }
+    }
+    (site, gave)
+}
+
+#[test]
+fn subnets_that_took_their_ranges_from_one_pool_name_that_pool() {
+    let (site, gave) = planned();
+    let result = scan_pooled(&site, &gave);
+    clean(&result);
+    let layout = network(&result, "main")["subnetLayout"].clone();
+    assert_eq!(layout["ipv4PoolId"], USE1_CHILD);
+    assert_eq!(layout["ipv6PoolId"], ULA_USE1);
+    assert_eq!(layout["ipv6NetmaskLength"], 64);
+    assert_eq!(layout["public"]["netmaskLength"], 24);
+    assert_eq!(layout["private"]["netmaskLength"], 20);
+    assert_eq!(counts(&result), (21, 0, 1));
+
+    let reason = |bend: &dyn Fn(&mut Site, &mut Vec<(&'static str, Vec<Value>)>)| {
+        let (mut site, mut gave) = planned();
+        bend(&mut site, &mut gave);
+        let result = scan_pooled(&site, &gave);
+        clean(&result);
+        assert!(networks(&result).is_empty());
+        misfit(&result, "vpc-1").to_string()
+    };
+    let forget = |list: &mut Vec<Value>, subnet: &str| list.retain(|allocation| allocation["ResourceId"] != subnet);
+
+    // One subnet's range is not from the pool.
+    let mixed = reason(&|_, gave| forget(&mut gave[2].1, "subnet-1pubb"));
+    assert!(mixed.contains("its subnets do not all get their IPv4 range the same way"), "{mixed}");
+    let mixed = reason(&|_, gave| forget(&mut gave[1].1, "subnet-1pubb"));
+    assert!(mixed.contains("its subnets do not all get their IPv6 range the same way"), "{mixed}");
+
+    // One length holds for a tier.
+    let uneven = reason(&|site, gave| {
+        item(&mut site.subnets, "SubnetId", "subnet-1pubc")["CidrBlock"] = json!("10.0.6.0/25");
+        forget(&mut gave[2].1, "subnet-1pubc");
+        gave[2].1.push(given("subnet", "subnet-1pubc", "10.0.6.0/25"));
+    });
+    assert!(
+        uneven.contains("public subnet subnet-1pubc in us-east-1c is 10.0.6.0/25, and the public subnet in us-east-1a is a /24"),
+        "{uneven}"
+    );
+
+    // IPv4 from a pool, IPv6 computed: the layout has no such mix.
+    let half = reason(&|site, gave| {
+        for (index, zone) in ZONES.iter().enumerate() {
+            let id = format!("subnet-1pri{zone}");
+            let ipv6 = format!("fd7a:c3e0:1210:120{index}::/64");
+            item(&mut site.subnets, "SubnetId", &id)["Ipv6CidrBlockAssociationSet"][0]["Ipv6CidrBlock"] = json!(ipv6);
+            forget(&mut gave[1].1, &id);
+            let public = format!("subnet-1pub{zone}");
+            let subnet = item(&mut site.subnets, "SubnetId", &public);
+            subnet["Ipv6CidrBlockAssociationSet"] = json!([]);
+            subnet["AssignIpv6AddressOnCreation"] = json!(false);
+            forget(&mut gave[1].1, &public);
+        }
+    });
+    assert!(
+        half.contains("gives subnets that take their IPv4 range from an IPAM pool an IPv6 range only from an IPAM pool as well"),
+        "{half}"
+    );
+
+    // IPv4 from a pool and no IPv6 on any subnet is a layout the package has.
+    let (mut site, mut gave) = planned();
+    for subnet in &mut site.subnets {
+        subnet["Ipv6CidrBlockAssociationSet"] = json!([]);
+        subnet["AssignIpv6AddressOnCreation"] = json!(false);
+    }
+    gave[1].1.retain(|allocation| allocation["ResourceType"] == "vpc");
+    let result = scan_pooled(&site, &gave);
+    clean(&result);
+    let layout = network(&result, "main")["subnetLayout"].clone();
+    assert_eq!(layout["ipv4PoolId"], USE1_CHILD);
+    assert!(layout.get("ipv6PoolId").is_none() && layout.get("ipv6NetmaskLength").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Route tables nobody uses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unused_route_tables_are_reported_and_do_not_stop_the_vpc() {
+    let mut site = tidy(NatGateways::Single);
+    // Eight more, with no name and no association.
+    for number in 0..8 {
+        site.route_table("vpc-1", &format!("rtb-spare{number}"), "", "10.9.0.0/16");
+    }
+    let result = scan_site(&site);
+    clean(&result);
+    assert!(matches!(entry(&result, "vpc-1").disposition, Disposition::Adopted { .. }));
+    assert_eq!(networks(&result).len(), 1);
+    for number in 0..8 {
+        let id = format!("rtb-spare{number}");
+        assert_eq!(
+            misfit(&result, &id),
+            "no subnet uses this route table, and the Network layout has no place for an extra one. VPC vpc-1 is adopted without it."
+        );
+        assert_eq!(entry(&result, &id).resource.name, None);
+    }
+    assert!(out_of_scope(&result, "rtb-1main").contains("main route table"));
+    assert_eq!(counts(&result), (20, 8, 1));
+}
+
+// ---------------------------------------------------------------------------
 // The demo organization
 // ---------------------------------------------------------------------------
 
+/// The demo organization, scanned for IPAM and networks.
 fn demo_scan() -> ScanResult {
-    let mut aws = synth::acme();
-    demo(&mut aws);
-    scan(&aws, &options(synth::DEMO_REGIONS)).unwrap()
+    scan(&synth::acme(), &only(&["ipam", "network"], synth::DEMO_REGIONS)).unwrap()
 }
 
 #[test]
@@ -1046,11 +1559,12 @@ fn demo_networks_are_adopted_or_explained() {
     };
     let mut wanted = vec![
         row("tools", None, "us-east-1", "SingleAz"),
+        row("platform", Some("network"), "us-east-1", "SingleAz"),
         row("core", Some("network"), "us-east-1", "None"),
         row("core-440001", Some("network"), "eu-west-1", "SingleAz"),
         row("storefront-prod", Some("storefront-prod"), "us-east-1", "HighlyAvailable"),
         row("data-prod", Some("data-prod"), "us-east-1", "SingleAz"),
-        row("storefront-staging-eu", Some("storefront-staging"), "eu-west-1", "None"),
+        row("storefront-staging-eu", Some("storefront-staging"), "eu-west-1", "SingleAz"),
     ];
     let mut found = summary.clone();
     found.sort();
@@ -1098,7 +1612,29 @@ fn demo_networks_are_adopted_or_explained() {
         })
     );
 
+    // Both ranges of "platform" came from pools the Foundation's IPAM holds:
+    // they are named, and no range is written out.
+    let platform = network(&result, "platform");
+    assert_eq!(
+        platform["ipam"],
+        json!({
+            "ipv4": { "poolRef": "use1", "netmaskLength": 16 },
+            "ipv6Ula": { "poolRef": "ula-use1", "netmaskLength": 56 },
+        })
+    );
+    assert_eq!(
+        platform["vpc"],
+        json!({ "externalName": "vpc-0a440002", "managementPolicies": ["Observe"] })
+    );
+    assert_eq!(platform["egressOnlyInternetGateway"]["externalName"], "eigw-0a440002");
+    assert_eq!(platform["tags"], json!({ "ipam": "acme" }));
+    assert!(platform["subnetLayout"].get("ipv4PoolId").is_none());
+    // Its one NAT gateway is in the second zone.
+    assert_eq!(network(&result, "storefront-staging-eu")["nat"]["singleAzSuffix"], "b");
+    assert_eq!(adopted_at(&result, "nat-0e880001b"), "spec.networks[storefront-staging-eu].nat.externalNames.b");
+
     for (vpc, wanted) in [
+        ("vpc-0a440003", "is a public one from IPAM pool ipam-pool-0a1b2c3d4e5f6a7b4"),
         ("vpc-0a220001", "has DNS hostnames turned off"),
         ("vpc-0e330001", "has only private subnets"),
         ("vpc-0a550001", "the Network layout computes 10.50.0.0/24"),
@@ -1110,7 +1646,6 @@ fn demo_networks_are_adopted_or_explained() {
         assert!(reason.contains(wanted), "{vpc}: {reason}");
     }
     for (id, wanted) in [
-        ("nat-0e880001b", "the only NAT gateway is in eu-west-1b"),
         ("rtb-0e880001old", "no subnet uses this route table"),
         ("vpce-0a770001s3", "has no VPC endpoints"),
         ("fl-0a770001", "has no way to import an existing one"),
@@ -1130,23 +1665,41 @@ fn demo_networks_are_adopted_or_explained() {
         Some("444444444444")
     );
 
-    // Adopted: tools 20, core 18, core (eu) 15, storefront-prod 24, data-prod 21, staging 13.
-    assert_eq!(counts(&result), (111, 114, 26));
+    // Adopted: tools 20, platform 21, core 18, core (eu) 15, storefront-prod 24,
+    // data-prod 21, staging 15.
+    assert_eq!(counts(&result), (134, 124, 28));
+}
+
+#[test]
+fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
+    let result = scan(&synth::acme(), &options(synth::DEMO_REGIONS)).unwrap();
+    clean(&result);
+    assert!(!result.inventory.network.ipam_scanned);
+    assert!(result.inventory.network.pool_allocations.is_empty());
+    for vpc in ["vpc-0a440002", "vpc-0a440003"] {
+        let reason = misfit(&result, vpc);
+        assert!(reason.contains("which pool is unknown because IPAM was not scanned"), "{vpc}: {reason}");
+    }
+    assert!(networks(&result).iter().all(|network| network.get("ipam").is_none()));
+    // "platform" and its 20 pieces are misfits now.
+    assert_eq!(counts(&result), (113, 145, 28));
 }
 
 #[test]
 fn a_recorded_demo_scan_replays_to_the_same_networks() {
-    let mut aws = synth::acme();
-    demo(&mut aws);
+    let aws = synth::acme();
+    let options = only(&["ipam", "network"], synth::DEMO_REGIONS);
     let dir = std::env::temp_dir().join(format!("hops-scan-network-test-{}", uuid::Uuid::new_v4()));
     aws.dump(&dir).unwrap();
-    let live = scan(&aws, &options(synth::DEMO_REGIONS)).unwrap();
-    let replayed = scan(&ReplayAws::new(dir.clone()), &options(synth::DEMO_REGIONS)).unwrap();
+    let live = scan(&aws, &options).unwrap();
+    let replayed = scan(&ReplayAws::new(dir.clone()), &options).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (111, 114, 26));
+    assert_eq!(counts(&replayed), (134, 124, 28));
     // The inventory is what gets written next to the report.
-    assert!(serde_json::to_value(&live.inventory).unwrap()["network"]["regions"].is_array());
+    let inventory = serde_json::to_value(&live.inventory).unwrap();
+    assert!(inventory["network"]["regions"].is_array());
+    assert_eq!(inventory["network"]["ipam_scanned"], true);
 }

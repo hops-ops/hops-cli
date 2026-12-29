@@ -5,15 +5,31 @@
 //! Network package would build it; the untidy cases start from one of those
 //! and bend it.
 //!
-//! Answer shapes follow the AWS CLI reference for `ec2 describe-*`. Not
-//! checked against a live account (this code never calls AWS):
-//! - `Ipv6Pool` is `Amazon` for an Amazon-provided IPv6 range.
+//! Answer shapes follow the AWS CLI reference for `ec2 describe-*` and
+//! `ec2 get-ipam-pool-allocations`. The IPv6 association of a VPC is written
+//! as real answers are known to carry it: `Ipv6Pool: Amazon`,
+//! `IpSource: amazon`, `Ipv6AddressAttribute: public` for an Amazon-provided
+//! range, and `Ipv6Pool: IPAM Managed`, `IpSource: none`,
+//! `Ipv6AddressAttribute: private` for a private range from an IPAM pool.
+//! Not checked against a live account (this code never calls AWS):
+//! - `IpSource` of a public range from an IPAM pool (written as `amazon`).
 //! - A shared VPC and its subnets, route tables and internet gateway appear in
 //!   the participant account with the owner's `OwnerId`.
+//! - What `pools.rs` lists about pool allocations.
 
 use crate::commands::scan::aws::{AwsCall, MemoryAws};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+/// Where the IPv6 range [`Site::ipv6`] gives a VPC comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ipv6Range {
+    Amazon,
+    /// From an IPAM pool in a private scope.
+    PrivatePool,
+    /// From an IPAM pool in the public scope.
+    PublicPool,
+}
 
 /// How [`Site::layout`] sets up NAT.
 #[derive(Clone, Copy, PartialEq)]
@@ -255,17 +271,30 @@ impl Site {
         vpc
     }
 
-    /// Gives a [`Site::layout`] VPC an Amazon-provided IPv6 range (`prefix` is
-    /// its first 14 hex digits, as in `2600:1f18:abcd:ef`), the subnets their
-    /// /64s, an egress-only gateway `eigw-<tag>` and the IPv6 default routes.
+    /// Gives a [`Site::layout`] VPC an Amazon-provided IPv6 range.
     pub fn dual_stack(&mut self, tag: &str, prefix: &str, zones: &[&str]) {
+        self.ipv6(tag, prefix, zones, Ipv6Range::Amazon);
+    }
+
+    /// Gives a [`Site::layout`] VPC an IPv6 /56 (`prefix` is its first 14 hex
+    /// digits, as in `2600:1f18:abcd:ef`), the subnets the /64s the layout
+    /// computes for that kind of range, an egress-only gateway `eigw-<tag>`
+    /// and the IPv6 default routes.
+    pub fn ipv6(&mut self, tag: &str, prefix: &str, zones: &[&str], range: Ipv6Range) {
         let vpc = format!("vpc-{tag}");
+        let (pool, source, attribute) = match range {
+            Ipv6Range::Amazon => ("Amazon", "amazon", "public"),
+            Ipv6Range::PrivatePool => ("IPAM Managed", "none", "private"),
+            Ipv6Range::PublicPool => ("IPAM Managed", "amazon", "public"),
+        };
         item(&mut self.vpcs, "VpcId", &vpc)["Ipv6CidrBlockAssociationSet"] = json!([{
             "AssociationId": format!("vpc-cidr-assoc-{tag}v6"),
             "Ipv6CidrBlock": format!("{prefix}00::/56"),
             "Ipv6CidrBlockState": { "State": "associated" },
             "NetworkBorderGroup": self.region,
-            "Ipv6Pool": "Amazon",
+            "Ipv6Pool": pool,
+            "IpSource": source,
+            "Ipv6AddressAttribute": attribute,
         }]);
         let eigw = format!("eigw-{tag}");
         self.egress_only_gateways.push(json!({
@@ -282,7 +311,12 @@ impl Site {
                 "EgressOnlyInternetGatewayId",
                 &eigw,
             );
-            for (tier, number) in [("pub", index), ("pri", index + zones.len())] {
+            // With a private range only the private subnets get a /64, counted from 0.
+            let numbered = match range {
+                Ipv6Range::PrivatePool => vec![("pri", index)],
+                Ipv6Range::Amazon | Ipv6Range::PublicPool => vec![("pub", index), ("pri", index + zones.len())],
+            };
+            for (tier, number) in numbered {
                 let subnet = item(&mut self.subnets, "SubnetId", &format!("subnet-{tag}{tier}{zone}"));
                 subnet["AssignIpv6AddressOnCreation"] = json!(true);
                 subnet["Ipv6CidrBlockAssociationSet"] = json!([{
@@ -408,13 +442,52 @@ const ACCOUNTS: &[&str] = &[
 
 const ZONES: &[&str] = &["a", "b", "c"];
 
+/// The demo VPC whose ranges come from the demo IPAM's pools.
+const PLATFORM: &str = "0a440002";
+/// The demo VPC with a public IPv6 range from the demo IPAM.
+const EDGE: &str = "0a440003";
+
+/// What a pool of the demo IPAM (`ipam::demo`) gave out, as
+/// `ec2 get-ipam-pool-allocations` lists it. The IPAM demo answers that read
+/// with this for each of its pools.
+pub fn demo_allocations(pool: &str) -> Vec<Value> {
+    let allocation = |cidr: &str, kind: &str, id: &str| {
+        let digest = cidr.bytes().fold(0u128, |digest, byte| digest.wrapping_mul(31).wrapping_add(byte.into()));
+        let mut allocation = json!({
+            "Cidr": cidr,
+            "IpamPoolAllocationId": format!("ipam-pool-alloc-{digest:032x}"),
+            "ResourceId": id,
+            "ResourceType": kind,
+            "ResourceOwner": "444444444444",
+        });
+        if kind == "vpc" {
+            allocation["ResourceRegion"] = json!("us-east-1");
+        }
+        allocation
+    };
+    let vpc = |cidr: &str, tag: &str| allocation(cidr, "vpc", &format!("vpc-{tag}"));
+    match pool {
+        // use1: its child pool, and the platform VPC.
+        "ipam-pool-0a1b2c3d4e5f6a7bb" => vec![
+            allocation("10.0.0.0/16", "ipam-pool", "ipam-pool-0a1b2c3d4e5f6a7bd"),
+            vpc("10.4.0.0/16", PLATFORM),
+        ],
+        // ula-use1
+        "ipam-pool-0a1b2c3d4e5f6a7bf" => vec![vpc("fd7a:c3e0:1210:1200::/56", PLATFORM)],
+        // public-v6
+        "ipam-pool-0a1b2c3d4e5f6a7b4" => vec![vpc("2600:1f28:3d:c100::/56", EDGE)],
+        _ => Vec::new(),
+    }
+}
+
 /// Networks for the demo organization, in `us-east-1` and `eu-west-1`.
 ///
-/// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway, with none,
-/// one of them dual-stack, one in the management account, two with the same
-/// name, one whose name is not Kubernetes-safe. Untidy: six VPCs that do not
-/// fit, each for a different reason, and adopted VPCs carrying pieces the
-/// package has no place for.
+/// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway (once not in
+/// the first zone), with none, one of them dual-stack, one with both ranges
+/// from IPAM pools, one in the management account, two with the same name,
+/// one whose name is not Kubernetes-safe. Untidy: seven VPCs that do not fit,
+/// each for a different reason, and adopted VPCs carrying pieces the package
+/// has no place for.
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -459,10 +532,22 @@ pub fn demo(aws: &mut MemoryAws) {
     }));
     done.push(site);
 
-    // Network account: two VPCs both called "core". The American one has no
-    // NAT, reaches the rest through a transit gateway, carries a second IPv4
-    // range, and shares its private subnets with Storefront Prod.
+    // Network account, which also owns the IPAM. "platform" took both its
+    // ranges from IPAM pools (see `demo_allocations`): IPv4 from the regional
+    // pool, whose allocations must carry the tag `ipam=acme`, and a private
+    // IPv6 range. It is tagged first, while it is alone on the site.
     let mut network = at("444444444444", "us-east-1");
+    network.layout(PLATFORM, "platform", "10.4.0.0/16", ZONES, NatGateways::Single);
+    network.ipv6(PLATFORM, "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
+    network.tag_everything("ipam", "acme");
+    // "edge" has a public IPv6 range from an IPAM pool, which a Network could
+    // hold but a Foundation network cannot ask for.
+    network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
+    network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
+
+    // Two VPCs both called "core". The American one has no NAT, reaches the
+    // rest through a transit gateway, carries a second IPv4 range, and shares
+    // its private subnets with Storefront Prod.
     let core = network.layout("0a440001", "core", "10.40.0.0/16", ZONES, NatGateways::None);
     item(&mut network.vpcs, "VpcId", &core)["CidrBlockAssociationSet"]
         .as_array_mut()

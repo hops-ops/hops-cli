@@ -911,6 +911,18 @@ fn install(aws: &mut MemoryAws, ipam: &Value, scopes: &[Value], pools: &[(Value,
                 at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &text(pool, "IpamPoolId")),
                 json!({ "IpamPoolCidrs": cidrs }),
             );
+            // What a pool gave out is read by the network domain, in the
+            // pool's locale; its demo says which of its VPCs hold a range.
+            if let Some(locale) = pool["Locale"].as_str().filter(|locale| *locale != "None") {
+                let id = text(pool, "IpamPoolId");
+                aws.answer(
+                    AwsCall::new("ec2", "get-ipam-pool-allocations")
+                        .account(&account)
+                        .region(locale)
+                        .arg("--ipam-pool-id", &id),
+                    json!({ "IpamPoolAllocations": super::network::demo_allocations(&id) }),
+                );
+            }
         }
     }
 }

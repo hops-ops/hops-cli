@@ -10,7 +10,39 @@
 //! tables, gateways, NAT gateways, endpoints, transit gateway attachments,
 //! flow logs, and the two DNS attributes of each VPC) is read only where the
 //! account owns a VPC that is not the default one, because nothing else could
-//! be mapped there.
+//! be mapped there. Last, for the regions where that was the case, what each
+//! IPAM pool of the scanned IPAMs has given out (`pools.rs`), because EC2 does
+//! not say which pool a VPC's range came from.
+//!
+//! Ranges from IPAM pools:
+//! - A VPC whose IPv4 range a pool lists is written with `ipam.ipv4` (the pool
+//!   and the length of the range) and without `vpc.cidr`, the way a network
+//!   built from a pool is written. The pool is named by `poolRef` when the
+//!   Foundation's own IPAM holds it and by `poolId` when it does not. With
+//!   `poolRef` the Foundation renders the network only once its IPAM reports
+//!   the pool's id.
+//! - A VPC whose IPv6 range is a private one from a pool is written with
+//!   `ipam.ipv6Ula` in the same way. "Private" is the pool's scope, not the
+//!   look of the address.
+//! - Subnets that all took their range from one pool are written with
+//!   `subnetLayout.ipv4PoolId` (and `ipv6PoolId`, `ipv6NetmaskLength`), by
+//!   id: the layout has no reference by name for these.
+//! - A public IPv6 range from a pool stays a misfit: the Foundation cannot
+//!   pass `ipam.ipv6Gua` on. So does an IPv6 range from a pool the scan cannot
+//!   name: IPAM was not scanned, the allocations could not be read, or no pool
+//!   of a scanned IPAM lists the range (its IPAM is outside the scan: owned by
+//!   an account, or homed in a region, that was not scanned).
+//! - When IPAM was not scanned, a pool's allocations could not be read, or no
+//!   pool lists a VPC's IPv4 range, the range is written out as `vpc.cidr`.
+//!   EC2 never reports the pool of an IPv4 range, so this describes the live
+//!   VPC equally well.
+//! - Why naming the pool plans no change (read from the provider's source,
+//!   not tried on a cluster): the VPC resource then states the pool id and a
+//!   netmask length and no range. The provider does not read the IPv4 pool
+//!   back from EC2 and ignores a differing range once a netmask length is
+//!   stated; for IPv6 it keeps the stated pool when EC2 answers `IPAM Managed`
+//!   and derives the netmask length from the live range. So only the netmask
+//!   lengths can differ, and they are written from the live ranges.
 //!
 //! How resources are accounted for:
 //! - A VPC that fits: the VPC, each subnet, route table, subnet association,
@@ -48,9 +80,6 @@
 //!   is still counted once (first account wins).
 //! - An elastic IP is known only through the NAT gateway that uses it;
 //!   addresses on instances or lying unused are not read.
-//! - The VPC CIDR is written as `vpc.cidr`. A VPC whose range was allocated
-//!   from an IPAM pool renders the same `cidrBlock` this way; naming the pool
-//!   instead needs the IPAM inventory.
 //! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
 //!   would be merged into every network this writes.
 //! - The Network XR is named `<foundation>-<network>` and that name is also a
@@ -63,21 +92,19 @@
 //! is set to the tags every adopted piece carries, which is exact for a VPC
 //! Hops built and never adds a tag a piece does not have.
 
-// Wired into `synth::acme()` when this domain is merged; until then only this
-// domain's tests call it.
-#[allow(dead_code)]
 mod demo;
 mod layout;
+mod pools;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use demo::demo;
+pub use demo::{demo, demo_allocations};
 
-use super::Scope;
+use super::{ipam, Scope};
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::{dns_label, observe_only, Ctx, MapCtx, Names, Resource};
-use layout::{Bundle, Nat, Plan};
+use layout::{Bundle, Ipv4, Ipv6, Nat, Plan};
+use pools::{PoolAllocations, Pools};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,6 +122,7 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("ec2", "describe-vpc-endpoints"),
     ("ec2", "describe-transit-gateway-vpc-attachments"),
     ("ec2", "describe-flow-logs"),
+    ("ec2", "get-ipam-pool-allocations"),
 ];
 
 type Tags = BTreeMap<String, String>;
@@ -103,6 +131,13 @@ type Tags = BTreeMap<String, String>;
 pub struct Inventory {
     /// One entry per account and region whose VPC list could be read.
     pub regions: Vec<RegionScan>,
+    /// False when the scan did not read IPAM (`--only` without `ipam`); which
+    /// pool a range came from is then unknown.
+    #[serde(default)]
+    pub ipam_scanned: bool,
+    /// What the IPAM pools of the scanned regions gave to VPCs and subnets.
+    #[serde(default)]
+    pub pool_allocations: Vec<PoolAllocations>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -149,9 +184,10 @@ pub struct CidrAssociation {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Ipv6Block {
     pub cidr: String,
-    /// `Amazon` for an Amazon-provided range, otherwise the id of the pool it
-    /// came from. The CLI reference only calls this "the ID of the IPv6
-    /// address pool"; `Amazon` is what real answers are known to carry. To verify.
+    /// `Amazon` for an Amazon-provided range, `IPAM Managed` for one from an
+    /// IPAM pool (whichever pool), otherwise the id of an address pool. The
+    /// CLI reference only calls this "the ID of the IPv6 address pool"; the
+    /// first two are what real answers carry.
     pub pool: String,
 }
 
@@ -407,11 +443,24 @@ fn parse_nat_gateway(value: &Value) -> NatGateway {
 }
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
-    let mut inventory = Inventory::default();
+    let mut inventory = Inventory {
+        ipam_scanned: scope.ipam.is_some(),
+        ..Inventory::default()
+    };
     for account in scope.accounts() {
         for region in ctx.regions(&account) {
             inventory.regions.extend(collect_region(ctx, &account, &region));
         }
+    }
+    if let Some(ipam) = scope.ipam {
+        // Only where a VPC could be mapped does it matter which pool gave what.
+        let regions: BTreeSet<&str> = inventory
+            .regions
+            .iter()
+            .filter(|scan| scan.pieces_read)
+            .map(|scan| scan.region.as_str())
+            .collect();
+        inventory.pool_allocations = pools::collect(ctx, ipam, &regions);
     }
     inventory
 }
@@ -602,6 +651,12 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let scanned: BTreeSet<&str> = scans.iter().map(|scan| scan.account.as_str()).collect();
     let mut names = Names::default();
     let mut networks = Vec::new();
+    let pools = Pools::new(
+        inventory.network.ipam_scanned,
+        &inventory.ipam,
+        &inventory.network.pool_allocations,
+        ipam::pool_refs(out),
+    );
     let foundation = out.foundation_ref();
     let mut books = Books {
         out,
@@ -620,9 +675,9 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 default_vpc(&mut books, scan, &bundle);
                 Fate::Default
             } else {
-                match verdict(books.out, scan, &bundle) {
+                match verdict(books.out, scan, &bundle, &pools) {
                     Ok((account, plan)) => {
-                        networks.push(adopt(&mut books, &mut names, scan, &bundle, &plan, account));
+                        networks.push(adopt(&mut books, &mut names, scan, &bundle, &plan, &pools, account));
                         Fate::Adopted
                     }
                     Err(reason) => {
@@ -664,6 +719,7 @@ fn verdict<'a>(
     out: &MapCtx,
     scan: &'a RegionScan,
     bundle: &Bundle<'a>,
+    pools: &Pools,
 ) -> Result<(Option<String>, Plan<'a>), String> {
     let account = placement(out, &scan.account)?;
     if !scan.unread.is_empty() {
@@ -673,7 +729,7 @@ fn verdict<'a>(
             scan.unread.join(", ")
         ));
     }
-    Ok((account, layout::classify(&scan.region, bundle)?))
+    Ok((account, layout::classify(&scan.region, bundle, pools)?))
 }
 
 /// The name of the network within the Foundation.
@@ -718,6 +774,7 @@ fn adopt<'a>(
     scan: &'a RegionScan,
     bundle: &Bundle<'a>,
     plan: &Plan<'a>,
+    pools: &Pools,
     account: Option<String>,
 ) -> Value {
     let vpc = bundle.vpc;
@@ -784,13 +841,33 @@ fn adopt<'a>(
     network.insert("managementPolicies".to_string(), observe_only());
 
     let mut vpc_spec = json!({
-        "cidr": vpc.cidr,
         "externalName": vpc.id,
         "managementPolicies": observe_only(),
     });
+    // A range from a pool is stated as the pool and its length, never as the range.
+    let from_pool = |pool: &str, netmask: u8| {
+        let (key, value) = pools.reference(pool);
+        json!({ key: value, "netmaskLength": netmask })
+    };
+    let mut ipam_spec = Map::new();
+    match &plan.ipv4 {
+        Ipv4::Stated => vpc_spec["cidr"] = json!(vpc.cidr),
+        Ipv4::Pool { pool, netmask } => {
+            ipam_spec.insert("ipv4".to_string(), from_pool(pool, *netmask));
+        }
+    }
+    match &plan.ipv6 {
+        Ipv6::None => {}
+        Ipv6::Amazon => vpc_spec["ipv6"] = json!({ "amazonProvided": { "enabled": true } }),
+        Ipv6::Pool { pool, netmask } => {
+            ipam_spec.insert("ipv6Ula".to_string(), from_pool(pool, *netmask));
+        }
+    }
+    if !ipam_spec.is_empty() {
+        network.insert("ipam".to_string(), Value::Object(ipam_spec));
+    }
     if let Some(eigw) = plan.eigw {
         tagged.push(&eigw.tags);
-        vpc_spec["ipv6"] = json!({ "amazonProvided": { "enabled": true } });
         network.insert(
             "egressOnlyInternetGateway".to_string(),
             json!({ "externalName": eigw.id, "managementPolicies": observe_only() }),
@@ -801,17 +878,22 @@ fn adopt<'a>(
         );
     }
     network.insert("vpc".to_string(), vpc_spec);
-    network.insert(
-        "subnetLayout".to_string(),
-        json!({
-            "availabilityZones": plan.zones,
-            // Both tiers always exist: the package cannot turn one off.
-            "public": { "enabled": true, "netmaskLength": plan.public_netmask },
-            "private": { "enabled": true, "netmaskLength": plan.private_netmask },
-            "externalNames": subnet_names,
-            "managementPolicies": observe_only(),
-        }),
-    );
+    let mut subnet_layout = json!({
+        "availabilityZones": plan.zones,
+        // Both tiers always exist: the package cannot turn one off.
+        "public": { "enabled": true, "netmaskLength": plan.public_netmask },
+        "private": { "enabled": true, "netmaskLength": plan.private_netmask },
+        "externalNames": subnet_names,
+        "managementPolicies": observe_only(),
+    });
+    if let Some(pool) = &plan.subnet_ipv4_pool {
+        subnet_layout["ipv4PoolId"] = json!(pool);
+    }
+    if let Some((pool, netmask)) = &plan.subnet_ipv6_pool {
+        subnet_layout["ipv6PoolId"] = json!(pool);
+        subnet_layout["ipv6NetmaskLength"] = json!(netmask);
+    }
+    network.insert("subnetLayout".to_string(), subnet_layout);
     network.insert(
         "internetGateway".to_string(),
         json!({ "externalName": plan.igw.id, "managementPolicies": observe_only() }),
@@ -826,7 +908,7 @@ fn adopt<'a>(
     );
 
     let nat = match &plan.nat {
-        Nat::Placed { strategy, by_zone } => {
+        Nat::Placed { strategy, single, by_zone } => {
             let mut nat_names = Map::new();
             let mut eip_names = Map::new();
             for (zone, gateway) in by_zone {
@@ -845,13 +927,24 @@ fn adopt<'a>(
                     );
                 }
             }
-            json!({
+            let mut nat = json!({
                 "enabled": true,
                 "strategy": strategy,
                 "externalNames": nat_names,
                 "eipExternalNames": eip_names,
                 "managementPolicies": observe_only(),
-            })
+            });
+            if let Some(single) = single {
+                // The first zone is where the one gateway goes unless told otherwise.
+                if plan.zones.first() != Some(single) {
+                    nat["singleAzSuffix"] = json!(single);
+                }
+                let additional: Vec<&String> = by_zone.keys().filter(|zone| *zone != single).collect();
+                if !additional.is_empty() {
+                    nat["additionalAzSuffixes"] = json!(additional);
+                }
+            }
+            nat
         }
         other => {
             if let Nat::Unplaced(why) = other {
