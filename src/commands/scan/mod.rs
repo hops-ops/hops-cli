@@ -9,6 +9,7 @@ mod core;
 mod domains;
 mod report;
 mod synth;
+mod tfstate;
 
 #[cfg(test)]
 mod tests;
