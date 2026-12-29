@@ -45,6 +45,9 @@ pub struct Caller {
 pub struct Scope<'a> {
     pub caller: &'a Caller,
     pub organization: &'a organization::Inventory,
+    /// What the IPAM domain collected, for the domains read after it. `None`
+    /// while IPAM is not collected yet, and when it is not scanned at all.
+    pub ipam: Option<&'a ipam::Inventory>,
 }
 
 impl Scope<'_> {

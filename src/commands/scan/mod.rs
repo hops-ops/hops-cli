@@ -167,9 +167,10 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
 
     let ctx = Ctx::new(aws, options.regions.clone());
     let organization = domains::organization::collect(&ctx);
-    let scope = Scope {
+    let mut scope = Scope {
         caller: &caller,
         organization: &organization,
+        ipam: None,
     };
     let wanted = |name: &str| options.only.is_empty() || options.only.iter().any(|only| only == name);
     // A domain that is not wanted reads nothing and keeps an empty inventory,
@@ -185,6 +186,8 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
     }
     let identity_center = collect!(identity_center);
     let ipam = collect!(ipam);
+    // The domains read from here on may ask which IPAM pool a range came from.
+    scope.ipam = wanted("ipam").then_some(&ipam);
     let network = collect!(network);
     let eks = collect!(eks);
     let ecr = collect!(ecr);
