@@ -398,7 +398,9 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
     wait("managed resource kinds to be served", Duration::from_secs(900), || {
         let definitions = cluster.list(MRD_API_VERSION, "ManagedResourceDefinition", None)?;
         let activate = activations(&definitions, &managed);
-        if activate != activated || !written_once {
+        // No definition may be there yet on the first read, and the policy's
+        // schema refuses an empty list: wait for the first one.
+        if !activate.is_empty() && (activate != activated || !written_once) {
             cluster.apply(&json!({
                 "apiVersion": MRD_API_VERSION,
                 "kind": "ManagedResourceActivationPolicy",
