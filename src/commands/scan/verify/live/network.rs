@@ -30,13 +30,28 @@
 //! the IPAM domain's file is where they are registered (one kind has one
 //! entry); the scan generates no network that asks for them.
 //!
-//! `Route`, `TransitGatewayVPCAttachment` and `FlowLog` are rendered without
-//! an external name: the package has no field for one. The provider finds a
-//! route by its route table and destination (`verify/identity.rs` derives
-//! the same), so a route is imported all the same. AWS assigns the ids of
-//! the other two, so without a name they are never found ("would not find"
-//! in the plan) and never reach a synthesizer; the scan adopts no attachment
-//! and no flow log, and writes no network that asks for either.
+//! `Route` is rendered without an external name: the package has no field
+//! for one. The provider finds a route by its route table and destination
+//! (`verify/identity.rs` derives the same), so a route is imported all the
+//! same.
+//!
+//! # What the package sets and the scan states
+//! Next to every external name the package takes a `forProvider` whose keys
+//! replace the template's own. `domains::network` states with it every field
+//! a template would otherwise fix to a value of its own, from what it read:
+//! - `tags` of every kind that has them: the whole live map, without `aws:`
+//!   keys and the provider's own five;
+//! - `VPC.enableDnsSupport`, `.enableDnsHostnames`, `.instanceTenancy`;
+//! - `Subnet.mapPublicIpOnLaunch`, and `.assignIpv6AddressOnCreation` where
+//!   the layout would turn it on;
+//! - `NATGateway.connectivityType`, `EIP.domain`;
+//! - `TransitGatewayVPCAttachment.subnetIds` (as `subnetIdRefs`, naming the
+//!   subnet resources), `FlowLog.trafficType`, `.logDestinationType`,
+//!   `.logDestination`, `.iamRoleArn` (through `flowLogs.config`).
+//!
+//! What is left for a template to decide is what `classify` checks against
+//! live before it lets a VPC through: ranges, zones, which table a subnet
+//! uses, the default routes.
 //!
 //! # A route imports its route table
 //! A route has no id in AWS: it is a line of a route table, and the ledger
@@ -87,13 +102,19 @@
 //!   for there. One that states none is looked for in every region read.
 //! - A VPC has at most one IPv6 range that counts (`classify` adopts no VPC
 //!   with more); the first is reported, as the provider does.
+//! - `FlowLog.logDestination` is the ARN as `ec2 describe-flow-logs` gives
+//!   it, or for a flow log AWS lists with a log group name only, the ARN the
+//!   provider makes of that name (`RegionScan::flow_log_destination`). The
+//!   provider strips a trailing `:*` from a log group ARN before it creates
+//!   a flow log (`vpc_flow_log.go:246-247`); whether AWS ever reports one
+//!   with it is not known here, and nothing is stripped on either side.
 //!
 //! # Not read by the scan
 //! - `EIP`: `domain` and `tags` where `ec2 describe-addresses` could not be
 //!   read; the address is then known only as the allocation id its NAT
-//!   gateway holds.
-//! - `FlowLog`: `trafficType`, `logDestinationType`, `logDestination`,
-//!   `iamRoleArn`. `TransitGatewayVPCAttachment`: `subnetIds`.
+//!   gateway holds, and the scan states neither for it.
+//! - `TransitGatewayVPCAttachment`: `subnetIds` where the answer named none
+//!   (the scan adopts no such attachment).
 
 use super::{Kind, Live};
 use crate::commands::scan::domains::network::{RegionScan, Tags};
@@ -519,10 +540,15 @@ fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, render
     set(&mut fields, "vpcId", attachment.vpc_id.as_str());
     set(&mut fields, "vpcOwnerId", attachment.vpc_owner_id.as_str());
     set(&mut fields, "tags", tags(&attachment.tags));
+    let subnets_known = !attachment.subnet_ids.is_empty();
+    if subnets_known {
+        set(&mut fields, "subnetIds", json!(attachment.subnet_ids));
+    }
     Some(Live {
         resource: scan.resource("ec2:transit-gateway-vpc-attachment", &attachment.id, Some(&attachment.tags)),
         at_provider: Value::Object(fields),
-        unread: &["subnetIds"],
+        // An attachment is in at least one subnet: none means none was read.
+        unread: if subnets_known { &[] } else { &["subnetIds"] },
     })
 }
 
@@ -546,10 +572,22 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     if let Some(field) = recorded {
         set(&mut fields, field, flow_log.resource_id.as_str());
     }
+    // What the answer left out is left out here: "live has no value".
+    let destination = scan.flow_log_destination(flow_log).unwrap_or_default();
+    for (field, value) in [
+        ("trafficType", &flow_log.traffic_type),
+        ("logDestinationType", &flow_log.destination_type),
+        ("logDestination", &destination),
+        ("iamRoleArn", &flow_log.role_arn),
+    ] {
+        if !value.is_empty() {
+            set(&mut fields, field, value.as_str());
+        }
+    }
     Some(Live {
         resource: scan.resource("ec2:flow-log", &flow_log.id, Some(&flow_log.tags)),
         at_provider: Value::Object(fields),
-        unread: &["trafficType", "logDestinationType", "logDestination", "iamRoleArn"],
+        unread: &[],
     })
 }
 
@@ -775,6 +813,81 @@ mod tests {
         assert_eq!(kind_of(GROUP, "Route").unwrap().ledger, "ec2:route-table");
     }
 
+    #[test]
+    fn an_attachment_states_the_subnets_it_is_in() {
+        let mut result = demo();
+        let region = in_region("us-east-1");
+        let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
+        assert!(same(
+            &live,
+            &at("444444444444", "us-east-1", "ec2:transit-gateway-vpc-attachment", "tgw-attach-0a440001")
+        ));
+        assert_eq!(
+            live.at_provider,
+            json!({
+                "id": "tgw-attach-0a440001",
+                "region": "us-east-1",
+                "transitGatewayId": "tgw-0a440001",
+                "vpcId": "vpc-0a440001",
+                "vpcOwnerId": "444444444444",
+                "subnetIds": ["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"],
+                "tags": {},
+            })
+        );
+        assert!(live.unread.is_empty());
+
+        // An answer that named no subnet: not stated as "in none".
+        for scan in &mut result.inventory.network.regions {
+            for attachment in &mut scan.transit_gateway_attachments {
+                attachment.subnet_ids.clear();
+            }
+        }
+        let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
+        assert!(live.at_provider.get("subnetIds").is_none());
+        assert_eq!(live.unread, ["subnetIds"]);
+    }
+
+    #[test]
+    fn a_flow_log_states_where_it_delivers_and_what_it_records() {
+        let result = demo();
+        let inventory = &result.inventory;
+        // To a bucket: no role, and the ARN as AWS gives it.
+        let to_s3 = flow_log(inventory, "fl-0e330001", &in_region("eu-west-1")).unwrap();
+        assert!(same(&to_s3, &at("333333333333", "eu-west-1", "ec2:flow-log", "fl-0e330001")));
+        assert_eq!(
+            to_s3.at_provider,
+            json!({
+                "id": "fl-0e330001",
+                "region": "eu-west-1",
+                "vpcId": "vpc-0e330001",
+                "trafficType": "ALL",
+                "logDestinationType": "s3",
+                "logDestination": "arn:aws:s3:::acme-flow-logs",
+                "tags": {},
+            })
+        );
+        assert!(to_s3.unread.is_empty());
+
+        // Made by log group name: AWS lists no ARN, and the provider reports
+        // the ARN of that group.
+        let listed = inventory
+            .network
+            .regions
+            .iter()
+            .flat_map(|scan| &scan.flow_logs)
+            .find(|flow_log| flow_log.id == "fl-0a770001")
+            .unwrap();
+        assert_eq!((listed.destination.as_str(), listed.log_group.as_str()), ("", "/vpc/data-prod"));
+        let to_logs = flow_log(inventory, "fl-0a770001", &in_region("us-east-1")).unwrap();
+        assert_eq!(to_logs.at_provider["logDestinationType"], "cloud-watch-logs");
+        assert_eq!(
+            to_logs.at_provider["logDestination"],
+            "arn:aws:logs:us-east-1:777777777777:log-group:/vpc/data-prod"
+        );
+        assert_eq!(to_logs.at_provider["iamRoleArn"], "arn:aws:iam::777777777777:role/flow-logs");
+        assert_eq!(to_logs.at_provider["tags"], json!({ "Name": "data-prod-flow-logs" }));
+    }
+
     /// The ids Terraform is known to give the two default routes.
     #[test]
     fn route_ids_are_the_providers() {
@@ -819,14 +932,13 @@ mod tests {
     //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
     //     cargo test --bin hops-cli scan::verify::live::network -- --ignored --nocapture
     //
-    // What stands between the demo's networks and a plan with no change is
-    // one thing, so anything else fails the test: the tags the package stamps
-    // on everything it renders that takes tags. What takes none (a route, a
-    // route table association) plans no change; nothing rendered would be
-    // created; nothing adopted is left without an import.
+    // Nothing stands between the demo's networks and a plan with no change:
+    // every resource the package renders for them is found live and is the
+    // same in every field compared; nothing rendered would be created;
+    // nothing adopted is left without an import.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn rendered_networks_differ_from_live_only_by_the_tags_the_package_stamps() {
+    fn rendered_networks_are_exactly_what_is_live() {
         let report = plan_of(&demo(), &["Network", "Foundation"]);
         // The Foundation composes other domains' XRs too; theirs to assert on.
         for xr in report.xrs.iter().filter(|xr| xr.xr.starts_with("Network/")) {
@@ -839,25 +951,39 @@ mod tests {
             .collect();
         assert!(resources.iter().any(|resource| resource.owner == "Network/analytics"));
         assert!(resources.iter().any(|resource| resource.owner.starts_with("Foundation/")));
+        let mut inexact = Vec::new();
         for resource in &resources {
             let label = format!("{} > {}/{}", resource.owner, resource.kind, resource.name);
             assert!(kind_of(GROUP, &resource.kind).is_some(), "{label} is not registered");
             assert!(resource.live.is_some(), "{label}: {:?} {}", resource.status, resource.detail);
-            for difference in &resource.differences {
-                assert!(
-                    difference.path.starts_with("spec.forProvider.tags"),
-                    "{label}: {} is {:?} (rendered {}, live {:?})",
-                    difference.path,
-                    difference.why,
-                    difference.rendered,
-                    difference.live
-                );
+            if resource.status != Status::AdoptedExact {
+                let differences: Vec<String> = resource
+                    .differences
+                    .iter()
+                    .map(|difference| {
+                        format!(
+                            "{} is {:?} (rendered {}, live {:?})",
+                            difference.path, difference.why, difference.rendered, difference.live
+                        )
+                    })
+                    .collect();
+                inexact.push(format!("{label}: {:?} {} {differences:?}", resource.status, resource.detail));
             }
-            let untagged = matches!(resource.kind.as_str(), "Route" | "RouteTableAssociation");
-            let wanted = if untagged { Status::AdoptedExact } else { Status::AdoptedWithDifferences };
-            assert_eq!(resource.status, wanted, "{label}: {}", resource.detail);
         }
-        for kind in ["VPC", "Subnet", "RouteTable", "RouteTableAssociation", "Route", "NATGateway", "EIP"] {
+        assert_eq!(inexact, Vec::<String>::new());
+        for kind in [
+            "VPC",
+            "Subnet",
+            "InternetGateway",
+            "EgressOnlyInternetGateway",
+            "RouteTable",
+            "RouteTableAssociation",
+            "Route",
+            "NATGateway",
+            "EIP",
+            "TransitGatewayVPCAttachment",
+            "FlowLog",
+        ] {
             assert!(resources.iter().any(|resource| resource.kind == kind), "no {kind} rendered");
         }
         // Every adopted piece of a network is imported by something rendered,

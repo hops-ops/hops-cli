@@ -604,6 +604,13 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
 /// private subnets only, one with ranges of its own choosing. Untidy: five
 /// VPCs that do not fit, each for a different reason, and adopted VPCs
 /// carrying pieces the package has no place for.
+///
+/// What a Network only says when told, each somewhere: tags of every kind
+/// (none at all, AWS's own, the provider's own), public subnets that give no
+/// public IP, a subnet that does not assign from its IPv6 range, dedicated
+/// tenancy, transit gateway attachments (in every private subnet of a layout;
+/// in some of the subnets of a list), and flow logs to S3, to a log group by
+/// name, and to a delivery stream (which a Network cannot hold).
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -614,26 +621,35 @@ pub fn demo(aws: &mut MemoryAws) {
     let mut at = |account: &'static str, region: &'static str| sites.remove(&(account, region)).unwrap();
     let mut done = Vec::new();
 
-    // Management account: a tidy VPC, next to the default VPC nobody removed.
+    // Management account: a tidy VPC a CloudFormation stack made, so every
+    // piece carries tags only AWS can write; next to the default VPC nobody
+    // removed.
     let mut site = at("111111111111", "us-east-1");
     site.layout("0a110001", "tools", "10.1.0.0/16", ZONES, NatGateways::Single);
+    site.tag_everything("aws:cloudformation:stack-name", "tools-network");
     site.default_vpc("0a1d0001");
     done.push(site);
 
     // Log Archive: DNS hostnames were never turned on, which a network says
-    // with `vpc.forProvider.enableDnsHostnames: false`.
+    // with `vpc.forProvider.enableDnsHostnames: false`, and its public
+    // subnets give no public IPs, which each says for itself.
     let mut site = at("222222222222", "us-east-1");
     let vpc = site.layout("0a220001", "log-archive", "10.2.0.0/16", ZONES, NatGateways::None);
     site.dns.insert(vpc, (true, false));
+    for zone in ZONES {
+        item(&mut site.subnets, "SubnetId", &format!("subnet-0a220001pub{zone}"))["MapPublicIpOnLaunch"] = json!(false);
+    }
     done.push(site);
 
-    // Audit: only the default VPC here, and in Europe a VPC with only the
-    // private subnets of the layout (`subnetLayout.public.enabled: false`).
+    // Audit: only the default VPC here, and in Europe a VPC on dedicated
+    // hardware with only the private subnets of the layout
+    // (`subnetLayout.public.enabled: false`) and a flow log to S3.
     let mut site = at("333333333333", "us-east-1");
     site.default_vpc("0a3d0001");
     done.push(site);
     let mut site = at("333333333333", "eu-west-1");
     let vpc = site.vpc("0e330001", "audit-private", "10.3.0.0/16");
+    item(&mut site.vpcs, "VpcId", &vpc)["InstanceTenancy"] = json!("dedicated");
     for (index, zone) in ["a", "b"].iter().enumerate() {
         let table = site.route_table(&vpc, &format!("rtb-0e330001pri{zone}"), "", "10.3.0.0/16");
         let cidr = format!("10.3.{}.0/20", 16 * (index + 1));
@@ -658,6 +674,15 @@ pub fn demo(aws: &mut MemoryAws) {
     network.layout(PLATFORM, "platform", "10.4.0.0/16", ZONES, NatGateways::Single);
     network.ipv6(PLATFORM, "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
     network.tag_everything("ipam", "acme");
+    // A provider managed the VPC once and left its own tags on it.
+    item(&mut network.vpcs, "VpcId", &format!("vpc-{PLATFORM}"))["Tags"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({ "Key": "crossplane-kind", "Value": "vpc.ec2.aws.upbound.io" }),
+            json!({ "Key": "crossplane-name", "Value": "platform" }),
+            json!({ "Key": "crossplane-providerconfig", "Value": "default" }),
+        ]);
     // "edge" has a public IPv6 range from an IPAM pool. A Foundation network
     // cannot ask for one, so the layout it fits is written as a Network of
     // its own (`ipam.ipv6Gua`).
@@ -693,9 +718,19 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(site);
 
     // Shared Services: built with a common Terraform module; its subnet
-    // ranges are not the ones the layout computes.
+    // ranges are not the ones the layout computes. Rejected traffic is logged
+    // to a bucket.
     let mut site = at("555555555555", "us-east-1");
-    site.layout("0a550001", "shared", "10.50.0.0/16", ZONES, NatGateways::Single);
+    let shared = site.layout("0a550001", "shared", "10.50.0.0/16", ZONES, NatGateways::Single);
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-0a550001",
+        "ResourceId": shared,
+        "TrafficType": "REJECT",
+        "LogDestinationType": "s3",
+        "LogDestination": "arn:aws:s3:::acme-flow-logs/shared/",
+        "FlowLogStatus": "ACTIVE",
+        "Tags": name_tag("shared-rejected"),
+    }));
     for (index, zone) in ZONES.iter().enumerate() {
         item(&mut site.subnets, "SubnetId", &format!("subnet-0a550001pub{zone}"))["CidrBlock"] =
             json!(format!("10.50.{}.0/24", 101 + index));
@@ -715,10 +750,13 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(site);
     done.push(network);
 
-    // Data Prod: tidy and dual-stack, with an S3 gateway endpoint and a flow log.
+    // Data Prod: tidy and dual-stack, with an S3 gateway endpoint and two flow
+    // logs: one to a log group, made by name, and one to a delivery stream.
+    // One public subnet does not assign addresses from its IPv6 range.
     let mut site = at("777777777777", "us-east-1");
     let vpc = site.layout("0a770001", "data-prod", "10.20.0.0/16", ZONES, NatGateways::Single);
     site.dual_stack("0a770001", "2600:1f18:abcd:ef", ZONES);
+    item(&mut site.subnets, "SubnetId", "subnet-0a770001puba")["AssignIpv6AddressOnCreation"] = json!(false);
     site.endpoints.push(json!({
         "VpcEndpointId": "vpce-0a770001s3",
         "VpcEndpointType": "Gateway",
@@ -739,6 +777,15 @@ pub fn demo(aws: &mut MemoryAws) {
         "LogDestinationType": "cloud-watch-logs",
         "LogGroupName": "/vpc/data-prod",
         "DeliverLogsPermissionArn": "arn:aws:iam::777777777777:role/flow-logs",
+        "FlowLogStatus": "ACTIVE",
+        "Tags": name_tag("data-prod-flow-logs"),
+    }));
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-0a770001stream",
+        "ResourceId": vpc,
+        "TrafficType": "REJECT",
+        "LogDestinationType": "kinesis-data-firehose",
+        "LogDestination": "arn:aws:firehose:us-east-1:777777777777:deliverystream/rejected-traffic",
         "FlowLogStatus": "ACTIVE",
         "Tags": [],
     }));
@@ -775,6 +822,17 @@ pub fn demo(aws: &mut MemoryAws) {
     let mut site = at("999999999999", "us-east-1");
     let vpc = site.layout("0a990001", "dev", "10.90.0.0/16", ZONES, NatGateways::Single);
     site.subnet(&vpc, "subnet-0a990001dmz", "dev-dmz", "a", "10.90.200.0/24", true, "rtb-0a990001pub");
+    // Attached to the Network account's transit gateway, in that subnet and
+    // in the private ones of the other two zones.
+    site.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-0a990001",
+        "TransitGatewayId": "tgw-0a440001",
+        "VpcId": vpc,
+        "VpcOwnerId": "999999999999",
+        "State": "available",
+        "SubnetIds": ["subnet-0a990001pric", "subnet-0a990001dmz", "subnet-0a990001prib"],
+        "Tags": name_tag("dev-to-core"),
+    }));
     done.push(site);
     let mut site = at("999999999999", "eu-west-1");
     site.layout("0e990001", "dev-eu", "10.91.0.0/16", &["a", "b"], NatGateways::Single);

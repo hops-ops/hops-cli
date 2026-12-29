@@ -141,6 +141,31 @@ fn out_of_scope<'r>(result: &'r ScanResult, id: &str) -> &'r str {
     }
 }
 
+/// A piece of a network without what it states for each resource
+/// (`forProvider`, `eipForProvider`), for the tests that are about the rest.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "forProvider" | "eipForProvider"))
+            .map(|(key, value)| (key.clone(), shape(value)))
+            .collect::<serde_json::Map<String, Value>>()
+            .into(),
+        Value::Array(items) => items.iter().map(shape).collect::<Vec<Value>>().into(),
+        other => other.clone(),
+    }
+}
+
+/// The `forProvider` of a resource whose only tag is its `Name`.
+fn named(name: &str) -> Value {
+    json!({ "tags": { "Name": name } })
+}
+
+/// The `forProvider` of a subnet that carries its `Name` tag only.
+fn subnet(name: &str, public_ip: bool) -> Value {
+    json!({ "mapPublicIpOnLaunch": public_ip, "tags": { "Name": name } })
+}
+
 /// The kinds this domain enters. Other domains enter theirs for the same
 /// made-up accounts, and those are not counted here.
 const KINDS: &[&str] = &[
@@ -233,7 +258,19 @@ fn a_tidy_vpc_becomes_one_network_with_every_external_name() {
             "name": "main",
             "region": "us-east-1",
             "managementPolicies": ["Observe"],
-            "vpc": { "cidr": "10.9.0.0/16", "externalName": "vpc-1", "managementPolicies": ["Observe"] },
+            // Next to each external name, what the package would otherwise
+            // decide for that resource: its tags, whole, and its settings.
+            "vpc": {
+                "cidr": "10.9.0.0/16",
+                "externalName": "vpc-1",
+                "managementPolicies": ["Observe"],
+                "forProvider": {
+                    "enableDnsSupport": true,
+                    "enableDnsHostnames": true,
+                    "instanceTenancy": "default",
+                    "tags": { "Name": "main" },
+                },
+            },
             "subnetLayout": {
                 "availabilityZones": ["a", "b", "c"],
                 "public": { "enabled": true, "netmaskLength": 24 },
@@ -242,9 +279,17 @@ fn a_tidy_vpc_becomes_one_network_with_every_external_name() {
                     "public-a": "subnet-1puba", "public-b": "subnet-1pubb", "public-c": "subnet-1pubc",
                     "private-a": "subnet-1pria", "private-b": "subnet-1prib", "private-c": "subnet-1pric",
                 },
+                "forProvider": {
+                    "public-a": subnet("main-public-a", true),
+                    "public-b": subnet("main-public-b", true),
+                    "public-c": subnet("main-public-c", true),
+                    "private-a": subnet("main-private-a", false),
+                    "private-b": subnet("main-private-b", false),
+                    "private-c": subnet("main-private-c", false),
+                },
                 "managementPolicies": ["Observe"],
             },
-            "internetGateway": { "externalName": "igw-1", "managementPolicies": ["Observe"] },
+            "internetGateway": { "externalName": "igw-1", "managementPolicies": ["Observe"], "forProvider": named("main") },
             "routeTables": {
                 "externalNames": {
                     "public": "rtb-1pub",
@@ -254,6 +299,12 @@ fn a_tidy_vpc_becomes_one_network_with_every_external_name() {
                     "public-a": "rtbassoc-1puba", "public-b": "rtbassoc-1pubb", "public-c": "rtbassoc-1pubc",
                     "private-a": "rtbassoc-1pria", "private-b": "rtbassoc-1prib", "private-c": "rtbassoc-1pric",
                 },
+                "forProvider": {
+                    "public": named("main-public"),
+                    "private-a": named("main-private-rt-a"),
+                    "private-b": named("main-private-rt-b"),
+                    "private-c": named("main-private-rt-c"),
+                },
                 "managementPolicies": ["Observe"],
             },
             "nat": {
@@ -261,6 +312,8 @@ fn a_tidy_vpc_becomes_one_network_with_every_external_name() {
                 "strategy": "SingleAz",
                 "externalNames": { "a": "nat-1a" },
                 "eipExternalNames": { "a": "eipalloc-1a" },
+                "forProvider": { "a": { "connectivityType": "public", "tags": { "Name": "main-nat-a" } } },
+                "eipForProvider": { "a": { "domain": "vpc", "tags": { "Name": "main-nat-a-eip" } } },
                 "managementPolicies": ["Observe"],
             },
         })]
@@ -337,6 +390,8 @@ fn one_nat_gateway_for_all_zones_may_sit_in_any_zone_with_spare_ones_beside_it()
             "singleAzSuffix": "b",
             "externalNames": { "b": "nat-x" },
             "eipExternalNames": { "b": "eipalloc-x" },
+            "forProvider": { "b": { "connectivityType": "public", "tags": { "Name": "nat" } } },
+            "eipForProvider": { "b": { "domain": "vpc", "tags": { "Name": "nat-eip" } } },
             "managementPolicies": ["Observe"],
         })
     );
@@ -385,9 +440,16 @@ fn a_dual_stack_vpc_fits_with_its_egress_only_gateway() {
     clean(&result);
     let network = network(&result, "main");
     assert_eq!(network["vpc"]["ipv6"], json!({ "amazonProvided": { "enabled": true } }));
+    // The gateway carries no tags, which is said: left out, the package
+    // would render its own.
     assert_eq!(
         network["egressOnlyInternetGateway"],
-        json!({ "externalName": "eigw-1", "managementPolicies": ["Observe"] })
+        json!({ "externalName": "eigw-1", "managementPolicies": ["Observe"], "forProvider": { "tags": {} } })
+    );
+    // The layout would turn assigning on by itself; every subnet says what it does.
+    assert_eq!(
+        network["subnetLayout"]["forProvider"]["private-b"],
+        json!({ "mapPublicIpOnLaunch": false, "assignIpv6AddressOnCreation": true, "tags": { "Name": "main-private-b" } })
     );
     assert_eq!(
         adopted_at(&result, "eigw-1"),
@@ -451,14 +513,30 @@ fn a_dual_stack_vpc_off_the_ipv6_layout_lists_its_subnets_as_they_are() {
     assert_eq!(listed(&none, "public-b"), None);
     assert!(listed(&none, "public-a").is_some());
 
-    // The layout always assigns; a list says what the subnet does.
+    // A list says whether each subnet assigns from its range.
     let unassigned = dual_stack(&|site| {
-        item(&mut site.subnets, "SubnetId", "subnet-1pubb")["AssignIpv6AddressOnCreation"] = json!(false);
+        let subnet = item(&mut site.subnets, "SubnetId", "subnet-1pubb");
+        subnet["Ipv6CidrBlockAssociationSet"][0]["Ipv6CidrBlock"] = json!("2600:1f18:abcd:ef0a::/64");
+        subnet["AssignIpv6AddressOnCreation"] = json!(false);
     });
     assert_eq!(
         listed(&unassigned, "public-b"),
-        Some(json!({ "amazonProvidedCidr": "2600:1f18:abcd:ef01::/64", "assignAddressOnCreation": false }))
+        Some(json!({ "amazonProvidedCidr": "2600:1f18:abcd:ef0a::/64", "assignAddressOnCreation": false }))
     );
+    // In the layout, which turns assigning on, the subnet says it for itself:
+    // a subnet where the layout puts it stays in the layout either way.
+    let mut site = tidy(NatGateways::None);
+    site.dual_stack("1", "2600:1f18:abcd:ef", ZONES);
+    item(&mut site.subnets, "SubnetId", "subnet-1pubb")["AssignIpv6AddressOnCreation"] = json!(false);
+    let result = scan_site(&site);
+    clean(&result);
+    assert!(standalone(&result).is_empty());
+    let stated = network(&result, "main")["subnetLayout"]["forProvider"].clone();
+    assert_eq!(
+        stated["public-b"],
+        json!({ "mapPublicIpOnLaunch": true, "assignIpv6AddressOnCreation": false, "tags": { "Name": "main-public-b" } })
+    );
+    assert_eq!(stated["public-a"]["assignIpv6AddressOnCreation"], true);
 
     // What no list can say either: two ranges on one subnet, and assigning
     // addresses without a range (not something AWS allows; the scan still
@@ -531,14 +609,6 @@ fn a_vpc_no_network_can_hold_is_a_misfit_with_a_plain_reason() {
             "the private subnets in us-east-1b use different route tables (rtb-1prib and rtb-db); a Network holds one private route table per zone, used by every private subnet there",
         ),
         (
-            "a second public subnet in a zone that gives no public IPs",
-            |site| {
-                site.subnet("vpc-1", "subnet-extra", "dmz", "a", "10.9.200.0/24", true, "rtb-1pub");
-                item(&mut site.subnets, "SubnetId", "subnet-extra")["MapPublicIpOnLaunch"] = json!(false);
-            },
-            "public subnet subnet-extra does not give instances a public IP on launch",
-        ),
-        (
             "private subnets sharing a route table",
             |site| {
                 site.associate("subnet-1prib", "rtb-1pria");
@@ -556,26 +626,11 @@ fn a_vpc_no_network_can_hold_is_a_misfit_with_a_plain_reason() {
             "its public subnets use 2 route tables (rtb-1pub, rtb-pub2)",
         ),
         (
-            "dedicated tenancy",
-            |site| item(&mut site.vpcs, "VpcId", "vpc-1")["InstanceTenancy"] = json!("dedicated"),
-            "has instance tenancy \"dedicated\"; a Network's VPC always has the default tenancy",
-        ),
-        (
             "a subnet left on the main route table",
             |site| {
                 item(&mut site.route_tables, "RouteTableId", "rtb-1prib")["Associations"] = json!([]);
             },
             "subnet subnet-1prib has no route table association of its own (it follows the VPC's main route table)",
-        ),
-        (
-            "a public subnet that gives no public IPs",
-            |site| item(&mut site.subnets, "SubnetId", "subnet-1puba")["MapPublicIpOnLaunch"] = json!(false),
-            "public subnet subnet-1puba does not give instances a public IP on launch",
-        ),
-        (
-            "a private subnet that gives public IPs",
-            |site| item(&mut site.subnets, "SubnetId", "subnet-1pric")["MapPublicIpOnLaunch"] = json!(true),
-            "private subnet subnet-1pric gives instances a public IP on launch",
         ),
         (
             "a subnet in a local zone",
@@ -625,24 +680,35 @@ fn a_vpc_no_network_can_hold_is_a_misfit_with_a_plain_reason() {
 #[test]
 fn the_pieces_of_a_misfit_vpc_are_misfits_that_point_at_it() {
     let mut site = tidy(NatGateways::Single);
-    site.subnet("vpc-1", "subnet-extra", "dmz", "a", "10.9.200.0/24", true, "rtb-1pub");
-    item(&mut site.subnets, "SubnetId", "subnet-extra")["MapPublicIpOnLaunch"] = json!(false);
+    // A private subnet on a route table of its own, which no Network has.
+    site.route_table("vpc-1", "rtb-extra", "", "10.9.0.0/16");
+    site.subnet("vpc-1", "subnet-extra", "db", "a", "10.9.200.0/24", false, "rtb-extra");
     site.egress_only_gateways.push(json!({
         "EgressOnlyInternetGatewayId": "eigw-1",
         "Attachments": [{ "State": "attached", "VpcId": "vpc-1" }],
+    }));
+    // What a Network could hold of a VPC that fits goes with the VPC too.
+    site.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-1", "TransitGatewayId": "tgw-1",
+        "VpcId": "vpc-1", "VpcOwnerId": ACCOUNT, "SubnetIds": ["subnet-1pria"],
+    }));
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-1", "ResourceId": "vpc-1", "TrafficType": "ALL",
+        "LogDestinationType": "s3", "LogDestination": "arn:aws:s3:::flow-logs",
     }));
     let result = scan_site(&site);
     clean(&result);
 
     for id in [
-        "subnet-1puba", "subnet-extra", "subnet-1pric", "rtb-1pub", "rtb-1prib", "rtbassoc-1puba", "rtbassoc-extra",
-        "igw-1", "eigw-1", "nat-1a", "eipalloc-1a",
+        "subnet-1puba", "subnet-extra", "subnet-1pric", "rtb-1pub", "rtb-1prib", "rtb-extra", "rtbassoc-1puba",
+        "rtbassoc-extra", "igw-1", "eigw-1", "nat-1a", "eipalloc-1a", "tgw-attach-1", "fl-1",
     ] {
         let reason = misfit(&result, id);
         assert!(reason.contains("its VPC vpc-1 does not fit a Network"), "{id}: {reason}");
     }
-    // 1 VPC, 7 subnets, 4 route tables, 7 associations, 2 gateways, NAT, elastic IP.
-    assert_eq!(counts(&result), (0, 23, 1));
+    // 1 VPC, 7 subnets, 5 route tables, 7 associations, 2 gateways, NAT,
+    // elastic IP, attachment, flow log.
+    assert_eq!(counts(&result), (0, 26, 1));
     assert!(out_of_scope(&result, "rtb-1main").contains("main route table"));
 
     // A main route table that subnets do rely on is part of the misfit.
@@ -776,6 +842,7 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
         "VpcEndpointId": "vpce-s3", "VpcId": "vpc-1", "OwnerId": ACCOUNT,
         "ServiceName": "com.amazonaws.us-east-1.s3", "VpcEndpointType": "Gateway", "State": "available",
     }));
+    // An attachment and a flow log the answers say too little about.
     site.attachments.push(json!({
         "TransitGatewayAttachmentId": "tgw-attach-1", "TransitGatewayId": "tgw-1",
         "VpcId": "vpc-1", "VpcOwnerId": ACCOUNT, "State": "available",
@@ -807,9 +874,9 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
         ("rtb-1pria/10.0.0.0/8", "ec2:route", "sends 10.0.0.0/8 to tgw-1"),
         ("rtb-1pub/192.168.0.0/16", "ec2:route", "sends 192.168.0.0/16 to pcx-1"),
         ("vpce-s3", "ec2:vpc-endpoint", "the Network package has no VPC endpoints"),
-        ("tgw-attach-1", "ec2:transit-gateway-vpc-attachment", "has no way to import an existing one"),
-        ("fl-vpc", "ec2:flow-log", "has no way to import an existing one"),
-        ("fl-subnet", "ec2:flow-log", "a Network only has a flow log for the whole VPC"),
+        ("tgw-attach-1", "ec2:transit-gateway-vpc-attachment", "the scan cannot tell which of the VPC's subnets it is in (none named)"),
+        ("fl-vpc", "ec2:flow-log", "the scan got no destination type for this flow log"),
+        ("fl-subnet", "ec2:flow-log", "a Network renders a flow log for the whole VPC only"),
         ("eigw-1", "ec2:egress-only-internet-gateway", "the VPC has no IPv6 range"),
         ("rtbassoc-edge", "ec2:route-table-association", "routes gateway igw-1 through route table rtb-spare"),
     ] {
@@ -824,6 +891,179 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
     assert!(entries(&result, "vpc-cidr-assoc-3").is_empty());
     assert!(entries(&result, "rtb-1pria/pl-1").is_empty());
     assert_eq!(counts(&result), (20, 11, 2));
+}
+
+#[test]
+fn a_transit_gateway_attachment_is_imported_in_the_subnets_it_is_in() {
+    let attachment = |id: &str, gateway: &str, subnets: Value| {
+        json!({
+            "TransitGatewayAttachmentId": id, "TransitGatewayId": gateway, "VpcId": "vpc-1", "VpcOwnerId": ACCOUNT,
+            "State": "available", "SubnetIds": subnets, "Tags": [{ "Key": "Name", "Value": "to-core" }],
+        })
+    };
+    let mut site = tidy(NatGateways::Single);
+    // Two of the three private subnets, as AWS lists them, in no order.
+    site.attachments.push(attachment("tgw-attach-1", "tgw-1", json!(["subnet-1pric", "subnet-1pria"])));
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(
+        network(&result, "main")["transitGateway"],
+        json!({
+            "enabled": true,
+            "externalName": "tgw-attach-1",
+            "managementPolicies": ["Observe"],
+            "config": { "tgwId": "tgw-1" },
+            "forProvider": {
+                // The subnet resources, which the package names after the
+                // Network XR: `<foundation>-<network>-<tier>-<zone>`.
+                "subnetIdRefs": [{ "name": "acme-main-private-a" }, { "name": "acme-main-private-c" }],
+                "tags": { "Name": "to-core" },
+            },
+        })
+    );
+    assert_eq!(adopted_at(&result, "tgw-attach-1"), "spec.networks[main].transitGateway.externalName");
+    assert_eq!(adopted_by(&result, "tgw-attach-1"), "Foundation/acme");
+    assert_eq!(counts(&result), (21, 0, 1));
+    let read = &result.inventory.network.regions[0].transit_gateway_attachments[0];
+    assert_eq!(read.subnet_ids, ["subnet-1pria", "subnet-1pric"]);
+
+    // A Network holds one: the one with the lower id, whatever order AWS
+    // lists them in. The other is reported.
+    site.attachments.insert(0, attachment("tgw-attach-2", "tgw-2", json!(["subnet-1prib"])));
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(network(&result, "main")["transitGateway"]["externalName"], "tgw-attach-1");
+    let second = misfit(&result, "tgw-attach-2");
+    assert!(
+        second.contains("a second transit gateway attachment of VPC vpc-1 (to tgw-2); a Network renders one attachment"),
+        "{second}"
+    );
+    assert!(second.ends_with("VPC vpc-1 is adopted without it."), "{second}");
+
+    // In a subnet the scan does not know as the VPC's: nothing is guessed,
+    // and the next attachment is the one the Network holds.
+    site.attachments[1]["SubnetIds"] = json!(["subnet-1pria", "subnet-elsewhere"]);
+    let result = scan_site(&site);
+    let unknown = misfit(&result, "tgw-attach-1");
+    assert!(unknown.contains("cannot tell which of the VPC's subnets it is in (subnet-1pria, subnet-elsewhere named)"), "{unknown}");
+    assert_eq!(network(&result, "main")["transitGateway"]["externalName"], "tgw-attach-2");
+
+    // One that is not there to import: on its way out, or of unknown state.
+    for (state, wanted) in [(json!("deleting"), "is in state \"deleting\", not available"), (Value::Null, "is in state \"\", not available")] {
+        let mut site = tidy(NatGateways::Single);
+        let mut leaving = attachment("tgw-attach-1", "tgw-1", json!(["subnet-1pria"]));
+        leaving["State"] = state;
+        site.attachments.push(leaving);
+        let result = scan_site(&site);
+        clean(&result);
+        assert!(network(&result, "main").get("transitGateway").is_none());
+        let reason = misfit(&result, "tgw-attach-1");
+        assert!(reason.contains(wanted), "{reason}");
+    }
+
+    // In a Network of its own the subnet resources carry the listed names.
+    let mut site = uneven(ACCOUNT);
+    site.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-7", "TransitGatewayId": "tgw-1", "VpcId": "vpc-7",
+        "VpcOwnerId": ACCOUNT, "State": "available", "SubnetIds": ["subnet-7prib", "subnet-7puba"],
+    }));
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(
+        own_network(&result, "apps").document["spec"]["transitGateway"]["forProvider"],
+        json!({ "subnetIdRefs": [{ "name": "apps-private-b" }, { "name": "apps-public-a" }], "tags": {} })
+    );
+    assert_eq!(adopted_by(&result, "tgw-attach-7"), "Network/apps");
+    assert_eq!(adopted_at(&result, "tgw-attach-7"), "spec.transitGateway.externalName");
+}
+
+#[test]
+fn the_flow_log_of_a_vpc_is_imported_with_where_it_delivers() {
+    let flow_logs = |logs: Vec<Value>| {
+        let mut site = tidy(NatGateways::Single);
+        site.flow_logs = logs;
+        let result = scan_site(&site);
+        clean(&result);
+        result
+    };
+    let stated = |log: Value| network(&flow_logs(vec![log]), "main")["flowLogs"].clone();
+
+    // To a bucket.
+    let to_s3 = json!({
+        "FlowLogId": "fl-s3", "ResourceId": "vpc-1", "TrafficType": "REJECT", "LogDestinationType": "s3",
+        "LogDestination": "arn:aws:s3:::flow-logs/main", "Tags": [{ "Key": "Name", "Value": "main-flow-logs" }],
+    });
+    let result = flow_logs(vec![to_s3.clone()]);
+    assert_eq!(
+        network(&result, "main")["flowLogs"],
+        json!({
+            "enabled": true,
+            "externalName": "fl-s3",
+            "managementPolicies": ["Observe"],
+            "config": { "destination": "s3", "logDestinationArn": "arn:aws:s3:::flow-logs/main", "trafficType": "REJECT" },
+            "forProvider": { "tags": { "Name": "main-flow-logs" } },
+        })
+    );
+    assert_eq!(adopted_at(&result, "fl-s3"), "spec.networks[main].flowLogs.externalName");
+    assert_eq!(counts(&result), (21, 0, 1));
+
+    // To a log group, with the role that writes there.
+    let to_logs = json!({
+        "FlowLogId": "fl-logs", "ResourceId": "vpc-1", "TrafficType": "ALL", "LogDestinationType": "cloud-watch-logs",
+        "LogDestination": "arn:aws:logs:us-east-1:100000000001:log-group:/vpc/main", "LogGroupName": "/vpc/main",
+        "DeliverLogsPermissionArn": "arn:aws:iam::100000000001:role/flow-logs",
+    });
+    assert_eq!(
+        stated(to_logs.clone())["config"],
+        json!({
+            "destination": "cloudwatch",
+            "logDestinationArn": "arn:aws:logs:us-east-1:100000000001:log-group:/vpc/main",
+            "iamRoleArn": "arn:aws:iam::100000000001:role/flow-logs",
+            "trafficType": "ALL",
+        })
+    );
+    // One made by log group name: AWS lists the name and no ARN, and the
+    // provider reads it as the ARN of that group.
+    let mut by_name = to_logs.clone();
+    by_name.as_object_mut().unwrap().remove("LogDestination");
+    assert_eq!(
+        stated(by_name)["config"]["logDestinationArn"],
+        "arn:aws:logs:us-east-1:100000000001:log-group:/vpc/main"
+    );
+
+    // What a Network's flow log cannot be, each with its reason; the VPC is
+    // adopted all the same.
+    let odd = |change: &dyn Fn(&mut Value)| {
+        let mut log = to_s3.clone();
+        change(&mut log);
+        let result = flow_logs(vec![log]);
+        assert!(network(&result, "main").get("flowLogs").is_none());
+        let reason = misfit(&result, "fl-s3").to_string();
+        assert!(reason.ends_with("VPC vpc-1 is adopted without it."), "{reason}");
+        reason
+    };
+    let stream = odd(&|log| log["LogDestinationType"] = json!("kinesis-data-firehose"));
+    assert!(stream.contains("delivers to \"kinesis-data-firehose\"; a Network renders a flow log to CloudWatch Logs or to S3"), "{stream}");
+    let nowhere = odd(&|log| {
+        log.as_object_mut().unwrap().remove("LogDestination");
+    });
+    assert!(nowhere.contains("the scan got no destination for this flow log"), "{nowhere}");
+    let traffic = odd(&|log| log["TrafficType"] = json!("SOME"));
+    assert!(traffic.contains("records traffic type \"SOME\""), "{traffic}");
+
+    // A Network holds one: the first it can state, by id. The others are
+    // reported, each for what it is.
+    let mut stream = to_s3.clone();
+    stream["FlowLogId"] = json!("fl-a-stream");
+    stream["LogDestinationType"] = json!("kinesis-data-firehose");
+    let result = flow_logs(vec![to_s3, to_logs, stream]);
+    assert_eq!(network(&result, "main")["flowLogs"]["externalName"], "fl-logs");
+    assert!(misfit(&result, "fl-a-stream").contains("kinesis-data-firehose"));
+    assert_eq!(
+        misfit(&result, "fl-s3"),
+        "a second flow log of VPC vpc-1; a Network renders one flow log (91-flow-logs). VPC vpc-1 is adopted without it."
+    );
+    assert_eq!(counts(&result), (21, 2, 1));
 }
 
 #[test]
@@ -1034,49 +1274,80 @@ fn network_names_are_kubernetes_safe_unique_and_fit_the_xr_name() {
 }
 
 #[test]
-fn tags_are_the_ones_every_piece_carries() {
+fn every_resource_states_its_own_tags_whole() {
     let mut site = tidy(NatGateways::Single);
+    site.dual_stack("1", "2600:1f18:abcd:ef", ZONES);
     site.tag_everything("env", "prod");
-    site.tag_everything("hops.ops.com.ai/managed", "true");
+    // Tags nobody can state: AWS's own, and the provider's.
     site.tag_everything("aws:cloudformation:stack-name", "network");
-    // On the VPC only, and on everything but with one value that differs.
+    for key in [
+        "crossplane-kind",
+        "crossplane-name",
+        "crossplane-namespace",
+        "crossplane-providerconfig",
+        "crossplane-providerconfig-kind",
+    ] {
+        site.tag_everything(key, "left by a provider");
+    }
+    // Tags the package would stamp are the resource's like any other.
+    site.tag_everything("hops.ops.com.ai/managed", "true");
+    // On the VPC only; an empty value; a tag one subnet lacks.
     item(&mut site.vpcs, "VpcId", "vpc-1")["Tags"]
         .as_array_mut()
         .unwrap()
-        .push(json!({ "Key": "owner", "Value": "platform" }));
-    site.tag_everything("cost-center", "42");
+        .extend([json!({ "Key": "owner", "Value": "platform" }), json!({ "Key": "empty", "Value": "" })]);
     item(&mut site.subnets, "SubnetId", "subnet-1pria")["Tags"]
         .as_array_mut()
         .unwrap()
-        .retain(|tag| tag["Key"] != "cost-center");
-    // `Name` is on every piece too, and is the package's to set.
-    let result = scan_site(&site);
-    assert_eq!(network(&result, "main")["tags"], json!({ "env": "prod" }));
-
-    assert!(network(&scan_site(&tidy(NatGateways::Single)), "main").get("tags").is_none());
-}
-
-/// The package puts the network's tags on the NAT gateway's address as well,
-/// so the address is one of the pieces. Its tags come from a read nothing
-/// else hangs on: when it fails, the VPC is adopted all the same.
-#[test]
-fn an_elastic_ip_is_one_of_the_pieces_that_carry_the_tags() {
-    let mut site = tidy(NatGateways::Single);
-    site.tag_everything("env", "prod");
+        .retain(|tag| tag["Key"] != "env");
+    // A route table without any tag at all.
+    item(&mut site.route_tables, "RouteTableId", "rtb-1prib")["Tags"] = json!([]);
     let result = scan_site(&site);
     clean(&result);
-    assert_eq!(network(&result, "main")["tags"], json!({ "env": "prod" }));
+    let network = network(&result, "main");
+
+    let all = |name: &str| json!({ "Name": name, "env": "prod", "hops.ops.com.ai/managed": "true" });
+    assert_eq!(
+        network["vpc"]["forProvider"]["tags"],
+        json!({ "Name": "main", "env": "prod", "hops.ops.com.ai/managed": "true", "owner": "platform", "empty": "" })
+    );
+    let subnets = &network["subnetLayout"]["forProvider"];
+    assert_eq!(subnets["public-a"]["tags"], all("main-public-a"));
+    assert_eq!(subnets["private-a"]["tags"], json!({ "Name": "main-private-a", "hops.ops.com.ai/managed": "true" }));
+    assert_eq!(network["internetGateway"]["forProvider"]["tags"], all("main"));
+    // `dual_stack` gives the egress-only gateway no name.
+    assert_eq!(
+        network["egressOnlyInternetGateway"]["forProvider"]["tags"],
+        json!({ "env": "prod", "hops.ops.com.ai/managed": "true" })
+    );
+    let tables = &network["routeTables"]["forProvider"];
+    assert_eq!(tables["public"]["tags"], all("main-public"));
+    assert_eq!(tables["private-a"]["tags"], all("main-private-rt-a"));
+    // None is said as none: left out, the package would render its own.
+    assert_eq!(tables["private-b"], json!({ "tags": {} }));
+    assert_eq!(network["nat"]["forProvider"]["a"]["tags"], all("main-nat-a"));
+    assert_eq!(network["nat"]["eipForProvider"]["a"]["tags"], all("main-nat-a-eip"));
+    // Nothing is said for the network as a whole: no resource is left to take it.
+    assert!(network.get("tags").is_none());
+}
+
+/// An elastic IP's tags and domain come from a read nothing else hangs on.
+/// When it fails the VPC is adopted all the same, and nothing is stated for
+/// the address: not its tags as none, not its domain.
+#[test]
+fn an_elastic_ip_the_scan_could_not_read_states_nothing_for_itself() {
+    let site = tidy(NatGateways::Single);
+    let result = scan_site(&site);
+    clean(&result);
     let address = &result.inventory.network.regions[0].addresses.as_ref().unwrap()[0];
     assert_eq!((address.allocation_id.as_str(), address.domain.as_str()), ("eipalloc-1a", "vpc"));
-    assert_eq!(address.tags["env"], "prod");
     assert_eq!(entry(&result, "eipalloc-1a").resource.name.as_deref(), Some("main-nat-a-eip"));
-
-    // The address lost the tag: a Network would put it back, so it is not written.
-    site.addresses[0]["Tags"].as_array_mut().unwrap().retain(|tag| tag["Key"] != "env");
-    assert!(network(&scan_site(&site), "main").get("tags").is_none());
+    assert_eq!(
+        network(&result, "main")["nat"]["eipForProvider"],
+        json!({ "a": { "domain": "vpc", "tags": { "Name": "main-nat-a-eip" } } })
+    );
 
     // The addresses cannot be read: noted, and nothing else changes.
-    site.tag_everything("env", "prod");
     let mut aws = lone_account();
     site.install(&mut aws);
     let call = AwsCall::new("ec2", "describe-addresses").account(ACCOUNT).region(REGION);
@@ -1089,7 +1360,19 @@ fn an_elastic_ip_is_one_of_the_pieces_that_carry_the_tags() {
     assert_eq!(counts(&result), (20, 0, 1));
     assert!(matches!(entry(&result, "eipalloc-1a").disposition, Disposition::Adopted { .. }));
     assert_eq!(entry(&result, "eipalloc-1a").resource.name, None);
-    assert_eq!(network(&result, "main")["nat"]["eipExternalNames"], json!({ "a": "eipalloc-1a" }));
+    let nat = network(&result, "main")["nat"].clone();
+    assert_eq!(nat["eipExternalNames"], json!({ "a": "eipalloc-1a" }));
+    assert!(nat.get("eipForProvider").is_none(), "{nat}");
+    // The NAT gateway itself was read.
+    assert_eq!(nat["forProvider"]["a"]["tags"], json!({ "Name": "main-nat-a" }));
+
+    // An address the answer does not list, beside one it does.
+    let mut site = tidy(NatGateways::PerZone);
+    site.addresses.retain(|address| address["AllocationId"] != "eipalloc-1b");
+    let nat = network(&scan_site(&site), "main")["nat"].clone();
+    assert_eq!(nat["eipExternalNames"].as_object().unwrap().len(), 3);
+    let stated: Vec<&String> = nat["eipForProvider"].as_object().unwrap().keys().collect();
+    assert_eq!(stated, ["a", "c"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,10 +1528,10 @@ fn ranges_from_ipam_pools_are_written_as_the_pool_and_a_length() {
         })
     );
     // Neither range is written out, and nothing says "Amazon-provided".
-    assert_eq!(network["vpc"], json!({ "externalName": "vpc-1", "managementPolicies": ["Observe"] }));
+    assert_eq!(shape(&network["vpc"]), json!({ "externalName": "vpc-1", "managementPolicies": ["Observe"] }));
     // The subnets' ranges are computed from the VPC's, so no pool is named for them.
     assert_eq!(
-        network["subnetLayout"],
+        shape(&network["subnetLayout"]),
         json!({
             "availabilityZones": ["a", "b", "c"],
             "public": { "enabled": true, "netmaskLength": 24 },
@@ -1325,7 +1608,7 @@ fn only_the_range_a_pool_lists_for_this_vpc_counts_as_from_that_pool() {
     // Nothing listed: the range is written out, as for any VPC.
     let network = ipam(vec![]);
     assert!(network.get("ipam").is_none());
-    assert_eq!(network["vpc"], written_out);
+    assert_eq!(shape(&network["vpc"]), written_out);
 
     // Another VPC, another range, another region, another account, another kind of holder.
     let other = |key: &str, value: &str| {
@@ -1343,7 +1626,7 @@ fn only_the_range_a_pool_lists_for_this_vpc_counts_as_from_that_pool() {
     ] {
         let network = ipam(vec![allocation.clone()]);
         assert!(network.get("ipam").is_none(), "{allocation}");
-        assert_eq!(network["vpc"], written_out, "{allocation}");
+        assert_eq!(shape(&network["vpc"]), written_out, "{allocation}");
     }
 
     // An answer that leaves region and owner out still names the VPC and its range.
@@ -1436,7 +1719,7 @@ fn a_layout_with_a_public_ipv6_pool_is_a_network_of_its_own() {
     let manifest = own_network(&result, "main");
     assert_eq!(manifest.path, "networks/network/us-east-1/main.yaml");
     assert_eq!(
-        manifest.document["spec"],
+        shape(&manifest.document["spec"]),
         json!({
             "region": "us-east-1",
             "providerConfigRef": { "name": "network", "kind": "ProviderConfig" },
@@ -1551,9 +1834,11 @@ fn a_private_ipv6_range_gives_only_the_private_subnets_a_range() {
     assert_eq!(moved[4], ula("fd7a:c3e0:1210:1204::/64", true));
 
     let unassigned = listed(&|site| {
-        item(&mut site.subnets, "SubnetId", "subnet-1pric")["AssignIpv6AddressOnCreation"] = json!(false);
+        let subnet = item(&mut site.subnets, "SubnetId", "subnet-1pric");
+        subnet["Ipv6CidrBlockAssociationSet"] = block("fd7a:c3e0:1210:1205::/64");
+        subnet["AssignIpv6AddressOnCreation"] = json!(false);
     });
-    assert_eq!(unassigned[5], ula("fd7a:c3e0:1210:1202::/64", false));
+    assert_eq!(unassigned[5], ula("fd7a:c3e0:1210:1205::/64", false));
 
     // The egress-only gateway and its routes belong to any IPv6 range, in
     // either form.
@@ -1756,6 +2041,12 @@ fn a_vpc_with_a_public_subnet_in_one_zone_only_becomes_a_network_of_its_own() {
                     "managementPolicies": ["Observe"],
                     "cidr": "10.7.0.0/16",
                     "ipv6": { "amazonProvided": { "enabled": true } },
+                    "forProvider": {
+                        "enableDnsSupport": true,
+                        "enableDnsHostnames": true,
+                        "instanceTenancy": "default",
+                        "tags": { "Name": "apps" },
+                    },
                 },
                 "subnets": [
                     // The /64s are spelled as EC2 spells them, which is how
@@ -1764,24 +2055,36 @@ fn a_vpc_with_a_public_subnet_in_one_zone_only_becomes_a_network_of_its_own() {
                         "name": "apps-public-a", "externalName": "subnet-7puba", "managementPolicies": ["Observe"],
                         "cidr": "10.7.0.0/24", "availabilityZone": "a", "public": true,
                         "ipv6": { "amazonProvidedCidr": "2600:1f18:abcd:e00::/64", "assignAddressOnCreation": false },
+                        "forProvider": subnet("apps-public-a", true),
                     },
                     {
                         "name": "apps-private-a", "externalName": "subnet-7pria", "managementPolicies": ["Observe"],
                         "cidr": "10.7.16.0/20", "availabilityZone": "a", "public": false,
                         "ipv6": { "amazonProvidedCidr": "2600:1f18:abcd:e1a::/64", "assignAddressOnCreation": false },
+                        "forProvider": subnet("apps-private-a", false),
                     },
                     {
                         "name": "apps-private-b", "externalName": "subnet-7prib", "managementPolicies": ["Observe"],
                         "cidr": "10.7.32.0/20", "availabilityZone": "b", "public": false,
                         "ipv6": { "amazonProvidedCidr": "2600:1f18:abcd:e02::/64", "assignAddressOnCreation": true },
+                        "forProvider": subnet("apps-private-b", false),
                     },
                 ],
-                "internetGateway": { "externalName": "igw-7", "managementPolicies": ["Observe"] },
-                "egressOnlyInternetGateway": { "externalName": "eigw-7", "managementPolicies": ["Observe"] },
+                "internetGateway": { "externalName": "igw-7", "managementPolicies": ["Observe"], "forProvider": named("apps") },
+                "egressOnlyInternetGateway": {
+                    "externalName": "eigw-7",
+                    "managementPolicies": ["Observe"],
+                    "forProvider": { "tags": {} },
+                },
                 "routeTables": {
                     "externalNames": { "public": "rtb-7pub", "private-a": "rtb-7pria", "private-b": "rtb-7prib" },
                     "associationExternalNames": {
                         "public-a": "rtbassoc-7puba", "private-a": "rtbassoc-7pria", "private-b": "rtbassoc-7prib",
+                    },
+                    "forProvider": {
+                        "public": named("apps-public"),
+                        "private-a": named("apps-private-rt-a"),
+                        "private-b": named("apps-private-rt-b"),
                     },
                     "managementPolicies": ["Observe"],
                 },
@@ -1791,6 +2094,8 @@ fn a_vpc_with_a_public_subnet_in_one_zone_only_becomes_a_network_of_its_own() {
                     "strategy": "SingleAz",
                     "externalNames": { "a": "nat-7a" },
                     "eipExternalNames": { "a": "eipalloc-7a" },
+                    "forProvider": { "a": { "connectivityType": "public", "tags": { "Name": "apps-nat-a" } } },
+                    "eipForProvider": { "a": { "domain": "vpc", "tags": { "Name": "apps-nat-a-eip" } } },
                     "managementPolicies": ["Observe"],
                 },
             },
@@ -1925,7 +2230,7 @@ fn further_subnets_of_a_tier_in_one_zone_are_listed_and_import_their_association
     let moved = scan_site(&site);
     clean(&moved);
     let spec = &own_network(&moved, "main").document["spec"];
-    assert_eq!(spec["subnets"][0], json!({
+    assert_eq!(shape(&spec["subnets"][0]), json!({
         "name": "main-public-a", "externalName": "subnet-0dmz", "managementPolicies": ["Observe"],
         "cidr": "10.9.200.0/24", "availabilityZone": "a", "public": true,
     }));
@@ -2033,7 +2338,7 @@ fn a_tier_the_vpc_has_no_subnet_of_is_turned_off_in_the_layout() {
     clean(&result);
     assert!(standalone(&result).is_empty());
     assert_eq!(
-        network(&result, "main"),
+        shape(&network(&result, "main")),
         json!({
             "name": "main",
             "region": "us-east-1",
@@ -2120,8 +2425,9 @@ fn a_vpc_without_subnets_is_a_network_with_both_tiers_off() {
     let result = scan_site(&site);
     clean(&result);
     assert!(standalone(&result).is_empty());
+    let network = network(&result, "main");
     assert_eq!(
-        network(&result, "main"),
+        shape(&network),
         json!({
             "name": "main",
             "region": "us-east-1",
@@ -2131,13 +2437,16 @@ fn a_vpc_without_subnets_is_a_network_with_both_tiers_off() {
             "nat": { "enabled": false, "strategy": "None" },
         })
     );
+    // Only the VPC is there to state anything for.
+    assert_eq!(network["vpc"]["forProvider"]["tags"], json!({ "Name": "main" }));
+    assert!(network["subnetLayout"].get("forProvider").is_none());
     // The VPC; its internet gateway has no public subnet to serve.
     assert_eq!(counts(&result), (1, 1, 1));
     assert!(misfit(&result, "igw-1").contains("the VPC has no public subnet"));
 }
 
 #[test]
-fn dns_settings_that_are_off_are_written_as_they_are() {
+fn a_vpc_states_its_dns_settings_and_tenancy_as_they_are() {
     // A VPC made through the API has DNS hostnames off unless someone turns
     // them on.
     let mut site = tidy(NatGateways::Single);
@@ -2149,20 +2458,28 @@ fn dns_settings_that_are_off_are_written_as_they_are() {
         json!({
             "externalName": "vpc-1",
             "managementPolicies": ["Observe"],
-            "forProvider": { "enableDnsHostnames": false },
+            "forProvider": {
+                "enableDnsSupport": true,
+                "enableDnsHostnames": false,
+                "instanceTenancy": "default",
+                "tags": { "Name": "main" },
+            },
             "cidr": "10.9.0.0/16",
         })
     );
     assert_eq!(counts(&result), (20, 0, 1));
 
+    // On dedicated hardware, which a Network only has when told.
     site.dns.insert("vpc-1".to_string(), (false, false));
-    assert_eq!(
-        network(&scan_site(&site), "main")["vpc"]["forProvider"],
-        json!({ "enableDnsSupport": false, "enableDnsHostnames": false })
-    );
+    item(&mut site.vpcs, "VpcId", "vpc-1")["InstanceTenancy"] = json!("dedicated");
+    let stated = network(&scan_site(&site), "main")["vpc"]["forProvider"].clone();
+    assert_eq!(stated["enableDnsSupport"], false);
+    assert_eq!(stated["enableDnsHostnames"], false);
+    assert_eq!(stated["instanceTenancy"], "dedicated");
 
-    // Both on is what a Network does when nothing is said.
-    assert_eq!(network(&scan_site(&tidy(NatGateways::Single)), "main")["vpc"].get("forProvider"), None);
+    // An answer without a tenancy states none.
+    item(&mut site.vpcs, "VpcId", "vpc-1").as_object_mut().unwrap().remove("InstanceTenancy");
+    assert!(network(&scan_site(&site), "main")["vpc"]["forProvider"].get("instanceTenancy").is_none());
 
     // The same in a Network of its own.
     let mut site = uneven(ACCOUNT);
@@ -2170,14 +2487,40 @@ fn dns_settings_that_are_off_are_written_as_they_are() {
     let result = scan_site(&site);
     clean(&result);
     assert_eq!(
-        own_network(&result, "apps").document["spec"]["vpc"],
+        own_network(&result, "apps").document["spec"]["vpc"]["forProvider"],
         json!({
-            "externalName": "vpc-7",
-            "managementPolicies": ["Observe"],
-            "forProvider": { "enableDnsHostnames": false },
-            "cidr": "10.7.0.0/16",
+            "enableDnsSupport": true,
+            "enableDnsHostnames": false,
+            "instanceTenancy": "default",
+            "tags": { "Name": "apps" },
         })
     );
+}
+
+/// Whether a subnet gives instances a public IP is its own setting: a subnet's
+/// tier is where its route table sends 0.0.0.0/0, whatever the setting says.
+#[test]
+fn every_subnet_says_whether_it_gives_public_ips() {
+    let mut site = tidy(NatGateways::Single);
+    item(&mut site.subnets, "SubnetId", "subnet-1puba")["MapPublicIpOnLaunch"] = json!(false);
+    item(&mut site.subnets, "SubnetId", "subnet-1pric")["MapPublicIpOnLaunch"] = json!(true);
+    let result = scan_site(&site);
+    clean(&result);
+    assert!(standalone(&result).is_empty());
+    assert_eq!(counts(&result), (20, 0, 1));
+    let stated = network(&result, "main")["subnetLayout"]["forProvider"].clone();
+    assert_eq!(stated["public-a"], subnet("main-public-a", false));
+    assert_eq!(stated["public-b"], subnet("main-public-b", true));
+    assert_eq!(stated["private-b"], subnet("main-private-b", false));
+    assert_eq!(stated["private-c"], subnet("main-private-c", true));
+    assert_eq!(adopted_at(&result, "subnet-1puba"), "spec.networks[main].subnetLayout.externalNames.public-a");
+
+    // On each item of a list.
+    let mut site = uneven(ACCOUNT);
+    item(&mut site.subnets, "SubnetId", "subnet-7puba")["MapPublicIpOnLaunch"] = json!(false);
+    let spec = own_network(&scan_site(&site), "apps").document["spec"].clone();
+    assert_eq!(spec["subnets"][0]["forProvider"], subnet("apps-public-a", false));
+    assert_eq!(spec["subnets"][1]["forProvider"], subnet("apps-private-a", false));
 }
 
 #[test]
@@ -2216,6 +2559,8 @@ fn nat_in_a_listed_network_follows_the_public_subnets() {
             "singleAzSuffix": "b",
             "externalNames": { "b": "nat-7b" },
             "eipExternalNames": { "b": "eipalloc-7b" },
+            "forProvider": { "b": { "connectivityType": "public", "tags": { "Name": "apps-nat-b" } } },
+            "eipForProvider": { "b": { "domain": "vpc", "tags": { "Name": "apps-nat-b-eip" } } },
             "managementPolicies": ["Observe"],
         })
     );
@@ -2231,7 +2576,7 @@ fn nat_in_a_listed_network_follows_the_public_subnets() {
         site
     };
     assert_eq!(
-        nat(&per_zone()),
+        shape(&nat(&per_zone())),
         json!({
             "enabled": true,
             "strategy": "HighlyAvailable",
@@ -2346,7 +2691,7 @@ fn a_listed_network_writes_out_ipv4_ranges_and_names_an_ipv6_pool_by_its_id() {
     let spec = &manifest.document["spec"];
     assert_eq!(spec["providerConfigRef"]["name"], "network");
     assert_eq!(
-        spec["vpc"],
+        shape(&spec["vpc"]),
         json!({ "externalName": "vpc-7", "managementPolicies": ["Observe"], "cidr": "10.7.0.0/16" })
     );
     assert_eq!(
@@ -2418,13 +2763,12 @@ fn demo_networks_are_adopted_or_explained() {
     assert_eq!(found, wanted);
 
     assert_eq!(
-        network(&result, "storefront-prod"),
+        shape(&network(&result, "storefront-prod")),
         json!({
             "name": "storefront-prod",
             "account": "storefront-prod",
             "region": "us-east-1",
             "managementPolicies": ["Observe"],
-            "tags": { "env": "prod", "team": "storefront" },
             "vpc": { "cidr": "10.10.0.0/16", "externalName": "vpc-0a660001", "managementPolicies": ["Observe"] },
             "subnetLayout": {
                 "availabilityZones": ["a", "b", "c"],
@@ -2469,11 +2813,10 @@ fn demo_networks_are_adopted_or_explained() {
         })
     );
     assert_eq!(
-        platform["vpc"],
+        shape(&platform["vpc"]),
         json!({ "externalName": "vpc-0a440002", "managementPolicies": ["Observe"] })
     );
     assert_eq!(platform["egressOnlyInternetGateway"]["externalName"], "eigw-0a440002");
-    assert_eq!(platform["tags"], json!({ "ipam": "acme" }));
     assert!(platform["subnetLayout"].get("ipv4PoolId").is_none());
     // Its one NAT gateway is in the second zone.
     assert_eq!(network(&result, "storefront-staging-eu")["nat"]["singleAzSuffix"], "b");
@@ -2485,7 +2828,12 @@ fn demo_networks_are_adopted_or_explained() {
         json!({
             "externalName": "vpc-0a220001",
             "managementPolicies": ["Observe"],
-            "forProvider": { "enableDnsHostnames": false },
+            "forProvider": {
+                "enableDnsSupport": true,
+                "enableDnsHostnames": false,
+                "instanceTenancy": "default",
+                "tags": { "Name": "log-archive" },
+            },
             "cidr": "10.2.0.0/16",
         })
     );
@@ -2493,7 +2841,7 @@ fn demo_networks_are_adopted_or_explained() {
     // off, so there are no gateways, no public route table, and NAT is off.
     let audit = network(&result, "audit-private");
     assert_eq!(
-        audit["subnetLayout"],
+        shape(&audit["subnetLayout"]),
         json!({
             "availabilityZones": ["a", "b"],
             "public": { "enabled": false },
@@ -2505,7 +2853,76 @@ fn demo_networks_are_adopted_or_explained() {
     assert!(audit.get("internetGateway").is_none());
     assert_eq!(audit["routeTables"]["externalNames"], json!({ "private-a": "rtb-0e330001pria", "private-b": "rtb-0e330001prib" }));
     assert_eq!(audit["nat"], json!({ "enabled": false, "strategy": "None" }));
-    assert!(misfit(&result, "fl-0e330001").contains("VPC vpc-0e330001 is adopted without it"));
+    // On dedicated hardware, with a flow log to a bucket that carries no tags.
+    assert_eq!(audit["vpc"]["forProvider"]["instanceTenancy"], "dedicated");
+    assert_eq!(
+        audit["flowLogs"],
+        json!({
+            "enabled": true,
+            "externalName": "fl-0e330001",
+            "managementPolicies": ["Observe"],
+            "config": { "destination": "s3", "logDestinationArn": "arn:aws:s3:::acme-flow-logs", "trafficType": "ALL" },
+            "forProvider": { "tags": {} },
+        })
+    );
+
+    // What each resource states for itself. Tags of AWS's own and the ones a
+    // provider left are not anyone's to state.
+    let tools = network(&result, "tools");
+    assert_eq!(tools["vpc"]["forProvider"]["tags"], json!({ "Name": "tools" }));
+    assert_eq!(
+        tools["nat"]["eipForProvider"],
+        json!({ "a": { "domain": "vpc", "tags": { "Name": "tools-nat-a-eip" } } })
+    );
+    assert_eq!(platform["vpc"]["forProvider"]["tags"], json!({ "Name": "platform", "ipam": "acme" }));
+    let storefront = network(&result, "storefront-prod");
+    assert_eq!(
+        storefront["subnetLayout"]["forProvider"]["private-b"],
+        json!({
+            "mapPublicIpOnLaunch": false,
+            "tags": { "Name": "storefront-prod-private-b", "env": "prod", "team": "storefront" },
+        })
+    );
+    assert!(storefront.get("tags").is_none());
+    // Public subnets that give no public IPs, and one that does not assign
+    // from its IPv6 range: both stay where the layout puts them.
+    let log_archive = network(&result, "log-archive");
+    assert_eq!(log_archive["subnetLayout"]["forProvider"]["public-a"]["mapPublicIpOnLaunch"], false);
+    let data = network(&result, "data-prod");
+    assert_eq!(data["subnetLayout"]["forProvider"]["public-a"]["assignIpv6AddressOnCreation"], false);
+    assert_eq!(data["subnetLayout"]["forProvider"]["public-b"]["assignIpv6AddressOnCreation"], true);
+    // Its flow log was made by log group name; the stream one is left out.
+    assert_eq!(
+        data["flowLogs"]["config"],
+        json!({
+            "destination": "cloudwatch",
+            "logDestinationArn": "arn:aws:logs:us-east-1:777777777777:log-group:/vpc/data-prod",
+            "iamRoleArn": "arn:aws:iam::777777777777:role/flow-logs",
+            "trafficType": "ALL",
+        })
+    );
+    assert_eq!(data["flowLogs"]["forProvider"], json!({ "tags": { "Name": "data-prod-flow-logs" } }));
+    // The attachment to the transit gateway, in the three private subnets.
+    assert_eq!(
+        network(&result, "core")["transitGateway"],
+        json!({
+            "enabled": true,
+            "externalName": "tgw-attach-0a440001",
+            "managementPolicies": ["Observe"],
+            "config": { "tgwId": "tgw-0a440001" },
+            "forProvider": {
+                "subnetIdRefs": [
+                    { "name": "acme-core-private-a" },
+                    { "name": "acme-core-private-b" },
+                    { "name": "acme-core-private-c" },
+                ],
+                "tags": {},
+            },
+        })
+    );
+    for id in ["tgw-attach-0a440001", "fl-0a770001", "fl-0e330001"] {
+        assert_eq!(adopted_by(&result, id), "Foundation/acme", "{id}");
+    }
 
     // What only a Network of its own can say.
     let mut own: Vec<(&str, &str)> = standalone(&result)
@@ -2527,7 +2944,7 @@ fn demo_networks_are_adopted_or_explained() {
     // A public subnet in one zone only, and on every subnet a /64 of the
     // VPC's Amazon-provided range, which only the one in zone b assigns from.
     assert_eq!(
-        own_network(&result, "analytics").document["spec"],
+        shape(&own_network(&result, "analytics").document["spec"]),
         json!({
             "region": "eu-west-1",
             "providerConfigRef": { "name": "data-prod", "kind": "ProviderConfig" },
@@ -2598,13 +3015,31 @@ fn demo_networks_are_adopted_or_explained() {
         edge["ipam"],
         json!({ "ipv6Gua": { "enabled": true, "poolId": "ipam-pool-0a1b2c3d4e5f6a7b4", "netmaskLength": 56 } })
     );
-    assert_eq!(edge["vpc"], json!({ "externalName": "vpc-0a440003", "managementPolicies": ["Observe"], "cidr": "10.44.0.0/16" }));
+    assert_eq!(
+        shape(&edge["vpc"]),
+        json!({ "externalName": "vpc-0a440003", "managementPolicies": ["Observe"], "cidr": "10.44.0.0/16" })
+    );
     assert_eq!(edge["subnetLayout"]["availabilityZones"], json!(["a", "b"]));
     assert_eq!(edge["subnetLayout"]["externalNames"]["private-b"], "subnet-0a440003prib");
     assert!(edge.get("subnets").is_none());
     assert_eq!(adopted_at(&result, "eigw-0a440003"), "spec.egressOnlyInternetGateway.externalName");
-    // A second public subnet in zone a.
+    // A second public subnet in zone a, which the attachment is in: named as
+    // the list names it.
     let dev = &own_network(&result, "dev").document["spec"];
+    assert_eq!(
+        dev["transitGateway"],
+        json!({
+            "enabled": true,
+            "externalName": "tgw-attach-0a990001",
+            "managementPolicies": ["Observe"],
+            "config": { "tgwId": "tgw-0a440001" },
+            "forProvider": {
+                "subnetIdRefs": [{ "name": "dev-private-b" }, { "name": "dev-private-c" }, { "name": "dev-public-a-2" }],
+                "tags": { "Name": "dev-to-core" },
+            },
+        })
+    );
+    assert_eq!(adopted_by(&result, "tgw-attach-0a990001"), "Network/dev");
     assert_eq!(dev["subnets"].as_array().unwrap().len(), 7);
     assert_eq!(dev["subnets"][6]["name"], "dev-public-a-2");
     assert_eq!(dev["subnets"][6]["externalName"], "subnet-0a990001dmz");
@@ -2615,6 +3050,20 @@ fn demo_networks_are_adopted_or_explained() {
     assert_eq!(shared["subnets"][0]["cidr"], "10.50.101.0/24");
     assert_eq!(shared["subnets"][3]["cidr"], "10.50.1.0/24");
     assert_eq!(shared["nat"]["externalNames"], json!({ "a": "nat-0a550001a" }));
+    assert_eq!(
+        shared["flowLogs"],
+        json!({
+            "enabled": true,
+            "externalName": "fl-0a550001",
+            "managementPolicies": ["Observe"],
+            "config": {
+                "destination": "s3",
+                "logDestinationArn": "arn:aws:s3:::acme-flow-logs/shared/",
+                "trafficType": "REJECT",
+            },
+            "forProvider": { "tags": { "Name": "shared-rejected" } },
+        })
+    );
 
     // No VPC is written twice.
     let mut written: Vec<String> = networks(&result)
@@ -2641,8 +3090,7 @@ fn demo_networks_are_adopted_or_explained() {
     for (id, wanted) in [
         ("rtb-0e880001old", "no subnet uses this route table"),
         ("vpce-0a770001s3", "has no VPC endpoints"),
-        ("fl-0a770001", "has no way to import an existing one"),
-        ("tgw-attach-0a440001", "has no way to import an existing one"),
+        ("fl-0a770001stream", "delivers to \"kinesis-data-firehose\""),
         ("vpc-cidr-assoc-0a440001second", "a second IPv4 range (100.64.0.0/16)"),
         ("rtb-0a440001prib/10.0.0.0/8", "sends 10.0.0.0/8 to tgw-0a440001"),
     ] {
@@ -2658,10 +3106,10 @@ fn demo_networks_are_adopted_or_explained() {
         Some("444444444444")
     );
 
-    // Adopted: tools 20, log-archive 18, audit-private 7, platform 21, core 18,
-    // core (eu) 15, storefront-prod 24, data-prod 21, staging 15; and on their
-    // own analytics 14, dev 22, edge 14, shared 20.
-    assert_eq!(counts(&result), (229, 43, 29));
+    // Adopted: tools 20, log-archive 18, audit-private 8, platform 21, core 19,
+    // core (eu) 15, storefront-prod 24, data-prod 22, staging 15; and on their
+    // own analytics 14, dev 23, edge 14, shared 21.
+    assert_eq!(counts(&result), (234, 41, 29));
 }
 
 #[test]
@@ -2677,7 +3125,7 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     assert!(networks(&result).iter().all(|network| network.get("ipam").is_none()));
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
     // "platform" with its 20 pieces and "edge" with its 13 are misfits now.
-    assert_eq!(counts(&result), (194, 78, 29));
+    assert_eq!(counts(&result), (199, 76, 29));
 }
 
 #[test]
@@ -2692,7 +3140,7 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (229, 43, 29));
+    assert_eq!(counts(&replayed), (234, 41, 29));
     assert_eq!(standalone(&replayed).len(), 4);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();
