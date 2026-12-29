@@ -131,8 +131,13 @@
 //!   `describe-flow-logs` answers carry no owner. They are taken to list only
 //!   the account's own resources; should one show up in a second account, it
 //!   is still counted once (first account wins).
-//! - An elastic IP is known only through the NAT gateway that uses it;
-//!   addresses on instances or lying unused are not read.
+//! - An elastic IP is counted only through the NAT gateway that uses it.
+//!   `describe-addresses` is read for what it says about those (their tags
+//!   and domain, which the plan check compares); addresses on instances or
+//!   lying unused are in the inventory and nowhere else. A failed read leaves
+//!   the addresses unknown and stops nothing: no VPC fits or misfits by them.
+//!   Answer shape, from the CLI reference: `Addresses[]`, each with
+//!   `AllocationId`, `Domain` and `Tags`.
 //! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
 //!   would be merged into every network this writes. In particular a
 //!   `networkDefaults.subnetLayout.public` or `.private` (which the XRD then
@@ -184,13 +189,14 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("ec2", "describe-internet-gateways"),
     ("ec2", "describe-egress-only-internet-gateways"),
     ("ec2", "describe-nat-gateways"),
+    ("ec2", "describe-addresses"),
     ("ec2", "describe-vpc-endpoints"),
     ("ec2", "describe-transit-gateway-vpc-attachments"),
     ("ec2", "describe-flow-logs"),
     ("ec2", "get-ipam-pool-allocations"),
 ];
 
-type Tags = BTreeMap<String, String>;
+pub type Tags = BTreeMap<String, String>;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Inventory {
@@ -220,6 +226,9 @@ pub struct RegionScan {
     pub internet_gateways: Vec<Gateway>,
     pub egress_only_gateways: Vec<Gateway>,
     pub nat_gateways: Vec<NatGateway>,
+    /// The elastic IPs of the region. `None` when they could not be read.
+    #[serde(default)]
+    pub addresses: Option<Vec<Address>>,
     pub endpoints: Vec<Endpoint>,
     pub transit_gateway_attachments: Vec<TransitGatewayAttachment>,
     pub flow_logs: Vec<FlowLog>,
@@ -327,6 +336,15 @@ pub struct NatGateway {
     pub tags: Tags,
 }
 
+/// An elastic IP.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Address {
+    pub allocation_id: String,
+    /// `vpc` for every address made since EC2-Classic went away.
+    pub domain: String,
+    pub tags: Tags,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Endpoint {
     pub id: String,
@@ -355,8 +373,50 @@ pub struct FlowLog {
 
 impl RegionScan {
     /// Resources without an owner in the answer are taken to be the account's own.
-    fn owns(&self, owner_id: &str) -> bool {
+    pub fn owns(&self, owner_id: &str) -> bool {
         owner_id.is_empty() || owner_id == self.account
+    }
+
+    /// What `describe-addresses` said of an elastic IP, when it was read and
+    /// listed it.
+    pub fn address(&self, allocation: &str) -> Option<&Address> {
+        self.addresses
+            .iter()
+            .flatten()
+            .find(|address| address.allocation_id == allocation)
+    }
+
+    /// How the ledger names one live resource read here: by kind and id, in
+    /// this account and region, with its `Name` tag when it has one. The plan
+    /// check builds the identity of what a managed resource imports with this
+    /// too, so the two cannot drift apart.
+    pub fn resource(&self, kind: &str, id: &str, tags: Option<&Tags>) -> Resource {
+        let resource = Resource::new(kind, id).in_account(&self.account).in_region(&self.region);
+        match tags.and_then(|tags| tags.get("Name")) {
+            Some(name) if !name.is_empty() => resource.named(name),
+            _ => resource,
+        }
+    }
+}
+
+/// The ledger piece of an elastic IP: by its allocation id, with its tags
+/// when the addresses of the region could be read.
+fn address_piece<'s>(scan: &'s RegionScan, allocation: &'s str) -> Piece<'s> {
+    let piece = Piece::new(scan, "ec2:elastic-ip", allocation);
+    match scan.address(allocation) {
+        Some(address) => piece.tagged(&address.tags),
+        None => piece,
+    }
+}
+
+impl Inventory {
+    /// The id of the IPAM pool that lists `cidr` as given to this VPC or
+    /// subnet (`kind` is `vpc` or `subnet`), when a pool the scan read does.
+    pub fn pool_of(&self, ipam: &ipam::Inventory, scan: &RegionScan, kind: &str, id: &str, cidr: &str) -> Option<String> {
+        let holder = pools::Holder { kind, id, account: &scan.account, region: &scan.region, cidr };
+        Pools::new(self.ipam_scanned, ipam, &self.pool_allocations, BTreeMap::new())
+            .source(&holder)
+            .map(|source| source.pool.id.clone())
     }
 }
 
@@ -572,6 +632,19 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
     }
     scan.pieces_read = true;
 
+    // Not through `pieces`: nothing is decided by an address, so a failed
+    // read (noted by `read`) must not leave the region's VPCs unjudged.
+    scan.addresses = ctx.read(call("describe-addresses")).map(|answer| {
+        list(&answer, "Addresses")
+            .iter()
+            .filter(|address| address["AllocationId"].is_string())
+            .map(|address| Address {
+                allocation_id: text(address, "AllocationId"),
+                domain: text(address, "Domain"),
+                tags: tags(address),
+            })
+            .collect()
+    });
     let mut pieces = |operation: &str, key: &str, id_key: &str| -> Vec<Value> {
         read_list(ctx, call(operation), key, id_key, &mut unread).unwrap_or_default()
     };
@@ -676,13 +749,7 @@ impl<'s> Piece<'s> {
 impl Books<'_> {
     fn enter(&mut self, piece: &Piece) -> Resource {
         self.entered.insert((piece.scan.region.clone(), piece.id.to_string()));
-        let resource = Resource::new(piece.kind, piece.id)
-            .in_account(&piece.scan.account)
-            .in_region(&piece.scan.region);
-        match piece.tags.and_then(|tags| tags.get("Name")) {
-            Some(name) if !name.is_empty() => resource.named(name),
-            _ => resource,
-        }
+        piece.scan.resource(piece.kind, piece.id, piece.tags)
     }
 
     fn entered(&self, scan: &RegionScan, id: &str) -> bool {
@@ -739,15 +806,22 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     // `None` is a default VPC.
     let mut verdicts = Vec::new();
     for scan in scans {
-        let mut vpcs: Vec<&Vpc> = scan.vpcs.iter().filter(|vpc| scan.owns(&vpc.owner_id)).collect();
-        // Sorted, so names given on a clash do not depend on the order AWS answers in.
-        vpcs.sort_by(|a, b| a.id.cmp(&b.id));
-        for vpc in vpcs {
+        for vpc in scan.vpcs.iter().filter(|vpc| scan.owns(&vpc.owner_id)) {
             let bundle = Bundle::of(scan, vpc);
             let verdict = (!vpc.is_default).then(|| verdict(out, scan, &bundle, &pools));
             verdicts.push((scan, bundle, verdict));
         }
     }
+    // Account by account as the scan read them, and within an account by VPC
+    // id, whichever region a VPC is in. The regions are read in the order
+    // `--region` names them, or the order AWS lists them in when it names
+    // none, and AWS answers in an order of its own; neither which of two VPCs
+    // keeps a name they both want nor the order the networks are written in
+    // may follow any of that.
+    let order = account_order(scans);
+    verdicts.sort_by(|(a, one, _), (b, other, _)| {
+        (order[a.account.as_str()], &one.vpc.id, &a.region).cmp(&(order[b.account.as_str()], &other.vpc.id, &b.region))
+    });
     let mut naming = Naming::default();
     for (scan, bundle, verdict) in &verdicts {
         if let Some(Ok((_, plan))) = verdict {
@@ -783,14 +857,28 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         unplaceable(&mut books, scan, bundle, &fate);
     }
 
-    // Then whatever is left: shared in from elsewhere, or belonging to no VPC here.
-    for scan in scans {
+    // Then whatever is left: shared in from elsewhere, or belonging to no VPC
+    // here. In an order of their own too, not the one the regions were read in.
+    let mut rest: Vec<&RegionScan> = scans.iter().collect();
+    rest.sort_by_key(|scan| (order[scan.account.as_str()], &scan.region));
+    for scan in rest {
         strays(&mut books, scan, &scanned);
     }
 
     if !networks.is_empty() {
         out.foundation.insert("networks".to_string(), Value::Array(networks));
     }
+}
+
+/// The place of every account among the accounts the scan read: the order
+/// the organization lists them in, which no region has a part in.
+fn account_order(scans: &[RegionScan]) -> BTreeMap<&str, usize> {
+    let mut order = BTreeMap::new();
+    for scan in scans {
+        let next = order.len();
+        order.entry(scan.account.as_str()).or_insert(next);
+    }
+    order
 }
 
 /// How generated manifests reach an account.
@@ -1131,8 +1219,12 @@ fn adopt<'a>(
                 // `classify` places a NAT gateway only when it has exactly one address.
                 for allocation in &gateway.allocation_ids {
                     eip_names.insert(zone.clone(), json!(allocation));
+                    // The package puts the network's tags on the address too.
+                    if let Some(address) = scan.address(allocation) {
+                        tagged.push(&address.tags);
+                    }
                     books.adopted(
-                        Piece::new(scan, "ec2:elastic-ip", allocation),
+                        address_piece(scan, allocation),
                         &xr,
                         at(&format!("nat.eipExternalNames.{zone}")),
                     );
@@ -1254,7 +1346,7 @@ fn adopt<'a>(
 fn nat_gateway(books: &mut Books, scan: &RegionScan, gateway: &NatGateway, reason: &str) {
     books.misfit(Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags), reason);
     for allocation in &gateway.allocation_ids {
-        books.misfit(Piece::new(scan, "ec2:elastic-ip", allocation), reason);
+        books.misfit(address_piece(scan, allocation), reason);
     }
 }
 
@@ -1360,7 +1452,7 @@ fn default_vpc(books: &mut Books, scan: &RegionScan, bundle: &Bundle) {
     for gateway in &bundle.nats {
         books.out_of_scope(Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags), &because);
         for allocation in &gateway.allocation_ids {
-            books.out_of_scope(Piece::new(scan, "ec2:elastic-ip", allocation), &because);
+            books.out_of_scope(address_piece(scan, allocation), &because);
         }
     }
 }
@@ -1486,7 +1578,7 @@ fn strays(books: &mut Books, scan: &RegionScan, scanned: &BTreeSet<&str>) {
         let piece = Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags);
         stray(books, scanned, piece, "", &gateway.vpc_id);
         for allocation in &gateway.allocation_ids {
-            stray(books, scanned, Piece::new(scan, "ec2:elastic-ip", allocation), "", &gateway.vpc_id);
+            stray(books, scanned, address_piece(scan, allocation), "", &gateway.vpc_id);
         }
     }
     for endpoint in &scan.endpoints {
