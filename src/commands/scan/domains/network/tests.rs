@@ -1056,6 +1056,42 @@ fn tags_are_the_ones_every_piece_carries() {
     assert!(network(&scan_site(&tidy(NatGateways::Single)), "main").get("tags").is_none());
 }
 
+/// The package puts the network's tags on the NAT gateway's address as well,
+/// so the address is one of the pieces. Its tags come from a read nothing
+/// else hangs on: when it fails, the VPC is adopted all the same.
+#[test]
+fn an_elastic_ip_is_one_of_the_pieces_that_carry_the_tags() {
+    let mut site = tidy(NatGateways::Single);
+    site.tag_everything("env", "prod");
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(network(&result, "main")["tags"], json!({ "env": "prod" }));
+    let address = &result.inventory.network.regions[0].addresses.as_ref().unwrap()[0];
+    assert_eq!((address.allocation_id.as_str(), address.domain.as_str()), ("eipalloc-1a", "vpc"));
+    assert_eq!(address.tags["env"], "prod");
+    assert_eq!(entry(&result, "eipalloc-1a").resource.name.as_deref(), Some("main-nat-a-eip"));
+
+    // The address lost the tag: a Network would put it back, so it is not written.
+    site.addresses[0]["Tags"].as_array_mut().unwrap().retain(|tag| tag["Key"] != "env");
+    assert!(network(&scan_site(&site), "main").get("tags").is_none());
+
+    // The addresses cannot be read: noted, and nothing else changes.
+    site.tag_everything("env", "prod");
+    let mut aws = lone_account();
+    site.install(&mut aws);
+    let call = AwsCall::new("ec2", "describe-addresses").account(ACCOUNT).region(REGION);
+    aws.fail(call, "UnauthorizedOperation", "You are not authorized.");
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    let noted = unread(&result);
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].call.starts_with("ec2 describe-addresses"), "{noted:?}");
+    assert!(result.inventory.network.regions[0].addresses.is_none());
+    assert_eq!(counts(&result), (20, 0, 1));
+    assert!(matches!(entry(&result, "eipalloc-1a").disposition, Disposition::Adopted { .. }));
+    assert_eq!(entry(&result, "eipalloc-1a").resource.name, None);
+    assert_eq!(network(&result, "main")["nat"]["eipExternalNames"], json!({ "a": "eipalloc-1a" }));
+}
+
 // ---------------------------------------------------------------------------
 // Reads that fail, answers that are thin
 // ---------------------------------------------------------------------------
@@ -2662,4 +2698,57 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     let inventory = serde_json::to_value(&live.inventory).unwrap();
     assert!(inventory["network"]["regions"].is_array());
     assert_eq!(inventory["network"]["ipam_scanned"], true);
+}
+
+/// The regions are read in the order `--region` gives, or in AWS's own when
+/// none is given. Two VPCs of the demo's network account, one in each region,
+/// are both called `core`; which of them keeps the name, and everything else
+/// that is written, must be the same whichever region is read first.
+#[test]
+fn nothing_written_depends_on_the_order_the_regions_are_read_in() {
+    let aws = synth::acme();
+    let backwards: Vec<&str> = synth::DEMO_REGIONS.iter().rev().copied().collect();
+    assert_ne!(backwards, synth::DEMO_REGIONS);
+    let forwards = scan(&aws, &only(&["ipam", "network"], synth::DEMO_REGIONS)).unwrap();
+    let backwards = scan(&aws, &only(&["ipam", "network"], &backwards)).unwrap();
+    // The regions really were read the other way round.
+    let first = |result: &ScanResult| result.inventory.network.regions[0].region.clone();
+    assert_ne!(first(&forwards), first(&backwards));
+
+    assert_eq!(outcome(&forwards), outcome(&backwards));
+    for result in [&forwards, &backwards] {
+        // The lower VPC id keeps the name.
+        assert_eq!(network(result, "core")["vpc"]["externalName"], "vpc-0a440001");
+        assert_eq!(network(result, "core")["region"], "us-east-1");
+        assert_eq!(network(result, "core-440001")["vpc"]["externalName"], "vpc-0e440001");
+        assert_eq!(network(result, "core-440001")["region"], "eu-west-1");
+    }
+}
+
+/// The same for the order AWS lists VPCs in within one region.
+#[test]
+fn a_name_two_vpcs_want_goes_to_the_lower_id_whatever_order_aws_answers_in() {
+    let names = |tags: [&str; 2]| {
+        let mut site = site();
+        for tag in tags {
+            site.layout(tag, "twin", "10.9.0.0/16", &["a"], NatGateways::None);
+        }
+        let result = scan_site(&site);
+        clean(&result);
+        let mut named: Vec<(String, String)> = networks(&result)
+            .iter()
+            .map(|network| {
+                let text = |value: &Value| value.as_str().unwrap().to_string();
+                (text(&network["vpc"]["externalName"]), text(&network["name"]))
+            })
+            .collect();
+        named.sort();
+        named
+    };
+    let wanted = vec![
+        ("vpc-0abc0001".to_string(), "twin".to_string()),
+        ("vpc-0abc0002".to_string(), "twin-bc0002".to_string()),
+    ];
+    assert_eq!(names(["0abc0001", "0abc0002"]), wanted);
+    assert_eq!(names(["0abc0002", "0abc0001"]), wanted);
 }
