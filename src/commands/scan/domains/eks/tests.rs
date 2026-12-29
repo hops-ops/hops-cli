@@ -89,7 +89,7 @@ fn demo_run_on(aws: &dyn AwsReader) -> Run {
         arn: "arn:aws:iam::111111111111:user/scanner".to_string(),
     };
     let organization = domains::organization::collect(&ctx);
-    let eks = collect(&ctx, &Scope { caller: &caller, organization: &organization });
+    let eks = collect(&ctx, &Scope { caller: &caller, organization: &organization, ipam: None });
     let inventory = domains::Inventory {
         caller,
         organization,
@@ -544,7 +544,7 @@ fn collect_and_map(aws: &dyn AwsReader, regions: &[&str], management_account: Op
     };
     let organization = domains::organization::Inventory::default();
     let inventory = domains::Inventory {
-        eks: collect(&ctx, &Scope { caller: &caller, organization: &organization }),
+        eks: collect(&ctx, &Scope { caller: &caller, organization: &organization, ipam: None }),
         ..domains::Inventory::default()
     };
     let mut out = MapCtx::new("acme", "default", "default");
