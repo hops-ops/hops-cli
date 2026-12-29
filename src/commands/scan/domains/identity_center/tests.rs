@@ -203,12 +203,26 @@ fn demo_instance_maps_to_observe_only_imports() {
     assert_eq!(
         usernames,
         [
+            "breakglass",
             "alice@acme.example",
             "bob@acme.example",
             "dave@acme.example",
             "erin@acme.example",
             "svc-deploy",
         ]
+    );
+    // A user name that is no Kubernetes name is stated beside its key.
+    assert_eq!(
+        entry(&spec["users"], "username", "breakglass"),
+        &json!({
+            "username": "breakglass",
+            "displayName": "Break Glass",
+            "firstName": "Break",
+            "lastName": "Glass",
+            "externalName": "c4d8a4e8-2008-70b3-8c1d-5e7f9a0b1c08",
+            "managementPolicies": ["Observe"],
+            "forProvider": { "userName": "_breakglass" },
+        })
     );
     assert_eq!(
         entry(&spec["users"], "username", "alice@acme.example"),
@@ -262,7 +276,22 @@ fn demo_instance_maps_to_observe_only_imports() {
             "DeveloperAccess",
             "ReadOnlyAccess",
             "SandboxAdmin",
+            "deprecated",
         ]
+    );
+    // A name that is no Kubernetes name is stated beside its key.
+    assert_eq!(
+        entry(&spec["permissionSets"], "name", "deprecated"),
+        &json!({
+            "name": "deprecated",
+            "description": "Kept for one old integration",
+            "externalName": "arn:aws:sso:::permissionSet/ssoins-7223a1b2c3d4e5f6/ps-0000000000000007,arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6",
+            "managementPolicies": ["Observe"],
+            "assignmentManagementPolicies": ["Observe"],
+            "forProvider": { "tags": {}, "name": "_Deprecated" },
+            "sessionDuration": "PT1H",
+            "managedPolicies": ["arn:aws:iam::aws:policy/job-function/ViewOnlyAccess"],
+        })
     );
     // Every assignment by account id and principal id: accounts in the
     // Foundation, the management account, the account outside it, and the
@@ -358,13 +387,58 @@ fn demo_instance_maps_to_observe_only_imports() {
 fn demo_instance_accounts_for_every_resource_once() {
     let result = acme(synth::DEMO_REGIONS);
     assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
-    assert_eq!(ours(&result).len(), 43);
-    assert_eq!(counts(&result, "sso:instance"), (1, 0, 0));
+    assert_eq!(ours(&result).len(), 56);
     assert_eq!(counts(&result, "identitystore:group"), (3, 0, 2));
-    assert_eq!(counts(&result, "identitystore:user"), (5, 1, 1));
+    assert_eq!(counts(&result, "identitystore:user"), (6, 1, 1));
     assert_eq!(counts(&result, "identitystore:group-membership"), (6, 1, 1));
-    assert_eq!(counts(&result, "sso:permission-set"), (6, 0, 0));
+    assert_eq!(counts(&result, "sso:permission-set"), (7, 0, 0));
     assert_eq!(counts(&result, "sso:account-assignment"), (16, 0, 0));
+
+    // The instance is named by the Foundation, not imported: nothing a
+    // package renders stands for it.
+    assert_eq!(counts(&result, "sso:instance"), (0, 0, 1));
+    assert_out_of_scope(
+        &result,
+        "sso:instance",
+        "",
+        "no package has a resource for it",
+    );
+
+    // What hangs off a permission set is a resource of its own, because the
+    // package renders one for each.
+    assert_eq!(counts(&result, "sso:managed-policy-attachment"), (7, 0, 0));
+    assert_eq!(
+        counts(&result, "sso:customer-managed-policy-attachment"),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        counts(&result, "sso:permission-set-inline-policy"),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        counts(&result, "sso:permissions-boundary-attachment"),
+        (2, 0, 0)
+    );
+    assert_adopted(
+        &result,
+        "sso:managed-policy-attachment",
+        "AdministratorAccess on AdministratorAccess",
+    );
+    assert_adopted(
+        &result,
+        "sso:customer-managed-policy-attachment",
+        "DeveloperGuardrails on DeveloperAccess",
+    );
+    assert_adopted(
+        &result,
+        "sso:permission-set-inline-policy",
+        "inline policy of ReadOnlyAccess",
+    );
+    assert_adopted(
+        &result,
+        "sso:permissions-boundary-attachment",
+        "permissions boundary of SandboxAdmin",
+    );
 
     for group in ["Auditors", "Marketing"] {
         assert_out_of_scope(
@@ -417,7 +491,7 @@ fn demo_instance_accounts_for_every_resource_once() {
 fn demo_instance_is_found_without_a_region_list() {
     let result = acme(&[]);
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
-    assert_eq!(ours(&result).len(), 43);
+    assert_eq!(ours(&result).len(), 56);
     assert_eq!(
         identity_center(&result),
         identity_center(&acme(synth::DEMO_REGIONS))
@@ -619,7 +693,7 @@ fn only_the_organizations_active_instance_is_read() {
     );
     let result = scan(&aws, &options(&[REGION])).unwrap();
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
-    assert_eq!(counts(&result, "sso:instance"), (1, 1, 0));
+    assert_eq!(counts(&result, "sso:instance"), (0, 1, 1));
     assert_misfit(
         &result,
         "sso:instance",
@@ -664,7 +738,7 @@ fn a_replicated_instance_is_read_once_in_its_primary_region() {
     );
     let result = scan(&aws, &options(&["ap-southeast-2", REGION])).unwrap();
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
-    assert_eq!(counts(&result, "sso:instance"), (1, 0, 0));
+    assert_eq!(counts(&result, "sso:instance"), (0, 0, 1));
     assert_eq!(identity_center(&result)["region"], REGION);
 }
 
@@ -1183,13 +1257,100 @@ fn policies_the_package_would_give_one_name_do_not_fit() {
         assert_misfit(&result, "sso:permission-set", name, "no name of its own");
     }
     assert_adopted(&result, "sso:permission-set", "Fine");
-    // Its assignments go with a permission set that does not fit.
+    // Its assignments and its policies go with a permission set that does
+    // not fit: each is a live resource nothing imports.
     assert_misfit(
         &result,
         "sso:account-assignment",
         "TwoFolders for",
         "permission set does not fit",
     );
+    assert_eq!(counts(&result, "sso:managed-policy-attachment"), (1, 2, 0));
+    assert_eq!(
+        counts(&result, "sso:customer-managed-policy-attachment"),
+        (1, 4, 0)
+    );
+    assert_misfit(
+        &result,
+        "sso:customer-managed-policy-attachment",
+        "Guard_Rails on TwoSpellings",
+        "permission set does not fit",
+    );
+}
+
+#[test]
+fn what_hangs_off_a_permission_set_is_known_by_the_providers_id() {
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store.group("g-1", "Admins", "", false);
+    let set = store
+        .set("Access", "Everything a set can hold")
+        .managed("arn:aws:iam::aws:policy/job-function/Billing")
+        .customer("Guardrails", "/team/")
+        .inline("{}")
+        .boundary("arn:aws:iam::aws:policy/PowerUserAccess")
+        .assign(MEMBER, "GROUP", "g-1")
+        .arn
+        .clone();
+    let instance = store.instance.arn.clone();
+    let result = scan_store(&store);
+
+    let id = |kind: &str| -> &str {
+        let found: Vec<_> = ours(&result)
+            .into_iter()
+            .filter(|entry| entry.resource.kind == kind)
+            .collect();
+        assert_eq!(found.len(), 1, "{kind}: {found:?}");
+        assert!(
+            matches!(found[0].disposition, Disposition::Adopted { .. }),
+            "{kind}"
+        );
+        &found[0].resource.id
+    };
+    assert_eq!(id("sso:permission-set"), set);
+    assert_eq!(
+        id("sso:managed-policy-attachment"),
+        format!("arn:aws:iam::aws:policy/job-function/Billing,{set},{instance}")
+    );
+    assert_eq!(
+        id("sso:customer-managed-policy-attachment"),
+        format!("Guardrails,/team/,{set},{instance}")
+    );
+    assert_eq!(
+        id("sso:permission-set-inline-policy"),
+        format!("{set},{instance}")
+    );
+    assert_eq!(
+        id("sso:permissions-boundary-attachment"),
+        format!("{set},{instance}")
+    );
+    assert_eq!(
+        id("sso:account-assignment"),
+        format!("g-1,GROUP,{MEMBER},AWS_ACCOUNT,{set},{instance}")
+    );
+}
+
+#[test]
+fn a_customer_managed_policy_with_a_comma_cannot_be_imported() {
+    // IAM allows a comma in a policy's name and path. The provider reads an
+    // attachment back by splitting its id at commas.
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store
+        .set("ByName", "A comma in the policy's name")
+        .customer("Read,Write", "/");
+    store
+        .set("ByPath", "A comma in the policy's path")
+        .customer("ReadWrite", "/a,b/");
+    store.set("Fine", "No comma").customer("ReadWrite", "/");
+    let result = scan_store(&store);
+
+    assert_eq!(counts(&result, "sso:permission-set"), (1, 2, 0));
+    assert_misfit(&result, "sso:permission-set", "ByName", "comma");
+    assert_misfit(&result, "sso:permission-set", "ByPath", "comma");
+    assert_eq!(
+        counts(&result, "sso:customer-managed-policy-attachment"),
+        (1, 2, 0)
+    );
+    assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
 }
 
 #[test]
@@ -1269,6 +1430,15 @@ fn a_permission_set_that_could_not_be_read_is_reported_and_does_not_fit() {
     );
     assert_adopted(&result, "sso:permission-set", "Seen");
     assert_adopted(&result, "sso:account-assignment", "Seen for");
+    // Nothing of an unread permission set is taken for an import.
+    for kind in [
+        "sso:managed-policy-attachment",
+        "sso:customer-managed-policy-attachment",
+        "sso:permission-set-inline-policy",
+        "sso:permissions-boundary-attachment",
+    ] {
+        assert_eq!(counts(&result, kind).0, 0, "{kind}");
+    }
 }
 
 #[test]
