@@ -68,7 +68,10 @@ pub struct Driver<'a> {
     pub renderer: &'a dyn Renderer,
     /// `status.atProvider` of the live resource a rendered managed resource
     /// imports, or `None` when it imports nothing live.
-    pub at_provider: &'a (dyn Fn(&Value) -> Option<Value> + Sync),
+    /// What the provider would observe of a managed resource, given the
+    /// other resources its XR rendered in the same pass (its references
+    /// resolve among them).
+    pub at_provider: &'a (dyn Fn(&Value, &[Value]) -> Option<Value> + Sync),
     pub max_passes: usize,
 }
 
@@ -151,13 +154,13 @@ impl Driver<'_> {
 
             let mut composed = Vec::new();
             let mut next_observed = Vec::new();
-            for resource in resources {
+            for resource in resources.iter().cloned() {
                 let name = resource_name(&resource).to_string();
                 if let Some((_, expansion)) = children.get(&name).filter(|(child, _)| *child == resource) {
                     next_observed.push(with_status(&resource, expansion.xr["status"].clone()));
                     composed.push(Composed::Xr(resource, expansion.clone()));
                 } else if resource["spec"]["forProvider"].is_object() {
-                    let status = match (self.at_provider)(&resource) {
+                    let status = match (self.at_provider)(&resource, &resources) {
                         Some(at_provider) => json!({ "atProvider": at_provider, "conditions": ready_conditions() }),
                         None => Value::Null,
                     };
@@ -376,7 +379,7 @@ pub(super) mod tests {
     }
 
     /// Live: organization `o-1` (root `r-1`) and accounts `a` and `b`.
-    pub fn live(resource: &Value) -> Option<Value> {
+    pub fn live(resource: &Value, _: &[Value]) -> Option<Value> {
         let id = resource["spec"]["externalName"].as_str()?;
         match (resource["kind"].as_str()?, id) {
             ("Organization", "o-1") => Some(json!({ "id": id, "rootId": "r-1" })),

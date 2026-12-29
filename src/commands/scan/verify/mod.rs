@@ -19,16 +19,17 @@
 //! A managed resource counts as adopted with zero planned change only when
 //! all of this holds:
 //! - `spec.managementPolicies` is exactly `["Observe"]`;
-//! - it carries a `crossplane.io/external-name` naming a live resource in the
-//!   inventory;
-//! - every field its composition sets under `spec.forProvider` equals the
-//!   live value, by the rules in `compare`.
+//! - the identifier the provider would look it up by (its
+//!   `crossplane.io/external-name`, or what the provider derives from its
+//!   fields; see `identity`) names a live resource in the inventory;
+//! - every field its composition sets under `spec.forProvider` and
+//!   `spec.initProvider` equals the live value, by the rules in `compare`,
+//!   after its references are resolved (`references`).
 //!
 //! Anything the check cannot establish counts against the number, never for
 //! it: an unregistered kind, an unresolved reference, a field the scan does
 //! not read, a composition that fails to render or does not settle, and a
-//! managed resource that renders no external name (a provider derives the
-//! identity of some kinds from their fields; which, is not modelled).
+//! managed resource whose identifier is not rendered and cannot be derived.
 //!
 //! # Assumptions
 //! - The environment has the `crossplane` CLI and a Docker daemon (see
@@ -39,15 +40,17 @@
 //! - A managed resource outside AWS (a `kubernetes.m.crossplane.io` Object,
 //!   a Helm release) is assumed to apply as rendered and is observed ready.
 //!   It is listed, not judged: this check cannot see a cluster.
-//! - `spec.initProvider` is not compared: it only takes part in a create,
-//!   which an observe-only import never does.
 //! - A live resource that a managed resource imports is observed `Ready`
 //!   and `Synced`, whatever its management policies: the steady state after
 //!   a successful import.
 //!
 //! # Limits
-//! - References (`...Ref`, `...Selector`) are not resolved. A resource that
-//!   sets a field through one is never counted as exact.
+//! - References (`...Ref`, `...Selector`) are resolved only within what the
+//!   plan rendered (`references`); one that points elsewhere, or at several
+//!   resources, stays unresolved and its resource is not counted as exact.
+//! - How the provider identifies a resource and what a reference copies
+//!   are read from one provider version (`identity`, `references`), not
+//!   from the version a cluster runs.
 //! - A render is given no required (extra) resources and no environment
 //!   configs. No package under `xrs/aws` asks for any today; one that did
 //!   would render as if they were absent.
@@ -61,9 +64,11 @@
 
 mod compare;
 mod expand;
+mod identity;
 mod live;
 mod packages;
 mod plan;
+mod references;
 mod render;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -113,18 +118,46 @@ fn check_with(
     keep: &dyn Fn(&serde_json::Value) -> bool,
 ) -> PlanReport {
     let inventory = &result.inventory;
-    let at_provider = |resource: &serde_json::Value| plan::observed_at_provider(resource, inventory);
+    // The Foundation's own provider config, as the scan wrote it.
+    let ambiguous = result
+        .manifests
+        .iter()
+        .find(|manifest| manifest.document["kind"] == "Foundation")
+        .and_then(|foundation| foundation.document["spec"]["providerConfigRef"]["name"].as_str())
+        .and_then(|own| {
+            let member_account = live::ambiguous_provider_config(inventory, own)?;
+            Some(plan::Ambiguous { provider_config: own.to_string(), member_account })
+        });
+    let ambiguous = ambiguous.as_ref();
+    let at_provider = |resource: &serde_json::Value, siblings: &[serde_json::Value]| {
+        plan::observed_at_provider(resource, siblings, inventory, ambiguous)
+    };
     let driver = Driver {
         packages,
         renderer,
         at_provider: &at_provider,
         max_passes: MAX_PASSES,
     };
-    let xrs = result
+    let expansions: Vec<_> = result
         .manifests
         .iter()
         .filter(|manifest| keep(&manifest.document))
-        .map(|manifest| plan::xr_plan(&manifest.path, &driver.expand(&manifest.document), inventory))
+        .map(|manifest| (manifest, driver.expand(&manifest.document)))
+        .collect();
+    // Judged only once everything is rendered: a reference may point at a
+    // resource another generated XR composes.
+    let mut rendered = Vec::new();
+    for (_, expansion) in &expansions {
+        plan::rendered(expansion, &expand::label(&expansion.xr), &mut rendered);
+    }
+    let pool: Vec<references::Rendered> = rendered
+        .iter()
+        .map(|(owner, resource)| references::Rendered { owner, resource })
+        .collect();
+    let context = plan::Context { inventory, pool: &pool, packages, ambiguous };
+    let xrs = expansions
+        .iter()
+        .map(|(manifest, expansion)| plan::xr_plan(&manifest.path, expansion, &context))
         .collect();
     plan::report(xrs, &result.ledger)
 }
@@ -133,6 +166,7 @@ fn check_with(
 mod tests {
     use super::expand::tests::{composed, FakeRenderer, ORGANIZATIONS};
     use super::packages::tests::{temp_dir, write_package};
+    use super::compare::Why;
     use super::plan::Status;
     use super::render::{parse_output, Rendered};
     use super::*;
@@ -192,7 +226,9 @@ mod tests {
 
     fn check_fixed(result: &ScanResult, resources: Vec<Value>) -> PlanReport {
         let dir = temp_dir();
-        write_package(&dir, "foundation", "Foundation", "");
+        // The fake renderer ignores it; the check reads it to say where a kind is written.
+        let template = "---\napiVersion: organizations.aws.m.upbound.io/v1beta1\nkind: OrganizationalUnit\nmetadata: {}\n";
+        write_package(&dir, "foundation", "Foundation", template);
         let packages = Packages::discover(&dir).unwrap();
         let renderer = FakeRenderer::new(move |xr: &Value, _: &BTreeMap<String, Value>| {
             Ok(Rendered { xr: xr.clone(), resources: resources.clone() })
@@ -226,7 +262,7 @@ mod tests {
             ("log-archive", Status::AdoptedWithDifferences),
             ("audit", Status::NotObserveOnly),
             ("ghost", Status::WouldCreate),
-            ("delegated-admin-0", Status::NoExternalName),
+            ("delegated-admin-0", Status::CouldNotCheck),
             ("scp", Status::CouldNotCheck),
             ("acme-pc-audit", Status::OutsideAws),
             ("management", Status::AdoptedExact),
@@ -236,11 +272,14 @@ mod tests {
         let totals = &report.totals;
         assert_eq!(totals.managed_resources, 9);
         assert_eq!(
-            (totals.adopted_exact, totals.adopted_with_differences, totals.would_create, totals.no_external_name),
-            (3, 1, 1, 1)
+            (totals.adopted_exact, totals.adopted_with_differences, totals.would_create, totals.would_not_find),
+            (3, 1, 1, 0)
         );
-        assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 1, 1));
-        assert_eq!(report.unchecked_kinds, BTreeMap::from([("Policy.organizations.aws.m.upbound.io".to_string(), 1)]));
+        assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 2, 1));
+        assert_eq!(
+            report.unchecked_kinds,
+            BTreeMap::from([("Policy.organizations.aws.m.upbound.io".to_string(), 1)])
+        );
     }
 
     #[test]
@@ -285,7 +324,7 @@ mod tests {
         assert_eq!(audit.live.as_ref().unwrap().id, "333333333333");
 
         assert!(named("ghost").detail.contains("no live Account with the id `000000000000`"));
-        assert!(named("delegated-admin-0").detail.contains("no external name"));
+        assert!(named("delegated-admin-0").detail.contains("`accountId` is not set"));
         assert!(named("scp").detail.contains("no plan check is registered for Policy.organizations.aws.m.upbound.io"));
     }
 
@@ -299,11 +338,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_external_name_is_no_external_name() {
+    fn an_empty_external_name_is_no_external_name_at_all() {
         let mut resources = every_outcome();
         resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = json!("");
         let report = check_fixed(&demo_scan(), resources);
-        assert_eq!(status_of(&report, "ou-security"), Status::NoExternalName);
+        assert_eq!(status_of(&report, "ou-security"), Status::WouldNotFind);
     }
 
     #[test]
@@ -367,9 +406,9 @@ mod tests {
             "### Not observe-only",
             "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
             "### Imports nothing the scan saw",
-            "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: renders no external name, so what it would import is unknown",
-            "| organizations:account | `Foundation/acme` | 6 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none of them with this id |",
-            "| organizations:delegated-administrator | `Foundation/acme` | 1 | `444444444444/ipam.amazonaws.com` at `spec.delegatedAdministrators` | no managed resource kind is registered as importing organizations:delegated-administrator, so the check cannot tell whether Foundation/acme renders one (of its 9 managed resources, 1 could not be checked and 1 have no external name) |",
+            "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: its identifier is not known: the provider derives the identifier of a DelegatedAdministrator from its fields, and `accountId` is not set",
+            "| organizations:account | `Foundation/acme` | 6 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none known to be this one: 4 with another id |",
+"| organizations:delegated-administrator | `Foundation/acme` | 1 | `444444444444/ipam.amazonaws.com` at `spec.delegatedAdministrators` | Foundation/acme rendered 1 DelegatedAdministrator.organizations.aws.m.upbound.io, none known to be this one: 1 whose identifier could not be worked out |",
             "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
             "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | not read by the scan |",
             "- `Policy.organizations.aws.m.upbound.io`: 1",
@@ -385,6 +424,94 @@ mod tests {
         assert_eq!(json["xrs"][0]["resources"][2]["status"], "adopted-with-differences");
         assert_eq!(json["xrs"][0]["resources"][2]["differences"][0]["why"], "differs");
         assert_eq!(json["xrs"][0]["resources"][2]["live"]["id"], "222222222222");
+    }
+
+    #[test]
+    fn a_resource_the_provider_could_not_find_is_a_package_gap_with_its_template() {
+        let mut resources = every_outcome();
+        resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = Value::Null;
+        let report = check_fixed(&demo_scan(), resources);
+        let unit = report.xrs[0].resources.iter().find(|resource| resource.name == "ou-security").unwrap();
+        assert_eq!(unit.status, Status::WouldNotFind);
+        assert!(unit.detail.starts_with("would not find the live resource: the package renders no external name and the provider cannot derive one"));
+        assert!(unit.detail.contains("provider-upjet-aws v2.11.0 config/externalname.go line 2310: `aws_organizations_organizational_unit` is `config.IdentifierFromProvider`"), "{}", unit.detail);
+        assert_eq!(unit.template.len(), 1);
+        assert!(unit.template[0].ends_with("foundation/functions/render/100-main.yaml.gotmpl:3"), "{:?}", unit.template);
+        assert_eq!(unit.external_name, None);
+        assert_eq!(report.totals.would_not_find, 1);
+        let markdown = report.markdown();
+        assert!(markdown.contains("### Would not find the live resource"));
+        assert!(markdown.contains("foundation/functions/render/100-main.yaml.gotmpl:3`"), "{markdown}");
+        // It is not counted as adopted with zero planned change.
+        assert_eq!(report.headline.exact, 1);
+    }
+
+    #[test]
+    fn references_are_resolved_before_a_resource_is_identified_and_compared() {
+        let observe = json!(["Observe"]);
+        let mut account = managed("Account", "log-archive", Some("222222222222"), observe.clone(), json!({
+            "name": "Log Archive",
+            // Not a reference the provider resolves: it stays, with the reason.
+            "parentIdRef": { "name": "ou-security" },
+        }));
+        let network = managed("Account", "network", Some("444444444444"), observe.clone(), json!({ "name": "Network" }));
+        account["spec"]["initProvider"] = json!({ "email": "someone-else@acme.example" });
+        let delegated = |account: &str| {
+            // The provider derives this identifier from fields, one of them a reference.
+            managed("DelegatedAdministrator", &format!("delegated-{account}"), None, observe.clone(), json!({
+                "servicePrincipal": "ipam.amazonaws.com",
+                "accountIdRef": { "name": account },
+            }))
+        };
+        let resources = vec![account, network, delegated("network"), delegated("log-archive"), delegated("nobody")];
+        let report = check_fixed(&demo_scan(), resources);
+        let named = |name: &str| report.xrs[0].resources.iter().find(|resource| resource.name == name).unwrap();
+
+        // Resolved, identified, found live and compared, with no external name rendered.
+        let found = named("delegated-network");
+        assert_eq!(found.external_name.as_deref(), Some("444444444444/ipam.amazonaws.com"));
+        assert_eq!((found.status, found.differences.len()), (Status::AdoptedExact, 0));
+        assert_eq!(found.live.as_ref().unwrap().kind, "organizations:delegated-administrator");
+        // Resolved to an account that is not a delegated administrator.
+        let other = named("delegated-log-archive");
+        assert_eq!(other.external_name.as_deref(), Some("222222222222/ipam.amazonaws.com"));
+        assert_eq!(other.status, Status::WouldCreate);
+        // Not resolvable, so not identifiable; the reason travels with it.
+        let lost = named("delegated-nobody");
+        assert_eq!((lost.status, lost.external_name.as_deref()), (Status::CouldNotCheck, None));
+        assert!(lost.detail.contains("`accountId` is not set"), "{}", lost.detail);
+        assert!(lost.detail.contains("`spec.forProvider.accountIdRef` is unresolved: no Account named `nobody` was rendered"), "{}", lost.detail);
+
+        let account = named("log-archive");
+        assert_eq!(account.status, Status::AdoptedWithDifferences);
+        let found: Vec<(&str, Why)> = account.differences.iter().map(|d| (d.path.as_str(), d.why)).collect();
+        assert_eq!(
+            found,
+            [("spec.forProvider.parentIdRef", Why::Reference), ("spec.initProvider.email", Why::Differs)]
+        );
+        assert!(account.differences[0].note.as_deref().unwrap().contains("no resolver for it is known"));
+        assert_eq!(account.differences[1].live, Some(json!("aws+logs@acme.example")));
+    }
+
+    #[test]
+    fn a_provider_config_named_like_a_member_account_proves_nothing() {
+        let mut scan = demo_scan();
+        scan.manifests[0].document["spec"]["providerConfigRef"]["name"] = json!("log-archive");
+        let mut resources = every_outcome();
+        for resource in &mut resources {
+            resource["spec"]["providerConfigRef"] = json!({ "name": "log-archive", "kind": "ProviderConfig" });
+        }
+        // One that uses another provider config is judged as ever.
+        resources[1]["spec"]["providerConfigRef"]["name"] = json!("default");
+        let report = check_fixed(&scan, resources);
+        assert_eq!(status_of(&report, "ou-security"), Status::AdoptedExact);
+        let organization = report.xrs[0].resources.iter().find(|resource| resource.name == "acme").unwrap();
+        assert_eq!(organization.status, Status::CouldNotCheck);
+        assert_eq!(
+            organization.detail,
+            "which account it is in is not known: provider config `log-archive` is the Foundation's own and also the one the Foundation creates for member account 222222222222"
+        );
+        assert_eq!(report.headline.exact, 1);
     }
 
     #[test]
@@ -408,7 +535,7 @@ mod tests {
             .unwrap();
         assert_eq!((unit.xr.as_str(), unit.path.as_str()), ("Foundation/acme", "spec.organizationalUnits"));
         assert!(unit.reason.contains("rendered no OrganizationalUnit.organizations.aws.m.upbound.io"), "{}", unit.reason);
-        assert!(unit.reason.contains("(1 of its resources could not be checked"), "{}", unit.reason);
+        assert!(unit.reason.contains("(2 of its resources could not be checked"), "{}", unit.reason);
 
         // Rendered, but without an external name.
         let mut resources = every_outcome();
@@ -419,7 +546,16 @@ mod tests {
             .iter()
             .find(|missing| missing.live.kind == "organizations:organizational-unit")
             .unwrap();
-        assert!(unit.reason.contains("without an external name (1 of them)"), "{}", unit.reason);
+        assert!(unit.reason.contains("1 without an external name, which the provider could not find"), "{}", unit.reason);
+
+        // A ledger kind no registered managed resource kind imports.
+        let mut ledger = crate::commands::scan::core::Ledger::default();
+        ledger.adopted(crate::commands::scan::core::Resource::new("test:thing", "t-1"), "Foundation/acme", "spec.things");
+        let report = plan::report(check_fixed(&scan, every_outcome()).xrs, &ledger);
+        assert_eq!(
+            report.adopted_but_not_imported[0].reason,
+            "no managed resource kind is registered as importing test:thing, so the check cannot tell whether Foundation/acme renders one (of its 9 managed resources, 2 could not be checked and 0 would not be found)"
+        );
 
         // The XR that adopted it was not rendered.
         let report = check_with(&scan, &Packages::default(), &FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("unused".to_string())), &|_| false);

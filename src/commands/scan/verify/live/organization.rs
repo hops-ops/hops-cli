@@ -34,6 +34,13 @@ pub(super) const KINDS: &[Kind] = &[
         sets: &[],
         live: account,
     },
+    Kind {
+        group: GROUP,
+        kind: "DelegatedAdministrator",
+        ledger: "organizations:delegated-administrator",
+        sets: &[],
+        live: delegated_administrator,
+    },
 ];
 
 fn organization(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
@@ -104,6 +111,26 @@ fn account(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live
     })
 }
 
+/// The provider derives this identifier from the fields,
+/// `<account id>/<service principal>`, which is also the ledger's id.
+fn delegated_administrator(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
+    let (account_id, service_principal) = external_name.split_once('/')?;
+    let admin = inventory
+        .organization
+        .delegated_admins
+        .iter()
+        .find(|admin| admin.account_id == account_id && admin.service_principal == service_principal)?;
+    Some(Live {
+        resource: Resource::new("organizations:delegated-administrator", external_name),
+        at_provider: json!({
+            "id": external_name,
+            "accountId": admin.account_id,
+            "servicePrincipal": admin.service_principal,
+        }),
+        unread: &[],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +162,17 @@ mod tests {
         assert_eq!(account.at_provider["name"], "Log Archive");
         assert_eq!(account.at_provider["parentId"], "ou-demo-security");
         assert!(super::account(inventory, "000000000000", &rendered).is_none());
+    }
+
+    #[test]
+    fn a_delegated_administrator_is_found_by_account_and_service() {
+        let result = demo();
+        let rendered = Value::Null;
+        let admin = delegated_administrator(&result.inventory, "444444444444/ipam.amazonaws.com", &rendered).unwrap();
+        assert_eq!(admin.resource, Resource::new("organizations:delegated-administrator", "444444444444/ipam.amazonaws.com"));
+        assert_eq!(admin.at_provider["servicePrincipal"], "ipam.amazonaws.com");
+        assert!(delegated_administrator(&result.inventory, "444444444444/sso.amazonaws.com", &rendered).is_none());
+        assert!(delegated_administrator(&result.inventory, "444444444444", &rendered).is_none());
     }
 
     #[test]

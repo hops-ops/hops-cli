@@ -7,11 +7,19 @@
 //!
 //! The rules (the whole normalization; there is nothing else):
 //! - **Objects** are compared key by key, over the rendered keys only.
-//! - **`tags`** (a key named `tags`, at any depth) is one value, not an
-//!   object of fields: AWS replaces the whole map. So a live tag the
-//!   composition does not set is a difference too (it would be removed).
-//!   Live tags whose key starts with `aws:` are ignored: AWS owns them and
-//!   nobody can set or remove them.
+//! - **Maps** are one value, not an object of fields: the provider sends
+//!   the whole map, so a live entry the composition does not set is a
+//!   difference too (it would be removed). A map is a key named `tags`, at
+//!   any depth (in a nested block or a list item too), and every object the
+//!   kind's registry entry names in `sets` (`resourceTags`, `labels`): a
+//!   map is a set of entries. A rendered object that is neither is a block,
+//!   compared key by key; the two cannot be told apart without the
+//!   provider's schema, which is why a kind declares its maps.
+//!   Under a key named `tags`, live entries whose key starts with `aws:`
+//!   are ignored: AWS owns them and nobody can set or remove them. A
+//!   declared map gets no such allowance.
+//! - **`tagsAll`** is never compared: the provider computes it (the tags
+//!   plus the provider config's default tags) and no composition can set it.
 //! - **Lists** are compared in order and by length, except the lists the
 //!   kind's registry entry names as sets, which are compared as multisets.
 //! - **Scalars**: a number and a string are the same when the string is
@@ -21,10 +29,15 @@
 //! - **Empty is absent**: a rendered `null`, `""`, `[]` or `{}` equals a live
 //!   field that is absent or empty. The providers' Terraform layer cannot
 //!   tell these apart. A rendered `false` or `0` is not empty.
-//! - **References** (`...Ref`, `...Refs`, `...Selector`) are resolved by
-//!   Crossplane at run time against other objects in the cluster. The plan
-//!   check does not resolve them, so each is reported as unchecked and its
-//!   resource is not counted as exact.
+//! - **References** (`...Ref`, `...Refs`, `...Selector`) are resolved
+//!   before the comparison, within the rendered set (`references.rs`); the
+//!   field they fill is then compared like any other. One that could not be
+//!   resolved is still here: it is reported as unchecked, with the reason,
+//!   and its resource is not counted as exact.
+//! - **`spec.initProvider`** is compared by the same rules as
+//!   `spec.forProvider`. An import never applies it, but once the resource
+//!   is managed the provider does, so a value there that is not the live
+//!   one is a planned change waiting.
 //! - A rendered field with no live value is a difference. It says "not read
 //!   by the scan" when the kind's synthesizer declares the field unread, and
 //!   "no live value" otherwise.
@@ -42,7 +55,7 @@ pub enum Why {
     NoLiveValue,
     /// The composition sets it; the scan does not read it, so it cannot be compared.
     NotRead,
-    /// Set through a reference the plan check does not resolve.
+    /// Set through a reference the plan check could not resolve.
     Reference,
 }
 
@@ -55,11 +68,24 @@ pub struct Difference {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Value>,
     pub why: Why,
+    /// For an unresolved reference: why it could not be resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
+/// What a managed resource's `spec.forProvider` sets that is not known to
+/// equal `live`. `sets` is the kind's (`live::Kind`). For the domains' tests
+/// of their kinds; the check itself goes through [`differences_at`].
+#[cfg(test)]
 pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
+    differences_at("spec.forProvider", for_provider, live, sets)
+}
+
+/// `root` is where `parameters` sits in the managed resource:
+/// `spec.forProvider` or `spec.initProvider`.
+pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
     let mut walk = Walk { sets, unread: live.unread, found: Vec::new() };
-    walk.value("spec.forProvider", "", for_provider, Some(&live.at_provider));
+    walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
     walk.found.sort_by(|a, b| a.path.cmp(&b.path));
     walk.found
@@ -124,6 +150,7 @@ impl Walk<'_> {
             rendered: rendered.clone(),
             live: live.cloned(),
             why,
+            note: None,
         });
     }
 
@@ -137,11 +164,19 @@ impl Walk<'_> {
         }
     }
 
+    /// A field's value.
     fn value(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         let is_tags = schema.rsplit('.').next() == Some("tags");
-        if let (true, Value::Object(tags)) = (is_tags, rendered) {
-            return self.tags(path, schema, tags, live);
+        if let (true, Value::Object(map)) = (is_tags || self.sets.contains(&schema), rendered) {
+            return self.map(path, schema, map, live, is_tags);
         }
+        self.item(path, schema, rendered, live);
+    }
+
+    /// A field's value that is not a map, or one item of a list. An item
+    /// has its list's `schema`, and an object there is a block: `sets`
+    /// names the list, not a map.
+    fn item(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         if is_empty(rendered) && live.is_none_or(is_empty) {
             return;
         }
@@ -153,7 +188,7 @@ impl Walk<'_> {
                     let path = child_path(path, key);
                     if is_reference(key) {
                         self.note(&path, value, None, Why::Reference);
-                    } else {
+                    } else if key != "tagsAll" {
                         let live = live.and_then(|live| live.get(key));
                         self.value(&path, &child_schema(schema, key), value, live);
                     }
@@ -172,7 +207,7 @@ impl Walk<'_> {
                     self.note(path, rendered, live, Why::Differs);
                 } else {
                     for (index, (item, live_item)) in items.iter().zip(live_items).enumerate() {
-                        self.value(&format!("{path}[{index}]"), schema, item, Some(live_item));
+                        self.item(&format!("{path}[{index}]"), schema, item, Some(live_item));
                     }
                 }
             }
@@ -188,7 +223,9 @@ impl Walk<'_> {
         }
     }
 
-    fn tags(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>) {
+    /// A map the provider replaces whole. `aws_owned`: live `aws:` entries
+    /// are nobody's to set or remove.
+    fn map(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>, aws_owned: bool) {
         let empty = Map::new();
         let live_tags = match live {
             None | Some(Value::Null) => &empty,
@@ -208,7 +245,7 @@ impl Walk<'_> {
             }
         }
         for (key, live_value) in live_tags {
-            if !tags.contains_key(key) && !key.starts_with("aws:") {
+            if !tags.contains_key(key) && !(aws_owned && key.starts_with("aws:")) {
                 self.note(&child_path(path, key), &Value::Null, Some(live_value), Why::Differs);
             }
         }
@@ -224,7 +261,7 @@ impl Walk<'_> {
         items.iter().all(|item| {
             let found = unmatched.iter().position(|live_item| {
                 let mut probe = Walk { sets: self.sets, unread: self.unread, found: Vec::new() };
-                probe.value("", schema, item, Some(live_item));
+                probe.item("", schema, item, Some(live_item));
                 probe.found.is_empty()
             });
             found.map(|index| unmatched.swap_remove(index)).is_some()
@@ -264,6 +301,7 @@ mod tests {
                 rendered: json!("log-archive"),
                 live: Some(json!("Log Archive")),
                 why: Why::Differs,
+                note: None,
             }]
         );
     }
@@ -329,22 +367,77 @@ mod tests {
                     path: "spec.forProvider.tags.cost-center".to_string(),
                     rendered: Value::Null,
                     live: Some(json!("42")),
-                    why: Why::Differs,
+                    why: Why::Differs, note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags.team".to_string(),
                     rendered: json!("platform"),
                     live: Some(json!("data")),
-                    why: Why::Differs,
+                    why: Why::Differs, note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags[hops.ops.com.ai/managed]".to_string(),
                     rendered: json!("true"),
                     live: None,
-                    why: Why::NoLiveValue,
+                    why: Why::NoLiveValue, note: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_declared_map_is_one_value_like_tags_but_keeps_aws_entries() {
+        let rendered = json!({ "resourceTags": {}, "block": { "a": 1 } });
+        let observed = live(json!({
+            "resourceTags": { "team": "data", "aws:created-by": "x" },
+            "block": { "a": 1, "b": 2 },
+        }));
+        // Undeclared, both are blocks: only what is rendered is compared.
+        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
+        let found = differences(&rendered, &observed, &["resourceTags"]);
+        assert_eq!(
+            paths(&found),
+            vec![
+                ("spec.forProvider.resourceTags.team", Why::Differs),
+                ("spec.forProvider.resourceTags[aws:created-by]", Why::Differs),
+            ]
+        );
+        // Declared by its path, so not a map of the same name elsewhere.
+        let nested = json!({ "rule": [{ "resourceTags": {} }] });
+        let observed = live(json!({ "rule": [{ "resourceTags": { "team": "data" } }] }));
+        assert_eq!(differences(&nested, &observed, &["resourceTags"]), Vec::new());
+        let found = differences(&nested, &observed, &["rule.resourceTags"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].resourceTags.team", Why::Differs)]);
+    }
+
+    #[test]
+    fn tags_in_nested_blocks_are_maps_and_tags_all_is_never_compared() {
+        let rendered = json!({
+            "tagsAll": { "team": "platform" },
+            "tagSpecifications": [{ "resourceType": "instance", "tags": {}, "tagsAll": { "x": "y" } }],
+            "launchTemplate": { "tags": { "team": "platform" } },
+        });
+        let observed = live(json!({
+            "tagsAll": { "team": "data", "default": "tag" },
+            "tagSpecifications": [{ "resourceType": "instance", "tags": { "team": "data" } }],
+            "launchTemplate": { "tags": { "team": "platform", "aws:eks:cluster-name": "core" } },
+        }));
+        let found = differences(&rendered, &observed, &[]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications[0].tags.team", Why::Differs)]);
+        // Inside a set too: the item with other tags is not the same item.
+        let found = differences(&rendered, &observed, &["tagSpecifications"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications", Why::Differs)]);
+    }
+
+    #[test]
+    fn a_list_named_tags_or_named_as_a_set_holds_blocks_not_maps() {
+        // Tags as a list of blocks (an Auto Scaling group's), and a set of blocks.
+        let rendered = json!({ "tags": [{ "key": "team" }], "rule": [{ "port": 80 }] });
+        let observed = live(json!({
+            "tags": [{ "key": "team", "value": "data", "propagateAtLaunch": true }],
+            "rule": [{ "port": 80, "id": "r-1" }],
+        }));
+        assert_eq!(differences(&rendered, &observed, &["rule", "tags"]), Vec::new());
     }
 
     #[test]
