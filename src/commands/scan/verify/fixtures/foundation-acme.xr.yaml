@@ -1,0 +1,67 @@
+apiVersion: aws.hops.ops.com.ai/v1alpha1
+kind: Foundation
+metadata:
+  name: acme
+  namespace: default
+spec:
+  accounts:
+  - email: aws+logs@acme.example
+    externalName: '222222222222'
+    name: log-archive
+    ou: Security
+  - email: aws+audit@acme.example
+    externalName: '333333333333'
+    name: audit
+    ou: Security
+  - email: aws+network@acme.example
+    externalName: '444444444444'
+    name: network
+    ou: Infrastructure
+  - email: aws+shared@acme.example
+    externalName: '555555555555'
+    name: shared-services
+    ou: Infrastructure
+  - email: aws+store-prod@acme.example
+    externalName: '666666666666'
+    name: storefront-prod
+    ou: Workloads/Prod
+  - email: aws+data-prod@acme.example
+    externalName: '777777777777'
+    name: data-prod
+    ou: Workloads/Prod
+  - email: aws+store-staging@acme.example
+    externalName: '888888888888'
+    name: storefront-staging
+    ou: Workloads/NonProd
+  - email: aws+dev@acme.example
+    externalName: '999999999999'
+    name: dev
+    ou: Workloads/NonProd
+  delegatedAdministrators:
+  - account: network
+    servicePrincipal: ipam.amazonaws.com
+  managementPolicies:
+  - Observe
+  organization:
+    awsServiceAccessPrincipals:
+    - cloudtrail.amazonaws.com
+    - ipam.amazonaws.com
+    - ram.amazonaws.com
+    - sso.amazonaws.com
+    externalName: o-acme0demo1
+    managementPolicies:
+    - Observe
+  organizationalUnits:
+  - externalName: ou-demo-security
+    path: Security
+  - externalName: ou-demo-infra
+    path: Infrastructure
+  - externalName: ou-demo-workloads
+    path: Workloads
+  - externalName: ou-demo-prod
+    path: Workloads/Prod
+  - externalName: ou-demo-nonprod
+    path: Workloads/NonProd
+  providerConfigRef:
+    kind: ProviderConfig
+    name: default
