@@ -248,8 +248,8 @@ impl OrgBuilder {
 /// The `--demo` organization: mostly tidy, with the untidy corners real
 /// organizations have (an account under the root, an OU name with a space,
 /// a closed account, tags on some units and accounts and none on others, an
-/// account that joined by invitation, a service delegated to an account
-/// that is not in the Foundation).
+/// account that joined by invitation, a service still delegated to the
+/// closed account, which is not in the Foundation).
 pub fn acme() -> MemoryAws {
     let mut org = OrgBuilder::new("o-acme0demo1", "111111111111");
     let root = org.root();
@@ -298,6 +298,8 @@ pub fn acme() -> MemoryAws {
     }
     org.delegate("444444444444", "ipam.amazonaws.com");
     org.delegate("121212121212", "sso.amazonaws.com");
+    // Closed while it was still registered: the delegation is still there.
+    org.delegate("141414141414", "cloudtrail.amazonaws.com");
 
     let mut aws = org.build();
     // Each scanned domain adds its own made-up resources.

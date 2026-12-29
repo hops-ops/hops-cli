@@ -108,7 +108,7 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
         })
     );
 
-    // Parents come before children, and the OU with a space is left out.
+    // Parents come before children. The OU with a space has a key of its own.
     let paths: Vec<&str> = spec["organizationalUnits"]
         .as_array()
         .unwrap()
@@ -117,7 +117,15 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
         .collect();
     assert_eq!(
         paths,
-        ["Security", "Infrastructure", "Workloads", "Workloads/Prod", "Workloads/NonProd"]
+        ["Security", "Infrastructure", "Workloads", "Sandbox-Area", "Workloads/Prod", "Workloads/NonProd"]
+    );
+    assert_eq!(
+        spec["organizationalUnits"][3],
+        json!({
+            "path": "Sandbox-Area",
+            "externalName": "ou-demo-sandbox",
+            "forProvider": { "name": "Sandbox Area", "tags": {} },
+        })
     );
     // A unit states its tags, and that it has none.
     assert_eq!(
@@ -128,7 +136,7 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
 
     // An account's name is a key; its name and tags in AWS are stated.
     let accounts = spec["accounts"].as_array().unwrap();
-    assert_eq!(accounts.len(), 8);
+    assert_eq!(accounts.len(), 10);
     let account = |id: &str| accounts.iter().find(|account| account["externalName"] == id).unwrap();
     assert_eq!(
         account("666666666666"),
@@ -144,13 +152,15 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
         })
     );
     assert_eq!(account("222222222222")["forProvider"], json!({ "name": "Log Archive", "tags": {} }));
+    assert_eq!(account("131313131313")["ou"], "Sandbox-Area");
 
     // An account of the Foundation by its key, any other by its id.
     assert_eq!(
         spec["delegatedAdministrators"],
         json!([
+            { "servicePrincipal": "cloudtrail.amazonaws.com", "accountId": "141414141414" },
             { "servicePrincipal": "ipam.amazonaws.com", "account": "network" },
-            { "servicePrincipal": "sso.amazonaws.com", "accountId": "121212121212" },
+            { "servicePrincipal": "sso.amazonaws.com", "account": "sandbox" },
         ])
     );
 
@@ -163,7 +173,7 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
 fn every_resource_is_accounted_for_once_with_a_reason() {
     let result = scan(&synth::acme(), &options()).unwrap();
     // Organization kinds only; other domains test their own resources.
-    // 1 organization + 6 units + 12 accounts + 2 delegations + 3 policies,
+    // 1 organization + 6 units + 12 accounts + 3 delegations + 3 policies,
     // one of them attached to the root
     let mut counts = (0, 0, 0);
     for entry in &result.ledger.entries {
@@ -175,16 +185,15 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
             }
         }
     }
-    assert_eq!(counts, (16, 6, 3));
+    assert_eq!(counts, (20, 3, 3));
 
     assert!(matches!(disposition(&result, "111111111111"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "141414141414"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "p-FullAWSAccess"), Disposition::OutOfScope { .. }));
-    assert!(matches!(disposition(&result, "121212121212/sso.amazonaws.com"), Disposition::Adopted { .. }));
+    for id in ["ou-demo-sandbox", "121212121212", "131313131313", "141414141414/cloudtrail.amazonaws.com"] {
+        assert!(matches!(disposition(&result, id), Disposition::Adopted { .. }), "{id}");
+    }
     for (id, fragment) in [
-        ("ou-demo-sandbox", "Sandbox Area"),
-        ("121212121212", "organizational unit does not fit"),
-        ("131313131313", "organizational unit does not fit"),
         ("p-demo0001", "no resource for an organization policy"),
         ("p-demo0002", "no resource for an organization policy"),
         ("r-demo:p-demo0001", "attached to the root or to an organizational unit"),
@@ -217,19 +226,30 @@ fn an_account_directly_under_the_root_is_adopted_without_an_ou() {
 }
 
 #[test]
-fn a_unit_below_a_misfit_is_a_misfit_too() {
+fn a_unit_whose_name_cannot_be_a_key_gets_one_and_states_its_name() {
     let mut org = OrgBuilder::new("o-test", "100000000001");
     let root = org.root();
     let odd = org.unit(&root, "ou-odd", "Odd_Name");
     let child = org.unit(&odd, "ou-child", "Fine");
+    org.unit(&child, "ou-eu", "Prod: EU");
+    org.unit(&root, "ou-ab12-cdef", "???");
     org.account(&child, "100000000002", "App", "app@example.com", "ACTIVE");
     let result = scan(&org.build(), &options()).unwrap();
 
-    assert!(matches!(disposition(&result, "ou-child"), Disposition::Misfit { .. }));
-    assert!(matches!(disposition(&result, "100000000002"), Disposition::Misfit { .. }));
     let spec = &foundation(&result)["spec"];
-    assert!(spec.get("organizationalUnits").is_none());
-    assert!(spec.get("accounts").is_none());
+    assert_eq!(
+        spec["organizationalUnits"],
+        json!([
+            { "path": "Odd-Name", "externalName": "ou-odd", "forProvider": { "name": "Odd_Name", "tags": {} } },
+            // Nothing in the name can be a key: the id is one.
+            { "path": "ou-ab12-cdef", "externalName": "ou-ab12-cdef", "forProvider": { "name": "???", "tags": {} } },
+            // Its own name is its key, so the package's default name is right.
+            { "path": "Odd-Name/Fine", "externalName": "ou-child", "forProvider": { "tags": {} } },
+            { "path": "Odd-Name/Fine/Prod-EU", "externalName": "ou-eu", "forProvider": { "name": "Prod: EU", "tags": {} } },
+        ])
+    );
+    assert_eq!(spec["accounts"][0]["ou"], "Odd-Name/Fine");
+    assert_eq!(result.ledger.counts().1, 0);
 }
 
 /// A scan of the organization alone: no other domain reads.
@@ -452,11 +472,17 @@ fn no_account_key_is_the_name_of_the_foundations_own_provider_config() {
 }
 
 #[test]
-fn units_whose_paths_would_render_one_resource_name_are_not_both_adopted() {
-    let paths = |reversed: bool| {
+fn units_whose_paths_would_render_one_resource_name_get_keys_that_do_not() {
+    let units = |reversed: bool| {
         let mut org = OrgBuilder::new("o-test", "100000000001");
         let root = org.root();
-        let mut top = vec![("ou-1", "Workloads"), ("ou-2", "Workloads-Prod"), ("ou-4", "workloads"), ("ou-5", "Trailing-")];
+        let mut top = vec![
+            ("ou-1", "Workloads"),
+            ("ou-2", "Workloads Prod"),
+            ("ou-4", "workloads"),
+            ("ou-5", "Trailing-"),
+            ("ou-6", "Trailing"),
+        ];
         if reversed {
             top.reverse();
         }
@@ -466,36 +492,51 @@ fn units_whose_paths_would_render_one_resource_name_are_not_both_adopted() {
         org.unit("ou-1", "ou-3", "Prod");
         org.account("ou-3", "100000000002", "App", "app@example.com", "ACTIVE");
         let result = organization_of(&org.build());
-        let mut paths: Vec<String> = foundation(&result)["spec"]["organizationalUnits"]
+        let spec = &foundation(&result)["spec"];
+        assert_eq!(spec["accounts"][0]["ou"], "Workloads/Prod");
+        let mut units: Vec<(String, String, String)> = spec["organizationalUnits"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|unit| unit["path"].as_str().unwrap().to_string())
+            .map(|unit| {
+                let text = |value: &Value| value.as_str().unwrap_or("(the key)").to_string();
+                (text(&unit["externalName"]), text(&unit["path"]), text(&unit["forProvider"]["name"]))
+            })
             .collect();
-        paths.sort();
-        // `ou-workloads-prod` is Workloads-Prod's: it is nearer the root.
-        assert!(reason(&result, "ou-3").contains("already has the resource name `ou-workloads-prod`"));
-        assert_eq!(reason(&result, "100000000002"), "its organizational unit does not fit");
-        // Of two at one depth, the one with the lower id keeps the name.
-        assert!(reason(&result, "ou-4").contains("already has the resource name `ou-workloads`"));
-        assert!(reason(&result, "ou-5").contains("not ending in a hyphen"));
-        paths
+        units.sort();
+        units
     };
-    assert_eq!(paths(false), ["Workloads", "Workloads-Prod"]);
-    assert_eq!(paths(true), ["Workloads", "Workloads-Prod"]);
+    let expected = [
+        ("ou-1", "Workloads", "(the key)"),
+        // A unit with a plain path keeps it: `ou-workloads-prod` is not
+        // taken by the unit above it whose name had to change.
+        ("ou-2", "Workloads-Prod-ou-2", "Workloads Prod"),
+        ("ou-3", "Workloads/Prod", "(the key)"),
+        // Of two plain names that differ only by case, the lower id keeps its own.
+        ("ou-4", "workloads-ou-4", "workloads"),
+        ("ou-5", "Trailing-ou-5", "Trailing-"),
+        ("ou-6", "Trailing", "(the key)"),
+    ]
+    .map(|(id, path, name)| (id.to_string(), path.to_string(), name.to_string()));
+    assert_eq!(units(false), expected);
+    assert_eq!(units(true), expected);
 }
 
 #[test]
-fn a_path_too_long_for_a_resource_name_does_not_fit() {
+fn a_path_too_long_for_a_resource_name_does_not_fit_nor_does_what_is_below_it() {
     let mut org = OrgBuilder::new("o-test", "100000000001");
     let mut parent = org.root();
-    for depth in 1..=5 {
+    for depth in 1..=6 {
         parent = org.unit(&parent, &format!("ou-{depth}"), &"x".repeat(23));
     }
+    org.account(&parent, "100000000002", "App", "app@example.com", "ACTIVE");
     let result = organization_of(&org.build());
-    // Four levels are 4 * 23 + 3 = 95 characters, five are 119; 97 fit.
+    // Four levels are 4 * 23 + 3 = 95 characters and fit in the 97 there
+    // are. A fifth does not, by its name (119) or by its id (100).
     assert!(matches!(disposition(&result, "ou-4"), Disposition::Adopted { .. }));
-    assert!(reason(&result, "ou-5").contains("its path is 119 characters long, and the resource name the Organization package makes of it can hold 97"));
+    assert!(reason(&result, "ou-5").starts_with("no key for it gives a resource name the Organization package can use"));
+    assert_eq!(reason(&result, "ou-6"), "its parent organizational unit does not fit");
+    assert_eq!(reason(&result, "100000000002"), "its organizational unit does not fit");
 }
 
 #[test]

@@ -10,7 +10,9 @@
 //! - the organization: its feature set, the policy types enabled on its
 //!   root and the services with trusted access, each stated even when empty,
 //!   because the packages' defaults are not "none";
-//! - an organizational unit: `path` is a key, `forProvider.tags` its tags;
+//! - an organizational unit: `path` is a key, `forProvider.tags` its tags,
+//!   and `forProvider.name` its name in AWS when that cannot be the key
+//!   ("Sandbox Area" is `Sandbox-Area`);
 //! - an account: `name` is a key (a Kubernetes name), `forProvider.name` its
 //!   name in AWS, `forProvider.tags` its tags. With no `ou` it sits directly
 //!   under the root;
@@ -27,11 +29,9 @@
 //!   [`PROVIDER_TAGS`] to the provider.
 //!
 //! What does not fit:
-//! - a unit whose name cannot be its path key (letters, digits, hyphens),
-//!   and everything below it. The package could hold one under another key,
-//!   with its name in `forProvider.name`; the scan does not write that yet;
-//! - a unit whose path would render the resource name of another: the
-//!   Organization package names a unit `ou-<path, lowercased, "/" as "-">`;
+//! - a unit so deep, or with names so long, that no key gives it a resource
+//!   name of 100 characters (the Organization package names a unit
+//!   `ou-<path, lowercased, "/" as "-">`), and everything below it;
 //! - an organization with no unit, member account or delegated
 //!   administrator: the Foundation renders an Organization only to hold one;
 //! - policies and what they are attached to: Hops has no resource for them.
@@ -462,26 +462,50 @@ fn can_be_key(name: &str) -> bool {
     !name.is_empty() && !name.ends_with('-') && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 }
 
+/// `text` as a key: its letters and digits, with one hyphen for every run
+/// of anything else between them. Empty when it has no letter or digit.
+fn as_key(text: &str) -> String {
+    let mut key = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch);
+        } else if !key.is_empty() && !key.ends_with('-') {
+            key.push('-');
+        }
+    }
+    key.trim_end_matches('-').to_string()
+}
+
 /// The Foundation path of every unit, by unit id, or why it has none.
 ///
-/// Paths are given out in (depth, id) order, so which of two units keeps a
-/// contested path depends on the units alone.
+/// A unit's key is its name as a key ([`as_key`]: "Sandbox Area" is
+/// `Sandbox-Area`, and most names are their own key), or that with the
+/// unit's id after it, or the id alone: the first that gives a resource
+/// name no other unit has. Where the key is not the name, the name is
+/// stated in `forProvider.name`.
+///
+/// Keys are given out to units whose whole path is plain names first, then
+/// nearer the root first, then in id order. So which of two units keeps a
+/// contested key depends on the units alone, and a unit with a plain path
+/// keeps it whatever its neighbours are called.
 fn unit_paths(org: &Inventory) -> BTreeMap<&str, Result<String, String>> {
     let is_root = |id: &str| org.roots.iter().any(|root| root.id == id);
     let by_id: BTreeMap<&str, &Unit> = org.units.iter().map(|unit| (unit.id.as_str(), unit)).collect();
-    // `None` for a unit that does not lead up to a root, which AWS never lists.
-    let depth = |unit: &Unit| {
-        let (mut at, mut depth) = (unit, 1);
+    // (some name on the way down is not a key, depth). `None` for a unit
+    // that does not lead up to a root, which AWS never lists.
+    let place = |unit: &Unit| {
+        let (mut at, mut depth, mut renamed) = (unit, 1, !can_be_key(&unit.name));
         while !is_root(&at.parent_id) {
             at = by_id.get(at.parent_id.as_str())?;
             depth += 1;
+            renamed |= !can_be_key(&at.name);
             if depth > org.units.len() {
                 return None;
             }
         }
-        Some(depth)
+        Some((renamed, depth))
     };
-    let mut order: Vec<(usize, &Unit)> = org.units.iter().filter_map(|unit| Some((depth(unit)?, unit))).collect();
+    let mut order: Vec<((bool, usize), &Unit)> = org.units.iter().filter_map(|unit| Some((place(unit)?, unit))).collect();
     order.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
 
     let mut taken = BTreeSet::new();
@@ -495,25 +519,25 @@ fn unit_paths(org: &Inventory) -> BTreeMap<&str, Result<String, String>> {
                 continue;
             }
         };
-        let path = format!("{parent}{}", unit.name);
-        let resource_name = unit_resource_name(&path);
-        let found = if !can_be_key(&unit.name) {
-            Err(format!(
-                "the name \"{}\" cannot be its key in a Foundation OU path (letters, digits and hyphens only, not ending in a hyphen), and the scan does not write another key for it yet",
-                unit.name
-            ))
-        } else if resource_name.len() > LONGEST_UNIT_RESOURCE_NAME {
-            Err(format!(
-                "its path is {} characters long, and the resource name the Organization package makes of it can hold {}",
-                path.len(),
-                LONGEST_UNIT_RESOURCE_NAME - "ou-".len()
-            ))
-        } else if !taken.insert(resource_name.clone()) {
-            Err(format!(
-                "another organizational unit already has the resource name `{resource_name}`: the Organization package tells paths apart without case, and reads `/` as `-`"
-            ))
-        } else {
-            Ok(path)
+        let (name, id) = (as_key(&unit.name), as_key(&unit.id));
+        let both = if name.is_empty() || id.is_empty() { String::new() } else { format!("{name}-{id}") };
+        let found = [&name, &both, &id]
+            .into_iter()
+            .filter(|key| !key.is_empty())
+            .map(|key| format!("{parent}{key}"))
+            .find(|path| {
+                let resource_name = unit_resource_name(path);
+                resource_name.len() <= LONGEST_UNIT_RESOURCE_NAME && !taken.contains(&resource_name)
+            });
+        let found = match found {
+            Some(path) => {
+                taken.insert(unit_resource_name(&path));
+                Ok(path)
+            }
+            None => Err(format!(
+                "no key for it gives a resource name the Organization package can use: `{}` and the ones that carry its id are taken, or longer than {LONGEST_UNIT_RESOURCE_NAME} characters",
+                unit_resource_name(&format!("{parent}{name}"))
+            )),
         };
         paths.insert(&unit.id, found);
     }
@@ -654,8 +678,16 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         match paths.get(unit.id.as_str()) {
             Some(Ok(path)) => {
                 let mut entry = json!({ "path": path, "externalName": unit.id });
+                let mut for_provider = Map::new();
+                // The package takes the last part of the path for the name.
+                if path.rsplit('/').next() != Some(unit.name.as_str()) {
+                    for_provider.insert("name".to_string(), json!(unit.name));
+                }
                 if let Some(tags) = &unit.tags {
-                    entry["forProvider"] = json!({ "tags": stated_tags(tags) });
+                    for_provider.insert("tags".to_string(), stated_tags(tags));
+                }
+                if !for_provider.is_empty() {
+                    entry["forProvider"] = Value::Object(for_provider);
                 }
                 units.push(entry);
                 out.ledger.adopted(resource, &foundation, "spec.organizationalUnits");
