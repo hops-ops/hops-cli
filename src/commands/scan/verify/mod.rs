@@ -12,6 +12,10 @@
 //!    adopted with zero planned change, out of all live resources of kinds
 //!    Hops models (the ledger's adopted + misfit).
 //!
+//! Packages are looked up by the kind of each XR, in the packages directory
+//! [`check`] is given; a kind can be taken from another checkout instead (a
+//! package's unreleased branch) by naming that checkout as an override.
+//!
 //! A managed resource counts as adopted with zero planned change only when
 //! all of this holds:
 //! - `spec.managementPolicies` is exactly `["Observe"]`;
@@ -22,7 +26,9 @@
 //!
 //! Anything the check cannot establish counts against the number, never for
 //! it: an unregistered kind, an unresolved reference, a field the scan does
-//! not read, a composition that fails to render or does not settle.
+//! not read, a composition that fails to render or does not settle, and a
+//! managed resource that renders no external name (a provider derives the
+//! identity of some kinds from their fields; which, is not modelled).
 //!
 //! # Assumptions
 //! - The environment has the `crossplane` CLI and a Docker daemon (see
@@ -85,16 +91,21 @@ use self::packages::Packages;
 pub use self::plan::PlanReport;
 use self::render::{CrossplaneRender, Renderer};
 use super::ScanResult;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Renders every generated XR and compares it with what the scan saw.
 ///
 /// `packages_dir` is the directory holding the Hops packages (`xrs` or
-/// `xrs/aws`). The error is about the environment (no packages, no
-/// `crossplane`, no Docker); what goes wrong with a single XR is in the
-/// report, under that XR's problems.
-pub fn check(result: &ScanResult, packages_dir: &Path) -> Result<PlanReport, String> {
-    let packages = Packages::discover(packages_dir)?;
+/// `xrs/aws`, or an export of them). Each directory in `overrides` holds
+/// package checkouts that replace, kind by kind, the ones under
+/// `packages_dir`: this is how a kind is rendered from an unreleased branch
+/// (a package's git worktree) while the rest come from elsewhere.
+///
+/// The error is about the environment (no packages, no `crossplane`, no
+/// Docker); what goes wrong with a single XR is in the report, under that
+/// XR's problems.
+pub fn check(result: &ScanResult, packages_dir: &Path, overrides: &[PathBuf]) -> Result<PlanReport, String> {
+    let packages = Packages::discover_with(packages_dir, overrides)?;
     let renderer = CrossplaneRender::new()?;
     Ok(check_with(result, &packages, &renderer))
 }
@@ -126,7 +137,6 @@ mod tests {
     use crate::commands::scan::{scan, synth, ScanOptions};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
     use std::time::Instant;
 
     pub fn demo_scan() -> ScanResult {
@@ -135,6 +145,9 @@ mod tests {
             namespace: "default",
             provider_config: "default",
             regions: Vec::new(),
+            // The organization is always scanned; naming no real domain
+            // leaves it alone, which is all these tests model.
+            only: vec!["organization alone".to_string()],
         };
         scan(&synth::acme(), &options).unwrap()
     }
@@ -223,7 +236,7 @@ mod tests {
             ("log-archive", Status::AdoptedWithDifferences),
             ("audit", Status::NotObserveOnly),
             ("ghost", Status::WouldCreate),
-            ("delegated-admin-0", Status::WouldCreate),
+            ("delegated-admin-0", Status::NoExternalName),
             ("scp", Status::CouldNotCheck),
             ("acme-pc-audit", Status::OutsideAws),
             ("management", Status::AdoptedExact),
@@ -233,8 +246,8 @@ mod tests {
         let totals = &report.totals;
         assert_eq!(totals.managed_resources, 9);
         assert_eq!(
-            (totals.adopted_exact, totals.adopted_with_differences, totals.would_create),
-            (3, 1, 2)
+            (totals.adopted_exact, totals.adopted_with_differences, totals.would_create, totals.no_external_name),
+            (3, 1, 1, 1)
         );
         assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 1, 1));
         assert_eq!(report.unchecked_kinds, BTreeMap::from([("Policy.organizations.aws.m.upbound.io".to_string(), 1)]));
@@ -296,11 +309,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_external_name_imports_nothing() {
+    fn an_empty_external_name_is_no_external_name() {
         let mut resources = every_outcome();
         resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = json!("");
         let report = check_fixed(&demo_scan(), resources);
-        assert_eq!(status_of(&report, "ou-security"), Status::WouldCreate);
+        assert_eq!(status_of(&report, "ou-security"), Status::NoExternalName);
     }
 
     #[test]
@@ -360,8 +373,10 @@ mod tests {
             "| Adopted, with differences | 1 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
             "### Not observe-only",
-            "- `Account/audit` in Foundation/acme: managementPolicies is [*]",
-            "### Would create a new resource",
+            "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
+            "### Imports nothing the scan saw",
+            "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: renders no external name, so what it would import is unknown",
+            "- 6 organizations:account, for example organizations:account `444444444444` (Network)",
             "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
             "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | not read by the scan |",
             "- `Policy.organizations.aws.m.upbound.io`: 1",
@@ -385,8 +400,11 @@ mod tests {
     //
     //   cargo test --bin hops-cli scan::verify -- --ignored --nocapture
     //
-    // The packages are looked for in $HOPS_PACKAGES_DIR, else in `xrs/aws`
-    // next to an ancestor of this crate (the hops meta repo layout).
+    // Where the packages come from:
+    //   HOPS_PACKAGES_DIR       directory holding the packages; default:
+    //                           `xrs/aws` next to an ancestor of this crate
+    //   HOPS_PACKAGE_OVERRIDES  colon-separated package checkouts that
+    //                           replace, kind by kind, the ones above
     // ------------------------------------------------------------------
 
     fn packages_dir() -> PathBuf {
@@ -400,13 +418,13 @@ mod tests {
             .expect("set HOPS_PACKAGES_DIR to the directory holding the Hops packages")
     }
 
-    fn foundation(result: &ScanResult) -> &Value {
-        &result
-            .manifests
-            .iter()
-            .find(|manifest| manifest.document["kind"] == "Foundation")
-            .expect("a Foundation manifest")
-            .document
+    fn package_overrides() -> Vec<PathBuf> {
+        std::env::var("HOPS_PACKAGE_OVERRIDES")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect()
     }
 
     /// `up composition render` stamps conditions with the clock and
@@ -429,103 +447,115 @@ mod tests {
         value
     }
 
-    /// The fixture is what `up composition render --include-full-xr` printed
-    /// for the demo Foundation with nothing observed, run on a copy of
-    /// `xrs/aws/foundation` (branch fix/member-account-providerconfig-disable,
-    /// commit 7499739). It goes stale when that package's templates or the
-    /// demo organization change; regenerate it the same way then.
+    /// The evidence that inline templates through the stock
+    /// function-go-templating render what `up`'s built function renders.
+    ///
+    /// `fixtures/foundation-acme.xr.yaml` is a Foundation (the demo
+    /// organization before the other domains were added) and
+    /// `fixtures/foundation-acme-first-pass.up.yaml` is what
+    /// `up composition render --include-full-xr` printed for it with nothing
+    /// observed, run on a copy of `xrs/aws/foundation` at commit 7499739
+    /// (branch fix/member-account-providerconfig-disable). The test holds
+    /// only against that commit's templates: point HOPS_PACKAGES_DIR (or an
+    /// override) at them, and regenerate both files when comparing another.
     #[test]
-    #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn crossplane_render_matches_up_composition_render_for_the_demo_foundation() {
-        let result = demo_scan();
-        let xr = foundation(&result);
-        let packages = Packages::discover(&packages_dir()).unwrap();
-        let package = packages.find(xr).unwrap().expect("the foundation package");
+    #[ignore = "needs crossplane, Docker and the foundation package at commit 7499739"]
+    fn crossplane_render_matches_up_composition_render() {
+        let xr: Value = serde_yaml::from_str(include_str!("fixtures/foundation-acme.xr.yaml")).unwrap();
+        let packages = Packages::discover_with(&packages_dir(), &package_overrides()).unwrap();
+        let package = packages.find(&xr).unwrap().expect("the foundation package");
         let renderer = CrossplaneRender::new().unwrap();
 
         let started = Instant::now();
-        let rendered = renderer.render(package, xr, &[]).unwrap();
+        let rendered = renderer.render(package, &xr, &[]).unwrap();
         println!("one crossplane render: {:.1?}", started.elapsed());
 
-        let expected = parse_output(include_str!("fixtures/foundation-acme-first-pass.up.yaml"), xr).unwrap();
+        let expected = parse_output(include_str!("fixtures/foundation-acme-first-pass.up.yaml"), &xr).unwrap();
         assert_eq!(rendered.resources.len(), 1, "first layer: the Organization XR");
         assert_eq!(without_transition_times(rendered.xr), without_transition_times(expected.xr));
         assert_eq!(rendered.resources, expected.resources);
     }
 
     /// The driver feeds an XR's own status back only to packages whose
-    /// templates may read it. None of these do; if one starts to, this says
-    /// so (the plan stays right, each of its XRs just costs a pass more).
+    /// templates may read it. This lists the ones that may (the plan stays
+    /// right either way; each of their XRs costs a render pass more).
     #[test]
     #[ignore = "needs the Hops packages"]
-    fn the_organization_packages_do_not_read_their_own_status() {
-        let packages = Packages::discover(&packages_dir()).unwrap();
+    fn which_packages_may_read_their_own_status() {
+        let packages = Packages::discover_with(&packages_dir(), &package_overrides()).unwrap();
         for kind in ["Foundation", "Organization", "Account"] {
             let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
             let package = packages.find(&xr).unwrap().unwrap_or_else(|| panic!("no package for {kind}"));
+            println!("{kind}: {} reads its own status: {}", package.root.display(), package.reads_own_status);
             assert!(!package.reads_own_status, "{kind}");
         }
     }
 
+    /// Runs the plan check on a whole scan and prints the report. This is
+    /// how to run it until `check` is wired into `hops scan`:
+    ///
+    ///   HOPS_SCAN_REPLAY=<dir saved by --record>   (unset: the demo organization)
+    ///   HOPS_SCAN_NAME=<--name of that scan>       (default: acme)
+    ///   HOPS_SCAN_REGIONS=us-east-1,eu-west-1      (default: as `hops scan` would)
+    ///   HOPS_SCAN_ONLY=network,eks                 (default: every domain)
+    ///   HOPS_SCAN_DUMP_DEMO=<dir>                  (writes the demo's answers there, in
+    ///                                               the layout HOPS_SCAN_REPLAY reads)
+    ///   HOPS_PLAN_OUT=<dir>                        (writes plan.md and plan.json there)
+    ///   cargo test --bin hops-cli scan::verify::tests::plan_for_a_scan -- --ignored --nocapture
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn the_demo_organization_plan() {
-        let result = demo_scan();
+    fn plan_for_a_scan() {
+        let list = |name: &str| -> Vec<String> {
+            std::env::var(name)
+                .unwrap_or_default()
+                .split(',')
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let name = std::env::var("HOPS_SCAN_NAME").unwrap_or_else(|_| "acme".to_string());
+        let replay = std::env::var("HOPS_SCAN_REPLAY").ok();
+        let mut regions = list("HOPS_SCAN_REGIONS");
+        if replay.is_none() && regions.is_empty() {
+            regions = synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect();
+        }
+        let options = ScanOptions {
+            name: &name,
+            namespace: "default",
+            provider_config: "default",
+            regions,
+            only: list("HOPS_SCAN_ONLY"),
+        };
+        let result = match &replay {
+            Some(dir) => {
+                assert!(Path::new(dir).is_dir(), "HOPS_SCAN_REPLAY {dir} is not a directory");
+                scan(&crate::commands::scan::aws::ReplayAws::new(PathBuf::from(dir)), &options)
+            }
+            None => {
+                let demo = synth::acme();
+                if let Ok(dir) = std::env::var("HOPS_SCAN_DUMP_DEMO") {
+                    demo.dump(Path::new(&dir)).unwrap();
+                }
+                scan(&demo, &options)
+            }
+        }
+        .unwrap();
+        println!("{} generated XRs", result.manifests.len());
+
         let started = Instant::now();
-        let report = check(&result, &packages_dir()).unwrap();
+        let report = check(&result, &packages_dir(), &package_overrides()).unwrap();
         let elapsed = started.elapsed();
         println!("{}", report.markdown());
-        println!(
-            "plan check: {elapsed:.1?} for {} render passes",
-            report.totals.render_passes
-        );
-        if let Ok(path) = std::env::var("HOPS_PLAN_REPORT_JSON") {
-            std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        println!("plan check: {elapsed:.1?} for {} render passes", report.totals.render_passes);
+        if let Ok(out) = std::env::var("HOPS_PLAN_OUT") {
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(Path::new(&out).join("plan.md"), report.markdown()).unwrap();
+            std::fs::write(
+                Path::new(&out).join("plan.json"),
+                serde_json::to_string_pretty(&report).unwrap(),
+            )
+            .unwrap();
         }
-
-        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
-        let kinds = |kind: &str| {
-            report.xrs[0]
-                .resources
-                .iter()
-                .filter(|resource| resource.kind == kind && resource.api_version.starts_with("organizations.aws"))
-                .count()
-        };
-        // The Foundation expands through Organization and Account XRs to
-        // the organization, its five fitting OUs and eight member accounts.
-        assert_eq!((kinds("Organization"), kinds("OrganizationalUnit"), kinds("Account")), (1, 5, 8));
-        // Every one of them imports the live resource the ledger adopted.
-        assert!(report
-            .adopted_but_not_imported
-            .iter()
-            .all(|resource| resource.kind == "organizations:delegated-administrator"));
-        assert_eq!(report.headline.modeled, 19);
-
-        // What the plan check finds on the demo organization today. Each is
-        // a gap in a package or in the mapping, not in the check; when one
-        // is closed this assertion is the one to update.
-        let found: std::collections::BTreeSet<(&str, &str)> = report.xrs[0]
-            .resources
-            .iter()
-            .flat_map(|resource| {
-                resource.differences.iter().map(|difference| {
-                    let field = difference.path.split('[').next().unwrap_or_default();
-                    (resource.kind.as_str(), field)
-                })
-            })
-            .collect();
-        assert_eq!(
-            found.into_iter().collect::<Vec<_>>(),
-            vec![
-                ("Account", "spec.forProvider.name"),
-                ("Account", "spec.forProvider.tags"),
-                ("Organization", "spec.forProvider.enabledPolicyTypes"),
-                ("OrganizationalUnit", "spec.forProvider.tags"),
-            ]
-        );
-        assert_eq!(report.headline.exact, 0);
-        assert_eq!(report.totals.would_create, 1, "the delegated administrator has no external name");
-        // Each member account gets a ProviderConfig, written to the cluster.
-        assert_eq!(report.totals.outside_aws, 8);
+        assert_eq!(report.xrs.len(), result.manifests.len(), "every generated XR is in the plan");
     }
 }

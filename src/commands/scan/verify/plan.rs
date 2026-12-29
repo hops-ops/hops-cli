@@ -29,7 +29,12 @@ pub enum Status {
     OutsideAws,
     /// An AWS kind with no entry in the registry yet.
     CouldNotCheck,
-    /// Imports nothing live: no external name, or none the inventory knows.
+    /// Renders no external name, so this check cannot tell what it would
+    /// import. Some provider kinds derive their identity from the fields
+    /// they are given and need none; which do is not modelled here.
+    NoExternalName,
+    /// Its external name is not a live resource the scan saw. With `Create`
+    /// allowed it would make one; observe-only, it would never become ready.
     WouldCreate,
     /// `managementPolicies` is not exactly `["Observe"]`: applying it could
     /// write to AWS.
@@ -93,6 +98,7 @@ pub struct Totals {
     pub adopted_with_differences: usize,
     pub outside_aws: usize,
     pub could_not_check: usize,
+    pub no_external_name: usize,
     pub would_create: usize,
     pub not_observe_only: usize,
     pub render_passes: usize,
@@ -142,8 +148,8 @@ fn imported(resource: &Value, inventory: &Inventory) -> Result<(Live, &'static [
     let kind = resource["kind"].as_str().unwrap_or_default();
     let Some(external_name) = external_name(resource) else {
         return Err((
-            Status::WouldCreate,
-            "renders no external name, so it imports nothing".to_string(),
+            Status::NoExternalName,
+            "renders no external name, so what it would import is unknown".to_string(),
         ));
     };
     let Some(known) = kind_of(group, kind) else {
@@ -279,6 +285,7 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
                 Status::AdoptedWithDifferences => &mut report.totals.adopted_with_differences,
                 Status::OutsideAws => &mut report.totals.outside_aws,
                 Status::CouldNotCheck => &mut report.totals.could_not_check,
+                Status::NoExternalName => &mut report.totals.no_external_name,
                 Status::WouldCreate => &mut report.totals.would_create,
                 Status::NotObserveOnly => &mut report.totals.not_observe_only,
             };
@@ -352,17 +359,25 @@ impl PlanReport {
             .filter(move |resource| resource.status == status)
     }
 
+    /// One line per kind: the JSON report lists every resource.
     fn list(&self, md: &mut String, title: &str, intro: &str, status: Status) {
-        let mut resources = self.with_status(status).peekable();
-        if resources.peek().is_none() {
+        let mut kinds: BTreeMap<&str, Vec<&ResourcePlan>> = BTreeMap::new();
+        for resource in self.with_status(status) {
+            kinds.entry(resource.kind.as_str()).or_default().push(resource);
+        }
+        if kinds.is_empty() {
             return;
         }
         let _ = writeln!(md, "\n### {title}\n\n{intro}\n");
-        for resource in resources {
+        for (kind, resources) in kinds {
+            let first = resources[0];
             let _ = writeln!(
                 md,
-                "- `{}/{}` in {}: {}",
-                resource.kind, resource.name, resource.owner, resource.detail
+                "- {} `{kind}`, for example `{}` in {}: {}",
+                resources.len(),
+                first.name,
+                first.owner,
+                first.detail
             );
         }
     }
@@ -399,7 +414,8 @@ impl PlanReport {
         for (outcome, count) in [
             ("Adopted, nothing would change", totals.adopted_exact),
             ("Adopted, with differences", totals.adopted_with_differences),
-            ("Would create a new resource", totals.would_create),
+            ("Imports nothing the scan saw", totals.would_create),
+            ("No external name", totals.no_external_name),
             ("Not observe-only", totals.not_observe_only),
             ("Could not be checked", totals.could_not_check),
             ("Outside AWS", totals.outside_aws),
@@ -435,9 +451,15 @@ impl PlanReport {
         );
         self.list(
             &mut md,
-            "Would create a new resource",
-            "These import nothing the scan saw.",
+            "Imports nothing the scan saw",
+            "The external name is not a live resource the scan saw. Where creating is allowed, applying would create one.",
             Status::WouldCreate,
+        );
+        self.list(
+            &mut md,
+            "No external name",
+            "These render no external name, so this check cannot tell which live resource they would import, if any. A provider derives the identity of some kinds from their fields; that is not modelled, so none of these counts as adopted.",
+            Status::NoExternalName,
         );
 
         // One row per kind and field: an organization with two hundred
@@ -515,10 +537,15 @@ impl PlanReport {
         if !self.adopted_but_not_imported.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Adopted by the scan, imported by nothing\n\nThe generated manifests claim these, but no rendered managed resource imports them.\n"
+                "\n### Adopted by the scan, imported by nothing\n\nThe generated manifests claim these, but no rendered managed resource is known to import them: none names them, or the one that does is of a kind listed above as not checked or without an external name.\n"
             );
+            // One line per kind; the JSON report lists every resource.
+            let mut kinds: BTreeMap<&str, Vec<&Resource>> = BTreeMap::new();
             for resource in &self.adopted_but_not_imported {
-                let _ = writeln!(md, "- {}", live_label(resource));
+                kinds.entry(resource.kind.as_str()).or_default().push(resource);
+            }
+            for (kind, resources) in kinds {
+                let _ = writeln!(md, "- {} {kind}, for example {}", resources.len(), live_label(resources[0]));
             }
         }
         if !self.imported_but_not_adopted.is_empty() {

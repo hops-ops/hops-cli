@@ -49,6 +49,26 @@ pub fn read_yaml(path: &Path) -> Result<Value, String> {
 }
 
 impl Packages {
+    /// Every package under `dir`, except that a kind defined under one of
+    /// `overrides` comes from there instead. An override is a directory
+    /// holding one or more package checkouts (a git worktree of a package,
+    /// say); it replaces exactly the kinds its XRDs define. A kind defined
+    /// by two overrides is ambiguous, and an error when it is looked up.
+    pub fn discover_with(dir: &Path, overrides: &[PathBuf]) -> Result<Self, String> {
+        let mut packages = Self::discover(dir)?;
+        let mut replaced = std::collections::BTreeSet::new();
+        for over in overrides {
+            for (kind, found) in Self::discover(over)?.by_kind {
+                if replaced.insert(kind.clone()) {
+                    packages.by_kind.insert(kind, found);
+                } else {
+                    packages.by_kind.entry(kind).or_default().extend(found);
+                }
+            }
+        }
+        Ok(packages)
+    }
+
     pub fn discover(dir: &Path) -> Result<Self, String> {
         if !dir.is_dir() {
             return Err(format!("packages directory {} does not exist", dir.display()));
@@ -316,6 +336,33 @@ pub(super) mod tests {
         assert!(!reads("Account"));
         assert!(reads("Network"));
         assert!(reads("Other"), "templates that cannot be read are assumed to");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_override_replaces_exactly_the_kinds_it_defines() {
+        let dir = temp_dir();
+        let main = dir.join("main");
+        let account = write_package(&main, "account", "Account", "");
+        write_package(&main, "network", "Network", "");
+        // A worktree inside the main checkout: hidden from the walk of
+        // `main`, found when named as an override.
+        let worktree = account.join(".worktrees/scan-import");
+        write_package(&worktree, "account", "Account", "");
+
+        let packages = Packages::discover_with(&main, &[worktree.join("account")]).unwrap();
+        let root = |kind: &str| {
+            let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
+            packages.find(&xr).unwrap().unwrap().root.clone()
+        };
+        assert_eq!(root("Account"), worktree.join("account"));
+        assert_eq!(root("Network"), main.join("network"));
+
+        // Two overrides for one kind: nobody said which one wins.
+        let twice = Packages::discover_with(&main, &[worktree.join("account"), account.clone()]).unwrap();
+        let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
+        assert!(twice.find(&xr).unwrap_err().contains("more than one package"));
+        assert!(Packages::discover_with(&main, &[dir.join("missing")]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
