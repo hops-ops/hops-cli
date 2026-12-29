@@ -62,6 +62,23 @@
 //! The cost is size: one list entry per assignment (about 110 bytes as JSON),
 //! where a grid would name each account and principal once.
 //!
+//! ## What the ledger counts
+//!
+//! One resource for each managed resource the package renders: a group, a
+//! user, a membership, a permission set, each policy attached to it, its
+//! inline policy, its permissions boundary, and each account assignment. So
+//! the plan check (`verify/live/identity_center.rs`) can tie every rendered
+//! import to one ledger entry, and every adopted entry to one import.
+//! AWS gives the last five no id of their own. The ledger knows each by the
+//! id the provider makes out of its parts (`Instance::pair_id` and the ones
+//! after it), which is what an import of it is found by.
+//!
+//! The instance is out of scope, not adopted: AWS makes it, no provider has
+//! a resource for it, and the Foundation only names it. Its ARN and identity
+//! store id are still checked, on every resource that states them. An
+//! instance that is not mapped (another account's, or one not active) is a
+//! misfit: it stands for whatever is in it, which is not read.
+//!
 //! ## What still does not fit
 //!
 //! - A user with more than one email address: the provider's User holds one.
@@ -70,7 +87,11 @@
 //!   membership's (`a-b` in `c`, `a` in `b-c`).
 //! - A permission set with two policies of one kind whose names reduce to the
 //!   same letters and digits: the package names each attachment after them.
+//! - A permission set with a customer managed policy whose name or path has
+//!   a comma: the provider reads an attachment back by splitting its id at
+//!   commas.
 //! - A permission set, or anything in an instance, that could not be read.
+//!   What was read of such a permission set does not fit with it.
 //!
 //! ## Users and groups an identity provider owns
 //!
@@ -90,7 +111,10 @@
 //! - Slugs are computed for ASCII the way the templates do. A non-ASCII letter
 //!   whose lowercase form is ASCII (the Kelvin sign) would slug differently.
 //! - `forProvider` relies on the last of two equal keys winning when the
-//!   rendered YAML is read (the package's own render tests assert it).
+//!   rendered YAML is read. The package's own render tests assert it, and so
+//!   does the plan check on the demo (`_breakglass`, `_Deprecated`, tags).
+//! - A customer managed policy reference AWS reports without a path is taken
+//!   to be at `/`, which is where the provider looks for it.
 
 mod demo;
 #[cfg(test)]
@@ -127,6 +151,22 @@ pub const OPERATIONS: &[(&str, &str)] = &[
 ];
 
 const SSO: &str = "sso.amazonaws.com";
+
+/// The ledger kinds of this domain. `map` files every live resource under
+/// one, and the plan check (`verify/live/identity_center.rs`) names the same
+/// ones for the managed resources that import them.
+pub(crate) mod kind {
+    pub const INSTANCE: &str = "sso:instance";
+    pub const GROUP: &str = "identitystore:group";
+    pub const USER: &str = "identitystore:user";
+    pub const MEMBERSHIP: &str = "identitystore:group-membership";
+    pub const PERMISSION_SET: &str = "sso:permission-set";
+    pub const MANAGED_POLICY: &str = "sso:managed-policy-attachment";
+    pub const CUSTOMER_POLICY: &str = "sso:customer-managed-policy-attachment";
+    pub const INLINE_POLICY: &str = "sso:permission-set-inline-policy";
+    pub const BOUNDARY: &str = "sso:permissions-boundary-attachment";
+    pub const ASSIGNMENT: &str = "sso:account-assignment";
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Inventory {
@@ -258,6 +298,53 @@ impl Instance {
         self.call("sso-admin", "list-tags-for-resource")
             .arg("--instance-arn", &self.arn)
             .arg("--resource-arn", permission_set_arn)
+    }
+
+    // AWS gives no id to what hangs off a permission set: an attached
+    // policy, the inline policy, the boundary, an assignment. The ledger
+    // knows each by the id the provider makes for it out of its parts (its
+    // Terraform id), which is also what an import of it is found by.
+
+    /// `<permission set ARN>,<instance ARN>`: the provider's id of a
+    /// permission set, of its inline policy and of its permissions boundary.
+    pub(crate) fn pair_id(&self, permission_set_arn: &str) -> String {
+        format!("{permission_set_arn},{}", self.arn)
+    }
+
+    /// `<policy ARN>,<permission set ARN>,<instance ARN>`.
+    pub(crate) fn managed_policy_id(&self, permission_set_arn: &str, policy_arn: &str) -> String {
+        format!("{policy_arn},{}", self.pair_id(permission_set_arn))
+    }
+
+    /// `<name>,<path>,<permission set ARN>,<instance ARN>`. The provider
+    /// looks the reference up by name and path, with `/` for no path.
+    pub(crate) fn customer_policy_id(
+        &self,
+        permission_set_arn: &str,
+        policy: &PolicyRef,
+    ) -> String {
+        let path = if policy.path.is_empty() {
+            "/"
+        } else {
+            &policy.path
+        };
+        format!(
+            "{},{path},{}",
+            policy.name,
+            self.pair_id(permission_set_arn)
+        )
+    }
+
+    /// `<principal id>,<USER|GROUP>,<account id>,AWS_ACCOUNT,<permission set
+    /// ARN>,<instance ARN>`.
+    pub(crate) fn assignment_id(&self, assignment: &Assignment) -> String {
+        format!(
+            "{},{},{},AWS_ACCOUNT,{}",
+            assignment.principal_id,
+            assignment.principal_type,
+            assignment.account_id,
+            self.pair_id(&assignment.permission_set_arn)
+        )
     }
 }
 
@@ -617,6 +704,14 @@ fn set_fits(set: &PermissionSet) -> Result<(), String> {
         }
     }
     for policy in &set.customer_managed_policies {
+        // IAM allows a comma in both; the provider's id for the attachment
+        // is its parts joined by commas, and it reads the id back by them.
+        if policy.name.contains(',') || policy.path.contains(',') {
+            return Err(format!(
+                "its customer managed policy {} has a comma in its name or path; the provider tells the parts of an attachment's id apart by commas and cannot read this one",
+                policy.name
+            ));
+        }
         let name = slug(&policy.name, "");
         if !ends_clean(&name) || !attachments.insert(format!("customer/{name}")) {
             return Err(format!(
@@ -747,7 +842,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         } else {
             &instance.owner_account_id
         };
-        Resource::new("sso:instance", &instance.arn)
+        Resource::new(kind::INSTANCE, &instance.arn)
             .named(&instance.name)
             .in_account(owner)
             .in_region(&instance.region)
@@ -775,10 +870,11 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         );
         return;
     }
-    out.ledger.adopted(
+    // Not an import: AWS makes the instance, no provider has a resource for
+    // it, and so nothing a package renders could adopt it.
+    out.ledger.out_of_scope(
         instance_resource(instance),
-        &foundation,
-        "spec.identityCenter",
+        "the Foundation names it (instanceArn, identityStoreId, region) and imports what is in it; the instance itself is made by AWS and no package has a resource for it",
     );
     let at = |kind: &str, id: &str| {
         Resource::new(kind, id)
@@ -811,7 +907,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let mut group_keys: BTreeMap<&str, String> = BTreeMap::new();
     let mut groups = Vec::new();
     for group in &idc.groups {
-        let resource = at("identitystore:group", &group.id).named(&group.display_name);
+        let resource = at(kind::GROUP, &group.id).named(&group.display_name);
         if group.external {
             out.ledger.out_of_scope(resource, IDP_OWNED_GROUP);
         } else if let Err(reason) = group_fits(group) {
@@ -838,7 +934,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let mut names = Names::default();
     let mut user_keys: BTreeMap<&str, String> = BTreeMap::new();
     for user in &idc.users {
-        let resource = at("identitystore:user", &user.id).named(&user.user_name);
+        let resource = at(kind::USER, &user.id).named(&user.user_name);
         if user.external && !local_members.contains(user.id.as_str()) {
             out.ledger.out_of_scope(resource, IDP_OWNED_USER);
         } else if let Err(reason) = user_fits(user) {
@@ -856,7 +952,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     for membership in &idc.memberships {
         let user = users_by_id.get(membership.user_id.as_str());
         let group = groups_by_id.get(membership.group_id.as_str());
-        let resource = at("identitystore:group-membership", &membership.id).named(&format!(
+        let resource = at(kind::MEMBERSHIP, &membership.id).named(&format!(
             "{} in {}",
             user.map_or(membership.user_id.as_str(), |user| &user.user_name),
             group.map_or(membership.group_id.as_str(), |group| &group.display_name),
@@ -938,21 +1034,55 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                     .map(|group| group.display_name.as_str()),
                 _ => users_by_id.get(id).map(|user| user.user_name.as_str()),
             };
-            Resource::new(
-                "sso:account-assignment",
-                &format!(
-                    "{}/{}/{}/{id}",
-                    set.arn, assignment.account_id, assignment.principal_type
-                ),
-            )
-            .named(&format!("{} for {}", set.name, principal.unwrap_or(id)))
-            .in_account(&assignment.account_id)
-            .in_region(&instance.region)
+            Resource::new(kind::ASSIGNMENT, &instance.assignment_id(assignment))
+                .named(&format!("{} for {}", set.name, principal.unwrap_or(id)))
+                .in_account(&assignment.account_id)
+                .in_region(&instance.region)
         };
+        // What hangs off the set, each with where the Foundation states it.
+        let pair = instance.pair_id(&set.arn);
+        let mut parts: Vec<(Resource, &str)> = Vec::new();
+        for arn in &set.managed_policies {
+            let policy = arn.rsplit('/').next().unwrap_or(arn);
+            parts.push((
+                at(
+                    kind::MANAGED_POLICY,
+                    &instance.managed_policy_id(&set.arn, arn),
+                )
+                .named(&format!("{policy} on {}", set.name)),
+                "spec.identityCenter.permissionSets[].managedPolicies",
+            ));
+        }
+        for policy in &set.customer_managed_policies {
+            parts.push((
+                at(
+                    kind::CUSTOMER_POLICY,
+                    &instance.customer_policy_id(&set.arn, policy),
+                )
+                .named(&format!("{} on {}", policy.name, set.name)),
+                "spec.identityCenter.permissionSets[].customerManagedPolicies",
+            ));
+        }
+        if !set.inline_policy.is_empty() {
+            parts.push((
+                at(kind::INLINE_POLICY, &pair).named(&format!("inline policy of {}", set.name)),
+                "spec.identityCenter.permissionSets[].inlinePolicy",
+            ));
+        }
+        if set.permissions_boundary.is_some() {
+            parts.push((
+                at(kind::BOUNDARY, &pair).named(&format!("permissions boundary of {}", set.name)),
+                "spec.identityCenter.permissionSets[].permissionsBoundary",
+            ));
+        }
 
         if let Err(reason) = set_fits(set) {
             out.ledger
-                .misfit(at("sso:permission-set", &set.arn).named(&set.name), reason);
+                .misfit(at(kind::PERMISSION_SET, &set.arn).named(&set.name), reason);
+            for (part, _) in parts {
+                out.ledger
+                    .misfit(part, "its permission set does not fit the Foundation");
+            }
             for assignment in assignments {
                 out.ledger.misfit(
                     assignment_resource(assignment),
@@ -962,10 +1092,13 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             continue;
         }
         out.ledger.adopted(
-            at("sso:permission-set", &set.arn).named(&set.name),
+            at(kind::PERMISSION_SET, &set.arn).named(&set.name),
             &foundation,
             "spec.identityCenter.permissionSets",
         );
+        for (part, path) in parts {
+            out.ledger.adopted(part, &foundation, path);
+        }
         // Named by the last part of its ARN (`ps-...`): a made-up key ends
         // with the end of the id, and a whole ARN is cut off before its end.
         let id = set.arn.rsplit('/').next().unwrap_or(&set.arn);

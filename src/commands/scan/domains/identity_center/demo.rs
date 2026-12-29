@@ -308,6 +308,7 @@ pub fn demo(aws: &mut MemoryAws) {
     const ERIN: &str = "c4d8a4e8-2005-70b3-8c1d-5e7f9a0b1c05";
     const FRANK: &str = "c4d8a4e8-2006-70b3-8c1d-5e7f9a0b1c06";
     const DEPLOYER: &str = "c4d8a4e8-2007-70b3-8c1d-5e7f9a0b1c07";
+    const BREAK_GLASS: &str = "c4d8a4e8-2008-70b3-8c1d-5e7f9a0b1c08";
 
     // The instance is in the first region; the second has none.
     for region in &DEMO_REGIONS[1..] {
@@ -362,6 +363,15 @@ pub fn demo(aws: &mut MemoryAws) {
     store.raw_user(json!({
         "UserId": DEPLOYER,
         "UserName": "svc-deploy",
+        "IdentityStoreId": store.instance.identity_store_id,
+    }));
+    // A user name that is no Kubernetes name: listed under a key of the
+    // scan's choosing, with the name itself in `forProvider.userName`.
+    store.raw_user(json!({
+        "UserId": BREAK_GLASS,
+        "UserName": "_breakglass",
+        "DisplayName": "Break Glass",
+        "Name": { "GivenName": "Break", "FamilyName": "Glass" },
         "IdentityStoreId": store.instance.identity_store_id,
     }));
 
@@ -440,6 +450,11 @@ pub fn demo(aws: &mut MemoryAws) {
         .set("CostExplorer", "Lands on the cost dashboard")
         .managed("arn:aws:iam::aws:policy/AWSBillingReadOnlyAccess")
         .relay("https://us-east-1.console.aws.amazon.com/costmanagement/home");
+    // A name that is no Kubernetes name, like the user above: the name
+    // itself goes in `forProvider.name`.
+    store
+        .set("_Deprecated", "Kept for one old integration")
+        .managed("arn:aws:iam::aws:policy/job-function/ViewOnlyAccess");
 
     store.install(aws);
 }

@@ -54,6 +54,7 @@ pub struct Site {
     pub internet_gateways: Vec<Value>,
     pub egress_only_gateways: Vec<Value>,
     pub nat_gateways: Vec<Value>,
+    pub addresses: Vec<Value>,
     pub endpoints: Vec<Value>,
     pub attachments: Vec<Value>,
     pub flow_logs: Vec<Value>,
@@ -104,6 +105,7 @@ impl Site {
             internet_gateways: Vec::new(),
             egress_only_gateways: Vec::new(),
             nat_gateways: Vec::new(),
+            addresses: Vec::new(),
             endpoints: Vec::new(),
             attachments: Vec::new(),
             flow_logs: Vec::new(),
@@ -219,6 +221,18 @@ impl Site {
                 "Status": "succeeded",
             }],
             "Tags": name_tag(name),
+        }));
+        self.addresses.push(json!({
+            "AllocationId": format!("eipalloc-{tag}"),
+            "AssociationId": format!("eipassoc-{tag}"),
+            "Domain": "vpc",
+            "NetworkInterfaceId": format!("eni-{tag}"),
+            "NetworkInterfaceOwnerId": self.account,
+            "PrivateIpAddress": "10.0.0.10",
+            "PublicIp": "203.0.113.10",
+            "PublicIpv4Pool": "amazon",
+            "NetworkBorderGroup": self.region,
+            "Tags": name_tag(&format!("{name}-eip")),
         }));
         id
     }
@@ -460,6 +474,7 @@ impl Site {
             &mut self.internet_gateways,
             &mut self.egress_only_gateways,
             &mut self.nat_gateways,
+            &mut self.addresses,
         ];
         for item in lists.into_iter().flatten() {
             item["Tags"].as_array_mut().unwrap().push(json!({ "Key": key, "Value": value }));
@@ -497,6 +512,7 @@ impl Site {
                 &self.egress_only_gateways,
             ),
             ("describe-nat-gateways", "NatGateways", &self.nat_gateways),
+            ("describe-addresses", "Addresses", &self.addresses),
             ("describe-vpc-endpoints", "VpcEndpoints", &self.endpoints),
             (
                 "describe-transit-gateway-vpc-attachments",

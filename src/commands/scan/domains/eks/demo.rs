@@ -176,6 +176,50 @@ impl<'a> Fake<'a> {
             json!({ "AttachedPolicies": attached }),
         );
         self.aws.answer(iam("list-role-policies"), json!({ "PolicyNames": [] }));
+        // The account's own policies among them exist, with some document,
+        // until `policy` says what they are.
+        let own = format!("arn:aws:iam::{account}:policy/");
+        let own_policies: Vec<String> = attached
+            .iter()
+            .filter_map(|policy| policy["PolicyArn"].as_str()?.strip_prefix(&own).map(str::to_string))
+            .collect();
+        for policy in own_policies {
+            let document = json!({
+                "Version": "2012-10-17",
+                "Statement": [{ "Effect": "Allow", "Action": "sts:GetCallerIdentity", "Resource": "*" }],
+            });
+            self.policy(account, &policy, document, &[]);
+        }
+    }
+
+    /// A customer managed policy with one version, `document`.
+    pub(super) fn policy(&mut self, account: &str, name: &str, document: Value, tags: &[(String, String)]) {
+        let arn = format!("arn:aws:iam::{account}:policy/{name}");
+        let iam = |operation: &str| call("iam", operation, account, None).arg("--policy-arn", &arn);
+        self.aws.answer(
+            iam("get-policy"),
+            json!({ "Policy": {
+                "PolicyName": name,
+                "PolicyId": "ANPADEMOPOLICY000EXAMPLE",
+                "Arn": arn,
+                "Path": "/",
+                "DefaultVersionId": "v1",
+                "AttachmentCount": 1,
+                "IsAttachable": true,
+                "CreateDate": "2024-03-04T10:14:00+00:00",
+                "UpdateDate": "2024-03-04T10:14:00+00:00",
+                "Tags": tag_list(tags),
+            }}),
+        );
+        self.aws.answer(
+            iam("get-policy-version").arg("--version-id", "v1"),
+            json!({ "PolicyVersion": {
+                "Document": document,
+                "VersionId": "v1",
+                "IsDefaultVersion": true,
+                "CreateDate": "2024-03-04T10:14:00+00:00",
+            }}),
+        );
     }
 
     pub(super) fn inline_policy(&mut self, account: &str, role: &str, policy: &str, document: Value) {
@@ -515,6 +559,87 @@ pub(super) fn auto_cluster_policies() -> Vec<String> {
     .to_vec()
 }
 
+/// The policy AutoEKSCluster writes for tagging what Auto Mode creates, as
+/// IAM returns it.
+fn resource_tagging(cluster: &str) -> Value {
+    let of_cluster = || json!({ "aws:RequestTag/eks:eks-cluster-name": cluster });
+    let statement = |sid: &str, action: Value, resource: Value, like: Option<Value>| {
+        let mut condition = json!({ "StringEquals": of_cluster() });
+        if let Some(like) = like {
+            condition["StringLike"] = like;
+        }
+        json!({ "Sid": sid, "Effect": "Allow", "Action": action, "Resource": resource, "Condition": condition })
+    };
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            statement(
+                "Compute",
+                json!(["ec2:CreateFleet", "ec2:RunInstances", "ec2:CreateLaunchTemplate"]),
+                json!("*"),
+                Some(json!({
+                    "aws:RequestTag/eks:kubernetes-node-class-name": "*",
+                    "aws:RequestTag/eks:kubernetes-node-pool-name": "*",
+                })),
+            ),
+            statement(
+                "Storage",
+                json!(["ec2:CreateVolume", "ec2:CreateSnapshot"]),
+                json!(["arn:aws:ec2:*:*:volume/*", "arn:aws:ec2:*:*:snapshot/*"]),
+                None,
+            ),
+            statement(
+                "Networking",
+                json!("ec2:CreateNetworkInterface"),
+                json!("*"),
+                Some(json!({ "aws:RequestTag/eks:kubernetes-cni-node-name": "*" })),
+            ),
+            statement(
+                "LoadBalancer",
+                json!([
+                    "elasticloadbalancing:CreateLoadBalancer",
+                    "elasticloadbalancing:CreateTargetGroup",
+                    "elasticloadbalancing:CreateListener",
+                    "elasticloadbalancing:CreateRule",
+                    "ec2:CreateSecurityGroup",
+                ]),
+                json!("*"),
+                None,
+            ),
+            statement("ShieldProtection", json!("shield:CreateProtection"), json!("*"), None),
+            statement("ShieldTagResource", json!("shield:TagResource"), json!("arn:aws:shield::*:protection/*"), None),
+        ],
+    })
+}
+
+/// The policy EKSCluster gives the EBS CSI driver's role, as IAM returns it.
+fn ebs_csi() -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": [
+                "ec2:AttachVolume",
+                "ec2:CreateSnapshot",
+                "ec2:CreateTags",
+                "ec2:CreateVolume",
+                "ec2:DeleteSnapshot",
+                "ec2:DeleteTags",
+                "ec2:DeleteVolume",
+                "ec2:DescribeAvailabilityZones",
+                "ec2:DescribeInstances",
+                "ec2:DescribeSnapshots",
+                "ec2:DescribeTags",
+                "ec2:DescribeVolumes",
+                "ec2:DescribeVolumesModifications",
+                "ec2:DetachVolume",
+                "ec2:ModifyVolume",
+            ],
+            "Resource": "*",
+        }],
+    })
+}
+
 pub fn demo(aws: &mut MemoryAws) {
     let mut fake = Fake::new(aws);
     storefront(&mut fake);
@@ -552,6 +677,7 @@ fn storefront(fake: &mut Fake) {
         &cluster_policies,
         role_tags(&tags("storefront-controlplane")),
     );
+    fake.policy(account, "storefront-resource-tagging", resource_tagging(name), &tags("storefront-resource-tagging"));
     fake.role(
         account,
         "storefront-node",
@@ -676,6 +802,8 @@ fn data(fake: &mut Fake) {
         &[format!("arn:aws:iam::{account}:policy/data-ebs-csi")],
         role_tags(&ebs_tags),
     );
+
+    fake.policy(account, "data-ebs-csi", ebs_csi(), &ebs_tags);
 
     // Made through an EKSNodeGroup named "data-workers".
     let mut workers = nodegroup("workers", &role_arn(account, "data-node"), "ON_DEMAND");
