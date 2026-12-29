@@ -24,8 +24,8 @@
 //! | AccountAssignment | the Terraform id | `<principal id>,<USER or GROUP>,<account id>,AWS_ACCOUNT,<permission set ARN>,<instance ARN>` |
 //!
 //! The package renders an external name for the first four. The provider
-//! makes the other five out of the resource's fields, so those reach a
-//! synthesizer only once the check derives them.
+//! makes the other five out of the resource's fields, and so does the check
+//! (`verify/identity.rs`) before it calls a synthesizer.
 //!
 //! # Assumptions
 //! - One instance: the inventory holds the organization's instance and what
@@ -843,15 +843,6 @@ mod tests {
         }
     }
 
-    /// A difference that is a reference the check has not resolved, and
-    /// nothing else: the field itself is not known to differ.
-    fn only_references_unresolved(resource: &ResourcePlan) -> bool {
-        resource
-            .differences
-            .iter()
-            .all(|difference| difference.path.ends_with("Ref"))
-    }
-
     // Run with:
     //
     //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
@@ -866,13 +857,6 @@ mod tests {
         let report = plan_of(&result, &["Foundation"]);
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
         let resources = under(&report, "IdentityCenter");
-        let of_kind = |kind: &str| -> Vec<&ResourcePlan> {
-            resources
-                .iter()
-                .copied()
-                .filter(|resource| resource.kind == kind)
-                .collect()
-        };
         for resource in &resources {
             println!(
                 "{}/{}: {:?} {}",
@@ -886,85 +870,55 @@ mod tests {
             }
         }
 
-        // Rendered with an external name and no reference: proven exact.
-        for (kind, count) in [("Group", 3), ("User", 6), ("PermissionSet", 7)] {
-            let of_kind = of_kind(kind);
+        // Every managed resource the package renders for the demo imports a
+        // live resource and sets nothing that differs from it. Among them:
+        // a user and a permission set whose names are stated through
+        // `forProvider` (`_breakglass`, `_Deprecated`), tags stated through
+        // it, an email address without a type, and every assignment by id.
+        for (kind, count) in [
+            ("Group", 3),
+            ("User", 6),
+            ("GroupMembership", 6),
+            ("PermissionSet", 7),
+            ("ManagedPolicyAttachment", 7),
+            ("CustomerManagedPolicyAttachment", 1),
+            ("PermissionSetInlinePolicy", 1),
+            ("PermissionsBoundaryAttachment", 2),
+            ("AccountAssignment", 16),
+        ] {
+            let of_kind: Vec<&&ResourcePlan> = resources
+                .iter()
+                .filter(|resource| resource.kind == kind)
+                .collect();
             assert_eq!(of_kind.len(), count, "{kind}");
             for resource in of_kind {
                 assert_eq!(
                     resource.status,
                     Status::AdoptedExact,
-                    "{kind}/{}: {}",
+                    "{kind}/{}: {} {:?}",
                     resource.name,
-                    resource.detail
+                    resource.detail,
+                    resource.differences
                 );
             }
         }
-        // Rendered with an external name; its user and group are references.
-        let memberships = of_kind("GroupMembership");
-        assert_eq!(memberships.len(), 6);
-        for resource in memberships {
-            assert!(resource.live.is_some(), "{}", resource.name);
-            assert!(
-                only_references_unresolved(resource),
-                "{}: {:?}",
-                resource.name,
-                resource.differences
-            );
-        }
-        // Rendered without an external name: the provider makes it. Until
-        // the check does too they are not judged; once it does, nothing but
-        // an unresolved reference may stand between them and exact.
-        for (kind, count) in [
-            ("AccountAssignment", 16),
-            ("ManagedPolicyAttachment", 7),
-            ("CustomerManagedPolicyAttachment", 1),
-            ("PermissionSetInlinePolicy", 1),
-            ("PermissionsBoundaryAttachment", 2),
-        ] {
-            let of_kind = of_kind(kind);
-            assert_eq!(of_kind.len(), count, "{kind}");
-            for resource in of_kind {
-                match resource.status {
-                    Status::NoExternalName | Status::AdoptedExact => {}
-                    Status::AdoptedWithDifferences => {
-                        assert!(
-                            only_references_unresolved(resource),
-                            "{kind}/{}: {:?}",
-                            resource.name,
-                            resource.differences
-                        );
-                    }
-                    other => panic!("{kind}/{}: {other:?} {}", resource.name, resource.detail),
-                }
-            }
-        }
-        assert_eq!(resources.len(), 49, "kinds: nine, and no others");
+        assert_eq!(resources.len(), 49, "nine kinds, and no others");
 
-        // Nothing rendered imports what the scan did not adopt.
+        // The ledger and the render agree both ways: nothing rendered
+        // imports what the scan did not adopt, and nothing the scan adopted
+        // goes without an import.
         let unadopted: Vec<_> = report
             .imported_but_not_adopted
             .iter()
             .filter(|import| import.xr.contains("IdentityCenter/"))
             .collect();
         assert!(unadopted.is_empty(), "{unadopted:?}");
-        // What the scan adopted and nothing imports is of the kinds that
-        // render no external name, and of no others.
-        let derived = [
-            kind::ASSIGNMENT,
-            kind::MANAGED_POLICY,
-            kind::CUSTOMER_POLICY,
-            kind::INLINE_POLICY,
-            kind::BOUNDARY,
-        ];
-        for missing in &report.adopted_but_not_imported {
-            let ours = missing.live.kind.starts_with("sso:")
-                || missing.live.kind.starts_with("identitystore:");
-            assert!(
-                !ours || derived.contains(&missing.live.kind.as_str()),
-                "{:?}",
-                missing.live
-            );
-        }
+        let ours = |kind: &str| kind.starts_with("sso:") || kind.starts_with("identitystore:");
+        let missing: Vec<_> = report
+            .adopted_but_not_imported
+            .iter()
+            .filter(|missing| ours(&missing.live.kind))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 }
