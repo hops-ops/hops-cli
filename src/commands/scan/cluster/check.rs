@@ -77,7 +77,7 @@ use super::install::{provider_pods, AWS_CONFIG_API_VERSION};
 use super::kube::Cluster;
 use super::ScanOutput;
 use crate::commands::scan::core::Resource;
-use crate::commands::scan::verify::compare::{differences_at, Difference, WriteOnly};
+use crate::commands::scan::verify::compare::{differences_at, Difference, WriteOnly, OPENID_URL_ASSUMED};
 use crate::commands::scan::verify::expand::label;
 use crate::commands::scan::verify::live::{ambiguous_provider_config, kind_of, Live};
 use crate::commands::scan::verify::packages::{group_of, Packages};
@@ -1020,6 +1020,10 @@ impl ClusterReport {
                 let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {set} | {observed} |", finding.name);
             }
         }
+        let _ = writeln!(
+            md,
+            "\n### What was assumed\n\nFields are compared by the offline plan check's rules, which its report states under the same heading. Among them:\n\n- {OPENID_URL_ASSUMED}"
+        );
         self.list(
             &mut md,
             "Observed, of a kind with no rules",
@@ -1337,6 +1341,43 @@ mod tests {
         let report = check(&cluster_with(&result, vec![account]), &output(&result)).unwrap();
         let account = named(&report, "log-archive");
         assert_eq!((account.outcome, account.differences.len()), (Outcome::ObservedExact, 0), "{:?}", account.differences);
+    }
+
+    #[test]
+    fn an_oidc_provider_url_observed_without_its_scheme_is_not_a_difference() {
+        let result = demo();
+        let provider = result.inventory.eks.oidc_providers.first().expect("the demo has an OIDC provider");
+        assert!(provider.url.starts_with("oidc.eks."), "{}", provider.url);
+        // As a real provider leaves it: the spec says `https://`, which the
+        // provider's schema demands; the observation is IAM's answer, which
+        // has no scheme (provider-aws-iam on a real OIDC provider).
+        let oidc = |name: &str, url: String| {
+            managed("iam.aws.m.upbound.io/v1beta1", "OpenIDConnectProvider", name, Some(&provider.arn), json!(["Observe"]), json!({
+                "clientIdList": ["sts.amazonaws.com"],
+                "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
+                "url": url,
+            }), Some(json!({
+                "arn": provider.arn,
+                "id": provider.arn,
+                "clientIdList": ["sts.amazonaws.com"],
+                "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
+                "url": provider.url,
+            })))
+        };
+        let same = oidc("data-oidc", format!("https://{}", provider.url));
+        // Only the scheme is forgiven: another issuer is a difference.
+        let other = oidc("other-oidc", format!("https://{}", provider.url.replace("/id/", "/id/0")));
+        let report = check(&cluster_with(&result, vec![same, other]), &output(&result)).unwrap();
+        let same = named(&report, "data-oidc");
+        assert_eq!((same.outcome, same.differences.len()), (Outcome::ObservedExact, 0), "{:?}", same.differences);
+        let other = named(&report, "other-oidc");
+        assert_eq!(other.outcome, Outcome::ObservedWithDifferences);
+        assert_eq!(other.differences.len(), 1, "{:?}", other.differences);
+        assert_eq!(other.differences[0].path, "spec.forProvider.url");
+        assert_eq!(other.differences[0].live, Some(json!(provider.url)));
+        // And the report says which rule made the first one equal.
+        let markdown = report.markdown();
+        assert!(markdown.contains("### What was assumed") && markdown.contains("`suppressOpenIDURL`"), "{markdown}");
     }
 
     #[test]

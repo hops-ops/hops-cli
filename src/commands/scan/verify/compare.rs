@@ -45,6 +45,18 @@
 //!   the report with the value the package sets. Inside an item of a
 //!   list declared a set it is not compared either, but not listed: which
 //!   live item an item corresponds to is only known once they match.
+//! - **An IAM OIDC provider's URL**: a field the kind declares
+//!   `openid-url:<path>` is the same with and without `https://`. IAM
+//!   returns the URL without its scheme and the provider stores that
+//!   (`resourceOpenIDConnectProviderRead`, `d.Set(url, output.Url)`,
+//!   `internal/service/iam/openid_connect_provider.go:143` of
+//!   upbound/terraform-provider-aws at 70894c6370d2), while its schema
+//!   demands an `https://` URL of the spec and declares
+//!   `DiffSuppressFunc: suppressOpenIDURL` (`:70`). That function
+//!   (`internal/service/iam/diff.go:12-26`) parses both, gives the stored
+//!   one the scheme `https`, and calls them the same when they then print
+//!   alike. [`same_openid_url`] is that for the texts Go's parser and
+//!   printer leave as they are; any other pair must be the same text.
 //! - **`tagsAll`** is never compared: the provider computes it (the tags
 //!   plus the provider config's default tags) and no composition can set it.
 //! - **Lists** are compared in order and by length, except the lists the
@@ -114,12 +126,33 @@ pub const PROVIDER_TAGS: [&str; 5] = [
 /// Prefixes an entry of `Kind.sets` may have. Without one it names a set.
 pub const POLICY: &str = "policy:";
 pub const WRITE_ONLY: &str = "write-only:";
+pub const OPENID_URL: &str = "openid-url:";
+
+/// The OIDC provider rule, as the reports state it under "What was assumed".
+pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the same with and without `https://`: IAM returns it without the scheme, the provider stores it so, and its diff suppression gives the stored value the scheme `https` before it compares (`suppressOpenIDURL`, terraform-provider-aws `internal/service/iam/diff.go:12`). Any other difference between the two is a difference.";
 
 /// True for an entry of `Kind.sets` this file would silently ignore. The
 /// registry's test holds every kind to it.
 #[cfg(test)]
 pub fn is_unknown_rule(entry: &str) -> bool {
-    entry.contains(':') && !entry.starts_with(POLICY) && !entry.starts_with(WRITE_ONLY)
+    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL].iter().any(|prefix| entry.starts_with(prefix))
+}
+
+/// `suppressOpenIDURL(k, old, new)` for a stored `observed` and a configured
+/// `configured`: true when `observed`, given the scheme `https`, prints as
+/// `configured` does.
+///
+/// Only for an `observed` that Go's `url.Parse` reads as a path with no
+/// scheme and prints back unchanged after `https://`: it starts with a letter
+/// or digit and holds nothing but unreserved characters and `/` (so no `:`,
+/// which would make a scheme or a port, no `%`, `?`, `#` or `@`). What IAM
+/// returns is of that form (`oidc.eks.<region>.amazonaws.com/id/<id>`).
+/// Outside it this answers false, and the two must be the same text.
+fn same_openid_url(configured: &str, observed: &str) -> bool {
+    let unreserved = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~');
+    observed.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && observed.chars().all(|ch| unreserved(ch) || ch == '/')
+        && configured.strip_prefix("https://") == Some(observed)
 }
 
 /// A parameter the composition sets that no AWS API returns.
@@ -156,6 +189,7 @@ pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]
         sets: sets.iter().copied().filter(|entry| !entry.contains(':')).collect(),
         policies: rule(POLICY),
         write_only: rule(WRITE_ONLY),
+        openid_urls: rule(OPENID_URL),
     };
     let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
@@ -170,6 +204,7 @@ struct Rules<'a> {
     sets: Vec<&'a str>,
     policies: Vec<&'a str>,
     write_only: Vec<&'a str>,
+    openid_urls: Vec<&'a str>,
 }
 
 struct Walk<'a> {
@@ -255,6 +290,13 @@ impl Walk<'_> {
             (self.rules.policies.contains(&schema), rendered, live)
         {
             return self.policy(path, document, observed);
+        }
+        if let (true, Value::String(configured), Some(Value::String(observed))) =
+            (self.rules.openid_urls.contains(&schema), rendered, live)
+        {
+            if same_openid_url(configured, observed) {
+                return;
+            }
         }
         self.item(path, schema, rendered, live);
     }
@@ -626,6 +668,46 @@ mod tests {
         );
         assert!(is_unknown_rule("polcy:policy"));
         assert!(!is_unknown_rule("policy:policy") && !is_unknown_rule("write-only:x") && !is_unknown_rule("rule.filters"));
+        assert!(!is_unknown_rule("openid-url:url") && is_unknown_rule("openid:url"));
+    }
+
+    #[test]
+    fn a_declared_openid_url_is_the_same_with_and_without_https() {
+        // What IAM returns and the provider stores, and what its schema
+        // makes a spec say.
+        let stored = "oidc.eks.eu-west-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF";
+        let observed = live(json!({ "url": stored }));
+        let configured = |url: &str| json!({ "url": url });
+        let rule = ["openid-url:url"];
+        let same = configured(&format!("https://{stored}"));
+        assert_eq!(differences(&same, &observed, &rule), Vec::new());
+        // Undeclared, the two are different text.
+        assert_eq!(paths(&differences(&same, &observed, &[])), vec![("spec.forProvider.url", Why::Differs)]);
+        // The same text is the same, declared or not.
+        assert_eq!(differences(&configured(stored), &observed, &rule), Vec::new());
+        // Nothing else is forgiven: another host, path, scheme or letter
+        // case, a trailing slash, or the scheme on the stored side only.
+        for other in [
+            "https://oidc.eks.us-east-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
+            "https://oidc.eks.eu-west-1.amazonaws.com/id/0123456789abcdef0123456789abcdef",
+            "https://oidc.eks.eu-west-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF/",
+            "http://oidc.eks.eu-west-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
+            "HTTPS://oidc.eks.eu-west-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
+            "https://",
+        ] {
+            assert_eq!(paths(&differences(&configured(other), &observed, &rule)), vec![("spec.forProvider.url", Why::Differs)], "{other}");
+        }
+        let with_scheme = live(json!({ "url": format!("https://{stored}") }));
+        assert_eq!(paths(&differences(&configured(stored), &with_scheme, &rule)), vec![("spec.forProvider.url", Why::Differs)]);
+        // A stored value Go would not read as a bare path is compared as text:
+        // a port or scheme, an escape, a query, a leading slash, nothing.
+        for odd in ["localhost:8443/id/x", "http://example.com/x", "example.com/a%20b", "example.com/x?y", "/example.com/x", "//example.com/x", ""] {
+            let observed = live(json!({ "url": odd }));
+            let found = differences(&configured(&format!("https://{odd}")), &observed, &rule);
+            assert_eq!(paths(&found), vec![("spec.forProvider.url", Why::Differs)], "{odd}");
+        }
+        // No stored value is still "no live value".
+        assert_eq!(paths(&differences(&same, &live(json!({})), &rule)), vec![("spec.forProvider.url", Why::NoLiveValue)]);
     }
 
     #[test]

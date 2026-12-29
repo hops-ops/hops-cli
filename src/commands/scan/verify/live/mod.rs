@@ -151,7 +151,7 @@
 //!   compared as a block, over the rendered keys only, and a rendered `{}`
 //!   would pass against anything. `tags` is always a map; do not list it.
 //!   `tagsAll` is never compared.
-//!   Two more things are declared in the same list, by prefix, with the
+//!   Three more things are declared in the same list, by prefix, with the
 //!   same dotted path:
 //!   - `policy:<path>` (`policy:assumeRolePolicy`,
 //!     `policy:inlinePolicy.policy`): the field holds an IAM policy document
@@ -169,6 +169,10 @@
 //!     and cite it in your file's documentation. If your synthesizer states
 //!     a value for it anyway (what AWS holds, known from elsewhere), the
 //!     plan shows it beside the package's.
+//!   - `openid-url:<path>` (`openid-url:url`): the field holds an IAM OIDC
+//!     provider's URL, which the provider stores without `https://` and
+//!     compares as if it had it (`suppressOpenIDURL`). Report it as AWS
+//!     returned it.
 //!   Any other prefix fails the registry's test.
 //!
 //! ## References
@@ -258,7 +262,8 @@ pub struct Kind {
     /// provider replaces whole (every other object is a block, compared
     /// over the rendered keys only). `tags` is always a map.
     /// Also, by prefix: `policy:<path>`, an IAM policy document compared by
-    /// meaning, and `write-only:<path>`, a parameter AWS never returns.
+    /// meaning, `write-only:<path>`, a parameter AWS never returns, and
+    /// `openid-url:<path>`, an IAM OIDC provider's URL.
     pub sets: &'static [&'static str],
     /// The live resource the provider would find under this external name,
     /// if the inventory has it.
