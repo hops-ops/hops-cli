@@ -45,8 +45,8 @@
 //!   spec, and the secret itself is never read, described or written.
 //! - External names are set by the package, not by the spec: a rule's is its
 //!   prefix, the scanning configuration's is the account id. A template has
-//!   none; the package's author states the provider finds it by `prefix`
-//!   (not checked here).
+//!   none: the provider takes its `prefix` for the id (see
+//!   `verify/live/ecr.rs`).
 //!
 //! What still does not fit:
 //! - A template whose prefix is not a rule's prefix (a catch-all `ROOT`
@@ -605,7 +605,8 @@ fn demo_registry(aws: &mut MemoryAws, account: &str, region: &str, rules: Value,
 /// Made-up pull-through caches for `synth::acme()`. In Shared Services: a
 /// registry with a prefix that reads as a number, a template shared with
 /// replication and two scanning rules (one filtering on `*`), and a second
-/// region with an ECR-to-ECR rule and a prefix that is not a Kubernetes name.
+/// region with an ECR-to-ECR rule and a prefix that is not a Kubernetes name,
+/// whose template sets every field a template has.
 /// What does not fit: a catch-all `ROOT` template, enhanced scanning with no
 /// rule, and a rule in an account outside the Foundation.
 pub fn demo(aws: &mut MemoryAws) {
@@ -753,7 +754,24 @@ pub fn demo(aws: &mut MemoryAws) {
                 "updatedAt": "2025-05-02T11:05:00+00:00",
             },
         ]),
-        json!([]),
+        json!([{
+            // Every field a template can have, for a prefix whose rule has
+            // another name in the XR.
+            "prefix": "mirrors/k8s.io",
+            "description": "Images cached from registry.k8s.io",
+            "encryptionConfiguration": {
+                "encryptionType": "KMS",
+                "kmsKey": format!("arn:aws:kms:eu-west-1:{shared}:key/1f2e3d4c-0000-4000-8000-5b6a7988aabb"),
+            },
+            "resourceTags": [{ "Key": "team", "Value": "platform" }, { "Key": "source", "Value": "registry.k8s.io" }],
+            "imageTagMutability": "IMMUTABLE_WITH_EXCLUSION",
+            "imageTagMutabilityExclusionFilters": [{ "filterType": "WILDCARD", "filter": "latest" }],
+            "repositoryPolicy": format!("{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Sid\":\"Pull\",\"Effect\":\"Allow\",\"Principal\":{{\"AWS\":\"arn:aws:iam::{shared}:root\"}},\"Action\":[\"ecr:BatchGetImage\",\"ecr:GetDownloadUrlForLayer\"]}}]}}"),
+            "appliedFor": ["REPLICATION", "PULL_THROUGH_CACHE"],
+            "customRoleArn": format!("arn:aws:iam::{shared}:role/ecr-repository-creation"),
+            "createdAt": "2025-05-02T11:10:00+00:00",
+            "updatedAt": "2025-05-02T11:10:00+00:00",
+        }]),
         json!({ "scanType": "ENHANCED", "rules": [] }),
     );
 
@@ -993,6 +1011,20 @@ mod tests {
                         "name": "mirrors-k8s-io",
                         "ecrRepositoryPrefix": "mirrors/k8s.io",
                         "upstreamRegistryUrl": "registry.k8s.io",
+                        "repositoryCreationTemplate": {
+                            "enabled": true,
+                            "appliedFor": ["REPLICATION", "PULL_THROUGH_CACHE"],
+                            "customRoleArn": "arn:aws:iam::555555555555:role/ecr-repository-creation",
+                            "description": "Images cached from registry.k8s.io",
+                            "encryptionConfiguration": [{
+                                "encryptionType": "KMS",
+                                "kmsKey": "arn:aws:kms:eu-west-1:555555555555:key/1f2e3d4c-0000-4000-8000-5b6a7988aabb",
+                            }],
+                            "imageTagMutability": "IMMUTABLE_WITH_EXCLUSION",
+                            "imageTagMutabilityExclusionFilter": [{ "filter": "latest", "filterType": "WILDCARD" }],
+                            "repositoryPolicy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"Pull\",\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::555555555555:root\"},\"Action\":[\"ecr:BatchGetImage\",\"ecr:GetDownloadUrlForLayer\"]}]}",
+                            "resourceTags": { "team": "platform", "source": "registry.k8s.io" },
+                        },
                     },
                 ],
             })
@@ -1051,9 +1083,9 @@ mod tests {
             .filter(|entry| entry.resource.kind.starts_with("ecr:"))
             .cloned()
             .collect();
-        // 7 rules + 4 templates + 3 scanning configurations
-        assert_eq!(entries.len(), 14);
-        // Each of the 14 is checked below: 9 adopted, 3 that do not fit, 2 out of scope.
+        // 7 rules + 5 templates + 3 scanning configurations
+        assert_eq!(entries.len(), 15);
+        // Each of the 15 is checked below: 10 adopted, 3 that do not fit, 2 out of scope.
 
         let adopted = |kind: &str, id: &str, region: &str, path: &str| {
             assert_eq!(
@@ -1074,6 +1106,7 @@ mod tests {
         for prefix in ["ghcr", "docker-hub"] {
             adopted(TEMPLATE, prefix, "us-east-1", "spec.rules.repositoryCreationTemplate");
         }
+        adopted(TEMPLATE, "mirrors/k8s.io", "eu-west-1", "spec.rules.repositoryCreationTemplate");
         adopted(SCANNING, "555555555555", "us-east-1", "spec.enhancedScanning");
 
         assert_misfit(&entries, TEMPLATE, "ROOT", "us-east-1", "no pull-through cache rule has this prefix");
