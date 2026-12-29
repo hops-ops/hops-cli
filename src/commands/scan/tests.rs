@@ -153,7 +153,7 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
     for (id, fragment) in [
         ("ou-demo-sandbox", "Sandbox Area"),
         ("121212121212", "organizational unit does not fit"),
-        ("131313131313", "directly under the organization root"),
+        ("131313131313", "organizational unit does not fit"),
         ("121212121212/sso.amazonaws.com", "not one of the Foundation's accounts"),
     ] {
         match disposition(&result, id) {
@@ -161,6 +161,26 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
             other => panic!("{id} should be a misfit, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn an_account_directly_under_the_root_is_adopted_without_an_ou() {
+    let mut org = OrgBuilder::new("o-test", "100000000001");
+    let root = org.root();
+    let unit = org.unit(&root, "ou-apps", "Apps");
+    org.account(&unit, "100000000002", "App", "app@example.com", "ACTIVE");
+    org.account(&root, "100000000003", "Production", "prod@example.com", "ACTIVE");
+    let result = scan(&org.build(), &options()).unwrap();
+
+    assert!(matches!(disposition(&result, "100000000003"), Disposition::Adopted { .. }));
+    let accounts = foundation(&result)["spec"]["accounts"].as_array().unwrap().clone();
+    let production = accounts.iter().find(|account| account["name"] == "production").unwrap();
+    assert_eq!(production["externalName"], "100000000003");
+    assert_eq!(production["email"], "prod@example.com");
+    assert!(production.get("ou").is_none(), "{production}");
+    // The management account also sits under the root and stays out.
+    assert!(matches!(disposition(&result, "100000000001"), Disposition::OutOfScope { .. }));
+    assert!(!accounts.iter().any(|account| account["externalName"] == "100000000001"));
 }
 
 #[test]

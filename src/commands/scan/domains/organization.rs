@@ -7,8 +7,10 @@
 //! - An OU is addressed by a path of its names; each name must match
 //!   `[a-zA-Z0-9-]+`. An OU whose name has a space or underscore does not fit,
 //!   and neither does anything below it.
-//! - An account must sit inside an OU. An account directly under the root has
-//!   no place in the model.
+//! - An account sits inside an OU (`ou: <path>`) or, with no `ou`, directly
+//!   under the root. The latter needs the `aws-organization` and
+//!   `aws-foundation` packages from their `feat/root-level-accounts` branches
+//!   or a release that includes them; older releases drop such an account.
 //! - The management account is not an `Account`: the Foundation reaches it
 //!   through its own provider config.
 
@@ -277,10 +279,14 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             out.ledger
                 .out_of_scope(resource, format!("account status is {}", account.status));
         } else if root_ids.contains(&account.parent_id.as_str()) {
-            out.ledger.misfit(
-                resource,
-                "sits directly under the organization root; a Foundation account must be inside an organizational unit",
-            );
+            // An account with no `ou` is placed directly under the root.
+            let name = out.accounts.assign(&account.id, &account.name, "account");
+            out.ledger.adopted(resource, &foundation, "spec.accounts");
+            accounts.push(json!({
+                "name": name,
+                "email": account.email,
+                "externalName": account.id,
+            }));
         } else if let Some(Some(path)) = unit_paths.get(account.parent_id.as_str()) {
             let name = out.accounts.assign(&account.id, &account.name, "account");
             out.ledger.adopted(resource, &foundation, "spec.accounts");

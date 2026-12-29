@@ -184,7 +184,9 @@ pub fn acme() -> MemoryAws {
     // Untidy corners.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
     org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
-    org.account(&root, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
+    // Legacy App stays outside the Foundation (its unit's name does not fit),
+    // so every domain has a case of "an account nothing generated can reach".
+    org.account(&sandbox, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
 
     for principal in [

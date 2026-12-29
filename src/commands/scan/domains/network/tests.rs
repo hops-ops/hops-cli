@@ -863,7 +863,9 @@ fn small_org() -> MemoryAws {
     let unit = org.unit(&root, "ou-work", "Workloads");
     org.account(&unit, "200000000002", "Owner", "owner@example.com", "ACTIVE");
     org.account(&unit, "300000000003", "Guest", "guest@example.com", "ACTIVE");
-    org.account(&root, "400000000004", "Stray", "stray@example.com", "ACTIVE");
+    // A unit whose name does not fit keeps Stray outside the Foundation.
+    let odd = org.unit(&root, "ou-odd", "Odd Name");
+    org.account(&odd, "400000000004", "Stray", "stray@example.com", "ACTIVE");
     org.build()
 }
 
