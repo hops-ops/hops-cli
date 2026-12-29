@@ -91,7 +91,7 @@ const FUNCTION_RUNTIME: &str = "hops-scan-check-functions";
 ///
 /// What this cannot raise is the 4 MiB Crossplane itself accepts back from
 /// a function, for which Crossplane 2.5 has no flag. The answer holds every
-/// desired resource, about 1.25 kB for an account assignment: 2,000 composed
+/// desired resource, about 1.25 kB for an account assignment: 3,250 composed
 /// with this limit raised and 3,500 did not (4,402,826 bytes). Such an XR
 /// shows in the cluster check as not Synced, with that message.
 const FUNCTION_MESSAGE_MB: u32 = 256;
