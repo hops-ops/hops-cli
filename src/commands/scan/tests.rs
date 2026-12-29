@@ -184,6 +184,10 @@ fn an_account_outside_an_organization_yields_no_foundation() {
         "AWSOrganizationsNotInUseException",
         "Your account is not a member of an organization.",
     );
+    aws.answer(
+        AwsCall::new("ec2", "describe-regions").account("100000000001").region("us-east-1"),
+        json!({ "Regions": [] }),
+    );
     let result = scan(&aws, &options()).unwrap();
     assert!(result.manifests.is_empty());
     assert!(result.unread.is_empty());

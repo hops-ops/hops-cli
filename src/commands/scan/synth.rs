@@ -130,6 +130,20 @@ impl OrgBuilder {
                 "Id": id, "Status": "ACTIVE",
             })).collect::<Vec<_>>() }),
         );
+        // Every account answers which regions it has enabled.
+        for accounts in self.accounts.values() {
+            for account in accounts {
+                let id = account["Id"].as_str().unwrap_or_default();
+                aws.answer(
+                    AwsCall::new("ec2", "describe-regions").account(id).region("us-east-1"),
+                    json!({ "Regions": DEMO_REGIONS.iter().map(|region| json!({
+                        "RegionName": region,
+                        "Endpoint": format!("ec2.{region}.amazonaws.com"),
+                        "OptInStatus": "opt-in-not-required",
+                    })).collect::<Vec<_>>() }),
+                );
+            }
+        }
         for (account, principals) in &self.delegations {
             aws.answer(
                 AwsCall::new("organizations", "list-delegated-services-for-account")

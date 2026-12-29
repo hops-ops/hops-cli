@@ -31,11 +31,22 @@ fn by_kind(entries: &[Entry]) -> BTreeMap<&str, (usize, usize, usize)> {
     kinds
 }
 
+/// Id, name and where it lives, so two resources with the same id in
+/// different accounts or regions can be told apart.
 fn label(entry: &Entry) -> String {
-    match &entry.resource.name {
-        Some(name) => format!("`{}` ({name})", entry.resource.id),
-        None => format!("`{}`", entry.resource.id),
+    let resource = &entry.resource;
+    let mut label = format!("`{}`", resource.id);
+    if let Some(name) = &resource.name {
+        label.push_str(&format!(" ({name})"));
     }
+    let place: Vec<&str> = [resource.account.as_deref(), resource.region.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !place.is_empty() {
+        label.push_str(&format!(" in {}", place.join(" ")));
+    }
+    label
 }
 
 pub fn markdown(result: &ScanResult) -> String {
