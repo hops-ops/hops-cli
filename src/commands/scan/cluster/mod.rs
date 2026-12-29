@@ -18,7 +18,8 @@
 //! - `cluster`: the check itself (`check`): every composed managed
 //!   resource, whether it is observe-only, what its provider observed, and
 //!   whether anything it sets differs. Writes `report/cluster.md` and
-//!   `report/cluster.json`; fails when anything is not observe-only.
+//!   `report/cluster.json`; fails when a resource of an AWS provider is
+//!   not observe-only.
 //! - `stop`: the controllers, off again.
 //! - `mutations`: CloudTrail's write events for the window, by the
 //!   identities the scan and the providers used (`mutations`). Writes
@@ -106,7 +107,9 @@ enum Step {
         output: PathBuf,
         /// AWS credentials file (INI): [default] for the account the scan
         /// ran in, and a section named after an account id for credentials
-        /// of that account. Its contents are never printed.
+        /// of that account. Without [default] the run is without the
+        /// management account, and its resources are reported as not
+        /// checked. Its contents are never printed.
         #[arg(long, value_name = "FILE")]
         credentials: PathBuf,
         /// Role the providers assume, from [default], in accounts with no
@@ -276,7 +279,7 @@ fn cluster_step(target: &Target, output: &Path, settle_minutes: u64) -> Result<(
         .collect();
     if !not_observe_only.is_empty() {
         return Err(format!(
-            "{} managed resources are not observe-only:\n  {}",
+            "{} managed resources of AWS providers are not observe-only:\n  {}",
             not_observe_only.len(),
             not_observe_only.join("\n  ")
         )

@@ -65,8 +65,15 @@
 //!   resolved from references.
 //! - Nothing is counted for a resource no provider has reconciled: with no
 //!   provider running, every resource is "not observed" and the figure is 0.
+//! - Only a resource of an AWS provider can change AWS, so only those must
+//!   be observe-only. Anything else an XR composes (a Kubernetes `Object`,
+//!   a Helm release, a `Usage`) is "outside AWS", as in the plan check:
+//!   listed with what it writes, not counted, and not a failure.
+//! - Once `start` has written provider configs, a resource whose provider
+//!   config is not among them had no credentials and is "not checked". The
+//!   Foundation's own provider config is the management account's.
 
-use super::install::provider_pods;
+use super::install::{provider_pods, AWS_CONFIG_API_VERSION};
 use super::kube::Cluster;
 use super::ScanOutput;
 use crate::commands::scan::core::Resource;
@@ -104,9 +111,14 @@ pub enum Outcome {
     ObserveFailed,
     /// No provider has reconciled it: it has no `Synced` condition.
     NotObserved,
-    /// Not a resource of an AWS provider, and observe-only.
+    /// The run had no credentials for its account: the provider config it
+    /// names is not in the cluster.
+    NotChecked,
+    /// Not a resource of an AWS provider: it writes to a cluster or only
+    /// exists in the control plane, whatever its policies.
     OutsideAws,
-    /// `managementPolicies` is not exactly `["Observe"]`.
+    /// A resource of an AWS provider whose `managementPolicies` is not
+    /// exactly `["Observe"]`.
     NotObserveOnly,
 }
 
@@ -168,7 +180,8 @@ pub struct XrFinding {
     /// XRs it composes, itself included.
     pub xrs: usize,
     pub managed_resources: usize,
-    /// Composed objects that are neither XRs nor managed resources.
+    /// Composed objects that are neither XRs nor managed resources. They
+    /// are listed with the resources, as outside AWS.
     pub other_objects: usize,
     pub problems: Vec<String>,
 }
@@ -187,7 +200,13 @@ pub struct Headline {
     pub not_exact: usize,
     /// Of `adopted`: no managed resource in the cluster stands for it.
     pub not_in_cluster: usize,
+    /// Of `adopted`: a managed resource stands for it, in an account the
+    /// run had no credentials for. Not in `not_exact`.
+    pub not_checked: usize,
     pub percent: Option<f64>,
+    /// `observed_exact` of the adopted that are in the cluster with
+    /// credentials (`observed_exact + not_exact`).
+    pub percent_of_checkable: Option<f64>,
 }
 
 /// One resource the offline plan check and the cluster do not agree on.
@@ -212,6 +231,8 @@ pub struct PlanComparison {
     pub agree: usize,
     /// Both have it, but no provider observed it, so there is nothing to compare.
     pub not_observed: usize,
+    /// Both have it, but the run had no credentials for its account.
+    pub not_checked: usize,
     pub disagreements: Vec<Disagreement>,
 }
 
@@ -232,7 +253,7 @@ pub struct ClusterReport {
 
 impl ClusterReport {
     pub fn not_observe_only(&self) -> impl Iterator<Item = &Finding> {
-        self.resources.iter().filter(|finding| !finding.observe_only)
+        self.resources.iter().filter(|finding| finding.outcome == Outcome::NotObserveOnly)
     }
 }
 
@@ -275,7 +296,8 @@ fn is_populated(value: &Value) -> bool {
     value.as_object().is_some_and(|fields| !fields.is_empty())
 }
 
-/// A managed resource as the cluster holds it, and the XRs that compose it.
+/// A composed resource that is not an XR, as the cluster holds it, and the
+/// XRs that compose it.
 struct Composed {
     owner: String,
     resource: Value,
@@ -334,11 +356,12 @@ impl Reader<'_> {
                     }
                 }
                 self.walk(&object, &below, depth + 1, into, finding);
-            } else if object["spec"]["forProvider"].is_object() {
-                finding.managed_resources += 1;
-                into.push(Composed { owner: owner.to_string(), resource: object });
             } else {
-                finding.other_objects += 1;
+                match object["spec"]["forProvider"].is_object() {
+                    true => finding.managed_resources += 1,
+                    false => finding.other_objects += 1,
+                }
+                into.push(Composed { owner: owner.to_string(), resource: object });
             }
         }
     }
@@ -399,7 +422,60 @@ fn policies_of(resource: &Value) -> Vec<String> {
     }
 }
 
-/// Judges one managed resource as the cluster holds it. `offline` is the
+/// What a composed resource outside AWS writes and where, in a sentence.
+/// `plan_says` is the plan check's sentence for the same object.
+fn writes(resource: &Value, policies: &[String], plan_says: &str) -> String {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let kind = text(&resource["kind"]);
+    let parameters = &resource["spec"]["forProvider"];
+    if !parameters.is_object() {
+        return match kind.as_str() {
+            "Usage" => "a Crossplane `Usage`, not a managed resource: it keeps one composed resource from being deleted while another uses it, in the control plane only".to_string(),
+            _ => format!(
+                "a `{kind}.{}` object, not a managed resource: it exists in the control plane only, and no provider acts on it",
+                group_of(resource["apiVersion"].as_str().unwrap_or_default())
+            ),
+        };
+    }
+    let does = match policies {
+        [only] if only == "*" => "it creates, updates and deletes".to_string(),
+        [only] if only == "Observe" => "it only reads".to_string(),
+        _ => format!("with managementPolicies [{}] it acts on", policies.join(", ")),
+    };
+    let reference = &resource["spec"]["providerConfigRef"];
+    let through = format!(
+        "through the provider config `{}/{}`",
+        reference["kind"].as_str().unwrap_or("ClusterProviderConfig"),
+        reference["name"].as_str().unwrap_or("default")
+    );
+    let manifest = &parameters["manifest"];
+    if kind == "Object" && manifest.is_object() {
+        let written = text(&manifest["kind"]);
+        let mut sentence = format!("writes to a cluster, not to AWS: {does} the `{written}` `{}`", text(&manifest["metadata"]["name"]));
+        if let Some(namespace) = manifest["metadata"]["namespace"].as_str() {
+            let _ = write!(sentence, " in namespace `{namespace}`");
+        }
+        let _ = write!(sentence, ", {through}");
+        if let Some(role) = manifest["spec"]["assumeRoleChain"][0]["roleARN"].as_str() {
+            let _ = write!(
+                sentence,
+                "; that {written} has an AWS provider assume `{role}` with credentials from `{}`",
+                text(&manifest["spec"]["credentials"]["source"])
+            );
+        }
+        return sentence;
+    }
+    if kind == "Release" && parameters["chart"].is_object() {
+        return format!(
+            "writes to a cluster, not to AWS: {does} the Helm release of chart `{}` in namespace `{}`, {through}",
+            text(&parameters["chart"]["name"]),
+            text(&parameters["namespace"])
+        );
+    }
+    plan_says.to_string()
+}
+
+/// Judges one composed resource as the cluster holds it. `offline` is the
 /// plan check's reading of the same object, for what it stands for.
 pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &ResourcePlan) -> Finding {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
@@ -407,7 +483,9 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
     let api_version = text(&resource["apiVersion"]);
     let kind = text(&resource["kind"]);
     let group = group_of(&api_version);
-    let management_policies = policies_of(resource);
+    let managed = resource["spec"]["forProvider"].is_object();
+    // An object that is not a managed resource has no policies.
+    let management_policies = if managed { policies_of(resource) } else { Vec::new() };
     let at_provider = &resource["status"]["atProvider"];
     let external_name = metadata["annotations"]["crossplane.io/external-name"]
         .as_str()
@@ -419,7 +497,7 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
         namespace: text(&metadata["namespace"]),
         resource_name: text(&metadata["annotations"][RESOURCE_NAME_ANNOTATION]),
         observe_only: management_policies == ["Observe"],
-        aws: offline.status != Status::OutsideAws,
+        aws: managed && offline.status != Status::OutsideAws,
         synced: condition(resource, "Synced"),
         ready: condition(resource, "Ready"),
         found: external_name.is_some() && is_populated(at_provider),
@@ -438,8 +516,7 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
 
     if !finding.aws {
         finding.outcome = Outcome::OutsideAws;
-        // "managementPolicies is [..]; <what it writes to>", as the plan check says it.
-        finding.detail = offline.detail.clone();
+        finding.detail = writes(resource, &finding.management_policies, &offline.detail);
     } else if finding.found {
         let known = kind_of(group, &kind);
         let observed = Live {
@@ -493,16 +570,41 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
         finding.detail = "no provider has reconciled it: it has no Synced condition".to_string();
     }
     // The worst finding wins, and keeps what was learned on the way to it.
-    if !finding.observe_only {
+    // Only a resource of an AWS provider can write to AWS.
+    if finding.aws && !finding.observe_only {
         finding.outcome = Outcome::NotObserveOnly;
-        finding.detail = match (finding.aws, finding.detail.is_empty()) {
-            // The plan check's sentence already starts with the policies.
-            (false, _) => finding.detail,
-            (true, true) => policies,
-            (true, false) => format!("{policies}; {}", finding.detail),
+        finding.detail = match finding.detail.is_empty() {
+            true => policies,
+            false => format!("{policies}; {}", finding.detail),
         };
     }
     finding
+}
+
+
+/// The AWS provider configs in the cluster: kind, namespace and name.
+type ProviderConfigs = BTreeSet<(String, String, String)>;
+
+/// Why `resource` could not be checked, when the run gave no credentials
+/// for its account: `start` wrote provider configs, and not the one it
+/// names. `own` is the provider config of the account the scan ran in.
+fn no_credentials(resource: &Value, configs: &ProviderConfigs, own: &str) -> Option<String> {
+    // Before `start` nothing has credentials, and nothing claims a check.
+    if configs.is_empty() {
+        return None;
+    }
+    let reference = &resource["spec"]["providerConfigRef"];
+    let kind = reference["kind"].as_str().unwrap_or("ClusterProviderConfig");
+    let name = reference["name"].as_str().unwrap_or("default");
+    let namespace = match kind {
+        "ProviderConfig" => resource["metadata"]["namespace"].as_str().unwrap_or_default(),
+        _ => "",
+    };
+    if configs.contains(&(kind.to_string(), namespace.to_string(), name.to_string())) {
+        return None;
+    }
+    let account = if name == own { "the management account".to_string() } else { format!("the account `{name}`") };
+    Some(format!("not checked: no credentials for {account} (its provider config `{kind}/{name}` is not in the cluster)"))
 }
 
 fn outcome_name(outcome: Outcome) -> String {
@@ -529,31 +631,31 @@ fn headline(entries: &[LedgerEntry], findings: &[Finding]) -> Headline {
         }
         headline.modeled += 1;
         headline.adopted += 1;
-        let mut outcomes = findings
+        let outcomes = findings
             .iter()
             .filter(|finding| finding.live.as_ref().is_some_and(|live| same_resource(&entry.resource, live)))
-            .map(|finding| finding.outcome)
-            .peekable();
-        if outcomes.peek().is_none() {
+            .map(|finding| finding.outcome);
+        let outcomes: Vec<Outcome> = outcomes.collect();
+        if outcomes.is_empty() {
             headline.not_in_cluster += 1;
-        } else if outcomes.all(|outcome| outcome == Outcome::ObservedExact) {
+        } else if outcomes.contains(&Outcome::NotChecked) {
+            headline.not_checked += 1;
+        } else if outcomes.iter().all(|outcome| *outcome == Outcome::ObservedExact) {
             headline.observed_exact += 1;
         } else {
             headline.not_exact += 1;
         }
     }
-    headline.percent = (headline.modeled > 0).then(|| headline.observed_exact as f64 * 100.0 / headline.modeled as f64);
+    let percent = |of: usize| (of > 0).then(|| headline.observed_exact as f64 * 100.0 / of as f64);
+    headline.percent = percent(headline.modeled);
+    headline.percent_of_checkable = percent(headline.observed_exact + headline.not_exact);
     headline
 }
 
 /// What the plan check's status and the cluster's outcome say about the
 /// same thing, or `None` when the cluster has no verdict to compare.
 fn verdicts(planned: &Value, outcome: Outcome) -> Option<(&'static str, &'static str)> {
-    // The plan check lists a resource outside AWS under one status, whatever
-    // its policies; its policies say the rest.
-    let observe_only = planned["managementPolicies"].as_array().is_some_and(|policies| policies.len() == 1 && policies[0] == "Observe");
     let plan = match planned["status"].as_str().unwrap_or_default() {
-        "outside-aws" if !observe_only => "not observe-only",
         "adopted-exact" => "exact",
         "adopted-with-differences" => "differences",
         "would-create" | "would-not-find" => "not found",
@@ -568,7 +670,7 @@ fn verdicts(planned: &Value, outcome: Outcome) -> Option<(&'static str, &'static
         Outcome::NotObserveOnly => "not observe-only",
         Outcome::OutsideAws => "outside AWS",
         Outcome::UnknownKind => "unchecked",
-        Outcome::NotObserved | Outcome::ObserveFailed => return None,
+        Outcome::NotObserved | Outcome::ObserveFailed | Outcome::NotChecked => return None,
     };
     Some((plan, cluster))
 }
@@ -595,7 +697,7 @@ fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
         });
     };
     let mut seen = BTreeSet::new();
-    let (mut compared, mut agree, mut not_observed) = (0, 0, 0);
+    let (mut compared, mut agree, mut not_observed, mut not_checked) = (0, 0, 0, 0);
     for finding in findings {
         let key = (finding.owner.clone(), finding.kind.clone(), finding.resource_name.clone());
         seen.insert(key.clone());
@@ -606,7 +708,10 @@ fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
         };
         let status = resource["status"].as_str().unwrap_or_default();
         let Some((plan_says, cluster_says)) = verdicts(resource, finding.outcome) else {
-            not_observed += 1;
+            match finding.outcome {
+                Outcome::NotChecked => not_checked += 1,
+                _ => not_observed += 1,
+            }
             continue;
         };
         compared += 1;
@@ -641,6 +746,7 @@ fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
     comparison.compared = compared;
     comparison.agree = agree;
     comparison.not_observed = not_observed;
+    comparison.not_checked = not_checked;
     comparison
 }
 
@@ -696,6 +802,24 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
             let member_account = ambiguous_provider_config(&scan.inventory, own)?;
             Some(Ambiguous { provider_config: own.to_string(), member_account })
         });
+    let own = scan
+        .manifests
+        .iter()
+        .find(|(_, manifest)| manifest["kind"] == "Foundation")
+        .and_then(|(_, foundation)| foundation["spec"]["providerConfigRef"]["name"].as_str())
+        .unwrap_or("default");
+    let mut configs = ProviderConfigs::new();
+    for kind in ["ProviderConfig", "ClusterProviderConfig"] {
+        // A cluster that does not serve the kind has none.
+        for config in cluster.list(AWS_CONFIG_API_VERSION, kind, None).unwrap_or_default() {
+            // One a later `start` removed stays, marked, while it is in use.
+            if !config["metadata"]["deletionTimestamp"].is_null() {
+                continue;
+            }
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+            configs.insert((kind.to_string(), text(&config["metadata"]["namespace"]), text(&config["metadata"]["name"])));
+        }
+    }
     let packages = Packages::default();
     let context = Context { inventory: &scan.inventory, pool: &pool, packages: &packages, ambiguous: ambiguous.as_ref() };
     let resolver = Resolver { inventory: &scan.inventory, pool: &pool };
@@ -711,6 +835,13 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
         let mut finding = judge(&composed.owner, &composed.resource, &resolved.resource, &offline);
         for difference in &mut finding.differences {
             difference.note = resolved.unresolved.get(&difference.path).cloned();
+        }
+        // Not a failure to observe, and not "not found": nobody could look.
+        if finding.aws && !finding.found && finding.outcome != Outcome::NotObserveOnly {
+            if let Some(why) = no_credentials(&composed.resource, &configs, own) {
+                finding.outcome = Outcome::NotChecked;
+                finding.detail = why;
+            }
         }
         *report.outcomes.entry(outcome_name(finding.outcome)).or_default() += 1;
         report.resources.push(finding);
@@ -728,13 +859,31 @@ fn code(value: &Value) -> String {
 
 impl Headline {
     pub fn sentence(&self) -> String {
-        match self.percent {
-            Some(percent) => format!(
-                "Of {} live resources of kinds Hops models, {} are adopted and observed in the cluster with zero differences: {percent:.1}%.",
-                self.modeled, self.observed_exact
-            ),
-            None => "The scan found no live resources of kinds Hops models.".to_string(),
+        let Some(percent) = self.percent else {
+            return "The scan found no live resources of kinds Hops models.".to_string();
+        };
+        let mut sentence = format!(
+            "Of {} live resources of kinds Hops models, {} are adopted and observed in the cluster with zero differences: {percent:.1}%.",
+            self.modeled, self.observed_exact
+        );
+        // A run without credentials for some account says what it could check.
+        if self.not_checked > 0 {
+            let _ = write!(
+                sentence,
+                " {} of the {} adopted are in an account this run had no credentials for and were not checked. Of the {} that are in the cluster and could be checked, {} are observed with zero differences",
+                self.not_checked,
+                self.adopted,
+                self.observed_exact + self.not_exact,
+                self.observed_exact
+            );
+            match self.percent_of_checkable {
+                Some(percent) => {
+                    let _ = write!(sentence, ": {percent:.1}%.");
+                }
+                None => sentence.push('.'),
+            }
         }
+        sentence
     }
 }
 
@@ -749,6 +898,10 @@ impl ClusterReport {
             return;
         }
         let _ = writeln!(md, "\n### {title}\n\n{intro}\n");
+        Self::grouped(md, findings);
+    }
+
+    fn grouped(md: &mut String, findings: Vec<&Finding>) {
         let mut groups: BTreeMap<(&str, &str), Vec<&Finding>> = BTreeMap::new();
         for finding in findings {
             groups.entry((finding.kind.as_str(), finding.detail.as_str())).or_default().push(finding);
@@ -774,18 +927,25 @@ impl ClusterReport {
                 ("Adopted: the scan wrote an import", headline.adopted),
                 ("Observed in the cluster with zero differences", headline.observed_exact),
                 ("Adopted, in the cluster, but not observed exact", headline.not_exact),
+                ("Adopted, but not checked: no credentials for its account", headline.not_checked),
                 ("Adopted, but no managed resource in the cluster stands for it", headline.not_in_cluster),
             ] {
                 let _ = writeln!(md, "| {what} | {count} |");
             }
         }
         let not_observe_only: Vec<&Finding> = self.not_observe_only().collect();
+        let outside = self.with(Outcome::OutsideAws);
+        let aws = self.resources.len() - outside.len();
         let _ = writeln!(
             md,
-            "\n**Observe-only:** {}",
+            "\n**Observe-only:** {}{}",
             match not_observe_only.len() {
-                0 => format!("all {} managed resources have managementPolicies exactly [Observe].", self.resources.len()),
-                count => format!("{count} of {} managed resources are NOT observe-only; they are listed below, and this check fails.", self.resources.len()),
+                0 => format!("all {aws} managed resources of AWS providers have managementPolicies exactly [Observe]."),
+                count => format!("{count} of {aws} managed resources of AWS providers are NOT observe-only; they are listed below, and this check fails."),
+            },
+            match outside.len() {
+                0 => String::new(),
+                count => format!(" {count} composed resources are outside AWS and are not held to that; they are listed below with what they write."),
             }
         );
         let _ = writeln!(
@@ -797,8 +957,8 @@ impl ClusterReport {
             }
         );
 
-        let _ = writeln!(md, "\nThe applied XRs compose {} managed resources:\n", self.resources.len());
-        let _ = writeln!(md, "| Outcome | Managed resources |\n|---|---:|");
+        let _ = writeln!(md, "\nThe applied XRs compose {} resources that are not XRs:\n", self.resources.len());
+        let _ = writeln!(md, "| Outcome | Resources |\n|---|---:|");
         for (name, outcome) in [
             ("Observed, nothing differs", Outcome::ObservedExact),
             ("Observed, with differences", Outcome::ObservedWithDifferences),
@@ -806,8 +966,9 @@ impl ClusterReport {
             ("Not found by its provider", Outcome::NotFound),
             ("Its provider could not observe it", Outcome::ObserveFailed),
             ("Not observed: no provider reconciled it", Outcome::NotObserved),
-            ("Outside AWS, observe-only", Outcome::OutsideAws),
-            ("Not observe-only", Outcome::NotObserveOnly),
+            ("Not checked: no credentials for its account", Outcome::NotChecked),
+            ("Outside AWS: not counted, not judged", Outcome::OutsideAws),
+            ("Of an AWS provider and not observe-only", Outcome::NotObserveOnly),
         ] {
             let _ = writeln!(md, "| {name} | {} |", self.with(outcome).len());
         }
@@ -825,8 +986,14 @@ impl ClusterReport {
         self.list(
             &mut md,
             "Not observe-only",
-            "`managementPolicies` is not exactly `[Observe]`. A resource of an AWS provider listed here could write to AWS; one outside AWS writes to a cluster.",
+            "Resources of an AWS provider whose `managementPolicies` is not exactly `[Observe]`: each could write to AWS, and this check fails.",
             not_observe_only,
+        );
+        self.list(
+            &mut md,
+            "Not checked: no credentials",
+            "The run had no credentials for the account these are in, so no provider could look. They are neither found nor not found, and not a failure.",
+            self.with(Outcome::NotChecked),
         );
         self.list(&mut md, "Not found by its provider", "The provider looked for the live resource and did not find it.", self.with(Outcome::NotFound));
         self.list(&mut md, "Its provider could not observe it", "The provider's own message says why.", self.with(Outcome::ObserveFailed));
@@ -859,16 +1026,31 @@ impl ClusterReport {
             "Compared without the kind's rules (which lists are sets, which fields AWS never returns), so its differences prove nothing either way.",
             self.with(Outcome::UnknownKind),
         );
-        self.list(&mut md, "Outside AWS", "Observe-only resources of other providers. They are not judged.", self.with(Outcome::OutsideAws));
+        if !outside.is_empty() {
+            let _ = writeln!(
+                md,
+                "\n### Outside AWS\n\nNot resources of an AWS provider: nothing here can change AWS, whatever its policies. They are not counted in the figure above and not judged. This check's own cluster never starts the Kubernetes and Helm providers, so nothing below was written in it; a control plane that runs them writes it.\n"
+            );
+            // A managed resource of another provider, each with what it writes.
+            let (managed, others): (Vec<&Finding>, Vec<&Finding>) = outside.into_iter().partition(|finding| !finding.management_policies.is_empty());
+            for finding in managed {
+                let _ = writeln!(md, "- `{}` `{}` (under {}): {}", finding.kind, finding.name, finding.owner, finding.detail);
+            }
+            Self::grouped(&mut md, others);
+        }
         self.list(&mut md, "Not observed", "No provider has reconciled these, so nothing is known about them.", self.with(Outcome::NotObserved));
 
         if let Some(plan) = &self.plan {
             let _ = writeln!(
                 md,
-                "\n### Against the offline plan check\n\nOf the managed resources both the plan check rendered and the cluster composed, the cluster has a verdict on {} and the two agree on {}. {} were not observed, so there is nothing to compare. They disagree on {}:\n",
+                "\n### Against the offline plan check\n\nOf the managed resources both the plan check rendered and the cluster composed, the cluster has a verdict on {} and the two agree on {}. {} were not observed, so there is nothing to compare.{} They disagree on {}:\n",
                 plan.compared,
                 plan.agree,
                 plan.not_observed,
+                match plan.not_checked {
+                    0 => String::new(),
+                    count => format!(" {count} were not checked: the run had no credentials for their account."),
+                },
                 plan.disagreements.len()
             );
             let mut groups: BTreeMap<(&str, &str, &str), Vec<&Disagreement>> = BTreeMap::new();
@@ -1021,9 +1203,18 @@ mod tests {
             managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["Observe", "Update"]), json!({ "name": "Audit" }), Some(json!({ "id": "333333333333", "name": "Audit" }))),
             // A kind the plan check has no rules for.
             managed(ORGANIZATIONS, "Policy", "scp", Some("p-demo"), observe.clone(), json!({ "name": "scp" }), Some(json!({ "id": "p-demo", "name": "scp" }))),
-            // Other providers' resources.
-            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", None, json!(["*"]), json!({ "manifest": { "kind": "ProviderConfig" } }), None),
-            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-watch", None, observe, json!({ "manifest": { "kind": "ConfigMap" } }), None),
+            // Other providers' resources: a member account's provider config
+            // as the Foundation composes it, and one that only reads.
+            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", None, json!(["*"]), json!({ "manifest": {
+                "apiVersion": "aws.m.upbound.io/v1beta1",
+                "kind": "ProviderConfig",
+                "metadata": { "name": "audit", "namespace": "default" },
+                "spec": {
+                    "assumeRoleChain": [{ "roleARN": "arn:aws:iam::333333333333:role/OrganizationAccountAccessRole" }],
+                    "credentials": { "source": "PodIdentity" },
+                },
+            } }), None),
+            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-watch", None, observe, json!({ "manifest": { "kind": "ConfigMap", "metadata": { "name": "watched" } } }), None),
         ]
     }
 
@@ -1039,14 +1230,15 @@ mod tests {
             ("ou-prod", Outcome::NotObserved),
             ("audit", Outcome::NotObserveOnly),
             ("scp", Outcome::UnknownKind),
-            ("acme-pc-audit", Outcome::NotObserveOnly),
+            // Not of an AWS provider: outside AWS, whatever its policies.
+            ("acme-pc-audit", Outcome::OutsideAws),
             ("acme-watch", Outcome::OutsideAws),
         ] {
             assert_eq!(named(&report, name).outcome, outcome, "{name}: {}", named(&report, name).detail);
         }
         assert_eq!(report.resources.len(), 9);
         assert_eq!(report.outcomes.values().sum::<usize>(), 9);
-        assert_eq!(report.outcomes["not-observe-only"], 2);
+        assert_eq!((report.outcomes["not-observe-only"], report.outcomes["outside-aws"]), (1, 2));
         let foundation = &report.xrs[0];
         assert_eq!((foundation.xr.as_str(), foundation.xrs, foundation.managed_resources), ("Foundation/acme", 2, 9));
         assert_eq!(foundation.problems, Vec::<String>::new());
@@ -1083,11 +1275,9 @@ mod tests {
         assert_eq!(audit.detail, "managementPolicies is [Observe, Update]");
         assert!(audit.found && !audit.observe_only);
         assert_eq!(audit.live.as_ref().unwrap().id, "333333333333");
-        let object = named(&report, "acme-pc-audit");
-        assert_eq!(object.detail, "managementPolicies is [*]; it writes to a cluster, not to AWS");
-        assert!(!object.aws);
+        // Only a resource of an AWS provider fails the check.
         let names: Vec<&str> = report.not_observe_only().map(|finding| finding.name.as_str()).collect();
-        assert_eq!(names, ["audit", "acme-pc-audit"]);
+        assert_eq!(names, ["audit"]);
 
         let unknown = named(&report, "scp");
         assert!(unknown.detail.starts_with("no plan check is registered for Policy.organizations.aws.m.upbound.io"), "{}", unknown.detail);
@@ -1274,8 +1464,7 @@ mod tests {
             ("OrganizationalUnit", "ou-infrastructure", "adopted-exact", vec![]),
             ("OrganizationalUnit", "ou-prod", "adopted-with-differences", vec!["spec.forProvider.name"]),
             ("Account", "audit", "not-observe-only", vec![]),
-            // Outside AWS to the plan check, whatever its policies: `[*]`
-            // here and in the cluster, so the two agree.
+            // Outside AWS to both, whatever its policies.
             ("Object", "acme-pc-audit", "outside-aws", vec![]),
             ("Object", "acme-watch", "outside-aws", vec![]),
             // Rendered offline, never composed.
@@ -1367,7 +1556,7 @@ mod tests {
                     text(&resource["kind"]),
                     text(&annotations[RESOURCE_NAME_ANNOTATION]),
                     text(&resource["metadata"]["name"]),
-                    policies_of(resource).join(","),
+                    if resource["spec"]["forProvider"].is_object() { policies_of(resource).join(",") } else { String::new() },
                     text(&annotations["crossplane.io/external-name"]),
                 )
             })
@@ -1399,6 +1588,131 @@ mod tests {
     }
 
     #[test]
+    fn what_is_outside_aws_is_listed_with_what_it_writes_and_fails_nothing() {
+        let result = demo();
+        let observe = json!(["Observe"]);
+        let mut resources: Vec<Value> = every_outcome().into_iter().filter(|resource| resource["kind"] == "Object").collect();
+        resources.push(managed("helm.m.crossplane.io/v1beta1", "Release", "acme-agent", None, json!(["*"]), json!({ "chart": { "name": "agent" }, "namespace": "kube-system" }), None));
+        // Composed, and not a managed resource: no policies at all.
+        resources.push(json!({
+            "apiVersion": "protection.crossplane.io/v1beta1",
+            "kind": "Usage",
+            "metadata": { "name": "acme-keeps-role", "namespace": "default" },
+            "spec": { "of": { "kind": "Role" }, "by": { "kind": "Cluster" } },
+        }));
+        // What the plan check knows as changing nothing in AWS, of an AWS provider's group.
+        resources.push(managed("eks.aws.m.upbound.io/v1beta1", "ClusterAuth", "acme-auth", None, json!(["*"]), json!({ "clusterName": "data" }), None));
+        resources.push(managed(ORGANIZATIONS, "OrganizationalUnit", "ou-prod", Some("ou-demo-prod"), observe, json!({ "name": "Prod", "parentId": "r-demo" }), None));
+        let report = check(&cluster_with(&result, resources), &output(&result)).unwrap();
+
+        assert_eq!(report.outcomes["outside-aws"], 5);
+        assert_eq!(report.not_observe_only().count(), 0, "nothing outside AWS fails the check");
+        assert_eq!((report.xrs[0].managed_resources, report.xrs[0].other_objects), (5, 1));
+        assert_eq!(
+            named(&report, "acme-agent").detail,
+            "writes to a cluster, not to AWS: it creates, updates and deletes the Helm release of chart `agent` in namespace `kube-system`, through the provider config `ProviderConfig/default`"
+        );
+        let usage = named(&report, "acme-keeps-role");
+        assert_eq!(usage.management_policies, Vec::<String>::new());
+        assert!(usage.detail.starts_with("a Crossplane `Usage`, not a managed resource"), "{}", usage.detail);
+        // The plan check's own sentence for a kind it lists.
+        let auth = named(&report, "acme-auth");
+        assert!(!auth.aws && auth.detail.starts_with("managementPolicies is [*]; "), "{}", auth.detail);
+        // None of them stands for a live resource, so none is in the figure.
+        assert!(report.resources.iter().filter(|finding| finding.outcome == Outcome::OutsideAws).all(|finding| finding.live.is_none()));
+        let markdown = report.markdown();
+        assert!(markdown.contains("**Observe-only:** all 1 managed resources of AWS providers have managementPolicies exactly [Observe]. 5 composed resources are outside AWS"), "{markdown}");
+        assert!(markdown.contains("- 1 `Usage` (`acme-keeps-role`, under Foundation/acme > Organization/acme): a Crossplane `Usage`"), "{markdown}");
+    }
+
+    fn provider_config(name: &str) -> Value {
+        json!({ "apiVersion": AWS_CONFIG_API_VERSION, "kind": "ProviderConfig", "metadata": { "name": name, "namespace": "default" } })
+    }
+
+    #[test]
+    fn a_resource_whose_account_had_no_credentials_is_not_checked() {
+        let result = demo();
+        let mut scan = output(&result);
+        let observe = json!(["Observe"]);
+        let unit = |name: &str, id: &str, set: &str| managed(ORGANIZATIONS, "OrganizationalUnit", name, Some(id), observe.clone(), json!({ "name": set, "parentId": "r-demo" }), None);
+        let mut resources = vec![
+            // As a provider leaves one whose provider config it cannot find.
+            {
+                let mut unit = unit("ou-security", "ou-demo-security", "Security");
+                unit["status"] = json!({ "conditions": [{ "type": "Synced", "status": "False", "reason": "ReconcileError", "message": "connect failed: cannot get referenced ProviderConfig" }] });
+                unit
+            },
+            // Or one no provider got to.
+            unit("ou-prod", "ou-demo-prod", "Prod"),
+            // Could write to AWS: a failure with or without credentials.
+            managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["*"]), json!({ "name": "Audit" }), None),
+            // A member account the run had credentials for: found, exact.
+            managed(ORGANIZATIONS, "OrganizationalUnit", "ou-workloads", Some("ou-demo-workloads"), observe.clone(), json!({ "name": "Workloads", "parentId": "r-demo" }), Some(json!({ "id": "ou-demo-workloads", "name": "Workloads", "parentId": "r-demo" }))),
+            // And another account that had none.
+            unit("ou-infrastructure", "ou-demo-infra", "Infrastructure"),
+        ];
+        resources[3]["spec"]["providerConfigRef"]["name"] = json!("network");
+        resources[4]["spec"]["providerConfigRef"]["name"] = json!("sandbox");
+        scan.report["plan"] = plan(vec![
+            ("OrganizationalUnit", "ou-security", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-prod", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-workloads", "adopted-exact", vec![]),
+        ]);
+
+        // Before `start`, nothing has credentials and nothing is called unchecked.
+        let before = check(&cluster_with(&result, resources.clone()), &scan).unwrap();
+        assert_eq!(before.outcomes.get("not-checked"), None);
+        assert_eq!(named(&before, "ou-prod").outcome, Outcome::NotObserved);
+
+        // `start` with member sections only: no provider config named `default`.
+        let mut cluster = cluster_with(&result, resources);
+        cluster.objects.push(provider_config("network"));
+        // Left by an earlier run and removed by this one, but still in use.
+        let mut going = provider_config("default");
+        going["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        cluster.objects.push(going);
+        let report = check(&cluster, &scan).unwrap();
+        for name in ["ou-security", "ou-prod"] {
+            let unit = named(&report, name);
+            assert_eq!(unit.outcome, Outcome::NotChecked, "{name}");
+            assert_eq!(unit.detail, "not checked: no credentials for the management account (its provider config `ProviderConfig/default` is not in the cluster)");
+        }
+        assert_eq!(
+            named(&report, "ou-infrastructure").detail,
+            "not checked: no credentials for the account `sandbox` (its provider config `ProviderConfig/sandbox` is not in the cluster)"
+        );
+        assert_eq!(named(&report, "audit").outcome, Outcome::NotObserveOnly);
+        assert_eq!(named(&report, "ou-workloads").outcome, Outcome::ObservedExact);
+
+        let headline = &report.headline;
+        assert_eq!((headline.observed_exact, headline.not_exact, headline.not_checked), (1, 1, 3));
+        assert_eq!(headline.adopted, headline.observed_exact + headline.not_exact + headline.not_checked + headline.not_in_cluster);
+        assert_eq!(headline.percent_of_checkable, Some(50.0));
+        assert!(
+            headline.sentence().ends_with(&format!(
+                " 3 of the {} adopted are in an account this run had no credentials for and were not checked. Of the 2 that are in the cluster and could be checked, 1 are observed with zero differences: 50.0%.",
+                headline.adopted
+            )),
+            "{}",
+            headline.sentence()
+        );
+        // The plan comparison covers what could be checked.
+        let plan = report.plan.as_ref().unwrap();
+        assert_eq!((plan.compared, plan.agree, plan.not_observed, plan.not_checked), (1, 1, 0, 2));
+        let markdown = report.markdown();
+        for expected in [
+            "| Not checked: no credentials for its account | 3 |",
+            "| Adopted, but not checked: no credentials for its account | 3 |",
+            "### Not checked: no credentials",
+            "- 2 `OrganizationalUnit` (`ou-security`, `ou-prod`, under Foundation/acme > Organization/acme): not checked: no credentials for the management account",
+            "2 were not checked: the run had no credentials for their account.",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
+        assert!(!markdown.contains("### Not found by its provider") && !markdown.contains("### Its provider could not observe it"), "{markdown}");
+    }
+
+    #[test]
     fn the_report_reads_as_markdown_and_serializes() {
         let result = demo();
         let report = check(&cluster_with(&result, every_outcome()), &output(&result)).unwrap();
@@ -1406,13 +1720,16 @@ mod tests {
         for expected in [
             "Read from the cluster `kind-hops-scan-check-test`.",
             "| Observed in the cluster with zero differences | 1 |",
-            "**Observe-only:** 2 of 9 managed resources are NOT observe-only; they are listed below, and this check fails.",
+            "**Observe-only:** 1 of 7 managed resources of AWS providers are NOT observe-only; they are listed below, and this check fails. 2 composed resources are outside AWS and are not held to that; they are listed below with what they write.",
             "| Observed, nothing differs | 1 |",
-            "| Not observe-only | 2 |",
+            "| Outside AWS: not counted, not judged | 2 |",
+            "| Of an AWS provider and not observe-only | 1 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | True | True | 2 | 9 | 0 |",
             "### Not observe-only",
             "- 1 `Account` (`audit`, under Foundation/acme > Organization/acme): managementPolicies is [Observe, Update]",
-            "- 1 `Object` (`acme-pc-audit`, under Foundation/acme > Organization/acme): managementPolicies is [*]; it writes to a cluster, not to AWS",
+            "### Outside AWS",
+            "- `Object` `acme-pc-audit` (under Foundation/acme > Organization/acme): writes to a cluster, not to AWS: it creates, updates and deletes the `ProviderConfig` `audit` in namespace `default`, through the provider config `ProviderConfig/default`; that ProviderConfig has an AWS provider assume `arn:aws:iam::333333333333:role/OrganizationAccountAccessRole` with credentials from `PodIdentity`",
+            "- `Object` `acme-watch` (under Foundation/acme > Organization/acme): writes to a cluster, not to AWS: it only reads the `ConfigMap` `watched`, through the provider config `ProviderConfig/default`",
             "### Not found by its provider",
             "| `OrganizationalUnit` | `spec.forProvider.name` | 1 | `ou-workloads` | `\"Workloads\"` | `\"workloads\"` |",
         ] {

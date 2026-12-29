@@ -35,7 +35,8 @@ pub trait Cluster {
     fn list(&self, api_version: &str, kind: &str, namespace: Option<&str>) -> Result<Vec<Value>, String>;
     /// Server-side apply of one object. The error is the API server's reason.
     fn apply(&self, object: &Value) -> Result<(), String>;
-    /// Deletes one object by name. One that is not there is not an error.
+    /// Asks for one object to be deleted, by name, without waiting for its
+    /// finalizers. One that is not there is not an error.
     fn delete(&self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<(), String>;
 }
 
@@ -197,7 +198,7 @@ impl Cluster for Kubectl {
 
     fn delete(&self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<(), String> {
         let resource = resource_argument(api_version, kind);
-        self.run(&["delete", resource.as_str(), name, "--namespace", namespace, "--ignore-not-found"], None).map(|_| ())
+        self.run(&["delete", resource.as_str(), name, "--namespace", namespace, "--ignore-not-found", "--wait=false"], None).map(|_| ())
     }
 }
 

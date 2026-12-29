@@ -21,6 +21,12 @@
 #          time the scan began, as YYYY-MM-DDTHH:MM:SSZ, to cover the scan too).
 # down     deletes the cluster and FILE. Nothing else.
 #
+# The credentials file is an AWS credentials file: `[default]` for the
+# account the scan ran in (the management account), `[<account id>]` for a
+# member account. Without `[default]` the run is without the management
+# account: its resources are reported as not checked, and the figure says
+# how many could be.
+#
 # Assumptions, and what breaks them:
 # - The machine's current kube context is somebody's production cluster. So
 #   nothing here reads or writes ~/.kube/config or $KUBECONFIG: every kind,

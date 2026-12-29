@@ -25,10 +25,11 @@
 //! # Credentials
 //! The provider configs the Foundation composes cannot be used for a
 //! read-only check, so [`start`] writes its own under the same names:
-//! - the Foundation's assume `OrganizationAccountAccessRole`, an
-//!   administrator role, by a name that is fixed in its template
-//!   (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:45`),
-//!   from `credentials.source: PodIdentity`, which a kind cluster has not;
+//! - the Foundation's assume `OrganizationAccountAccessRole` unless told
+//!   another name, an administrator role, from `credentials.source:
+//!   PodIdentity`, which is fixed in its template
+//!   (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:51`)
+//!   and which a kind cluster has not;
 //! - the provider's assume-role chain takes a role ARN, an external id and
 //!   session tags, and no session policy (provider-upjet-aws v2.11.0
 //!   `apis/namespaced/v1beta1/types.go:53-74`,
@@ -43,7 +44,12 @@
 //!   the file runs `sts assume-role --policy-arns ...ReadOnlyAccess`;
 //! - otherwise `[default]` and an assume-role chain into `--member-role` in
 //!   that account, for a role that is itself read-only;
-//! - `[default]` alone is the Foundation's own provider config.
+//! - `[default]` alone is the Foundation's own provider config, the
+//!   management account's. A file without `[default]` is a run without the
+//!   management account: that provider config is not written, no role can be
+//!   assumed from it, and the cluster check reports every resource that
+//!   names a provider config that is not there as not checked. No provider
+//!   has credentials to offer AWS for those.
 //!
 //! The file's values are never printed or logged, and reach the cluster only
 //! as the Secret's data on kubectl's standard input.
@@ -431,9 +437,12 @@ pub fn credential_sections(text: &str) -> Result<BTreeMap<String, String>, Strin
     Ok(found)
 }
 
+/// The namespaced `ProviderConfig` and the `ClusterProviderConfig` of the AWS providers.
+pub const AWS_CONFIG_API_VERSION: &str = "aws.m.upbound.io/v1beta1";
+
 fn provider_config(name: &str, namespace: &str, key: &str, role_arn: Option<String>) -> Value {
     let mut config = json!({
-        "apiVersion": "aws.m.upbound.io/v1beta1",
+        "apiVersion": AWS_CONFIG_API_VERSION,
         "kind": "ProviderConfig",
         "metadata": { "name": name, "namespace": namespace },
         "spec": { "credentials": {
@@ -451,7 +460,14 @@ fn provider_config(name: &str, namespace: &str, key: &str, role_arn: Option<Stri
 /// provider configs the scan's XRs name that it could not write.
 pub struct Access {
     pub objects: Vec<Value>,
+    /// Provider configs of the account the scan ran in, not written because
+    /// the file has no `[default]`.
+    pub without_default: Vec<String>,
     pub unreachable: Vec<String>,
+    /// Namespace and name of each provider config that is not written. One
+    /// left by an earlier run must go: it would stand for credentials this
+    /// run does not have.
+    pub absent: Vec<(String, String)>,
     /// Provider configs whose session has whatever the assumed role allows.
     pub by_role: Vec<String>,
 }
@@ -459,9 +475,12 @@ pub struct Access {
 /// The Secret and the provider configs for a scan's XRs. `sections` is
 /// [`credential_sections`] of the credentials file.
 pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_role: Option<&str>) -> Result<Access, String> {
-    if !sections.contains_key("default") {
-        return Err("the credentials file has no [default] section: the credentials of the account the scan ran in".to_string());
+    if sections.is_empty() {
+        return Err("the credentials file has no section with credentials in it".to_string());
     }
+    // Without it, the account the scan ran in is not read, and there is
+    // nothing to assume a member's role from.
+    let has_default = sections.contains_key("default");
     let foundation = scan.manifests.iter().map(|(_, manifest)| manifest).find(|manifest| manifest["kind"] == "Foundation");
     let partition = scan.inventory.caller.arn.split(':').nth(1).filter(|partition| !partition.is_empty()).unwrap_or("aws");
     // Account id by the name its provider config has.
@@ -484,19 +503,26 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
         }
     }
     let own = foundation.and_then(|foundation| foundation["spec"]["providerConfigRef"]["name"].as_str());
-    let mut result = Access { objects: Vec::new(), unreachable: Vec::new(), by_role: Vec::new() };
+    let mut result =
+        Access { objects: Vec::new(), without_default: Vec::new(), unreachable: Vec::new(), absent: Vec::new(), by_role: Vec::new() };
     let mut namespaces = BTreeSet::new();
     for (namespace, name) in wanted {
         let config = match members.get(&name).filter(|_| Some(name.as_str()) != own) {
-            None => provider_config(&name, &namespace, "default", None),
+            None if has_default => provider_config(&name, &namespace, "default", None),
+            None => {
+                result.absent.push((namespace, name.clone()));
+                result.without_default.push(name);
+                continue;
+            }
             Some(id) if sections.contains_key(id) => provider_config(&name, &namespace, id, None),
-            Some(id) => match member_role {
+            Some(id) => match member_role.filter(|_| has_default) {
                 Some(role) => {
                     result.by_role.push(format!("{name} ({id})"));
                     provider_config(&name, &namespace, "default", Some(format!("arn:{partition}:iam::{id}:role/{role}")))
                 }
                 None => {
                     result.unreachable.push(format!("{name} ({id})"));
+                    result.absent.push((namespace, name));
                     continue;
                 }
             },
@@ -574,6 +600,40 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
     let text = fs::read_to_string(credentials).map_err(|error| format!("cannot read the credentials file {}: {error}", credentials.display()))?;
     let sections = credential_sections(&text)?;
     let access = access(scan, &sections, member_role)?;
+    if !access.objects.iter().any(|object| object["kind"] == "ProviderConfig") {
+        return Err("the credentials file has credentials for none of the accounts the scan's XRs use; nothing to start".to_string());
+    }
+    // What an earlier `start` left must not outlive it: a provider config
+    // this run has no credentials for, and keys of the Secret this file
+    // does not have (a Secret that is applied keeps the keys it had).
+    // A provider config in use is only marked for deletion, and stays so
+    // for as long as a managed resource names it: the check reads one that
+    // is going as gone, and it cannot be written again.
+    let going: Vec<String> = cluster
+        .list(AWS_CONFIG_API_VERSION, "ProviderConfig", None)?
+        .iter()
+        .filter(|config| !config["metadata"]["deletionTimestamp"].is_null())
+        .filter(|config| {
+            access.objects.iter().any(|object| {
+                object["kind"] == "ProviderConfig"
+                    && object["metadata"]["name"] == config["metadata"]["name"]
+                    && object["metadata"]["namespace"] == config["metadata"]["namespace"]
+            })
+        })
+        .filter_map(|config| config["metadata"]["name"].as_str().map(str::to_string))
+        .collect();
+    if !going.is_empty() {
+        return Err(format!(
+            "provider configs {} are being deleted: an earlier start had no credentials for them, and removed them. Run this one in a new cluster (scan-check.sh down, then up)",
+            going.join(", ")
+        ));
+    }
+    for (namespace, name) in &access.absent {
+        cluster.delete(AWS_CONFIG_API_VERSION, "ProviderConfig", namespace, name)?;
+    }
+    for secret in access.objects.iter().filter(|object| object["kind"] == "Secret") {
+        cluster.delete("v1", "Secret", secret["metadata"]["namespace"].as_str().unwrap_or_default(), SECRET)?;
+    }
     for object in &access.objects {
         cluster.apply(object).map_err(|error| {
             format!("could not apply {} {}: {error}", object["kind"].as_str().unwrap_or_default(), object["metadata"]["name"].as_str().unwrap_or_default())
@@ -589,9 +649,15 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
             access.by_role.join(", ")
         );
     }
+    if !access.without_default.is_empty() {
+        log::warn!(
+            "The credentials file has no [default] section: this run is without the management account. Not written, and their resources will be reported as not checked: provider configs {}",
+            access.without_default.join(", ")
+        );
+    }
     if !access.unreachable.is_empty() {
         log::warn!(
-            "No credentials for these accounts (no section named after the account id, and no --member-role); their resources will not be observed: {}",
+            "No credentials for these accounts (no section named after the account id, and no --member-role with a [default] to assume it from); their resources will be reported as not checked: {}",
             access.unreachable.join(", ")
         );
     }
@@ -790,6 +856,43 @@ mod tests {
     }
 
     #[test]
+    fn a_start_without_an_account_removes_what_an_earlier_start_left_for_it() {
+        use crate::commands::scan::cluster::kube::tests::MemoryCluster;
+        let dir = std::env::temp_dir().join(format!("hops-scan-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("credentials");
+        let write = |sections: &[&str]| {
+            let text: String = sections.iter().map(|name| format!("[{name}]\naws_access_key_id = k\naws_secret_access_key = s\n")).collect();
+            fs::write(&file, text).unwrap();
+        };
+        let cluster = MemoryCluster::default();
+
+        // Credentials for no account the scan uses: nothing is written.
+        write(&["000000000000"]);
+        let error = start(&cluster, &output(), &file, None).unwrap_err();
+        assert!(error.contains("credentials for none of the accounts"), "{error}");
+        assert!(cluster.applied.lock().unwrap().is_empty() && cluster.deleted.lock().unwrap().is_empty());
+
+        write(&["444444444444"]);
+        assert_eq!(start(&cluster, &output(), &file, None), Ok(()));
+        let deleted = cluster.deleted.lock().unwrap().clone();
+        assert!(deleted.contains(&"ProviderConfig/default/default".to_string()), "{deleted:?}");
+        assert!(deleted.contains(&"Secret/default/hops-scan-check-aws".to_string()), "{deleted:?}");
+        assert!(!deleted.contains(&"ProviderConfig/default/network".to_string()), "{deleted:?}");
+
+        // One that is still going cannot be written again.
+        write(&["default", "444444444444"]);
+        let mut cluster = MemoryCluster::default();
+        let mut going = provider_config("default", "default", "default", None);
+        going["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        cluster.objects.push(going);
+        let error = start(&cluster, &output(), &file, None).unwrap_err();
+        assert!(error.starts_with("provider configs default are being deleted"), "{error}");
+        assert!(cluster.applied.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn stopping_takes_the_credentials_out_of_every_namespace() {
         use crate::commands::scan::cluster::kube::tests::MemoryCluster;
         let cluster = MemoryCluster {
@@ -815,8 +918,30 @@ mod tests {
         assert!(!access.objects.iter().any(|object| object["metadata"]["name"] == "network"));
         config(&access, "default");
 
-        let error = access_error(&scan, &sections(&["444444444444"]));
-        assert!(error.contains("no [default] section"), "{error}");
+        assert_eq!(access_error(&scan, &sections(&[])), "the credentials file has no section with credentials in it");
+    }
+
+    #[test]
+    fn member_sections_alone_are_a_run_without_the_management_account() {
+        let scan = output();
+        // A member role cannot be assumed from credentials that are not there.
+        let access = access(&scan, &sections(&["444444444444"]), Some("HopsReadOnly")).unwrap();
+        let written: Vec<&str> = access
+            .objects
+            .iter()
+            .filter(|object| object["kind"] == "ProviderConfig")
+            .filter_map(|object| object["metadata"]["name"].as_str())
+            .collect();
+        assert_eq!(written, ["network"]);
+        assert_eq!(config(&access, "network")["spec"]["credentials"]["secretRef"]["key"], "444444444444");
+        assert_eq!(access.without_default, ["default"]);
+        assert_eq!(access.by_role, Vec::<String>::new());
+        assert!(access.unreachable.contains(&"log-archive (222222222222)".to_string()), "{:?}", access.unreachable);
+        // Every one of those is removed if an earlier run left it.
+        assert!(access.absent.contains(&("default".to_string(), "default".to_string())));
+        assert!(access.absent.contains(&("default".to_string(), "log-archive".to_string())));
+        assert!(!access.absent.contains(&("default".to_string(), "network".to_string())));
+        assert_eq!(access.objects[0]["stringData"].as_object().unwrap().keys().collect::<Vec<_>>(), ["444444444444"]);
     }
 
     fn access_error(scan: &ScanOutput, sections: &BTreeMap<String, String>) -> String {
