@@ -44,15 +44,22 @@
 //!   template, none of which a generated spec switches on, and not read.
 //!
 //! # What the provider reports and the scan cannot know
-//! AWS returns no value for these, so none is synthesized and each is a
-//! "live has no value" difference for the package that sets it: the
-//! cluster's `bootstrapSelfManagedAddons`, an add-on's
-//! `resolveConflictsOnCreate` and `resolveConflictsOnUpdate`, a key's
-//! `deletionWindowInDays`. The provider itself starts an import from the
-//! parameters of the spec (upjet v2.2.0,
-//! `pkg/controller/external_tfpluginsdk.go`), so it would report what the
-//! spec says and plan nothing for them; saying so is the check's to do, not
-//! a synthesizer's.
+//! AWS returns no value for these, so none is synthesized: the cluster's
+//! `bootstrapSelfManagedAddons`, an add-on's `resolveConflictsOnCreate` and
+//! `resolveConflictsOnUpdate`, a key's `deletionWindowInDays`. The provider
+//! starts an import from the parameters of the spec and its read does not
+//! overwrite them (`internal/service/eks/cluster.go:1163`,
+//! `internal/service/eks/addon.go`, `internal/service/kms/key.go:40` of
+//! upbound/terraform-provider-aws at 582d6d5ef287), so it reports what the
+//! spec says and plans nothing. Each is declared `write-only:` on its
+//! `Kind` line: not compared, and listed in the plan with the value the
+//! package sets.
+//!
+//! # Policy documents
+//! A role's `assumeRolePolicy`, the `policy` of each of its inline policies
+//! and an IAM policy's `policy` are declared `policy:` on their `Kind`
+//! lines and compared by meaning, as the provider does
+//! (`internal/service/iam/role.go:86` and `:134`, `policy.go:98`).
 //!
 //! # Assumptions
 //! - Names repeat across accounts and regions. A resource is looked up in
@@ -62,7 +69,8 @@
 //!   an answer.
 //! - Policy documents are reported the way the provider reports them, as
 //!   JSON text. The text is the document AWS returned, compact, with keys in
-//!   order; it is not rewritten to look like a template's.
+//!   order; it is not rewritten to look like a template's (the comparison
+//!   reads both as documents).
 //! - The provider reports an OIDC provider's `url` without its scheme and
 //!   treats a configured `https://` as no difference
 //!   (`suppressOpenIDURL`, `internal/service/iam/diff.go`). IAM accepts no
@@ -70,7 +78,7 @@
 //! - A cluster has at most one encryption configuration (EKS allows no
 //!   more); the first is reported.
 //! - Tags are reported whole, the provider's own `crossplane-*` tags
-//!   included.
+//!   included; the comparison leaves those out on both sides.
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
@@ -89,14 +97,14 @@ pub(super) const KINDS: &[Kind] = &[
         group: IAM,
         kind: "Role",
         ledger: "iam:role",
-        sets: &["managedPolicyArns", "inlinePolicy"],
+        sets: &["managedPolicyArns", "inlinePolicy", "policy:assumeRolePolicy", "policy:inlinePolicy.policy"],
         live: role,
     },
     Kind {
         group: IAM,
         kind: "Policy",
         ledger: "iam:policy",
-        sets: &[],
+        sets: &["policy:policy"],
         live: policy,
     },
     Kind {
@@ -117,7 +125,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: KMS,
         kind: "Key",
         ledger: "kms:key",
-        sets: &[],
+        sets: &["write-only:deletionWindowInDays"],
         live: key,
     },
     Kind {
@@ -137,6 +145,7 @@ pub(super) const KINDS: &[Kind] = &[
             "encryptionConfig.resources",
             "vpcConfig.publicAccessCidrs",
             "vpcConfig.subnetIds",
+            "write-only:bootstrapSelfManagedAddons",
         ],
         live: cluster,
     },
@@ -144,7 +153,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: EKS,
         kind: "Addon",
         ledger: "eks:addon",
-        sets: &[],
+        sets: &["write-only:resolveConflictsOnCreate", "write-only:resolveConflictsOnUpdate"],
         live: addon,
     },
     Kind {
@@ -1104,8 +1113,10 @@ mod tests {
     }
 
     // What each package renders for a resource Hops created, next to the
-    // live resource: the differences left are the packages' fixed values
-    // that no API returns, and policy documents compared as text.
+    // live resource: nothing differs. The packages' fixed values that no
+    // API returns are not compared, policy documents are read as documents,
+    // and the provider's own tags on the demo cluster are not a
+    // composition's to set.
     #[test]
     fn the_comparison_reads_the_synthesized_values_the_way_the_templates_set_them() {
         let result = demo();
@@ -1139,16 +1150,8 @@ mod tests {
             "version": "1.32",
             "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": false, "subnetIds": subnets },
         });
-        assert_eq!(
-            differing("Cluster", &live, for_provider),
-            [
-                at("bootstrapSelfManagedAddons", Why::NoLiveValue),
-                // The provider's own tags, which the demo cluster carries.
-                at("tags.crossplane-kind", Why::Differs),
-                at("tags.crossplane-name", Why::Differs),
-                at("tags.crossplane-providerconfig", Why::Differs),
-            ]
-        );
+        assert!(live.at_provider["tags"]["crossplane-name"].is_string(), "the demo cluster carries the provider's tags");
+        assert_eq!(differing("Cluster", &live, for_provider), none);
 
         // auto-eks-cluster 50-cluster.
         let live = cluster(inventory, "storefront", &rendered("us-east-1", "storefront-prod")).unwrap();
@@ -1166,7 +1169,7 @@ mod tests {
             "version": "1.33",
             "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": true },
         });
-        assert_eq!(differing("Cluster", &live, for_provider), [at("bootstrapSelfManagedAddons", Why::NoLiveValue)]);
+        assert_eq!(differing("Cluster", &live, for_provider), none);
 
         // eks-cluster 85-addons.
         let live = addon(inventory, "data:vpc-cni", &data).unwrap();
@@ -1180,10 +1183,7 @@ mod tests {
             "resolveConflictsOnUpdate": "OVERWRITE",
             "tags": hops_tags("data-vpc-cni"),
         });
-        assert_eq!(
-            differing("Addon", &live, for_provider),
-            [at("resolveConflictsOnCreate", Why::NoLiveValue), at("resolveConflictsOnUpdate", Why::NoLiveValue)]
-        );
+        assert_eq!(differing("Addon", &live, for_provider), none);
 
         // eks-cluster 40-kms: the key, and its alias once the reference is the key's id.
         let live = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).unwrap();
@@ -1193,7 +1193,7 @@ mod tests {
             "region": "eu-west-1",
             "tags": hops_tags("data-secrets"),
         });
-        assert_eq!(differing("Key", &live, for_provider), [at("deletionWindowInDays", Why::NoLiveValue)]);
+        assert_eq!(differing("Key", &live, for_provider), none);
         let live = alias(inventory, "data-secrets", &data).unwrap();
         let for_provider = json!({ "region": "eu-west-1", "targetKeyId": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f" });
         assert_eq!(differing("Alias", &live, for_provider), none);
@@ -1202,7 +1202,10 @@ mod tests {
         let live = role(inventory, "data-controlplane", &data).unwrap();
         let template = "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Service\": [\"eks.amazonaws.com\"]\n      },\n      \"Action\": [\"sts:AssumeRole\", \"sts:TagSession\"]\n    }\n  ]\n}\n";
         let for_provider = json!({ "assumeRolePolicy": template, "tags": hops_tags("data-controlplane") });
-        assert_eq!(differing("Role", &live, for_provider), [at("assumeRolePolicy", Why::Differs)]);
+        assert_eq!(differing("Role", &live, for_provider), none);
+        // Another principal is another document.
+        let other = json!({ "assumeRolePolicy": template.replace("eks.amazonaws.com", "ec2.amazonaws.com") });
+        assert_eq!(differing("Role", &live, other), [at("assumeRolePolicy", Why::Differs)]);
         // eks-cluster 30-iam-attachments, once its references are the role's name.
         let attached = "data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy";
         let live = role_policy_attachment(inventory, attached, &data).unwrap();
@@ -1331,22 +1334,21 @@ mod tests {
             ("AccessPolicyAssociation", 4),
             ("NodeGroup", 2),
             ("PodIdentityAssociation", 1),
+            // The provider configs for the cluster itself, which the cluster
+            // packages render once their ClusterAuth is ready.
+            ("Object", 6),
         ];
         for (kind, expected) in rendered {
             assert_eq!(count(kind), expected, "{kind}");
         }
         assert_eq!(resources.len(), rendered.iter().map(|(_, expected)| expected).sum::<usize>());
 
-        // The differences each kind may still show, by the field's name.
-        let known = |kind: &str| -> &[&str] {
+        // Parameters no API returns are listed, not compared.
+        let set_only = |kind: &str| -> &[&str] {
             match kind {
-                // Parameters no API returns: the provider keeps what the spec says.
-                "Cluster" => &["bootstrapSelfManagedAddons", "tags.crossplane-kind", "tags.crossplane-name", "tags.crossplane-providerconfig"],
+                "Cluster" => &["bootstrapSelfManagedAddons"],
                 "Key" => &["deletionWindowInDays"],
                 "Addon" => &["resolveConflictsOnCreate", "resolveConflictsOnUpdate"],
-                // Policy documents are compared as text; IAM reorders and compacts them.
-                "Role" => &["assumeRolePolicy", "inlinePolicy"],
-                "Policy" => &["policy"],
                 _ => &[],
             }
         };
@@ -1355,31 +1357,43 @@ mod tests {
             match resource.kind.as_str() {
                 // eks-cluster, auto-eks-cluster and irsa render no external
                 // name, and the provider cannot derive `<role>/<policy ARN>`.
+                // Each names the role that cannot count as proven meanwhile.
                 "RolePolicyAttachment" => {
-                    assert!(matches!(resource.status, Status::WouldNotFind | Status::AdoptedExact), "{name}: {:?}", resource.status)
+                    assert_eq!(resource.status, Status::WouldNotFind, "{name}");
+                    let role = resource.blocks.as_ref().unwrap_or_else(|| panic!("{name} blocks no role"));
+                    assert_eq!(role.kind, "iam:role", "{name}");
                 }
                 // Not an AWS resource: it writes a kubeconfig secret, and the
                 // packages give it no management policies.
-                "ClusterAuth" => assert_eq!(resource.status, Status::NotObserveOnly, "{name}"),
+                "ClusterAuth" => {
+                    assert_eq!(resource.status, Status::OutsideAws, "{name}");
+                    assert_eq!(resource.management_policies, ["*"], "{name}");
+                    assert!(resource.detail.contains("kubeconfig"), "{name}: {}", resource.detail);
+                }
+                "Object" => assert_eq!(resource.status, Status::OutsideAws, "{name}"),
                 kind => {
-                    assert!(
-                        matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences),
-                        "{name}: {:?} {}",
-                        resource.status,
-                        resource.detail
-                    );
+                    assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
                     let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
                     assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
-                    for difference in &resource.differences {
-                        let field = difference.path.trim_start_matches("spec.forProvider.");
-                        assert!(known(kind).contains(&field), "{name}: {difference:?}");
-                    }
-                    if known(kind).is_empty() {
-                        assert_eq!(resource.status, Status::AdoptedExact, "{name}: {:?}", resource.differences);
-                    }
+                    let listed: Vec<&str> = resource
+                        .write_only
+                        .iter()
+                        .map(|parameter| parameter.path.trim_start_matches("spec.forProvider."))
+                        .collect();
+                    assert_eq!(listed, set_only(kind), "{name}");
                 }
             }
         }
+        // A role with an attachment that cannot be found is not proven.
+        let blocked: std::collections::BTreeSet<&str> = resources
+            .iter()
+            .filter_map(|resource| resource.blocks.as_ref())
+            .map(|role| role.id.as_str())
+            .collect();
+        assert!(!blocked.is_empty());
+        // The demo's `data` cluster carries the provider's tags with the values
+        // the tagger would write for this managed resource: nothing to rewrite.
+        assert!(resources.iter().all(|resource| resource.provider_tags.is_empty()));
 
         let mine = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
         // Nothing rendered imports a resource the scan did not adopt.

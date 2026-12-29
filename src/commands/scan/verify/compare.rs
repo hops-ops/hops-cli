@@ -18,6 +18,33 @@
 //!   Under a key named `tags`, live entries whose key starts with `aws:`
 //!   are ignored: AWS owns them and nobody can set or remove them. A
 //!   declared map gets no such allowance.
+//! - **The provider's own tags** ([`PROVIDER_TAGS`]) are ignored on both
+//!   sides under a key named `tags`. No composition sets them: the
+//!   provider's tagger writes them into `spec.forProvider.tags` itself, from
+//!   the managed resource's kind, name, namespace and provider config
+//!   (`GetExternalTags`, crossplane-runtime v2.5.1
+//!   `pkg/resource/resource.go:406-437`), and not while the resource is
+//!   observe-only (`Tagger.Initialize`, upjet at 4f0ed97a93f0
+//!   `pkg/config/resource.go:372-377`). The figure measures what a
+//!   composition sets. What the tagger will do to a live resource that
+//!   already carries them is reported apart (`plan.rs`).
+//! - **Policy documents**: a field the kind declares `policy:<path>` holds
+//!   an IAM policy as JSON text and is compared by meaning, as the
+//!   provider's diff suppression does (`policy.rs` has the rules and their
+//!   source). Two that do not mean the same are a difference, reported as
+//!   what each document has that the other lacks. Which fields are policy
+//!   documents is declared, never guessed from the value.
+//! - **Parameters AWS never returns**: a field the kind declares
+//!   `write-only:<path>` is one no AWS API reports. It is not compared and
+//!   is not a difference: the provider starts an import from the parameters
+//!   of the spec (`copyParams`, upjet at 4f0ed97a93f0
+//!   `pkg/controller/external_tfpluginsdk.go:327-334`: an empty observation
+//!   is seeded with them) and its read never overwrites a value AWS does
+//!   not return, so it sees what the spec says and plans nothing. The value
+//!   still takes effect on the next create or update, so each is listed in
+//!   the report with the value the package sets. Inside an item of a
+//!   list declared a set it is not compared either, but not listed: which
+//!   live item an item corresponds to is only known once they match.
 //! - **`tagsAll`** is never compared: the provider computes it (the tags
 //!   plus the provider config's default tags) and no composition can set it.
 //! - **Lists** are compared in order and by length, except the lists the
@@ -43,6 +70,7 @@
 //!   "no live value" otherwise.
 
 use super::live::Live;
+use super::policy;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -73,28 +101,81 @@ pub struct Difference {
     pub note: Option<String>,
 }
 
+/// Tags the provider writes on every resource it manages, from the managed
+/// resource itself. See the module documentation.
+pub const PROVIDER_TAGS: [&str; 5] = [
+    "crossplane-kind",
+    "crossplane-name",
+    "crossplane-namespace",
+    "crossplane-providerconfig",
+    "crossplane-providerconfig-kind",
+];
+
+/// Prefixes an entry of `Kind.sets` may have. Without one it names a set.
+pub const POLICY: &str = "policy:";
+pub const WRITE_ONLY: &str = "write-only:";
+
+/// True for an entry of `Kind.sets` this file would silently ignore. The
+/// registry's test holds every kind to it.
+#[cfg(test)]
+pub fn is_unknown_rule(entry: &str) -> bool {
+    entry.contains(':') && !entry.starts_with(POLICY) && !entry.starts_with(WRITE_ONLY)
+}
+
+/// A parameter the composition sets that no AWS API returns.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WriteOnly {
+    /// Path from the managed resource's root, `spec.forProvider...`.
+    pub path: String,
+    pub rendered: Value,
+    /// What AWS holds for it, where the scan could tell from elsewhere (the
+    /// kind's synthesizer states it). Shown, never compared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Value>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Compared {
+    pub differences: Vec<Difference>,
+    pub write_only: Vec<WriteOnly>,
+}
+
 /// What a managed resource's `spec.forProvider` sets that is not known to
 /// equal `live`. `sets` is the kind's (`live::Kind`). For the domains' tests
 /// of their kinds; the check itself goes through [`differences_at`].
 #[cfg(test)]
 pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
-    differences_at("spec.forProvider", for_provider, live, sets)
+    differences_at("spec.forProvider", for_provider, live, sets).differences
 }
 
 /// `root` is where `parameters` sits in the managed resource:
 /// `spec.forProvider` or `spec.initProvider`.
-pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Vec<Difference> {
-    let mut walk = Walk { sets, unread: live.unread, found: Vec::new() };
+pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Compared {
+    let rule = |prefix: &str| sets.iter().filter_map(|entry| entry.strip_prefix(prefix)).collect();
+    let rules = Rules {
+        sets: sets.iter().copied().filter(|entry| !entry.contains(':')).collect(),
+        policies: rule(POLICY),
+        write_only: rule(WRITE_ONLY),
+    };
+    let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
-    walk.found.sort_by(|a, b| a.path.cmp(&b.path));
+    walk.found.differences.sort_by(|a, b| a.path.cmp(&b.path));
+    walk.found.write_only.sort_by(|a, b| a.path.cmp(&b.path));
     walk.found
 }
 
+/// `Kind.sets`, by what each entry says.
+struct Rules<'a> {
+    sets: Vec<&'a str>,
+    policies: Vec<&'a str>,
+    write_only: Vec<&'a str>,
+}
+
 struct Walk<'a> {
-    sets: &'a [&'a str],
+    rules: &'a Rules<'a>,
     unread: &'a [&'a str],
-    found: Vec<Difference>,
+    found: Compared,
 }
 
 fn is_empty(value: &Value) -> bool {
@@ -145,7 +226,7 @@ fn child_schema(schema: &str, key: &str) -> String {
 
 impl Walk<'_> {
     fn note(&mut self, path: &str, rendered: &Value, live: Option<&Value>, why: Why) {
-        self.found.push(Difference {
+        self.found.differences.push(Difference {
             path: path.to_string(),
             rendered: rendered.clone(),
             live: live.cloned(),
@@ -167,8 +248,13 @@ impl Walk<'_> {
     /// A field's value.
     fn value(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         let is_tags = schema.rsplit('.').next() == Some("tags");
-        if let (true, Value::Object(map)) = (is_tags || self.sets.contains(&schema), rendered) {
+        if let (true, Value::Object(map)) = (is_tags || self.rules.sets.contains(&schema), rendered) {
             return self.map(path, schema, map, live, is_tags);
+        }
+        if let (true, Value::String(document), Some(Value::String(observed))) =
+            (self.rules.policies.contains(&schema), rendered, live)
+        {
+            return self.policy(path, document, observed);
         }
         self.item(path, schema, rendered, live);
     }
@@ -186,11 +272,16 @@ impl Walk<'_> {
             (Value::Object(fields), None | Some(Value::Object(_))) => {
                 for (key, value) in fields {
                     let path = child_path(path, key);
+                    let schema = child_schema(schema, key);
+                    let live = live.and_then(|live| live.get(key));
                     if is_reference(key) {
                         self.note(&path, value, None, Why::Reference);
+                    } else if self.rules.write_only.contains(&schema.as_str()) {
+                        if !is_empty(value) {
+                            self.found.write_only.push(WriteOnly { path, rendered: value.clone(), held: live.cloned() });
+                        }
                     } else if key != "tagsAll" {
-                        let live = live.and_then(|live| live.get(key));
-                        self.value(&path, &child_schema(schema, key), value, live);
+                        self.value(&path, &schema, value, live);
                     }
                 }
             }
@@ -199,7 +290,7 @@ impl Walk<'_> {
                 self.note(path, rendered, None, why);
             }
             (Value::Array(items), Some(Value::Array(live_items))) => {
-                if self.sets.contains(&schema) {
+                if self.rules.sets.contains(&schema) {
                     if !self.same_set(schema, items, live_items) {
                         self.note(path, rendered, live, Why::Differs);
                     }
@@ -223,8 +314,33 @@ impl Walk<'_> {
         }
     }
 
-    /// A map the provider replaces whole. `aws_owned`: live `aws:` entries
-    /// are nobody's to set or remove.
+    /// Two policy documents as text. Not the same in meaning: what each
+    /// has that the other lacks.
+    fn policy(&mut self, path: &str, rendered: &str, live: &str) {
+        // The same text is no difference whatever it holds: the provider
+        // asks about meaning only once two texts differ.
+        if rendered == live || policy::equivalent(rendered, live) {
+            return;
+        }
+        let (rendered, live, note) = match (policy::parse(rendered), policy::parse(live)) {
+            (Some(ours), Some(theirs)) => match policy::unmatched(&ours, &theirs) {
+                Some((ours, theirs)) => (ours, theirs, "policy documents that do not mean the same; shown is what each has and the other lacks"),
+                None => return,
+            },
+            _ => (Value::String(rendered.to_string()), Value::String(live.to_string()), "not a JSON policy document"),
+        };
+        self.found.differences.push(Difference {
+            path: path.to_string(),
+            rendered,
+            live: Some(live),
+            why: Why::Differs,
+            note: Some(note.to_string()),
+        });
+    }
+
+    /// A map the provider replaces whole. `aws_owned`: these are AWS tags,
+    /// where live `aws:` entries are nobody's to set or remove and the
+    /// provider's own are not a composition's.
     fn map(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>, aws_owned: bool) {
         let empty = Map::new();
         let live_tags = match live {
@@ -232,7 +348,8 @@ impl Walk<'_> {
             Some(Value::Object(live_tags)) => live_tags,
             Some(other) => return self.note(path, &Value::Object(tags.clone()), Some(other), Why::Differs),
         };
-        for (key, value) in tags {
+        let skipped = |key: &str| aws_owned && PROVIDER_TAGS.contains(&key);
+        for (key, value) in tags.iter().filter(|(key, _)| !skipped(key)) {
             let path = child_path(path, key);
             match live_tags.get(key) {
                 Some(live_value) if scalar_text(value) == scalar_text(live_value) && scalar_text(value).is_some() => {}
@@ -245,7 +362,7 @@ impl Walk<'_> {
             }
         }
         for (key, live_value) in live_tags {
-            if !tags.contains_key(key) && !(aws_owned && key.starts_with("aws:")) {
+            if !tags.contains_key(key) && !(aws_owned && key.starts_with("aws:")) && !skipped(key) {
                 self.note(&child_path(path, key), &Value::Null, Some(live_value), Why::Differs);
             }
         }
@@ -260,9 +377,9 @@ impl Walk<'_> {
         let mut unmatched: Vec<&Value> = live_items.iter().collect();
         items.iter().all(|item| {
             let found = unmatched.iter().position(|live_item| {
-                let mut probe = Walk { sets: self.sets, unread: self.unread, found: Vec::new() };
+                let mut probe = Walk { rules: self.rules, unread: self.unread, found: Compared::default() };
                 probe.item("", schema, item, Some(live_item));
-                probe.found.is_empty()
+                probe.found.differences.is_empty()
             });
             found.map(|index| unmatched.swap_remove(index)).is_some()
         })
@@ -438,6 +555,77 @@ mod tests {
             "rule": [{ "port": 80, "id": "r-1" }],
         }));
         assert_eq!(differences(&rendered, &observed, &["rule", "tags"]), Vec::new());
+    }
+
+    #[test]
+    fn the_providers_own_tags_are_no_ones_difference() {
+        let rendered = json!({ "tags": { "team": "platform", "crossplane-name": "anything" } });
+        let observed = live(json!({ "tags": {
+            "team": "platform",
+            "crossplane-kind": "vpc.ec2.aws.upbound.io",
+            "crossplane-name": "core",
+            "crossplane-namespace": "default",
+            "crossplane-providerconfig": "default",
+            "crossplane-providerconfig-kind": "ProviderConfig",
+        } }));
+        assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
+        // Only as AWS tags: in a declared map they are entries like any other.
+        let rendered = json!({ "labels": {} });
+        let observed = live(json!({ "labels": { "crossplane-name": "core" } }));
+        assert_eq!(paths(&differences(&rendered, &observed, &["labels"])), vec![("spec.forProvider.labels.crossplane-name", Why::Differs)]);
+    }
+
+    #[test]
+    fn a_declared_policy_document_is_compared_by_meaning() {
+        let document = |action: Value| json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": action, "Resource": "*" }] });
+        let pretty = serde_json::to_string_pretty(&document(json!("s3:GetObject"))).unwrap();
+        let observed = live(json!({ "policy": document(json!(["s3:GetObject"])).to_string(), "inline": [{ "policy": document(json!("s3:GetObject")).to_string() }] }));
+        let rendered = json!({ "policy": pretty, "inline": [{ "policy": pretty }] });
+        // Undeclared, it is text, and the text differs.
+        assert_eq!(differences(&rendered, &observed, &[]).len(), 2);
+        assert_eq!(differences(&rendered, &observed, &["policy:policy", "policy:inline.policy"]), Vec::new());
+        // In an item of a set too.
+        assert_eq!(differences(&rendered, &observed, &["inline", "policy:policy", "policy:inline.policy"]), Vec::new());
+
+        let other = json!({ "policy": document(json!("s3:PutObject")).to_string() });
+        let found = differences(&other, &observed, &["policy:policy"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.policy", Why::Differs)]);
+        assert_eq!(found[0].rendered, json!({ "Statement": [{ "Effect": "Allow", "Action": "s3:PutObject", "Resource": "*" }] }));
+        assert_eq!(found[0].live, Some(json!({ "Statement": [{ "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "*" }] })));
+        assert!(found[0].note.as_deref().unwrap().starts_with("policy documents that do not mean the same"));
+        // Text that is no document differs as text.
+        let found = differences(&json!({ "policy": "nonsense" }), &observed, &["policy:policy"]);
+        assert_eq!(found[0].note.as_deref(), Some("not a JSON policy document"));
+        assert_eq!(differences(&json!({ "policy": "nonsense" }), &live(json!({ "policy": "nonsense" })), &["policy:policy"]), Vec::new());
+        // No live document is still "no live value".
+        let found = differences(&json!({ "policy": pretty }), &live(json!({})), &["policy:policy"]);
+        assert_eq!(paths(&found), vec![("spec.forProvider.policy", Why::NoLiveValue)]);
+    }
+
+    #[test]
+    fn a_parameter_aws_never_returns_is_listed_not_compared() {
+        let rendered = json!({ "deletionWindowInDays": 7, "bootstrap": false, "pool": "ipam-pool-1", "unset": "", "block": [{ "secret": "x" }] });
+        let observed = live(json!({ "pool": "ipam-pool-2", "block": [{}] }));
+        let sets = ["write-only:deletionWindowInDays", "write-only:bootstrap", "write-only:pool", "write-only:unset", "write-only:block.secret"];
+        let compared = differences_at("spec.forProvider", &rendered, &observed, &sets);
+        assert_eq!(compared.differences, Vec::new());
+        let listed: Vec<(&str, Value, Option<Value>)> = compared
+            .write_only
+            .iter()
+            .map(|one| (one.path.as_str(), one.rendered.clone(), one.held.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("spec.forProvider.block[0].secret", json!("x"), None),
+                ("spec.forProvider.bootstrap", json!(false), None),
+                ("spec.forProvider.deletionWindowInDays", json!(7), None),
+                // What the scan read elsewhere is shown beside it, and decides nothing.
+                ("spec.forProvider.pool", json!("ipam-pool-1"), Some(json!("ipam-pool-2"))),
+            ]
+        );
+        assert!(is_unknown_rule("polcy:policy"));
+        assert!(!is_unknown_rule("policy:policy") && !is_unknown_rule("write-only:x") && !is_unknown_rule("rule.filters"));
     }
 
     #[test]

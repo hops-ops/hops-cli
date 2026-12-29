@@ -60,6 +60,25 @@
 //! - `assignGeneratedIpv6CidrBlock`: whether the VPC's IPv6 range is
 //!   Amazon-provided, which is how the provider reads it.
 //!
+//! # Parameters the provider never reads back
+//! Declared `write-only:` on the `Kind` lines, so not compared and listed
+//! in the plan with the value the package sets, beside the value stated
+//! above where there is one. Read in upbound/terraform-provider-aws at
+//! 582d6d5ef287:
+//! - a VPC's `ipv4IpamPoolId` and `ipv4NetmaskLength`: the read of
+//!   `internal/service/ec2/vpc_.go` never sets them;
+//! - a subnet's `ipv4IpamPoolId`, `ipv4NetmaskLength`, `ipv6IpamPoolId` and
+//!   `ipv6NetmaskLength`: the read of `vpc_subnet.go` sets none of them.
+//!
+//! A VPC's two IPv6 parameters are not in that list and stay compared. The
+//! provider does read `ipv6NetmaskLength` back (from the range, unless
+//! Amazon provided it: `vpc_.go:790-795`). `ipv6IpamPoolId` it reads as
+//! nothing for an Amazon range, as the pool EC2 names for any other, and
+//! keeps from the spec only when EC2 says `IPAM Managed` (`vpc_.go:781-788`);
+//! for that last case the value stated above is the pool that lists the
+//! range, so a package that names another pool shows as a difference the
+//! provider itself would not plan.
+//!
 //! # Assumptions
 //! - Ids of these kinds are unique within a region. A subnet or VPC shared
 //!   with another account is listed in both; the owner's copy is the one the
@@ -84,8 +103,25 @@ use serde_json::{json, Map, Value};
 const GROUP: &str = "ec2.aws.m.upbound.io";
 
 pub(super) const KINDS: &[Kind] = &[
-    Kind { group: GROUP, kind: "VPC", ledger: "ec2:vpc", sets: &[], live: vpc },
-    Kind { group: GROUP, kind: "Subnet", ledger: "ec2:subnet", sets: &[], live: subnet },
+    Kind {
+        group: GROUP,
+        kind: "VPC",
+        ledger: "ec2:vpc",
+        sets: &["write-only:ipv4IpamPoolId", "write-only:ipv4NetmaskLength"],
+        live: vpc,
+    },
+    Kind {
+        group: GROUP,
+        kind: "Subnet",
+        ledger: "ec2:subnet",
+        sets: &[
+            "write-only:ipv4IpamPoolId",
+            "write-only:ipv4NetmaskLength",
+            "write-only:ipv6IpamPoolId",
+            "write-only:ipv6NetmaskLength",
+        ],
+        live: subnet,
+    },
     Kind { group: GROUP, kind: "InternetGateway", ledger: "ec2:internet-gateway", sets: &[], live: internet_gateway },
     Kind {
         group: GROUP,

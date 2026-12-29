@@ -20,11 +20,32 @@
 //!   (`config.IdentifierFromProvider` and the variants that keep its
 //!   `GetIDFn`). Rendered without the annotation, the provider looks up
 //!   nothing: an observe-only resource never finds its live counterpart.
+//!   Read at the pinned versions: with no external name the Terraform id
+//!   is empty, `Resource.RefreshWithoutUpgrade` returns no state for an
+//!   empty id (terraform-plugin-sdk v2.40.1
+//!   `helper/schema/resource.go:1111-1114`), and upjet takes that as "does
+//!   not exist" (upjet at 4f0ed97a93f0
+//!   `pkg/controller/external_tfpluginsdk.go:583`).
+//! - [`Rule::AssignedAs`]: assigned in the same way, so equally unfindable
+//!   without the annotation, but the identifier is a function of the
+//!   resource's fields, so the check can say which live resource the
+//!   import is missing ([`needed`]). `RolePolicyAttachment.iam` is the one
+//!   case: `<role>/<policy ARN>` (the comment above its line, 1772-1773).
 //! - [`Rule::Named`]: the annotation is a name the user chooses, and without
 //!   one Crossplane's name initializer uses the object's `metadata.name`
 //!   (`config.NameAsIdentifier`, `ParameterAsIdentifier`, a
 //!   `TemplatedStringAsIdentifier` with a name field, and the wrappers
-//!   around them).
+//!   around them). The name is not always the whole identifier:
+//!   `Policy.iam` is found at the ARN the provider builds from the account,
+//!   `forProvider.path` (`/` when unset) and the name (`iamPolicy()`), so a
+//!   policy rendered under another path is another resource; the kind's
+//!   synthesizer is given the name and reads the path from the rendered
+//!   resource.
+//! - [`Rule::NamedIn`]: named, inside a parent the identifier also needs
+//!   (`NodeGroup.eks` and `FargateProfile.eks` are
+//!   `<clusterName>:<name>`). Without the parent's parameter the resource
+//!   cannot be located, and that is reported; with it, the synthesizer is
+//!   given the name and reads the parent from the rendered resource.
 //! - [`Rule::Derived`]: the provider computes the identifier from the
 //!   resource's parameters and ignores the annotation
 //!   (`FormattedIdentifierFromProvider`, a `TemplatedStringAsIdentifier`
@@ -59,7 +80,9 @@ type Derive = fn(&Value) -> Result<String, String>;
 
 pub enum Rule {
     Assigned,
+    AssignedAs(Derive),
     Named,
+    NamedIn(&'static [&'static str]),
     Derived(Derive),
     AnnotationOr(Derive),
 }
@@ -156,8 +179,8 @@ pub const TABLE: &[Entry] = &[
     Entry { service: "eks", kind: "AccessPolicyAssociation", terraform: "aws_eks_access_policy_association", line: 1512, how: "TemplatedStringAsIdentifierWithNoName(\"{{ .parameters.cluster_name }}#{{ .parameters.principal_arn }}#{{ ....", rule: Rule::Derived(|p| join(p, "#", &["clusterName", "principalArn", "policyArn"])) },
     Entry { service: "eks", kind: "Addon", terraform: "aws_eks_addon", line: 1515, how: "FormattedIdentifierFromProvider(\":\", \"cluster_name\", \"addon_name\")", rule: Rule::Derived(|p| join(p, ":", &["clusterName", "addonName"])) },
     Entry { service: "eks", kind: "Cluster", terraform: "aws_eks_cluster", line: 1518, how: "config.NameAsIdentifier", rule: Rule::Named },
-    Entry { service: "eks", kind: "FargateProfile", terraform: "aws_eks_fargate_profile", line: 1520, how: "FormattedIdentifierUserDefinedNameLast(\"fargate_profile_name\", \":\", \"cluster_name\")", rule: Rule::Named },
-    Entry { service: "eks", kind: "NodeGroup", terraform: "aws_eks_node_group", line: 1525, how: "config.TemplatedStringAsIdentifier(\"node_group_name\", \"{{ .parameters.cluster_name }}:{{ .external_name ...", rule: Rule::Named },
+    Entry { service: "eks", kind: "FargateProfile", terraform: "aws_eks_fargate_profile", line: 1520, how: "FormattedIdentifierUserDefinedNameLast(\"fargate_profile_name\", \":\", \"cluster_name\")", rule: Rule::NamedIn(&["clusterName"]) },
+    Entry { service: "eks", kind: "NodeGroup", terraform: "aws_eks_node_group", line: 1525, how: "config.TemplatedStringAsIdentifier(\"node_group_name\", \"{{ .parameters.cluster_name }}:{{ .external_name ...", rule: Rule::NamedIn(&["clusterName"]) },
     Entry { service: "eks", kind: "PodIdentityAssociation", terraform: "aws_eks_pod_identity_association", line: 216, how: "eksPodIdentityAssociation()", rule: Rule::Assigned },
     Entry { service: "glue", kind: "CatalogDatabase", terraform: "aws_glue_catalog_database", line: 1693, how: "config.TemplatedStringAsIdentifier(\"name\", \"{{ .parameters.catalog_id }}:{{ .external_name }}\")", rule: Rule::Named },
     Entry { service: "glue", kind: "Crawler", terraform: "aws_glue_crawler", line: 1701, how: "config.NameAsIdentifier", rule: Rule::Named },
@@ -165,7 +188,7 @@ pub const TABLE: &[Entry] = &[
     Entry { service: "iam", kind: "OpenIDConnectProvider", terraform: "aws_iam_openid_connect_provider", line: 1765, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "iam", kind: "Policy", terraform: "aws_iam_policy", line: 1767, how: "iamPolicy()", rule: Rule::Named },
     Entry { service: "iam", kind: "Role", terraform: "aws_iam_role", line: 1769, how: "config.NameAsIdentifier", rule: Rule::Named },
-    Entry { service: "iam", kind: "RolePolicyAttachment", terraform: "aws_iam_role_policy_attachment", line: 1774, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
+    Entry { service: "iam", kind: "RolePolicyAttachment", terraform: "aws_iam_role_policy_attachment", line: 1774, how: "config.IdentifierFromProvider", rule: Rule::AssignedAs(|p| join(p, "/", &["role", "policyArn"])) },
     Entry { service: "iam", kind: "ServiceLinkedRole", terraform: "aws_iam_service_linked_role", line: 1781, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "iam", kind: "User", terraform: "aws_iam_user", line: 1787, how: "config.NameAsIdentifier", rule: Rule::Named },
     Entry { service: "iam", kind: "UserPolicyAttachment", terraform: "aws_iam_user_policy_attachment", line: 1795, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
@@ -244,15 +267,38 @@ pub fn identify(resource: &Value) -> Identity {
             "it renders no external name, and how the provider identifies a {kind}.{group} is not established"
         )),
         (Some(Rule::Derived(derive)), _) => derived(*derive),
+        (Some(Rule::NamedIn(parents)), _) if parents.iter().any(|parent| field(parameters, parent).is_err()) => {
+            let missing: Vec<String> = parents
+                .iter()
+                .filter(|parent| field(parameters, parent).is_err())
+                .map(|parent| format!("`{parent}`"))
+                .collect();
+            Identity::Unknown(format!(
+                "the provider finds a {kind} by {} and its name, and {} is not set",
+                parents.iter().map(|parent| format!("`{parent}`")).collect::<Vec<_>>().join(", "),
+                missing.join(", ")
+            ))
+        }
         (Some(_), Some(name)) => Identity::Found(name.to_string()),
         (Some(Rule::AnnotationOr(derive)), None) => derived(*derive),
-        (Some(Rule::Assigned), None) => Identity::Unfindable,
-        (Some(Rule::Named), None) => match resource["metadata"]["name"].as_str().filter(|name| !name.is_empty()) {
+        (Some(Rule::Assigned | Rule::AssignedAs(_)), None) => Identity::Unfindable,
+        (Some(Rule::Named | Rule::NamedIn(_)), None) => match resource["metadata"]["name"].as_str().filter(|name| !name.is_empty()) {
             Some(name) => Identity::Found(name.to_string()),
             None => Identity::Unknown(
                 "it renders neither an external name nor an object name, so Crossplane would generate its name".to_string(),
             ),
         },
+    }
+}
+
+/// For a kind whose identifier AWS assigns as a function of its fields
+/// ([`Rule::AssignedAs`]): the identifier the external name would have to
+/// be. `None` for every other kind, and when a field it needs is not set.
+pub fn needed(resource: &Value) -> Option<String> {
+    let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
+    match &rule_of(group, resource["kind"].as_str().unwrap_or_default())?.rule {
+        Rule::AssignedAs(derive) => derive(&resource["spec"]["forProvider"]).ok(),
+        _ => None,
     }
 }
 
@@ -302,6 +348,31 @@ mod tests {
             identify(&managed(EC2, "RouteTableAssociation", None, json!({ "subnetId": "subnet-1", "routeTableId": "rtb-1" }))),
             Identity::Unfindable
         );
+    }
+
+    #[test]
+    fn an_identifier_assigned_from_the_fields_is_unfindable_but_known() {
+        let attachment = |name: Option<&str>| {
+            managed("iam.aws.m.upbound.io", "RolePolicyAttachment", name, json!({
+                "role": "node",
+                "policyArn": "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
+            }))
+        };
+        assert_eq!(identify(&attachment(None)), Identity::Unfindable);
+        assert_eq!(needed(&attachment(None)).as_deref(), Some("node/arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"));
+        assert_eq!(identify(&attachment(Some("node/x"))), Identity::Found("node/x".into()));
+        // A field it is made of is missing, or the kind is not one of these.
+        assert_eq!(needed(&managed("iam.aws.m.upbound.io", "RolePolicyAttachment", None, json!({ "role": "node" }))), None);
+        assert_eq!(needed(&managed(EC2, "VPC", None, json!({}))), None);
+    }
+
+    #[test]
+    fn a_kind_named_inside_a_parent_needs_the_parent() {
+        let group = |name: Option<&str>, for_provider: Value| managed("eks.aws.m.upbound.io", "NodeGroup", name, for_provider);
+        assert_eq!(identify(&group(Some("workers"), json!({ "clusterName": "data" }))), Identity::Found("workers".into()));
+        assert_eq!(identify(&group(None, json!({ "clusterName": "data" }))), Identity::Found("object-name".into()));
+        let lost = identify(&group(Some("workers"), json!({ "clusterNameRef": { "name": "data" } })));
+        assert!(matches!(&lost, Identity::Unknown(why) if why.contains("`clusterName` is not set")), "{lost:?}");
     }
 
     #[test]
