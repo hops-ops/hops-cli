@@ -5,56 +5,76 @@
 //! form (an explicit `subnets` list) takes each subnet as written, and only a
 //! Network of its own can use it. A VPC is tried against the layout first.
 //!
-//! What the layout form renders, read from the released Network package
-//! (`xrs/aws/network` at `origin/main`, `functions/render`; the file each rule
-//! comes from is named with it). `i` is the position of a zone in the zone
+//! The rules are read from the Network package as it is on its branch
+//! `feat/scan-import-network` (`xrs/aws/network`, head b9ef817, five commits
+//! on the released `origin/main` 83f4e72; `functions/render`, the file each
+//! rule comes from is named with it), and what a Foundation network can say
+//! from the Foundation package on `feat/scan-import`. What the released
+//! Network package renders differently is marked "branch only": a manifest
+//! that uses it plans changes, or imports nothing, under the released package.
+//!
+//! What the layout form renders. `i` is the position of a zone in the zone
 //! letters sorted alphabetically, `o1.o2` the first two octets of the VPC
 //! range:
 //!
-//! 1. One VPC with DNS support and DNS hostnames on. The template merges the
-//!    spec *under* `true` defaults, so neither can be turned off (000, 10).
-//!    Its IPv4 range is either written out (`vpc.cidr`) or taken from an IPAM
-//!    pool (`ipam.ipv4`: the VPC then states the pool and a netmask length,
-//!    never the range) (005, 10).
-//! 2. In every zone one public and one private subnet. Neither tier can be
-//!    turned off: `enabled | default true` turns `false` back into `true`
-//!    (000). An empty zone list falls back to a, b, c.
+//! 1. One VPC. DNS support and DNS hostnames are on unless
+//!    `vpc.forProvider.enableDnsSupport` / `enableDnsHostnames` say `false`
+//!    (branch only: the released package turns `false` back into `true`).
+//!    Nothing else of `vpc.forProvider` is passed on (000, 10). Its IPv4 range
+//!    is either written out (`vpc.cidr`) or taken from an IPAM pool
+//!    (`ipam.ipv4`: the VPC then states the pool and a netmask length, never
+//!    the range) (005, 10).
+//! 2. In every zone one public and one private subnet. A tier is left out as
+//!    a whole with `subnetLayout.public.enabled: false` or
+//!    `private.enabled: false` (branch only: released, `false` is turned back
+//!    into `true`); with both off there are no subnets at all. The Foundation
+//!    passes `subnetLayout` and `vpc` down as they are written (010, 500 of
+//!    the Foundation package). An empty zone list falls back to a, b, c.
 //! 3. A zone is the region name plus the letter given (`printf "%s%s"`, 007).
 //! 4. Public subnet `i` is `o1.o2.<i>.0/<public netmask>`, private subnet `i`
 //!    is `o1.o2.<16*(i+1)>.0/<private netmask>`, computed from the VPC range
-//!    whether that was written out or came from a pool. Only the netmask
-//!    lengths are free, and one length holds for the whole tier. Or, with
-//!    `subnetLayout.ipv4PoolId`, every subnet takes a range of its tier's
-//!    netmask length from that one pool and nothing is computed (007, 50).
+//!    whether that was written out or came from a pool, and whether or not
+//!    the other tier is there. Only the netmask lengths are free, and one
+//!    length holds for the whole tier. Or, with `subnetLayout.ipv4PoolId`,
+//!    every subnet takes a range of its tier's netmask length from that one
+//!    pool and nothing is computed (007, 50).
 //! 5. Public subnets map a public IP on launch, private ones do not (007, 50).
 //! 6. The VPC's IPv6 range is Amazon-provided (`vpc.ipv6.amazonProvided`) or
-//!    comes from an IPAM pool. For a pool a Foundation network can only say
-//!    `ipam.ipv6Ula`, the private kind; the Network package also knows
-//!    `ipam.ipv6Gua`, but the Foundation does not pass it on. Subnets:
-//!    - Amazon-provided: public subnet `i` gets the VPC's /64 number `i`,
-//!      private subnet `i` number `i + zones`; both assign IPv6 on creation.
+//!    comes from an IPAM pool: `ipam.ipv6Ula` for a pool in a private scope,
+//!    `ipam.ipv6Gua` for one in the public scope. The Foundation passes only
+//!    `ipam.ipv4` and `ipam.ipv6Ula` on, so a layout with a public pool is
+//!    written as a Network of its own. Subnets:
+//!    - Amazon-provided or public pool: public subnet `i` gets the VPC's /64
+//!      number `i`, private subnet `i` number `i + zones` (also when there
+//!      are no public subnets); both assign IPv6 on creation.
 //!    - Private range from a pool: public subnets get no IPv6 range and do
 //!      not assign; private subnet `i` gets /64 number `i` and assigns.
+//!    - /64 number `n` is the VPC's range with the low byte of its fourth
+//!      group set to `n`, spelled as EC2 spells it (RFC 5952), which matters
+//!      because the provider compares the text (branch only: released, the
+//!      first /64 of a range whose fourth group is zero is spelled
+//!      `...:0::/64`, which EC2 never reports).
 //!    - With `subnetLayout.ipv6PoolId`, whatever the VPC's kind: every subnet
 //!      takes a range of `subnetLayout.ipv6NetmaskLength` from that pool and
 //!      assigns.
 //!    - Subnets that take IPv4 from a pool and name no IPv6 pool get no IPv6
 //!      range at all (007, 50).
-//! 7. One internet gateway, always, since there are always public subnets (008, 60).
-//! 8. One public route table with `0.0.0.0/0` to the internet gateway, and
-//!    `::/0` to it as well when the VPC has IPv6. Every public subnet is
-//!    associated with it explicitly (60, 80).
-//! 9. One private route table per zone, each private subnet associated with
-//!    its zone's table explicitly (008, 80).
-//! 10. With an IPv6 range of any kind on the VPC: one egress-only internet
-//!     gateway, and `::/0` to it in every private route table. Without: none
-//!     (008, 61).
-//! 11. NAT is off, or `SingleAz` (one public NAT gateway with one elastic IP
-//!     in a public subnet, every private route table sending `0.0.0.0/0` to
-//!     it; it sits in the first zone unless `nat.singleAzSuffix` names
-//!     another, and `nat.additionalAzSuffixes` adds gateways in other zones
-//!     that no route table uses), or `HighlyAvailable` (one per zone, each
-//!     private route table using its own zone's gateway) (008, 70).
+//! 7. One internet gateway exactly when there are public subnets (008, 60).
+//! 8. With public subnets, one public route table with `0.0.0.0/0` to the
+//!    internet gateway, and `::/0` to it as well when the VPC has IPv6. Every
+//!    public subnet is associated with it explicitly (60, 80).
+//! 9. One private route table per zone that has a private subnet, each
+//!    private subnet associated with its zone's table explicitly (008, 80).
+//! 10. With an IPv6 range of any kind on the VPC and private subnets: one
+//!     egress-only internet gateway, and `::/0` to it in every private route
+//!     table. Without: none (008, 61).
+//! 11. NAT only with both tiers. It is off, or `SingleAz` (one public NAT
+//!     gateway with one elastic IP in a public subnet, every private route
+//!     table sending `0.0.0.0/0` to it; it sits in the first zone unless
+//!     `nat.singleAzSuffix` names another, and `nat.additionalAzSuffixes`
+//!     adds gateways in other zones that no route table uses), or
+//!     `HighlyAvailable` (one per zone, each private route table using its
+//!     own zone's gateway) (008, 70).
 //! 12. External names exist for the VPC, each subnet (`public-a`), each route
 //!     table (`public`, `private-a`), each association (`public-a`), the two
 //!     gateways, and each NAT gateway and elastic IP by zone letter. There are
@@ -67,39 +87,56 @@
 //!
 //! What the listed form renders instead. It is chosen by a written-out
 //! `vpc.cidr` together with a non-empty `subnets` list; `ipam.ipv4` always
-//! means the layout (005). Rules 1, 3, 5 and 12 hold as they are, and:
+//! means the layout (005). Rules 1, 3, 5, 6 (the VPC's own range), 7 to 10
+//! and 12 hold as they are, and:
 //!
 //! - L1. One subnet per item, with the IPv4 range, zone and tier (`public`)
 //!   the item gives; an item without a range renders nothing. Zones need not
-//!   hold both tiers, and a tier may be missing altogether (007, 50).
-//! - L2. A listed subnet never gets an IPv6 range and never assigns IPv6
-//!   addresses on creation, whatever range the VPC has: the item's `ipv6`
-//!   block is accepted and then read by no template (007 builds the subnet
-//!   without `ipv6CidrBlock`; 50 renders IPv6 only from that).
-//! - L3. The VPC's own IPv6 range is as in rule 6, and here `ipam.ipv6Gua`
-//!   can be said as well (10).
-//! - L4. With a public subnet: one internet gateway and the public route
-//!   table of rule 8. Without: neither (008, 60, 80).
-//! - L5. One private route table per zone that has a private subnet (rule 9);
-//!   with an IPv6 range and a private subnet, the egress-only gateway of rule
-//!   10 (008, 61).
-//! - L6. NAT as in rule 11, and only with both tiers present. Gateways go in
-//!   public subnets, so `HighlyAvailable` is one per zone that has a public
-//!   subnet; the private route table of a zone without one then gets no NAT
-//!   route. "The first zone" is the first of all zones, public subnet or not
-//!   (008, 70).
+//!   hold both tiers, a tier may be missing altogether, and a zone may hold
+//!   several subnets of a tier (007, 50).
+//! - L2. A subnet has at most one IPv6 /64, rendered exactly as the item
+//!   writes it: `ipv6.ulaCidr` when set, else `ipv6.amazonProvidedCidr`.
+//!   Nothing else reads which of the two it was. With a /64 the subnet
+//!   assigns IPv6 addresses on creation unless `ipv6.assignAddressOnCreation`
+//!   says `false`; without one it never assigns (007, 50; branch only:
+//!   released, the item's `ipv6` block is accepted and read by no template).
+//!   The scan writes the /64 as EC2 reports it, under `ulaCidr` when the
+//!   VPC's range is from a private pool and under `amazonProvidedCidr`
+//!   otherwise (Amazon-provided, or a public pool, which the layout treats
+//!   alike), and always says whether the subnet assigns.
+//! - L6. NAT as in rule 11. Gateways go in public subnets, so
+//!   `HighlyAvailable` is one per zone that has a public subnet; the private
+//!   route table of a zone without one then gets no NAT route. A zone's
+//!   gateway sits in the first public subnet listed for that zone. "The first
+//!   zone" is the first of all zones, public subnet or not (008, 70).
 //! - L7. A subnet's external name is on its item. A route table association
-//!   is still imported under `<tier>-<zone>`, so two subnets of one tier in
-//!   one zone would be handed the same association: the list holds one subnet
-//!   per tier and zone when it imports (80).
+//!   is imported under `<tier>-<zone>`, which both package versions read.
+//!   Branch only: the subnet's name is looked up before that key, so a
+//!   second subnet of a tier in one zone can import its own association. The
+//!   scan writes `<tier>-<zone>` for the first subnet of a tier in a zone and
+//!   the subnet's name for any further one. All private subnets of a zone
+//!   share the zone's one route table (rule 9), and all public subnets the
+//!   public one (80).
 //! - L8. The item's name is used bare for the subnet resource and its `Name`
 //!   tag, with no network name in front (007, 50). The scan writes
-//!   `<network>-<tier>-<zone>`, which is what the layout would call it.
+//!   `<network>-<tier>-<zone>`, which is what the layout would call it, and
+//!   `<network>-<tier>-<zone>-2` and up for further subnets of a tier in one
+//!   zone.
 //!
 //! IPv4 ranges from an IPAM pool are written out in the listed form (it has
-//! no other way). That plans no change: EC2 does not report the pool of an
-//! IPv4 range and the provider does not read it back, so a stated range
+//! no other way), and so is a subnet's /64 that came from a pool. That plans
+//! no change: EC2 does not report the pool of an IPv4 range or of a subnet's
+//! IPv6 range and the provider does not read either back, so a stated range
 //! describes the live VPC or subnet exactly; the pool keeps its allocation.
+//!
+//! What neither form can say stays a misfit: a subnet whose "public IP on
+//! launch" setting is not its tier's (rule 5), private subnets of one zone on
+//! separate route tables or of several zones on one (rule 9), more than one
+//! public route table (rule 8), a default route the package renders missing
+//! from a live table (rules 8 and 10; routes have no external name, so the
+//! package would add it), a subnet with more than one IPv6 range or without
+//! an IPv4 one, and anything else `vpc.forProvider` would be needed for
+//! (instance tenancy is not read by the scan).
 
 use super::pools::{Holder, Pools, Source};
 use super::{Gateway, NatGateway, RegionScan, RouteTable, Subnet, Vpc};
@@ -139,7 +176,7 @@ impl<'a> Bundle<'a> {
     }
 }
 
-/// A subnet in its place in the layout.
+/// A subnet in its place in a Network.
 pub struct Slot<'a> {
     pub subnet: &'a Subnet,
     pub table: &'a RouteTable,
@@ -179,12 +216,24 @@ pub enum Ipv6 {
     Pool { pool: String, netmask: u8, public: bool },
 }
 
+impl Ipv6 {
+    /// The `subnets[].ipv6` field a listed subnet's /64 is written under (L2).
+    pub fn listed_field(&self) -> &'static str {
+        match self {
+            Ipv6::Pool { public: false, .. } => "ulaCidr",
+            _ => "amazonProvidedCidr",
+        }
+    }
+}
+
 /// Which of the package's two forms holds the VPC.
 pub enum Form {
-    /// `subnetLayout`: one netmask length per tier, ranges computed.
+    /// `subnetLayout`: one netmask length per tier, ranges computed. A tier
+    /// without a netmask length is one the VPC has no subnet of
+    /// (`enabled: false`).
     Layout {
-        public_netmask: u8,
-        private_netmask: u8,
+        public_netmask: Option<u8>,
+        private_netmask: Option<u8>,
         /// The IPAM pool every subnet takes its IPv4 range from. `None` when
         /// the ranges are the ones computed from the VPC range.
         subnet_ipv4_pool: Option<String>,
@@ -201,9 +250,13 @@ pub struct Plan<'a> {
     pub form: Form,
     /// Letters of every zone that holds a subnet, sorted.
     pub zones: Vec<String>,
-    /// Zone letter -> slot. The layout form has both tiers in every zone.
+    /// Zone letter -> the tier's subnet in that zone; where the listed form
+    /// has several, the one listed first.
     pub public: BTreeMap<String, Slot<'a>>,
     pub private: BTreeMap<String, Slot<'a>>,
+    /// Listed form only: the further subnets of a tier in a zone, in the
+    /// order they are listed: (tier, zone letter, slot).
+    pub more: Vec<(&'static str, String, Slot<'a>)>,
     pub ipv4: Ipv4,
     pub ipv6: Ipv6,
     /// Present exactly when there is a public subnet.
@@ -214,11 +267,27 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// Every subnet slot with its tier (`public`, `private`) and zone letter.
-    pub fn slots(&self) -> Vec<(&'static str, &str, &Slot<'a>)> {
-        let public = self.public.iter().map(|(zone, slot)| ("public", zone.as_str(), slot));
-        let private = self.private.iter().map(|(zone, slot)| ("private", zone.as_str(), slot));
-        public.chain(private).collect()
+    /// Whether only a Network of its own can say this: a `subnets` list, or
+    /// an IPv6 range from a public pool (rule 6).
+    pub fn own(&self) -> bool {
+        matches!(self.form, Form::Listed) || matches!(self.ipv6, Ipv6::Pool { public: true, .. })
+    }
+
+    /// Every subnet in the order a list holds them, with its tier (`public`,
+    /// `private`), zone letter and key: `<tier>-<zone>`, and
+    /// `<tier>-<zone>-<n>` from 2 up for a further subnet of a tier in a zone.
+    pub fn slots(&self) -> Vec<(&'static str, &str, String, &Slot<'a>)> {
+        let mut slots = Vec::new();
+        for (tier, firsts) in [("public", &self.public), ("private", &self.private)] {
+            slots.extend(firsts.iter().map(|(zone, slot)| (tier, zone.as_str(), format!("{tier}-{zone}"), slot)));
+        }
+        let mut count: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (tier, zone, slot) in &self.more {
+            let number = count.entry((*tier, zone.as_str())).or_insert(1);
+            *number += 1;
+            slots.push((*tier, zone.as_str(), format!("{tier}-{zone}-{number}"), slot));
+        }
+        slots
     }
 
     /// Every route table under its external-name key (`public`, `private-a`).
@@ -290,31 +359,15 @@ fn layout_cidr(vpc_cidr: &str, third_octet: usize, netmask: u8) -> Option<String
 }
 
 /// The /64 the layout gives subnet number `index` of a VPC's IPv6 range
-/// (rule 6), built on the text exactly as the template builds it: the last two
-/// hex digits of the fourth group are replaced by the index.
+/// (rule 6): the low byte of the fourth group is the index. Written as the
+/// template writes it and EC2 reports it, the RFC 5952 form, which is also how
+/// `Ipv6Addr` prints.
 fn layout_ipv6(vpc_cidr: &str, index: usize) -> Option<String> {
-    let base = vpc_cidr.split('/').next()?;
-    let groups: Vec<&str> = base.strip_suffix("::").unwrap_or(base).split(':').collect();
-    let group = |n: usize| groups.get(n).copied().unwrap_or_default();
-    let fourth = group(3);
-    let fourth = if fourth.len() > 2 {
-        format!("{}{index:02x}", fourth.get(..fourth.len() - 2)?)
-    } else {
-        format!("{index:x}")
-    };
-    Some(format!("{}:{}:{}:{fourth}::/64", group(0), group(1), group(2)))
-}
-
-/// IPv6 ranges are compared by value: AWS and the template may write the same
-/// range differently (`...:0::/64` and `...::/64`). That happens for the first
-/// /64 of a VPC range whose fourth group is zero (`fd00:1:2::/56`), which is
-/// what the first /56 handed out by an IPAM pool often looks like. The subnet
-/// is the one the package renders, so the VPC fits; whether the provider then
-/// sees the two spellings as a difference is the package's to settle (it
-/// compares the text), and is listed with the package gaps.
-fn ipv6_range(text: &str) -> Option<(Ipv6Addr, u8)> {
-    let (address, length) = text.split_once('/')?;
-    Some((address.parse().ok()?, length.parse().ok()?))
+    let address: Ipv6Addr = vpc_cidr.split_once('/')?.0.parse().ok()?;
+    let mut groups = address.segments();
+    groups[3] = (groups[3] & 0xff00) | u16::from(u8::try_from(index).ok()?);
+    groups[4..].fill(0);
+    Some(format!("{}/64", Ipv6Addr::from(groups)))
 }
 
 /// The pool that lists this range for this resource, if a scanned one does.
@@ -335,18 +388,16 @@ type Slots<'a> = BTreeMap<String, Slot<'a>>;
 pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<Plan<'a>, String> {
     let vpc = bundle.vpc;
 
-    // Rule 1.
-    match (vpc.dns_support, vpc.dns_hostnames) {
-        (Some(true), Some(true)) => {}
-        (None, _) | (_, None) => {
-            return Err("the scan could not read its DNS settings, and a Network always turns DNS support and DNS hostnames on".to_string());
-        }
-        (support, _) => {
-            let which = if support == Some(false) { "DNS support" } else { "DNS hostnames" };
-            return Err(format!(
-                "has {which} turned off; a Network always turns DNS support and DNS hostnames on"
-            ));
-        }
+    // Rule 1: both DNS settings are written as they are, so both must be known.
+    if vpc.dns_support.is_none() || vpc.dns_hostnames.is_none() {
+        return Err("the scan could not read its DNS settings (DNS support and DNS hostnames), and a Network states both".to_string());
+    }
+    // Rule 1: nothing else of the VPC resource can be said.
+    if !vpc.tenancy.is_empty() && vpc.tenancy != "default" {
+        return Err(format!(
+            "has instance tenancy \"{}\"; a Network's VPC always has the default tenancy",
+            vpc.tenancy
+        ));
     }
 
     // Rule 1: a range a pool lists is stated as that pool and its length.
@@ -407,11 +458,6 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     };
     let dual_stack = !matches!(ipv6, Ipv6::None);
 
-    // With no subnet listed a Network is in the layout form, which has some.
-    if bundle.subnets.is_empty() {
-        return Err("has no subnets; a Network always has some: with none listed it lays out a public and a private subnet in each of its zones".to_string());
-    }
-
     // Rules 3, 8, 9: put every subnet in a slot. A subnet is public when its
     // route table sends 0.0.0.0/0 to an internet gateway.
     let mut public: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
@@ -449,28 +495,28 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         tier.entry(zone).or_default().push(slot);
     }
 
-    // Rule 2, L7.
-    let single = |tier: &str, slots: BTreeMap<String, Vec<Slot<'a>>>| {
-        let mut one_each = BTreeMap::new();
+    // Rule 2, L1: the first subnet of a tier in each zone, and any more.
+    let mut more = Vec::new();
+    let mut first = |tier: &'static str, slots: BTreeMap<String, Vec<Slot<'a>>>| -> Slots<'a> {
+        let mut firsts = BTreeMap::new();
         for (zone, mut slots) in slots {
-            if slots.len() > 1 {
-                return Err(format!(
-                    "has {} subnets in {region}{zone} that are {} {tier}; a Network holds one {tier} subnet per zone: its layout has one, and of an explicit subnets list it can import only one route table association per tier and zone (routeTables.associationExternalNames.{tier}-{zone})",
-                    slots.len(),
-                    if slots.len() == 2 { "both" } else { "all" }
-                ));
-            }
-            one_each.extend(slots.pop().map(|slot| (zone, slot)));
+            // L6: a zone's NAT gateway sits in the first public subnet listed
+            // there. Otherwise by id, so the order is the same on every scan.
+            let holds_nat = |slot: &Slot| bundle.nats.iter().any(|nat| nat.subnet_id == slot.subnet.id);
+            slots.sort_by(|a, b| (!holds_nat(a), &a.subnet.id).cmp(&(!holds_nat(b), &b.subnet.id)));
+            let mut slots = slots.into_iter();
+            firsts.extend(slots.next().map(|slot| (zone.clone(), slot)));
+            more.extend(slots.map(|slot| (tier, zone.clone(), slot)));
         }
-        Ok(one_each)
+        firsts
     };
-    let public: Slots<'a> = single("public", public)?;
-    let private: Slots<'a> = single("private", private)?;
+    let public: Slots<'a> = first("public", public);
+    let private: Slots<'a> = first("private", private);
 
     // Rule 8, L4.
     let public_table = public.values().next().map(|slot| slot.table);
     let public_tables: Vec<&str> = {
-        let mut ids: Vec<&str> = public.values().map(|slot| slot.table.id.as_str()).collect();
+        let mut ids: Vec<&str> = of_tier("public", &public, &more).map(|slot| slot.table.id.as_str()).collect();
         ids.sort();
         ids.dedup();
         ids
@@ -493,14 +539,24 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         }
     }
 
+    for (_, zone, slot) in more.iter().filter(|(tier, _, _)| *tier == "private") {
+        let table = private[zone].table;
+        if slot.table.id != table.id {
+            return Err(format!(
+                "the private subnets in {region}{zone} use different route tables ({} and {}); a Network holds one private route table per zone, used by every private subnet there",
+                table.id, slot.table.id
+            ));
+        }
+    }
+
     // Rule 5.
-    if let Some(slot) = public.values().find(|slot| !slot.subnet.map_public_ip) {
+    if let Some(slot) = of_tier("public", &public, &more).find(|slot| !slot.subnet.map_public_ip) {
         return Err(format!(
             "public subnet {} does not give instances a public IP on launch; a Network turns that on for every public subnet",
             slot.subnet.id
         ));
     }
-    if let Some(slot) = private.values().find(|slot| slot.subnet.map_public_ip) {
+    if let Some(slot) = of_tier("private", &private, &more).find(|slot| slot.subnet.map_public_ip) {
         return Err(format!(
             "private subnet {} gives instances a public IP on launch; a Network turns that off for every private subnet",
             slot.subnet.id
@@ -550,9 +606,9 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         }
     }
 
-    let form = match layout_form(region, bundle, pools, &public, &private, &ipv6) {
+    let form = match layout_form(region, bundle, pools, &public, &private, &more, &ipv6) {
         Ok(form) => form,
-        Err(layout) => match listed_form(&public, &private) {
+        Err(layout) => match listed_form(&public, &private, &more) {
             Ok(()) => Form::Listed,
             Err(listed) => {
                 return Err(format!(
@@ -568,6 +624,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         zones: zones.into_iter().cloned().collect(),
         public,
         private,
+        more,
         ipv4,
         ipv6,
         igw,
@@ -578,44 +635,51 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     Ok(plan)
 }
 
-/// Rules 2, 4 and 6: do the subnets sit where the layout form puts them? Also
-/// refuses what a Foundation network, the only user of this form, cannot say.
+/// A tier's subnets: the first of each zone, then the further ones.
+fn of_tier<'s, 'a>(
+    tier: &'static str,
+    firsts: &'s Slots<'a>,
+    more: &'s [(&'static str, String, Slot<'a>)],
+) -> impl Iterator<Item = &'s Slot<'a>> {
+    let more = more.iter().filter(move |(of, _, _)| *of == tier).map(|(_, _, slot)| slot);
+    firsts.values().chain(more)
+}
+
+/// Rules 2, 4 and 6: do the subnets sit where the layout form puts them?
 fn layout_form(
     region: &str,
     bundle: &Bundle,
     pools: &Pools,
     public: &Slots,
     private: &Slots,
+    more: &[(&'static str, String, Slot)],
     ipv6: &Ipv6,
 ) -> Result<Form, String> {
     let vpc = bundle.vpc;
-    if let Ipv6::Pool { pool, public: true, .. } = ipv6 {
+
+    // Rule 2. A tier with no subnet at all is one the layout leaves out.
+    if let Some((tier, zone, _)) = more.first() {
         return Err(format!(
-            "its IPv6 range {} is a public one from IPAM pool {pool}. The Network package can take such a range (ipam.ipv6Gua), but a Foundation network passes only ipam.ipv4 and ipam.ipv6Ula on to it",
-            vpc.ipv6[0].cidr
+            "has more than one {tier} subnet in {region}{zone}; the Network layout has one subnet of a tier per zone"
         ));
     }
-
-    // Rule 2.
-    if public.is_empty() {
-        return Err("has only private subnets (none routes 0.0.0.0/0 to an internet gateway); the Network layout always has a public and a private subnet in each of its zones".to_string());
-    }
-    if private.is_empty() {
-        return Err("has only public subnets; the Network layout always has a public and a private subnet in each of its zones".to_string());
-    }
-    for (has, lacks, zones, others) in [("public", "private", public, private), ("private", "public", private, public)] {
-        if let Some(zone) = zones.keys().find(|zone| !others.contains_key(*zone)) {
-            return Err(format!(
-                "has a {has} subnet but no {lacks} subnet in {region}{zone}; the Network layout holds one public and one private subnet in every zone it uses"
-            ));
+    if !public.is_empty() && !private.is_empty() {
+        for (has, lacks, zones, others) in [("public", "private", public, private), ("private", "public", private, public)] {
+            if let Some(zone) = zones.keys().find(|zone| !others.contains_key(*zone)) {
+                return Err(format!(
+                    "has a {has} subnet but no {lacks} subnet in {region}{zone}; the Network layout holds a tier in every zone it uses or not at all"
+                ));
+            }
         }
     }
-    let zones: Vec<&String> = public.keys().collect();
+    let zones: Vec<&String> = if public.is_empty() { private.keys().collect() } else { public.keys().collect() };
 
     // Rules 4 and 6.
-    let netmask_of = |slots: &Slots| {
-        let subnet = slots[zones[0]].subnet;
-        netmask(&subnet.cidr).ok_or_else(|| format!("subnet {} has no IPv4 range; the Network layout gives every subnet one", subnet.id))
+    let netmask_of = |slots: &Slots| match zones.first().and_then(|zone| slots.get(*zone)) {
+        None => Ok(None),
+        Some(slot) => netmask(&slot.subnet.cidr).map(Some).ok_or_else(|| {
+            format!("subnet {} has no IPv4 range; the Network layout gives every subnet one", slot.subnet.id)
+        }),
     };
     let public_netmask = netmask_of(public)?;
     let private_netmask = netmask_of(private)?;
@@ -641,12 +705,14 @@ fn layout_form(
         });
     }
     let subnet_ipv4_pool = match (ipv4_from.len(), ipv4_from.first()) {
+        (0, _) => None,
         (1, Some(pool)) => pool.map(str::to_string),
         _ => {
             return Err("its subnets do not all get their IPv4 range the same way: some take it from an IPAM pool and others do not, or from another pool. The Network layout either computes every subnet's range from the VPC range or takes every one from a single IPAM pool".to_string());
         }
     };
     let subnet_ipv6_pool = match (ipv6_from.len(), ipv6_from.first()) {
+        (0, _) => None,
         (1, Some(found)) => found.map(|(pool, length)| (pool.to_string(), length)),
         _ => {
             return Err("its subnets do not all get their IPv6 range the same way: some take it from an IPAM pool and others do not, or from another pool, or at another length. The Network layout either computes every subnet's IPv6 range from the VPC's or takes every one, at one length, from a single IPAM pool".to_string());
@@ -654,10 +720,13 @@ fn layout_form(
     };
 
     for (index, zone) in zones.iter().copied().enumerate() {
-        for (tier, slot, third_octet, length, amazon_index) in [
-            ("public", &public[zone], index, public_netmask, index),
-            ("private", &private[zone], 16 * (index + 1), private_netmask, index + zones.len()),
+        for (tier, slots, third_octet, length, amazon_index) in [
+            ("public", public, index, public_netmask, index),
+            ("private", private, 16 * (index + 1), private_netmask, index + zones.len()),
         ] {
+            let (Some(slot), Some(length)) = (slots.get(zone), length) else {
+                continue;
+            };
             let subnet = slot.subnet;
             if subnet_ipv4_pool.is_some() {
                 if netmask(&subnet.cidr) != Some(length) {
@@ -696,7 +765,7 @@ fn layout_form(
             } else {
                 match (ipv6, tier) {
                     (Ipv6::None, _) => Err("its VPC has no IPv6 range, and the Network layout then gives no subnet one"),
-                    (Ipv6::Amazon, _) => Ok(amazon_index),
+                    (Ipv6::Amazon | Ipv6::Pool { public: true, .. }, _) => Ok(amazon_index),
                     (Ipv6::Pool { .. }, "public") => Err("the VPC's IPv6 range is a private one from an IPAM pool, and the Network layout then gives only the private subnets an IPv6 range"),
                     (Ipv6::Pool { .. }, _) => Ok(index),
                 }
@@ -718,11 +787,8 @@ fn layout_form(
                 }
             };
             let wanted = layout_ipv6(&vpc.ipv6[0].cidr, number).unwrap_or_default();
-            let fits = match subnet.ipv6_cidrs.as_slice() {
-                [live] => ipv6_range(&wanted).is_some() && ipv6_range(live) == ipv6_range(&wanted),
-                _ => false,
-            };
-            if !fits {
+            // As text: that is how the provider compares the two.
+            if subnet.ipv6_cidrs.len() != 1 || subnet.ipv6_cidrs[0] != wanted {
                 return Err(format!(
                     "{tier} subnet {} in {region}{zone} has IPv6 range {}; from the VPC's IPv6 range {} the Network layout computes {wanted} for that subnet",
                     subnet.id,
@@ -750,27 +816,28 @@ fn layout_form(
 /// L1 and L2: can an explicit `subnets` list say each subnet as it is? What
 /// the list does not constrain (zones, tiers, ranges) needs no check, and the
 /// rest of the listed form is what `classify` checks for both forms.
-fn listed_form(public: &Slots, private: &Slots) -> Result<(), String> {
-    let tiers = [("public", public), ("private", private)];
-    for (tier, slot) in tiers.iter().flat_map(|(tier, slots)| slots.values().map(move |slot| (tier, slot))) {
-        let subnet = slot.subnet;
-        if subnet.cidr.is_empty() {
-            return Err(format!(
-                "{tier} subnet {} has no IPv4 range, and a Network renders nothing for a listed subnet without one",
-                subnet.id
-            ));
-        }
-        if let Some(cidr) = subnet.ipv6_cidrs.first() {
-            return Err(format!(
-                "{tier} subnet {} has IPv6 range {cidr}, and a Network gives a listed subnet no IPv6 range (it accepts subnets[].ipv6 and renders nothing from it)",
-                subnet.id
-            ));
-        }
-        if subnet.assign_ipv6 {
-            return Err(format!(
-                "{tier} subnet {} assigns IPv6 addresses on creation, and a Network never turns that on for a listed subnet",
-                subnet.id
-            ));
+fn listed_form(public: &Slots, private: &Slots, more: &[(&'static str, String, Slot)]) -> Result<(), String> {
+    for (tier, firsts) in [("public", public), ("private", private)] {
+        for subnet in of_tier(tier, firsts, more).map(|slot| slot.subnet) {
+            if subnet.cidr.is_empty() {
+                return Err(format!(
+                    "{tier} subnet {} has no IPv4 range, and a Network renders nothing for a listed subnet without one",
+                    subnet.id
+                ));
+            }
+            if subnet.ipv6_cidrs.len() > 1 {
+                return Err(format!(
+                    "{tier} subnet {} has {} IPv6 ranges, and a Network gives a listed subnet one at most",
+                    subnet.id,
+                    subnet.ipv6_cidrs.len()
+                ));
+            }
+            if subnet.ipv6_cidrs.is_empty() && subnet.assign_ipv6 {
+                return Err(format!(
+                    "{tier} subnet {} assigns IPv6 addresses on creation without having an IPv6 range, and a Network turns that on only for a listed subnet with a range",
+                    subnet.id
+                ));
+            }
         }
     }
     Ok(())
@@ -812,10 +879,10 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
             ));
         }
         let zone = plan
-            .public
-            .iter()
-            .find(|(_, slot)| slot.subnet.id == nat.subnet_id)
-            .map(|(zone, _)| zone.clone());
+            .slots()
+            .into_iter()
+            .find(|(tier, _, _, slot)| *tier == "public" && slot.subnet.id == nat.subnet_id)
+            .map(|(_, zone, _, _)| zone.to_string());
         let Some(zone) = zone else {
             return Nat::Unplaced(format!(
                 "NAT gateway {} is not in a public subnet, where a Network puts NAT gateways",
@@ -893,14 +960,16 @@ mod tests {
         );
         // AWS drops leading zeros of a group.
         assert_eq!(layout_ipv6("2600:1f18:abcd:e00::/56", 1).as_deref(), Some("2600:1f18:abcd:e01::/64"));
-        // A fourth group of zero is not written at all; the template then
-        // writes the index bare, which is the same range AWS writes shorter.
-        let first = layout_ipv6("2600:1f18:abcd::/56", 0).unwrap();
-        assert_eq!(first, "2600:1f18:abcd:0::/64");
-        assert_eq!(ipv6_range(&first), ipv6_range("2600:1f18:abcd::/64"));
-        assert_ne!(ipv6_range(&first), ipv6_range("2600:1f18:abcd:1::/64"));
-        // Garbage in gives something that is not a range, not a panic.
-        assert_eq!(ipv6_range(&layout_ipv6("é:é:é:éé::/56", 0).unwrap_or_default()), None);
-        assert_eq!(ipv6_range(&layout_ipv6("", 0).unwrap_or_default()), None);
+        // A fourth group of zero is not written at all, by AWS or the template.
+        assert_eq!(layout_ipv6("2600:1f18:abcd::/56", 0).as_deref(), Some("2600:1f18:abcd::/64"));
+        assert_eq!(layout_ipv6("2600:1f18:abcd::/56", 1).as_deref(), Some("2600:1f18:abcd:1::/64"));
+        assert_eq!(layout_ipv6("fd00:0:0:100::/56", 0).as_deref(), Some("fd00:0:0:100::/64"));
+        assert_eq!(layout_ipv6("fd00::/56", 0).as_deref(), Some("fd00::/64"));
+        // Only the low byte of the fourth group is the subnet's number.
+        assert_eq!(layout_ipv6("2600:1f18:abcd:ef12::/56", 3).as_deref(), Some("2600:1f18:abcd:ef03::/64"));
+        assert_eq!(layout_ipv6("2600:1f18:abcd:ef00::/56", 256), None);
+        // Garbage in gives no range, not a panic.
+        assert_eq!(layout_ipv6("é:é:é:éé::/56", 0), None);
+        assert_eq!(layout_ipv6("", 0), None);
     }
 }

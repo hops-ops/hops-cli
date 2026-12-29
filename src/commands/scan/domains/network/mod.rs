@@ -4,12 +4,33 @@
 //! A Foundation network renders one `Network` XR (`xrs/aws/network`), and the
 //! Foundation only passes the *layout* form of that package down (`vpc`,
 //! `subnetLayout`, `nat`, `internetGateway`, `egressOnlyInternetGateway`,
-//! `routeTables`), never an explicit `subnets` list. So a live VPC becomes a
-//! Foundation network when the fixed layout explains it. When it does not, but
-//! an explicit `subnets` list states it exactly, it is written as a `Network`
-//! of its own at `networks/<account>/<region>/<name>.yaml`, reached through
-//! the account's ProviderConfig. A VPC is written one way or the other, never
+//! `routeTables`, and of `ipam` only `ipv4` and `ipv6Ula`), never an explicit
+//! `subnets` list. So a live VPC becomes a Foundation network when the layout
+//! explains it and the Foundation can say it. When not, but a Network can
+//! state it exactly (with an explicit `subnets` list, or with the layout and
+//! an IPv6 range from a public IPAM pool), it is written as a `Network` of its
+//! own at `networks/<account>/<region>/<name>.yaml`, reached through the
+//! account's ProviderConfig. A VPC is written one way or the other, never
 //! both. `layout.rs` holds the rules of both forms.
+//!
+//! Package versions. What is written is exact for the Network package on its
+//! branch `feat/scan-import-network` (head b9ef817; not released when this
+//! was written) and the Foundation package on `feat/scan-import`. The
+//! released Network package (`origin/main` 83f4e72) renders these differently,
+//! so under it they plan changes or import nothing:
+//! - `subnets[].ipv6` (a listed subnet's /64 and whether it assigns): ignored.
+//! - `vpc.forProvider.enableDnsSupport` / `enableDnsHostnames: false` and
+//!   `subnetLayout.public.enabled` / `private.enabled: false`: turned back
+//!   into `true`.
+//! - An association keyed by subnet name (written only for a second subnet of
+//!   a tier in one zone): not looked up. `<tier>-<zone>` keys, which is what
+//!   every other association gets, are read by both.
+//! - The first layout /64 of an IPv6 range whose fourth group is zero is
+//!   spelled `...:0::/64`, which is not how EC2 reports it.
+//!
+//! A manifest with none of these (a layout with both tiers and DNS on, or
+//! listed subnets without IPv6 ranges, one per tier and zone) is the same for
+//! both versions.
 //!
 //! What is read, per account and region: VPCs first. The rest (subnets, route
 //! tables, gateways, NAT gateways, endpoints, transit gateway attachments,
@@ -33,12 +54,13 @@
 //!   `subnetLayout.ipv4PoolId` (and `ipv6PoolId`, `ipv6NetmaskLength`), by
 //!   id: the layout has no reference by name for these.
 //! - A public IPv6 range from a pool cannot be a Foundation network: the
-//!   Foundation does not pass `ipam.ipv6Gua` on. Such a VPC is adopted only
-//!   when a Network of its own with listed subnets holds it. An IPv6 range
-//!   from a pool the scan cannot name stays a misfit in either form: IPAM was
-//!   not scanned, the allocations could not be read, or no pool
-//!   of a scanned IPAM lists the range (its IPAM is outside the scan: owned by
-//!   an account, or homed in a region, that was not scanned).
+//!   Foundation does not pass `ipam.ipv6Gua` on. Such a VPC is always a
+//!   Network of its own, in the layout form when it fits that and with listed
+//!   subnets otherwise. An IPv6 range from a pool the scan cannot name stays
+//!   a misfit in either form: IPAM was not scanned, the allocations could not
+//!   be read, or no pool of a scanned IPAM lists the range (its IPAM is
+//!   outside the scan: owned by an account, or homed in a region, that was
+//!   not scanned).
 //! - When IPAM was not scanned, a pool's allocations could not be read, or no
 //!   pool lists a VPC's IPv4 range, the range is written out as `vpc.cidr`.
 //!   EC2 never reports the pool of an IPv4 range, so this describes the live
@@ -59,10 +81,19 @@
 //! - Never takes a name the Foundation gives one of its networks' XRs
 //!   (`<foundation>-<network>`): both live in one namespace, and so do the
 //!   resources they render.
-//! - States the VPC's IPv4 range and every subnet's range as they are, also
-//!   when they came from an IPAM pool (see `layout.rs`), and names the pool
-//!   of an IPv6 range by its id (`ipam.ipv6Ula` or `ipam.ipv6Gua`): a Network
-//!   has no reference to a pool by name.
+//! - With listed subnets, states the VPC's IPv4 range and every subnet's
+//!   ranges as they are, also when they came from an IPAM pool (see
+//!   `layout.rs`). A subnet's IPv6 /64 is written as EC2 reports it, with
+//!   whether the subnet assigns addresses from it.
+//! - Names an IPAM pool by its id (`ipam.ipv6Ula`, `ipam.ipv6Gua`, and in the
+//!   layout form `ipam.ipv4`): a Network has no reference to a pool by name.
+//!
+//! In either kind of network:
+//! - DNS support and DNS hostnames are written under `vpc.forProvider` when
+//!   they are off; on is what a Network does unasked.
+//! - A VPC with subnets of one tier only, where the layout puts them, is a
+//!   layout with the other tier turned off; a VPC with no subnets at all is
+//!   one with both off.
 //!
 //! How resources are accounted for:
 //! - A VPC that fits: the VPC, each subnet, route table, subnet association,
@@ -103,14 +134,23 @@
 //! - An elastic IP is known only through the NAT gateway that uses it;
 //!   addresses on instances or lying unused are not read.
 //! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
-//!   would be merged into every network this writes.
+//!   would be merged into every network this writes. In particular a
+//!   `networkDefaults.subnetLayout.public` or `.private` (which the XRD then
+//!   defaults to `enabled: true`) is merged under a network's own
+//!   `enabled: false` with sprig `merge`, which may put `true` back; with no
+//!   `networkDefaults` there is nothing to merge and `false` is passed on.
 //! - The Network XR is named `<foundation>-<network>` and that name is also a
 //!   label value, so both together must stay within 63 characters. Names are
 //!   cut to leave room for a Foundation name; a very long one can still
 //!   overflow.
 //! - Nothing but this domain writes `Network` XRs into the namespace, and the
 //!   Foundation names its networks' XRs `<foundation>-<network>` (read from
-//!   the released Foundation package).
+//!   the Foundation package).
+//! - `describe-vpcs` gives `InstanceTenancy`; a VPC without it is taken to
+//!   have the default tenancy. Other settings of a VPC or subnet that a
+//!   Network cannot state are not read and so not checked: a VPC's network
+//!   address usage metrics, a subnet's DNS64, resource-name DNS records and
+//!   private DNS hostname type.
 //!
 //! Known difference from live that this cannot remove: the package always adds
 //! its own tags (`Name`, `hops.ops.com.ai/*`, `kubernetes.io/role/*`). `tags`
@@ -197,6 +237,9 @@ pub struct Vpc {
     /// `None` when the attribute was not or could not be read.
     pub dns_support: Option<bool>,
     pub dns_hostnames: Option<bool>,
+    /// `default`, `dedicated` or `host`.
+    #[serde(default)]
+    pub tenancy: String,
     pub tags: Tags,
 }
 
@@ -367,6 +410,7 @@ fn parse_vpc(value: &Value) -> Vpc {
         is_default: value["IsDefault"].as_bool().unwrap_or(false),
         dns_support: None,
         dns_hostnames: None,
+        tenancy: text(value, "InstanceTenancy"),
         tags: tags(value),
     }
 }
@@ -586,7 +630,7 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
         .collect();
 
     // `describe-vpcs` does not say whether DNS support and hostnames are on,
-    // and the Network package always turns both on.
+    // and a network states both.
     let buildable_vpcs: Vec<&mut Vpc> = scan.vpcs.iter_mut().filter(|vpc| buildable(vpc)).collect();
     ctx.for_each_parallel(buildable_vpcs, |ctx, vpc| {
         let attribute = |name: &str, key: &str| {
@@ -707,7 +751,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let mut naming = Naming::default();
     for (scan, bundle, verdict) in &verdicts {
         if let Some(Ok((_, plan))) = verdict {
-            if matches!(plan.form, Form::Layout { .. }) {
+            if !plan.own() {
                 let name = network_name(&mut naming.networks, &out.name, scan, bundle.vpc);
                 naming.xrs.assign(&format!("foundation/{name}"), &format!("{}-{name}", out.name), "network");
             }
@@ -847,8 +891,9 @@ fn adopt<'a>(
 ) -> Option<Value> {
     let vpc = bundle.vpc;
     let listed = matches!(plan.form, Form::Listed);
+    let own = plan.own();
     // The XR that imports the pieces, and where in it this VPC is written.
-    let (name, xr, root) = if listed {
+    let (name, xr, root) = if own {
         let name = standalone_name(&mut naming.xrs, scan, vpc);
         let xr = format!("Network/{name}");
         (name, xr, "spec".to_string())
@@ -875,30 +920,42 @@ fn adopt<'a>(
     let mut subnets = Vec::new();
     let mut table_names = Map::new();
     let mut association_names = Map::new();
-    for (tier, zone, slot) in plan.slots() {
-        let key = format!("{tier}-{zone}");
-        tagged.push(&slot.subnet.tags);
+    for (tier, zone, key, slot) in plan.slots() {
+        let subnet = slot.subnet;
+        tagged.push(&subnet.tags);
+        // Associations are imported under `<tier>-<zone>`; a further subnet of
+        // a tier in a zone under its own name (`layout.rs`, L7).
+        let mut association_key = key.clone();
         let path = if listed {
             let item = format!("{name}-{key}");
-            subnets.push(json!({
+            if key != format!("{tier}-{zone}") {
+                association_key.clone_from(&item);
+            }
+            let mut listing = json!({
                 "name": item,
-                "externalName": slot.subnet.id,
+                "externalName": subnet.id,
                 "managementPolicies": observe_only(),
-                "cidr": slot.subnet.cidr,
+                "cidr": subnet.cidr,
                 "availabilityZone": zone,
                 "public": tier == "public",
-            }));
+            });
+            // `classify` lets a listed subnet have one IPv6 range at most.
+            if let Some(cidr) = subnet.ipv6_cidrs.first() {
+                let field = plan.ipv6.listed_field();
+                listing["ipv6"] = json!({ field: cidr, "assignAddressOnCreation": subnet.assign_ipv6 });
+            }
+            subnets.push(listing);
             format!("subnets[{item}].externalName")
         } else {
-            subnet_names.insert(key.clone(), json!(slot.subnet.id));
+            subnet_names.insert(key.clone(), json!(subnet.id));
             format!("subnetLayout.externalNames.{key}")
         };
-        association_names.insert(key.clone(), json!(slot.association));
-        books.adopted(Piece::new(scan, "ec2:subnet", &slot.subnet.id).tagged(&slot.subnet.tags), &xr, at(&path));
+        association_names.insert(association_key.clone(), json!(slot.association));
+        books.adopted(Piece::new(scan, "ec2:subnet", &subnet.id).tagged(&subnet.tags), &xr, at(&path));
         books.adopted(
             Piece::new(scan, "ec2:route-table-association", slot.association),
             &xr,
-            at(&format!("routeTables.associationExternalNames.{key}")),
+            at(&format!("routeTables.associationExternalNames.{association_key}")),
         );
     }
     for (key, table) in plan.tables() {
@@ -931,7 +988,7 @@ fn adopt<'a>(
     }
 
     let mut network = Map::new();
-    if listed {
+    if own {
         network.insert("region".to_string(), json!(scan.region));
         network.insert(
             "providerConfigRef".to_string(),
@@ -950,11 +1007,22 @@ fn adopt<'a>(
         "externalName": vpc.id,
         "managementPolicies": observe_only(),
     });
+    // Both are on unless said otherwise; `classify` lets only a VPC whose
+    // settings are known through.
+    let mut for_provider = Map::new();
+    for (key, setting) in [("enableDnsSupport", vpc.dns_support), ("enableDnsHostnames", vpc.dns_hostnames)] {
+        if setting == Some(false) {
+            for_provider.insert(key.to_string(), json!(false));
+        }
+    }
+    if !for_provider.is_empty() {
+        vpc_spec["forProvider"] = Value::Object(for_provider);
+    }
     // A range from a pool is stated as the pool and its length, never as the
     // range. A Foundation network may name one of the Foundation's own pools;
     // a Network of its own gives the pool's id and has to say `enabled`.
     let from_pool = |pool: &str, netmask: u8| {
-        if listed {
+        if own {
             json!({ "enabled": true, "poolId": pool, "netmaskLength": netmask })
         } else {
             let (key, value) = pools.reference(pool);
@@ -972,7 +1040,7 @@ fn adopt<'a>(
     match &plan.ipv6 {
         Ipv6::None => {}
         Ipv6::Amazon => vpc_spec["ipv6"] = json!({ "amazonProvided": { "enabled": true } }),
-        // `classify` lets a public range through only for the listed form.
+        // A public pool is only ever written in a Network of its own.
         Ipv6::Pool { pool, netmask, public } => {
             let kind = if *public { "ipv6Gua" } else { "ipv6Ula" };
             ipam_spec.insert(kind.to_string(), from_pool(pool, *netmask));
@@ -1004,14 +1072,22 @@ fn adopt<'a>(
             subnet_ipv4_pool,
             subnet_ipv6_pool,
         } => {
+            // A tier the VPC has no subnet of is turned off.
+            let tier = |netmask: &Option<u8>| match netmask {
+                Some(netmask) => json!({ "enabled": true, "netmaskLength": netmask }),
+                None => json!({ "enabled": false }),
+            };
             let mut subnet_layout = json!({
-                "availabilityZones": plan.zones,
-                // Both tiers always exist: the package cannot turn one off.
-                "public": { "enabled": true, "netmaskLength": public_netmask },
-                "private": { "enabled": true, "netmaskLength": private_netmask },
-                "externalNames": subnet_names,
-                "managementPolicies": observe_only(),
+                "public": tier(public_netmask),
+                "private": tier(private_netmask),
             });
+            // With no subnets at all the zones do not matter, and an empty
+            // list would only fall back to the package's default.
+            if !plan.zones.is_empty() {
+                subnet_layout["availabilityZones"] = json!(plan.zones);
+                subnet_layout["externalNames"] = Value::Object(subnet_names);
+                subnet_layout["managementPolicies"] = observe_only();
+            }
             if let Some(pool) = subnet_ipv4_pool {
                 subnet_layout["ipv4PoolId"] = json!(pool);
             }
@@ -1028,14 +1104,17 @@ fn adopt<'a>(
             json!({ "externalName": igw.id, "managementPolicies": observe_only() }),
         );
     }
-    network.insert(
-        "routeTables".to_string(),
-        json!({
-            "externalNames": table_names,
-            "associationExternalNames": association_names,
-            "managementPolicies": observe_only(),
-        }),
-    );
+    // A VPC without subnets has no route tables a Network renders.
+    if !table_names.is_empty() {
+        network.insert(
+            "routeTables".to_string(),
+            json!({
+                "externalNames": table_names,
+                "associationExternalNames": association_names,
+                "managementPolicies": observe_only(),
+            }),
+        );
+    }
 
     let nat = match &plan.nat {
         Nat::Placed { strategy, single, by_zone } => {
@@ -1149,7 +1228,7 @@ fn adopt<'a>(
         }
     }
 
-    if !listed {
+    if !own {
         return Some(Value::Object(network));
     }
     // Filed like the other XRs outside the Foundation: under the account's
