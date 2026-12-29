@@ -8,7 +8,7 @@
 
 use super::{
     role_name, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
-    LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation, RemoteAccess, Role, Scaling, Tags, Taint,
+    LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation, Policy, RemoteAccess, Role, Scaling, Tags, Taint,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
@@ -115,16 +115,18 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         // IAM and KMS are read only for what clusters refer to, so an account
         // without clusters costs one call per region.
         if clusters.is_empty() {
-            return (clusters, Vec::new(), Vec::new(), Vec::new());
+            return (clusters, Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         let roles = roles(ctx, &account, &clusters);
+        let policies = policies(ctx, &account, &roles);
         let keys = keys(ctx, &account, &clusters);
         let oidc_providers = oidc_providers(ctx, &account);
-        (clusters, roles, keys, oidc_providers)
+        (clusters, roles, policies, keys, oidc_providers)
     });
     let mut inventory = Inventory::default();
-    for (clusters, roles, keys, oidc_providers) in accounts {
+    for (clusters, roles, policies, keys, oidc_providers) in accounts {
         inventory.roles.extend(roles);
+        inventory.policies.extend(policies);
         inventory.keys.extend(keys);
         inventory.oidc_providers.extend(oidc_providers);
         inventory.clusters.extend(clusters);
@@ -404,6 +406,38 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
         })
     });
     roles.into_iter().flatten().collect()
+}
+
+/// The customer managed policies attached to `roles`: the account's own, not
+/// the ones AWS manages. A policy that cannot be read is noted and left out.
+fn policies(ctx: &Ctx, account: &str, roles: &[Role]) -> Vec<Policy> {
+    let own = format!(":iam::{account}:policy/");
+    let wanted: BTreeSet<&str> = roles
+        .iter()
+        .flat_map(|role| role.attached_policies.iter().flatten())
+        .map(String::as_str)
+        .filter(|arn| arn.starts_with("arn:") && arn.contains(&own))
+        .collect();
+    let policies = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, arn| {
+        let iam = |operation: &str| call("iam", operation, account, None).arg("--policy-arn", arn);
+        let live = object(ctx, iam("get-policy"), "Policy")?;
+        // A failed read of the version is noted; the policy is still there.
+        let document = some_text(&live, "DefaultVersionId")
+            .and_then(|version| object(ctx, iam("get-policy-version").arg("--version-id", &version), "PolicyVersion"))
+            .map(|version| version["Document"].clone())
+            .filter(Value::is_object);
+        Some(Policy {
+            account: account.to_string(),
+            name: some_text(&live, "PolicyName")
+                .unwrap_or_else(|| arn.rsplit('/').next().unwrap_or_default().to_string()),
+            arn: arn.to_string(),
+            path: some_text(&live, "Path").unwrap_or_else(|| "/".to_string()),
+            description: some_text(&live, "Description"),
+            document,
+            tags: tag_list(&live["Tags"]),
+        })
+    });
+    policies.into_iter().flatten().collect()
 }
 
 /// All inline policies of a role, or `None` when any of them is unreadable.

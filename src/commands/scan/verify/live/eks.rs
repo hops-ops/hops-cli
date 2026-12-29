@@ -14,6 +14,7 @@
 //! | kind | external name | rule (line of `externalname.go`) |
 //! |---|---|---|
 //! | `Role.iam` | role name | `config.NameAsIdentifier` (1508) |
+//! | `Policy.iam` | policy name; the id is `arn:<partition>:iam::<account>:policy<forProvider.path or />`+name | `iamPolicy()` (1506) |
 //! | `RolePolicyAttachment.iam` | `<role name>/<policy ARN>` | `config.IdentifierFromProvider` (1513); the Terraform id |
 //! | `OpenIDConnectProvider.iam` | provider ARN | `config.IdentifierFromProvider` (1504) |
 //! | `Key.kms` | key id | `config.IdentifierFromProvider` (1742) |
@@ -34,8 +35,6 @@
 //! it are.
 //!
 //! # Not registered
-//! - `Policy.iam` (`<cluster>-resource-tagging`, `<cluster>-node-cni-ipv6`,
-//!   the IRSA policy): the scan does not read customer managed policies.
 //! - `ClusterAuth.eks`: not an AWS resource, and rendered without
 //!   `managementPolicies`.
 //! - `FargateProfile.eks`, `ServiceLinkedRole.iam`, `Queue.sqs`,
@@ -49,17 +48,18 @@
 //! "live has no value" difference for the package that sets it: the
 //! cluster's `bootstrapSelfManagedAddons`, an add-on's
 //! `resolveConflictsOnCreate` and `resolveConflictsOnUpdate`, a key's
-//! `deletionWindowInDays`.
+//! `deletionWindowInDays`. The provider itself starts an import from the
+//! parameters of the spec (upjet v2.2.0,
+//! `pkg/controller/external_tfpluginsdk.go`), so it would report what the
+//! spec says and plan nothing for them; saying so is the check's to do, not
+//! a synthesizer's.
 //!
 //! # Assumptions
 //! - Names repeat across accounts and regions. A resource is looked up in
 //!   the region it renders (`forProvider.region`, when the kind has one) and
-//!   in the account its provider config reaches. A member account's provider
-//!   config has the account's Foundation name, which the organization's
-//!   `map` assigns from the inventory alone; any other name is taken for
-//!   the Foundation's own, which reaches the management account (or the one
-//!   account there is). Without a provider config, only a name that one live
-//!   resource has is an answer.
+//!   in the account its provider config reaches (`live::account_of`).
+//!   Without a provider config, only a name that one live resource has is
+//!   an answer.
 //! - Policy documents are reported the way the provider reports them, as
 //!   JSON text. The text is the document AWS returned, compact, with keys in
 //!   order; it is not rewritten to look like a template's.
@@ -72,13 +72,12 @@
 //! - Tags are reported whole, the provider's own `crossplane-*` tags
 //!   included.
 
-use super::{Kind, Live};
-use crate::commands::scan::core::MapCtx;
+use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
-    provider_resource, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation, Role,
+    policy_resource, provider_resource, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation, Role,
 };
-use crate::commands::scan::domains::{organization, Inventory};
+use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
 
 const EKS: &str = "eks.aws.m.upbound.io";
@@ -92,6 +91,13 @@ pub(super) const KINDS: &[Kind] = &[
         ledger: "iam:role",
         sets: &["managedPolicyArns", "inlinePolicy"],
         live: role,
+    },
+    Kind {
+        group: IAM,
+        kind: "Policy",
+        ledger: "iam:policy",
+        sets: &[],
+        live: policy,
     },
     Kind {
         group: IAM,
@@ -159,7 +165,8 @@ pub(super) const KINDS: &[Kind] = &[
         group: EKS,
         kind: "NodeGroup",
         ledger: "eks:nodegroup",
-        sets: &["subnetIds", "taint", "remoteAccess.sourceSecurityGroupIds"],
+        // `labels` is a map: the provider replaces it whole.
+        sets: &["subnetIds", "taint", "remoteAccess.sourceSecurityGroupIds", "labels"],
         live: node_group,
     },
     Kind {
@@ -176,34 +183,17 @@ fn parameter<'r>(rendered: &'r Value, name: &str) -> Option<&'r str> {
 }
 
 /// Of the live resources that share an external name, each with its account,
-/// the one the rendered resource's provider config reaches. Two that it
-/// reaches name neither.
+/// the one in the account the rendered resource's provider config reaches.
+/// Two of them there name neither.
 fn reached<T>(inventory: &Inventory, rendered: &Value, found: Vec<(&str, T)>) -> Option<T> {
-    let mut reachable: Vec<T> = match rendered["spec"]["providerConfigRef"]["name"].as_str() {
-        // No account to go by.
-        None => found.into_iter().map(|(_, resource)| resource).collect(),
-        Some(config) => {
-            let mut foundation = MapCtx::new("", "", "");
-            organization::map(inventory, &mut foundation);
-            let accounts = &inventory.organization.accounts;
-            let member = accounts.iter().find(|account| foundation.accounts.get(&account.id) == Some(config));
-            let reaches = |account: &str| match member {
-                Some(member) => member.id == account,
-                // Any other name is the Foundation's own.
-                None => {
-                    foundation.accounts.get(account).is_none()
-                        && foundation.management_account.as_deref().is_none_or(|management| management == account)
-                }
-            };
-            found
-                .into_iter()
-                .filter(|(account, _)| reaches(account))
-                .map(|(_, resource)| resource)
-                .collect()
-        }
-    };
-    let only = reachable.pop()?;
-    reachable.is_empty().then_some(only)
+    // No provider config is no account to go by.
+    let account = account_of(inventory, rendered);
+    let mut reachable = found
+        .into_iter()
+        .filter(|(holder, _)| account.as_deref().is_none_or(|account| account == *holder))
+        .map(|(_, resource)| resource);
+    let only = reachable.next()?;
+    reachable.next().is_none().then_some(only)
 }
 
 /// `object` without the fields the inventory has no value for.
@@ -252,6 +242,32 @@ fn role(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<
             (None, Some(_)) => &["managedPolicyArns"],
             (None, None) => &["managedPolicyArns", "inlinePolicy"],
         },
+    })
+}
+
+fn policy(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    // The provider builds the ARN it reads from the account, the path the
+    // resource sets (`/` when it sets none) and the name: `iamPolicy()`.
+    let path = parameter(rendered, "path").unwrap_or("/");
+    let found = inventory
+        .eks
+        .policies
+        .iter()
+        .filter(|policy| policy.name == external_name && policy.path == path)
+        .map(|policy| (policy.account.as_str(), policy))
+        .collect();
+    let policy = reached(inventory, rendered, found)?;
+    Some(Live {
+        resource: policy_resource(policy),
+        at_provider: known(json!({
+            "id": policy.arn,
+            "arn": policy.arn,
+            "path": policy.path,
+            "description": policy.description,
+            "policy": policy.document.as_ref().map(Value::to_string),
+            "tags": policy.tags,
+        })),
+        unread: if policy.document.is_some() { &[] } else { &["policy"] },
     })
 }
 
@@ -557,9 +573,10 @@ fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::scan::core::{Disposition, Resource};
+    use crate::commands::scan::core::{Disposition, MapCtx, Resource};
+    use crate::commands::scan::domains::organization;
     use crate::commands::scan::verify::compare::{differences, Why};
-    use crate::commands::scan::verify::testing::demo;
+    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
     use std::collections::BTreeSet;
 
     const STOREFRONT: &str = "666666666666";
@@ -653,6 +670,10 @@ mod tests {
                 );
             }
         }
+        for policy in &inventory.eks.policies {
+            let Some(config) = provider_config(inventory, &policy.account) else { continue };
+            find(super::policy(inventory, &policy.name, &rendered("", &config)), format!("policy {}", policy.name));
+        }
         for role in &inventory.eks.roles {
             let Some(config) = provider_config(inventory, &role.account) else { continue };
             let here = rendered("", &config);
@@ -686,7 +707,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 25);
+        assert_eq!(adopted, 27);
     }
 
     #[test]
@@ -910,6 +931,24 @@ mod tests {
             attachment.at_provider,
             json!({ "id": ssm, "role": "data-node", "policyArn": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore" })
         );
+        // The policy the role's IRSA renders: found by name, known by its ARN.
+        let csi = policy(inventory, "data-ebs-csi", &data).expect("a customer managed policy");
+        assert_eq!(csi.resource.kind, "iam:policy");
+        assert_eq!(csi.resource.id, "arn:aws:iam::777777777777:policy/data-ebs-csi");
+        assert_eq!(csi.at_provider["id"], csi.resource.id);
+        assert_eq!(csi.at_provider["arn"], csi.resource.id);
+        assert_eq!(csi.at_provider["path"], "/");
+        assert_eq!(csi.at_provider["tags"]["hops.ops.com.ai/irsa"], "data-ebs-csi");
+        let document: Value = serde_json::from_str(csi.at_provider["policy"].as_str().unwrap()).unwrap();
+        assert_eq!(document["Statement"][0]["Action"].as_array().unwrap().len(), 15);
+        assert!(csi.at_provider.get("description").is_none());
+        assert!(policy(inventory, &csi.resource.id, &data).is_none());
+        assert!(policy(inventory, "data-ebs-csi", &storefront).is_none());
+        assert!(policy(inventory, "AmazonEKSClusterPolicy", &data).is_none());
+        // Under another path the provider would read another ARN.
+        let elsewhere = rendered_with("eu-west-1", "data-prod", json!({ "path": "/team/" }));
+        assert!(policy(inventory, "data-ebs-csi", &elsewhere).is_none());
+
         let absent = "data-controlplane/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore";
         assert!(role_policy_attachment(inventory, absent, &data).is_none());
         assert!(role_policy_attachment(inventory, "data-node", &data).is_none());
@@ -1018,6 +1057,9 @@ mod tests {
             key.aliases = None;
             key.tags = None;
         }
+        for policy in eks.policies.iter_mut().filter(|policy| policy.account == DATA) {
+            policy.document = None;
+        }
         for cluster in eks.clusters.iter_mut().filter(|cluster| cluster.name == "data") {
             cluster.creator_admin = None;
             cluster.endpoint_public_access = None;
@@ -1034,6 +1076,10 @@ mod tests {
         assert_eq!(node.unread, ["managedPolicyArns", "inlinePolicy"]);
         let attached = "data-node/arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy";
         assert!(role_policy_attachment(inventory, attached, &data).is_none());
+
+        let csi = policy(inventory, "data-ebs-csi", &data).expect("the policy is still there");
+        assert!(csi.at_provider.get("policy").is_none());
+        assert_eq!(csi.unread, ["policy"]);
 
         let secrets = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).expect("the key is still there");
         assert!(secrets.at_provider.get("tags").is_none());
@@ -1247,5 +1293,100 @@ mod tests {
             "serviceAccount": "checkout",
         });
         assert_eq!(differing("PodIdentityAssociation", &live, for_provider), none);
+    }
+
+    // Run with the packages the generated specs target (see `testing.rs`):
+    //
+    //   HOPS_PACKAGES_DIR=<dir> cargo test --bin hops-cli scan::verify::live::eks -- --ignored --nocapture
+    //
+    // What is listed as known here is the package gaps and check limits the
+    // module documentation names; a difference outside it is a regression,
+    // one that disappeared is progress and fails nothing.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn every_rendered_cluster_resource_imports_what_the_scan_adopted_and_differs_only_as_known() {
+        const XRS: [&str; 4] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity"];
+        let result = demo();
+        let report = plan_of(&result, &XRS);
+        for xr in &report.xrs {
+            assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
+        }
+        let resources: Vec<_> = XRS.iter().flat_map(|xr| under(&report, xr)).collect();
+        for resource in &resources {
+            println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
+        }
+        let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
+        // Two clusters with everything they own, a pod identity and two node groups.
+        let rendered = [
+            ("Cluster", 2),
+            ("ClusterAuth", 2),
+            ("Role", 7),
+            ("Policy", 2),
+            ("RolePolicyAttachment", 13),
+            ("Key", 2),
+            ("Alias", 2),
+            ("OpenIDConnectProvider", 1),
+            ("Addon", 4),
+            ("AccessEntry", 6),
+            ("AccessPolicyAssociation", 4),
+            ("NodeGroup", 2),
+            ("PodIdentityAssociation", 1),
+        ];
+        for (kind, expected) in rendered {
+            assert_eq!(count(kind), expected, "{kind}");
+        }
+        assert_eq!(resources.len(), rendered.iter().map(|(_, expected)| expected).sum::<usize>());
+
+        // The differences each kind may still show, by the field's name.
+        let known = |kind: &str| -> &[&str] {
+            match kind {
+                // Parameters no API returns: the provider keeps what the spec says.
+                "Cluster" => &["bootstrapSelfManagedAddons", "tags.crossplane-kind", "tags.crossplane-name", "tags.crossplane-providerconfig"],
+                "Key" => &["deletionWindowInDays"],
+                "Addon" => &["resolveConflictsOnCreate", "resolveConflictsOnUpdate"],
+                // Policy documents are compared as text; IAM reorders and compacts them.
+                "Role" => &["assumeRolePolicy", "inlinePolicy"],
+                "Policy" => &["policy"],
+                _ => &[],
+            }
+        };
+        for resource in &resources {
+            let name = format!("{}/{}", resource.kind, resource.name);
+            match resource.kind.as_str() {
+                // eks-cluster, auto-eks-cluster and irsa render no external
+                // name, and the provider cannot derive `<role>/<policy ARN>`.
+                "RolePolicyAttachment" => {
+                    assert!(matches!(resource.status, Status::WouldNotFind | Status::AdoptedExact), "{name}: {:?}", resource.status)
+                }
+                // Not an AWS resource: it writes a kubeconfig secret, and the
+                // packages give it no management policies.
+                "ClusterAuth" => assert_eq!(resource.status, Status::NotObserveOnly, "{name}"),
+                kind => {
+                    assert!(
+                        matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences),
+                        "{name}: {:?} {}",
+                        resource.status,
+                        resource.detail
+                    );
+                    let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
+                    assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
+                    for difference in &resource.differences {
+                        let field = difference.path.trim_start_matches("spec.forProvider.");
+                        assert!(known(kind).contains(&field), "{name}: {difference:?}");
+                    }
+                    if known(kind).is_empty() {
+                        assert_eq!(resource.status, Status::AdoptedExact, "{name}: {:?}", resource.differences);
+                    }
+                }
+            }
+        }
+
+        let mine = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
+        // Nothing rendered imports a resource the scan did not adopt.
+        let unledgered: Vec<_> = report.imported_but_not_adopted.iter().filter(|import| mine(&import.live.kind)).collect();
+        assert!(unledgered.is_empty(), "{unledgered:?}");
+        // And everything the scan adopted for these XRs is imported.
+        let not_imported: Vec<_> = report.adopted_but_not_imported.iter().filter(|missing| mine(&missing.live.kind)).collect();
+        assert!(not_imported.is_empty(), "{not_imported:?}");
     }
 }

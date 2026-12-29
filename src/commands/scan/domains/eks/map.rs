@@ -43,8 +43,8 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    role_name, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Role,
-    Tags,
+    role_name, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Policy,
+    Role, Tags,
 };
 use crate::commands::scan::core::{dns_label, observe_only, Manifest, MapCtx, Names, Resource};
 use crate::commands::scan::domains;
@@ -291,6 +291,10 @@ pub(crate) fn role_resource(role: &Role) -> Resource {
     Resource::new("iam:role", &role.arn).named(&role.name).in_account(&role.account)
 }
 
+pub(crate) fn policy_resource(policy: &Policy) -> Resource {
+    Resource::new("iam:policy", &policy.arn).named(&policy.name).in_account(&policy.account)
+}
+
 pub(crate) fn key_resource(key: &Key) -> Resource {
     Resource::new("kms:key", &key.arn).in_account(&key.account).in_region(&key.region)
 }
@@ -312,6 +316,8 @@ struct Mapper<'a, 'o> {
     out: &'o mut MapCtx,
     /// (account, role name) -> role
     roles: BTreeMap<(&'a str, &'a str), &'a Role>,
+    /// Policy ARN -> customer managed policy
+    policies: BTreeMap<&'a str, &'a Policy>,
     /// Key ARN, as clusters refer to it -> key
     keys: BTreeMap<&'a str, &'a Key>,
     /// (account, issuer without scheme) -> provider
@@ -349,6 +355,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 .iter()
                 .map(|role| ((role.account.as_str(), role.name.as_str()), role))
                 .collect(),
+            policies: eks.policies.iter().map(|policy| (policy.arn.as_str(), policy)).collect(),
             keys: eks.keys.iter().map(|key| (key.arn.as_str(), key)).collect(),
             providers: eks
                 .oidc_providers
@@ -766,6 +773,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 Ok(role) => {
                     iam.insert(key.to_string(), json!({ "externalName": role.name }));
                     adopted.push((role_resource(role), format!("spec.iam.{key}")));
+                    // The policy the composition renders for this role and
+                    // attaches to it; that it is attached is part of the fit.
+                    let rendered = match (key, auto) {
+                        ("controlPlaneRole", true) => Some((format!("{name}-resource-tagging"), "tagging policy")),
+                        ("nodeRole", false) if ipv6 => Some((format!("{name}-node-cni-ipv6"), "IPv6 CNI policy")),
+                        _ => None,
+                    };
+                    let policy = rendered.and_then(|(policy, what)| Some((self.policies.get(own(policy).as_str())?, what)));
+                    if let Some((policy, what)) = policy {
+                        adopted.push((policy_resource(policy), format!("spec.iam.{key} (its {what})")));
+                    }
                 }
                 Err(reasons) => why.extend(reasons),
             }
@@ -917,6 +935,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
                             adopted.extend(
                                 role.map(|role| (role_resource(role), "spec.addons.ebsCsi (its IAM role)".to_string())),
                             );
+                            // The policy the nested IRSA renders next to the role.
+                            let policy = role.and_then(|_| self.policies.get(own(format!("{name}-ebs-csi")).as_str()));
+                            adopted.extend(policy.map(|policy| {
+                                (policy_resource(policy), "spec.addons.ebsCsi (its IAM policy)".to_string())
+                            }));
                             setting
                         }
                         Err(reason) => {
@@ -1537,7 +1560,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         self.manifest(path, "PodIdentity", &name, spec);
     }
 
-    /// Roles and providers that were read but that nothing above owns.
+    /// Roles, policies, providers and keys that were read but that nothing above owns.
     fn leftovers(&mut self, eks: &Inventory) {
         for role in &eks.roles {
             if self.accounted.contains(&role.arn) {
@@ -1550,6 +1573,15 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     true,
                     "an access entry, add-on or pod identity association refers to it, but no generated manifest owns it",
                 ),
+            }
+        }
+        for policy in &eks.policies {
+            if !self.accounted.contains(&policy.arn) {
+                self.leave(
+                    policy_resource(policy),
+                    true,
+                    "a customer managed policy attached to a role the scan read; no generated manifest renders it",
+                );
             }
         }
         for provider in &eks.oidc_providers {

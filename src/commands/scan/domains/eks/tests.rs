@@ -157,18 +157,20 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.count("eks:access-entry"), 10);
     assert_eq!(run.count("eks:pod-identity-association"), 2);
     assert_eq!(run.count("iam:role"), 15);
+    assert_eq!(run.count("iam:policy"), 2);
     assert_eq!(run.count("kms:key"), 2);
     assert_eq!(run.count("iam:oidc-provider"), 1);
     // Everything read is in the ledger: nothing dropped, nothing twice.
     assert_eq!(run.inventory.clusters.len(), 5);
     assert_eq!(run.inventory.roles.len(), 15);
-    // 25 adopted, 22 that do not fit, 2 out of scope: what Hops made is
+    assert_eq!(run.inventory.policies.len(), 2);
+    // 27 adopted, 22 that do not fit, 2 out of scope: what Hops made is
     // imported, what was made by hand or changed since is not.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 49);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 25);
+    assert_eq!(entries.iter().filter(own).count(), 51);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 27);
     for entry in &run.out.ledger.entries {
         if let Disposition::Misfit { reason } | Disposition::OutOfScope { reason } = &entry.disposition {
             assert!(!reason.is_empty(), "{} has no reason", entry.resource.id);
@@ -313,6 +315,10 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
     assert_eq!(adopted(entry_of(entries, "eks:addon", "data/vpc-cni")), (xr, "spec.addons.vpcCni"));
     assert_eq!(adopted(entry_of(entries, "eks:addon", "data/aws-ebs-csi-driver")), (xr, "spec.addons.ebsCsi"));
     assert_eq!(adopted(entry_of(entries, "iam:role", "data-ebs-csi")).0, xr);
+    assert_eq!(
+        adopted(entry_of(entries, "iam:policy", "data-ebs-csi")),
+        (xr, "spec.addons.ebsCsi (its IAM policy)")
+    );
     assert!(reason(entry_of(entries, "eks:addon", "data/coredns")).contains("no configuration values"));
     assert!(reason(entry_of(entries, "eks:addon", "data/amazon-cloudwatch-observability")).contains("only models"));
 }
@@ -713,7 +719,67 @@ fn the_test_baselines_fit() {
         assert_eq!(app["addons"][addon], json!({ "enabled": false }));
     }
     assert!(run.spec(&cluster_path("auto")).get("oidc").is_none());
-    assert_eq!(run.out.ledger.counts(), (9, 0, 0));
+    // Two clusters, their four roles, the Auto Mode cluster's tagging policy
+    // and key, and two node access entries.
+    assert_eq!(run.out.ledger.counts(), (10, 0, 0));
+}
+
+fn policy_call(operation: &str, name: &str) -> AwsCall {
+    let arn = format!("arn:aws:iam::{ACCOUNT}:policy/{name}");
+    AwsCall::new("iam", operation).account(ACCOUNT).arg("--policy-arn", &arn)
+}
+
+#[test]
+fn customer_managed_policies_of_the_roles_are_read_and_accounted_for() {
+    let with_pod = |fake: &mut Fake| {
+        auto(fake, REGION, "auto", |_, parts| {
+            parts.associations.push(association("a-1", "team", "app", &role_arn(ACCOUNT, "pod")))
+        });
+        let attached = [aws_policy("ReadOnlyAccess"), format!("arn:aws:iam::{ACCOUNT}:policy/team-buckets")];
+        pod_role(fake, "pod", "app-pod", &attached);
+        let document = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": "s3:Get*", "Resource": "*" }] });
+        fake.policy(ACCOUNT, "team-buckets", document, &[("team".to_string(), "app".to_string())]);
+    };
+    let run = run(with_pod);
+    // Only the account's own policies are read: an AWS managed policy has no
+    // answer here, and asking for one would be an unread call.
+    run.clean();
+    let names: Vec<&str> = run.inventory.policies.iter().map(|policy| policy.name.as_str()).collect();
+    assert_eq!(names, ["auto-resource-tagging", "team-buckets"]);
+    let buckets = &run.inventory.policies[1];
+    assert_eq!(buckets.arn, format!("arn:aws:iam::{ACCOUNT}:policy/team-buckets"));
+    assert_eq!((buckets.account.as_str(), buckets.path.as_str()), (ACCOUNT, "/"));
+    assert_eq!(buckets.document.as_ref().unwrap()["Statement"][0]["Action"], "s3:Get*");
+    assert_eq!(buckets.tags["team"], "app");
+    assert_eq!(buckets.description, None);
+
+    // The policy AutoEKSCluster renders is imported with the cluster.
+    assert_eq!(
+        adopted(run.state("iam:policy", "auto-resource-tagging")),
+        ("AutoEKSCluster/auto", "spec.iam.controlPlaneRole (its tagging policy)")
+    );
+    // One a PodIdentity attaches by ARN is not rendered by anything.
+    let pod = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/auto/pod-identities/team.app.yaml"));
+    assert_eq!(pod["managedPolicyArns"], json!([buckets.arn, aws_policy("ReadOnlyAccess")]));
+    match run.state("iam:policy", "team-buckets") {
+        Disposition::OutOfScope { reason } => assert!(reason.contains("no generated manifest renders it"), "{reason}"),
+        other => panic!("expected out of scope, found {other:?}"),
+    }
+
+    // A policy that cannot be read is noted and is nowhere; the cluster,
+    // whose fit is that the policy is attached, is still imported.
+    let denied = run_with(with_pod, |aws| aws.fail(policy_call("get-policy", "auto-resource-tagging"), "AccessDenied", "no"));
+    assert_eq!(denied.unread.len(), 1);
+    assert_eq!(denied.inventory.policies.len(), 1);
+    assert_eq!(denied.count("iam:policy"), 1);
+    assert_eq!(adopted(denied.state("eks:cluster", "auto")).0, "AutoEKSCluster/auto");
+
+    // A document that cannot be read is unknown, not empty.
+    let version = policy_call("get-policy-version", "auto-resource-tagging").arg("--version-id", "v1");
+    let undocumented = run_with(with_pod, |aws| aws.fail(version, "AccessDenied", "no"));
+    assert_eq!(undocumented.unread.len(), 1);
+    assert_eq!(undocumented.inventory.policies[0].document, None);
+    assert_eq!(adopted(undocumented.state("iam:policy", "auto-resource-tagging")).0, "AutoEKSCluster/auto");
 }
 
 #[test]
