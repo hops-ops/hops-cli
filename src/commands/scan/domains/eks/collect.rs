@@ -191,10 +191,8 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
             })
             .collect(),
         authentication_mode: text(&live["accessConfig"], "authenticationMode"),
-        // Shape to verify: the CLI reference lists this key under
-        // `accessConfig`, but whether a live answer always carries it is not
-        // certain. Absent is kept as `None`, which mapping reads as "true".
-        creator_admin: live["accessConfig"]["bootstrapClusterCreatorAdminPermissions"].as_bool(),
+        // `accessConfig.bootstrapClusterCreatorAdminPermissions` is in the
+        // API's shape and in no answer: EKS does not return it.
         // Shape to verify: `computeConfig`, `storageConfig.blockStorage` and
         // `kubernetesNetworkConfig.elasticLoadBalancing` as in the CLI
         // reference. Whether a cluster that never had Auto Mode omits them or

@@ -1239,10 +1239,6 @@ fn what_an_ekscluster_cannot_express_is_a_reason() {
             with(|cluster, _| cluster["accessConfig"]["authenticationMode"] = json!("CONFIG_MAP")),
         ),
         (
-            "created without cluster-creator admin permissions",
-            with(|cluster, _| cluster["accessConfig"]["bootstrapClusterCreatorAdminPermissions"] = json!(false)),
-        ),
-        (
             "no node role to import",
             with(|_, parts| parts.entries.clear()),
         ),

@@ -23,10 +23,16 @@
 //! misfit on its own and is switched off in the spec; the cluster still fits.
 //!
 //! Fixed values the compositions write that a spec cannot change, each a
-//! reason a cluster does not fit: authentication mode `API`, cluster-creator
-//! admin `true`, and for Auto Mode the node pool list `[general-purpose]`,
-//! the node role ARN `<name>-node`, private endpoint access and secrets
-//! encryption on (`| default true` in the template turns `false` back on).
+//! reason a cluster does not fit: authentication mode `API`, and for Auto
+//! Mode the node pool list `[general-purpose]`, the node role ARN
+//! `<name>-node`, private endpoint access and secrets encryption on
+//! (`| default true` in the template turns `false` back on).
+//!
+//! Both compositions also write `bootstrapClusterCreatorAdminPermissions:
+//! true`. EKS takes that at creation and never reports it, so no cluster is
+//! turned away for it: what a cluster was created with cannot be read, and
+//! the provider keeps the spec's value without planning a change (see
+//! `verify/live/eks.rs`).
 //!
 //! Tags: every composition writes `Name` (the managed resource's name),
 //! `hops.ops.com.ai/managed: "true"` and `hops.ops.com.ai/<kind>: <XR name>`
@@ -606,11 +612,6 @@ impl<'a, 'o> Mapper<'a, 'o> {
             why.push(format!(
                 "its authentication mode is {}; {kind} always writes API",
                 or_none(&cluster.authentication_mode)
-            ));
-        }
-        if cluster.creator_admin == Some(false) {
-            why.push(format!(
-                "it was created without cluster-creator admin permissions; {kind} always sets them"
             ));
         }
         match (cluster.endpoint_private_access, cluster.endpoint_public_access) {

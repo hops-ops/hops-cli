@@ -442,7 +442,9 @@ pub(super) fn cluster(account: &str, region: &str, name: &str, role: &str) -> Va
         "platformVersion": "eks.9",
         "tags": {},
         "health": { "issues": [] },
-        "accessConfig": { "bootstrapClusterCreatorAdminPermissions": true, "authenticationMode": "API" },
+        // EKS reports the authentication mode alone: whether the cluster's
+        // creator was made its admin is asked at creation and never returned.
+        "accessConfig": { "authenticationMode": "API" },
         "upgradePolicy": { "supportType": "STANDARD" },
     })
 }
