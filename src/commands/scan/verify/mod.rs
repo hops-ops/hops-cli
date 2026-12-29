@@ -26,6 +26,24 @@
 //!   `spec.initProvider` equals the live value, by the rules in `compare`,
 //!   after its references are resolved (`references`).
 //!
+//! And a live resource counts as proven only when every managed resource
+//! that imports it does, and none that is part of it is one the provider
+//! could not find (`plan::ResourcePlan::blocks`: an IAM role with a
+//! `RolePolicyAttachment` rendered without an external name).
+//!
+//! # What is decided rather than measured
+//! Each of these is a rule someone chose; `compare` gives the source of
+//! each, and the report states them under "What was assumed":
+//! - a declared IAM policy document is compared by meaning (`policy`);
+//! - a parameter AWS never returns is not a difference; the report lists
+//!   it with the value the package sets, because that value takes effect on
+//!   the next create or update;
+//! - the provider's own `crossplane-*` tags are nobody's difference; the
+//!   report says how many live resources would have them rewritten;
+//! - `ClusterAuth.eks` changes nothing in AWS and is listed as outside it,
+//!   on a line of its own, because it is not observe-only: it writes a
+//!   Secret with cluster credentials (`plan::NOT_AWS_RESOURCES`).
+//!
 //! Anything the check cannot establish counts against the number, never for
 //! it: an unregistered kind, an unresolved reference, a field the scan does
 //! not read, a composition that fails to render or does not settle, and a
@@ -64,10 +82,11 @@
 
 mod compare;
 mod expand;
-mod identity;
-mod live;
+pub(super) mod identity;
+pub(super) mod live;
 mod packages;
 mod plan;
+mod policy;
 mod references;
 mod render;
 #[cfg(test)]
@@ -75,7 +94,7 @@ pub(crate) mod testing;
 
 use self::expand::{Driver, MAX_PASSES};
 use self::packages::Packages;
-pub use self::plan::PlanReport;
+pub use self::plan::{PlanReport, Status};
 use self::render::{CrossplaneRender, Renderer};
 use super::ScanResult;
 use std::path::{Path, PathBuf};
@@ -170,7 +189,7 @@ mod tests {
     use super::plan::Status;
     use super::render::{parse_output, Rendered};
     use super::*;
-    use super::testing::{demo_organization as demo_scan, package_overrides, packages_dir};
+    use super::testing::{demo, demo_organization as demo_scan, package_overrides, packages_dir};
     use crate::commands::scan::{scan, synth, ScanOptions};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -446,6 +465,137 @@ mod tests {
         assert_eq!(report.headline.exact, 1);
     }
 
+    /// A managed resource of the account the demo's `data-prod` provider
+    /// config reaches (777777777777).
+    fn in_data(group: &str, kind: &str, name: &str, external_name: Option<&str>, policies: Value, for_provider: Value) -> Value {
+        let mut resource = composed(&format!("{group}/v1beta1"), kind, name, name, json!({
+            "managementPolicies": policies,
+            "forProvider": for_provider,
+            "providerConfigRef": { "name": "data-prod", "kind": "ProviderConfig" },
+        }));
+        resource["metadata"]["namespace"] = json!("default");
+        if let Some(external_name) = external_name {
+            resource["metadata"]["annotations"]["crossplane.io/external-name"] = json!(external_name);
+        }
+        resource
+    }
+
+    fn resource_of<'r>(report: &'r PlanReport, name: &str) -> &'r plan::ResourcePlan {
+        report
+            .xrs
+            .iter()
+            .flat_map(|xr| &xr.resources)
+            .find(|resource| resource.name == name)
+            .unwrap_or_else(|| panic!("no managed resource {name}"))
+    }
+
+    const IAM: &str = "iam.aws.m.upbound.io";
+    const EKS: &str = "eks.aws.m.upbound.io";
+
+    #[test]
+    fn a_live_resource_is_not_proven_while_a_part_of_it_cannot_be_found() {
+        let observe = json!(["Observe"]);
+        let role = in_data(IAM, "Role", "controlplane", Some("data-controlplane"), observe.clone(), json!({}));
+        let attachment = |name: &str, policy: &str| {
+            in_data(IAM, "RolePolicyAttachment", name, None, observe.clone(), json!({
+                "role": "data-controlplane",
+                "policyArn": format!("arn:aws:iam::aws:policy/{policy}"),
+            }))
+        };
+        let result = demo();
+        let alone = check_fixed(&result, vec![role.clone()]);
+        assert_eq!(resource_of(&alone, "controlplane").status, Status::AdoptedExact);
+
+        let report = check_fixed(&result, vec![
+            role,
+            attachment("cluster-policy", "AmazonEKSClusterPolicy"),
+            // Not attached to the live role: it stands in nothing's way.
+            attachment("not-attached", "AmazonSSMManagedInstanceCore"),
+        ]);
+        let found = resource_of(&report, "cluster-policy");
+        assert_eq!(found.status, Status::WouldNotFind);
+        assert_eq!(found.live, None);
+        let blocked = found.blocks.as_ref().expect("the role it is attached to");
+        assert_eq!((blocked.kind.as_str(), blocked.id.as_str()), ("iam:role", "arn:aws:iam::777777777777:role/data-controlplane"));
+        assert!(
+            found.detail.ends_with("the external name it needs is `data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy`, and until it has one iam:role `arn:aws:iam::777777777777:role/data-controlplane` is not proven"),
+            "{}",
+            found.detail
+        );
+        assert_eq!(resource_of(&report, "not-attached").blocks, None);
+        // The role itself still renders exact; it is the headline that holds it back.
+        assert_eq!(resource_of(&report, "controlplane").status, Status::AdoptedExact);
+        assert_eq!(report.headline.exact + 1, alone.headline.exact);
+        assert_eq!(report.headline.not_exact, alone.headline.not_exact + 1);
+        let markdown = report.markdown();
+        assert!(
+            markdown.contains("- iam:role `arn:aws:iam::777777777777:role/data-controlplane`: 1 `RolePolicyAttachment` (`cluster-policy`)"),
+            "{markdown}"
+        );
+        assert_eq!(serde_json::to_value(found).unwrap()["blocks"]["id"], "arn:aws:iam::777777777777:role/data-controlplane");
+    }
+
+    #[test]
+    fn a_kind_that_changes_nothing_in_aws_is_outside_it_and_said_to_write() {
+        let auth = in_data(EKS, "ClusterAuth", "data-auth", None, json!(["*"]), json!({ "clusterName": "data", "region": "eu-west-1" }));
+        let report = check_fixed(&demo(), vec![auth]);
+        let auth = resource_of(&report, "data-auth");
+        assert_eq!(auth.status, Status::OutsideAws);
+        assert_eq!(report.totals.not_observe_only, 0);
+        let line = "- 1 `ClusterAuth` (`data-auth`): managementPolicies is [*]; it changes nothing in AWS, but it is not observe-only: as soon as it is applied it writes a Secret holding a kubeconfig with credentials for the cluster into the control plane";
+        let markdown = report.markdown();
+        assert!(markdown.contains(line), "{markdown}");
+        // While expanding it is observed as applied, like anything outside AWS.
+        let inventory = &demo().inventory;
+        let resource = in_data(EKS, "ClusterAuth", "data-auth", None, json!(["*"]), json!({ "clusterName": "data" }));
+        assert_eq!(plan::observed_at_provider(&resource, &[], inventory, None), Some(json!({ "clusterName": "data" })));
+    }
+
+    #[test]
+    fn what_aws_never_returns_is_listed_with_the_value_the_package_sets() {
+        let key = in_data("kms.aws.m.upbound.io", "Key", "secrets", Some("9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f"), json!(["Observe"]), json!({
+            "region": "eu-west-1",
+            "deletionWindowInDays": 7,
+        }));
+        let report = check_fixed(&demo(), vec![key]);
+        let key = resource_of(&report, "secrets");
+        assert_eq!(key.status, Status::AdoptedExact, "{:?}", key.differences);
+        assert_eq!(key.write_only.len(), 1);
+        assert_eq!(key.write_only[0].path, "spec.forProvider.deletionWindowInDays");
+        let markdown = report.markdown();
+        assert!(markdown.contains("### Set by the package, cannot be read back from AWS"), "{markdown}");
+        assert!(markdown.contains("| `Key` | `spec.forProvider.deletionWindowInDays` | 1 | `7` | nothing |"), "{markdown}");
+        let json = serde_json::to_value(key).unwrap();
+        assert_eq!(json["writeOnly"][0]["rendered"], 7);
+    }
+
+    #[test]
+    fn the_providers_tags_are_not_compared_and_their_rewrite_is_counted() {
+        let cluster = |name: &str| in_data(EKS, "Cluster", name, Some("data"), json!(["Observe"]), json!({
+            "region": "eu-west-1",
+            "version": "1.32",
+        }));
+        // The live cluster was `data`, under provider config `data-prod`.
+        let report = check_fixed(&demo(), vec![cluster("data-cluster")]);
+        let found = resource_of(&report, "data-cluster");
+        assert_eq!(found.status, Status::AdoptedExact, "{:?}", found.differences);
+        let rewrites: Vec<(&str, &str)> =
+            found.provider_tags.iter().map(|tag| (tag.key.as_str(), tag.would_write.as_str())).collect();
+        assert_eq!(rewrites, [("crossplane-name", "data-cluster")]);
+        let markdown = report.markdown();
+        assert!(markdown.contains("### The provider's own tags"), "{markdown}");
+        assert!(
+            markdown.contains("1 live resources already carry one of them with another value than would be written, and would have it rewritten. For example Cluster `data-cluster`: `crossplane-name` is `\"data\"` and would become `data-cluster`."),
+            "{markdown}"
+        );
+        // A resource the tagger would tag alike keeps its tags: the statement
+        // stays, with no count.
+        let report = check_fixed(&demo(), vec![cluster("data")]);
+        assert_eq!(resource_of(&report, "data").provider_tags, Vec::new());
+        let markdown = report.markdown();
+        assert!(markdown.contains("No live resource the plan imports carries one of them with another value than would be written."));
+    }
+
     #[test]
     fn references_are_resolved_before_a_resource_is_identified_and_compared() {
         let observe = json!(["Observe"]);
@@ -612,6 +762,7 @@ mod tests {
             plan: true,
             packages_dir,
             packages: Vec::new(),
+            terraform_state: Vec::new(),
         };
         let error = run(&args(None)).unwrap_err().to_string();
         assert!(error.contains("--plan needs the Hops packages"), "{error}");

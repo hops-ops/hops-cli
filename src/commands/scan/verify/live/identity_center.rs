@@ -37,6 +37,13 @@
 //!   Nothing else is stated for it, and nothing that hangs off it is found.
 //! - A live value the scan holds as empty text is the same as no value.
 //!
+//! # Policy documents
+//! A `PermissionSetInlinePolicy`'s `inlinePolicy` is declared `policy:` on
+//! its `Kind` line and compared by meaning, as the provider does
+//! (`DiffSuppressFunc: verify.SuppressEquivalentPolicyDiffs`,
+//! `internal/service/ssoadmin/permission_set_inline_policy.go:51` of
+//! upbound/terraform-provider-aws at 582d6d5ef287).
+//!
 //! # References
 //! The package sets `permissionSetArn`, `groupId` and `memberId` through
 //! references. The provider resolves them to the PermissionSet's
@@ -87,7 +94,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: SSO_ADMIN,
         kind: "PermissionSetInlinePolicy",
         ledger: kind::INLINE_POLICY,
-        sets: &[],
+        sets: &["policy:inlinePolicy"],
         live: inline_policy,
     },
     Kind {

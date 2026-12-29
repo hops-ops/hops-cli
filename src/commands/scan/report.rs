@@ -6,6 +6,7 @@
 
 use super::core::{Disposition, Entry};
 use super::domains;
+use super::tfstate;
 use super::ScanResult;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -96,7 +97,14 @@ pub fn markdown(result: &ScanResult) -> String {
         let state = if scanned { "scanned" } else { "not scanned yet" };
         let _ = writeln!(md, "- {what}: {state}");
     }
-    let _ = writeln!(md, "- Terraform state: not read yet");
+    match &result.terraform {
+        Some(terraform) => {
+            let _ = writeln!(md, "- Terraform state: {} read", tfstate::files(terraform.files.len()));
+        }
+        None => {
+            let _ = writeln!(md, "- Terraform state: not read yet");
+        }
+    }
     let _ = writeln!(md, "- Price to move to managed mode: not set yet");
     let _ = writeln!(
         md,
@@ -106,6 +114,10 @@ pub fn markdown(result: &ScanResult) -> String {
 
     if domains::security::SCANNED {
         let _ = writeln!(md, "\n{}", domains::security::score(&result.inventory).markdown().trim_end());
+    }
+
+    if let Some(terraform) = &result.terraform {
+        let _ = writeln!(md, "\n{}", terraform.summary_markdown().trim_end());
     }
 
     let misfits: Vec<&Entry> = result
@@ -169,7 +181,7 @@ pub fn json(result: &ScanResult) -> Value {
         .into_iter()
         .map(|(kind, (a, m, o))| (kind, json!({ "adopted": a, "misfit": m, "outOfScope": o })))
         .collect();
-    json!({
+    let mut report = json!({
         "caller": result.inventory.caller,
         "organization": result.inventory.organization.present.then_some(&result.inventory.organization.id),
         "summary": {
@@ -190,5 +202,10 @@ pub fn json(result: &ScanResult) -> Value {
         "unread": result.unread,
         "errors": result.ledger.errors,
         "files": result.manifests.iter().map(|manifest| &manifest.path).collect::<Vec<_>>(),
-    })
+    });
+    // Only with `--terraform-state`: without it the report is as it was.
+    if let Some(terraform) = &result.terraform {
+        report["terraformState"] = json!(terraform.summary());
+    }
+    report
 }

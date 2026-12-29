@@ -33,9 +33,26 @@
 //! - New: [`account_of`]`(inventory, rendered)`, the account a provider
 //!   config reaches. Use it instead of mapping the organization yourself.
 //!
+//! Since b312376:
+//! - `Kind.sets` takes two prefixed entries, `policy:<path>` and
+//!   `write-only:<path>`; see "The `Kind` line". A policy document declared
+//!   so no longer differs by its layout, and a write-only parameter is no
+//!   longer a `Why::NoLiveValue` difference: it is in
+//!   `ResourcePlan.write_only`.
+//! - The provider's own tags (`compare::PROVIDER_TAGS`) are ignored on both
+//!   sides under `tags`. Keep reporting them in `at_provider["tags"]` when
+//!   the live resource has them: `ResourcePlan.provider_tags` is read from
+//!   there.
+//! - `ClusterAuth.eks` is `Status::OutsideAws`, not `NotObserveOnly`.
+//! - `NodeGroup.eks` and `FargateProfile.eks` without `clusterName` are
+//!   `Status::CouldNotCheck`: your synthesizer is no longer called for one.
+//! - A `Status::WouldNotFind` resource may name the live resource it would
+//!   have imported in `ResourcePlan.blocks` (`RolePolicyAttachment`); that
+//!   live resource is then not counted as proven.
+//!
 //! Unchanged: `Kind`, `Live`, the synthesizer signature,
-//! `compare::differences(&for_provider, &live, kind.sets)`,
-//! `testing::{demo, plan_of, under}`.
+//! `compare::differences(&for_provider, &live, kind.sets)` (it returns the
+//! differences only), `testing::{demo, plan_of, under}`.
 //!
 //! # What a kind without an entry costs
 //! Every managed resource of that kind is reported as "could not be
@@ -134,6 +151,25 @@
 //!   compared as a block, over the rendered keys only, and a rendered `{}`
 //!   would pass against anything. `tags` is always a map; do not list it.
 //!   `tagsAll` is never compared.
+//!   Two more things are declared in the same list, by prefix, with the
+//!   same dotted path:
+//!   - `policy:<path>` (`policy:assumeRolePolicy`,
+//!     `policy:inlinePolicy.policy`): the field holds an IAM policy document
+//!     as JSON text, which the provider compares by meaning
+//!     (`verify.SuppressEquivalentPolicyDiffs` on the Terraform attribute).
+//!     Declare it only for a field whose Terraform schema has that diff
+//!     suppression, and say where in your file's documentation. Report the
+//!     live document as text, as AWS returned it. Undeclared, the two texts
+//!     must be the same character for character.
+//!   - `write-only:<path>` (`write-only:deletionWindowInDays`): a parameter
+//!     no AWS API returns and the provider's read never sets, so the
+//!     provider keeps the spec's value and plans nothing. It is not
+//!     compared and is listed in the plan with the value the package sets.
+//!     Declare it only after reading the Terraform resource's read function,
+//!     and cite it in your file's documentation. If your synthesizer states
+//!     a value for it anyway (what AWS holds, known from elsewhere), the
+//!     plan shows it beside the package's.
+//!   Any other prefix fails the registry's test.
 //!
 //! ## References
 //! Do nothing for them in a synthesizer. When a composition sets a field
@@ -221,6 +257,8 @@ pub struct Kind {
     /// compared in order), and maps (`resourceTags`, `labels`), which the
     /// provider replaces whole (every other object is a block, compared
     /// over the rendered keys only). `tags` is always a map.
+    /// Also, by prefix: `policy:<path>`, an IAM policy document compared by
+    /// meaning, and `write-only:<path>`, a parameter AWS never returns.
     pub sets: &'static [&'static str],
     /// The live resource the provider would find under this external name,
     /// if the inventory has it.
@@ -381,6 +419,17 @@ mod tests {
         inventory.caller.account = "100000000001".to_string();
         assert_eq!(account_of(&inventory, &resource).as_deref(), Some("100000000001"));
         assert_eq!(ambiguous_provider_config(&inventory, "default"), None);
+    }
+
+    #[test]
+    fn every_rule_in_sets_is_one_the_comparison_knows() {
+        for known in kinds() {
+            for entry in known.sets {
+                assert!(!crate::commands::scan::verify::compare::is_unknown_rule(entry), "{}.{}: `{entry}`", known.kind, known.group);
+                let path = entry.rsplit(':').next().unwrap_or_default();
+                assert!(!path.is_empty() && !path.contains('['), "{}.{}: `{entry}`", known.kind, known.group);
+            }
+        }
     }
 
     #[test]

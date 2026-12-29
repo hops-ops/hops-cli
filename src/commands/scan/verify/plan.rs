@@ -2,9 +2,9 @@
 //! against the live resource it imports, and the headline number that
 //! follows from it.
 
-use super::compare::{differences_at, Difference, Why};
+use super::compare::{differences_at, Difference, Why, WriteOnly, PROVIDER_TAGS};
 use super::expand::{label, Composed, Expansion};
-use super::identity::{self, identify, rule_of, Identity};
+use super::identity::{self, identify, needed, rule_of, Identity};
 use super::live::{importers_of, kind_of, Kind, Live};
 use super::packages::Packages;
 use super::references::{Rendered, Resolver};
@@ -70,6 +70,70 @@ pub struct ResourcePlan {
     pub live: Option<Resource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub differences: Vec<Difference>,
+    /// The live resource this would import if the provider could find it:
+    /// set for a would-not-find resource whose identifier is a function of
+    /// its fields. That live resource cannot count as proven meanwhile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Resource>,
+    /// Parameters it sets that no AWS API returns: not compared, listed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write_only: Vec<WriteOnly>,
+    /// Tags of the provider's own that the live resource carries with
+    /// another value than the provider would write once it manages this.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provider_tags: Vec<TagRewrite>,
+}
+
+impl ResourcePlan {
+    /// The live resource that is proven only if this managed resource is
+    /// exact: the one it imports, or the one it would import if the
+    /// provider could find it. Whoever asks "is this live resource proven"
+    /// must ask it of these, as the headline does.
+    pub fn stands_for(&self) -> Option<&Resource> {
+        self.live.as_ref().or(self.blocks.as_ref())
+    }
+}
+
+/// One of the provider's own tags (`compare::PROVIDER_TAGS`) on a live
+/// resource, and what the provider's tagger would make of it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRewrite {
+    pub key: String,
+    pub live: Value,
+    pub would_write: String,
+}
+
+/// Kinds in an AWS provider's API group that change nothing in AWS, with
+/// what they do instead. `ClusterAuth`: its controller only reads the
+/// cluster (`eks:DescribeCluster`), presigns a token and returns connection
+/// details (provider-upjet-aws v2.11.0
+/// `internal/controller/namespaced/eks/clusterauth/controller.go:162-239`).
+const NOT_AWS_RESOURCES: &[(&str, &str, &str)] = &[(
+    "eks.aws.m.upbound.io",
+    "ClusterAuth",
+    "it changes nothing in AWS, but it is not observe-only: as soon as it is applied it writes a Secret holding a kubeconfig with credentials for the cluster into the control plane",
+)];
+
+fn not_an_aws_resource(group: &str, kind: &str) -> Option<&'static str> {
+    NOT_AWS_RESOURCES
+        .iter()
+        .find(|(known_group, known_kind, _)| *known_group == group && *known_kind == kind)
+        .map(|(_, _, what)| *what)
+}
+
+/// Why a rendered managed resource imports nothing.
+struct Missing {
+    status: Status,
+    detail: String,
+    external_name: Option<String>,
+    blocks: Option<Resource>,
+}
+
+impl Missing {
+    fn new(status: Status, detail: String, external_name: Option<String>) -> Self {
+        Self { status, detail, external_name, blocks: None }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -188,7 +252,7 @@ fn imported(
     resource: &Value,
     inventory: &Inventory,
     ambiguous: Option<&Ambiguous>,
-) -> Result<(String, Live, &'static Kind), (Status, String, Option<String>)> {
+) -> Result<(String, Live, &'static Kind), Missing> {
     let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
     let kind = resource["kind"].as_str().unwrap_or_default();
     let config = &resource["spec"]["providerConfigRef"];
@@ -196,7 +260,7 @@ fn imported(
         config["name"] == ambiguous.provider_config.as_str()
             && config["kind"].as_str().is_none_or(|kind| kind == "ProviderConfig")
     }) {
-        return Err((
+        return Err(Missing::new(
             Status::CouldNotCheck,
             format!(
                 "which account it is in is not known: provider config `{}` is the Foundation's own and also the one the Foundation creates for member account {}",
@@ -211,18 +275,32 @@ fn imported(
             let source = rule_of(group, kind)
                 .map(|rule| format!(" ({} line {}: `{}` is `{}`)", identity::SOURCE, rule.line, rule.terraform, rule.how))
                 .unwrap_or_default();
-            return Err((
+            let mut missing = Missing::new(
                 Status::WouldNotFind,
                 format!(
                     "would not find the live resource: the package renders no external name and the provider cannot derive one{source}"
                 ),
                 None,
-            ));
+            );
+            // The identifier is a function of its fields: say what it is not finding.
+            if let (Some(id), Some(known)) = (needed(resource), kind_of(group, kind)) {
+                if let Some(live) = (known.live)(inventory, &id, resource) {
+                    let _ = write!(
+                        missing.detail,
+                        "; the external name it needs is `{id}`, and until it has one {} `{}` is not proven",
+                        live.resource.kind, live.resource.id
+                    );
+                    missing.blocks = Some(live.resource);
+                }
+            }
+            return Err(missing);
         }
-        Identity::Unknown(why) => return Err((Status::CouldNotCheck, format!("its identifier is not known: {why}"), None)),
+        Identity::Unknown(why) => {
+            return Err(Missing::new(Status::CouldNotCheck, format!("its identifier is not known: {why}"), None))
+        }
     };
     let Some(known) = kind_of(group, kind) else {
-        return Err((
+        return Err(Missing::new(
             Status::CouldNotCheck,
             format!("no plan check is registered for {kind}.{group}"),
             Some(external_name),
@@ -230,7 +308,7 @@ fn imported(
     };
     match (known.live)(inventory, &external_name, resource) {
         Some(live) => Ok((external_name, live, known)),
-        None => Err((
+        None => Err(Missing::new(
             Status::WouldCreate,
             format!("the scan saw no live {kind} with the id `{external_name}`"),
             Some(external_name),
@@ -239,8 +317,9 @@ fn imported(
 }
 
 /// What the cluster would observe as `status.atProvider` of a rendered
-/// managed resource: the live resource it imports. A resource outside AWS is
-/// assumed applied as rendered, since this check cannot see the cluster.
+/// managed resource: the live resource it imports. A resource outside AWS
+/// (one of another provider, or a kind in `NOT_AWS_RESOURCES`) is assumed
+/// applied as rendered, since this check cannot see the cluster.
 ///
 /// `siblings` are the resources its XR rendered in the same pass; a
 /// reference to a resource another XR composes is not resolved here (it is
@@ -252,7 +331,8 @@ pub fn observed_at_provider(
     inventory: &Inventory,
     ambiguous: Option<&Ambiguous>,
 ) -> Option<Value> {
-    if !is_aws(group_of(resource["apiVersion"].as_str().unwrap_or_default())) {
+    let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
+    if !is_aws(group) || not_an_aws_resource(group, resource["kind"].as_str().unwrap_or_default()).is_some() {
         return Some(resource["spec"]["forProvider"].clone());
     }
     let pool: Vec<Rendered> = siblings.iter().map(|resource| Rendered { owner: "", resource }).collect();
@@ -288,12 +368,20 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
         detail: String::new(),
         live: None,
         differences: Vec::new(),
+        blocks: None,
+        write_only: Vec::new(),
+        provider_tags: Vec::new(),
     };
     let policies = format!("managementPolicies is [{}]", plan.management_policies.join(", "));
 
     if !is_aws(group_of(api_version)) {
         plan.status = Status::OutsideAws;
         plan.detail = format!("{policies}; it writes to a cluster, not to AWS");
+        return plan;
+    }
+    if let Some(what) = not_an_aws_resource(group_of(api_version), &plan.kind) {
+        plan.status = Status::OutsideAws;
+        plan.detail = format!("{policies}; {what}");
         return plan;
     }
     let resolver = Resolver { inventory: context.inventory, pool: context.pool };
@@ -304,10 +392,12 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
             for root in ["forProvider", "initProvider"] {
                 let parameters = &resolved.resource["spec"][root];
                 if parameters.is_object() {
-                    plan.differences
-                        .extend(differences_at(&format!("spec.{root}"), parameters, &live, known.sets));
+                    let compared = differences_at(&format!("spec.{root}"), parameters, &live, known.sets);
+                    plan.differences.extend(compared.differences);
+                    plan.write_only.extend(compared.write_only);
                 }
             }
+            plan.provider_tags = tag_rewrites(&resolved.resource, &live);
             for difference in &mut plan.differences {
                 difference.note = resolved.unresolved.get(&difference.path).cloned();
             }
@@ -317,16 +407,17 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
                 plan.detail = format!("{} of the fields it sets are not known to equal live", plan.differences.len());
             }
         }
-        Err((status, detail, external_name)) => {
-            plan.status = status;
-            plan.detail = detail;
+        Err(missing) => {
+            plan.status = missing.status;
+            plan.detail = missing.detail;
             // An identifier that could not be derived usually waits on a reference.
-            if external_name.is_none() && status == Status::CouldNotCheck {
+            if missing.external_name.is_none() && missing.status == Status::CouldNotCheck {
                 for (path, why) in &resolved.unresolved {
                     let _ = write!(plan.detail, "; `{path}` is unresolved: {why}");
                 }
             }
-            plan.external_name = external_name;
+            plan.external_name = missing.external_name;
+            plan.blocks = missing.blocks;
         }
     }
     // The worst finding wins, and keeps what was learned on the way to it.
@@ -339,6 +430,45 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
         };
     }
     plan
+}
+
+/// The provider's own tags the live resource carries with another value
+/// than the tagger would write for this managed resource: its kind and
+/// group lower-cased, its name, its namespace, and its provider config's
+/// name and kind (`GetExternalTags`, see `compare`). A tag whose new value
+/// is not known from the rendered resource (no namespace rendered) is left
+/// out.
+fn tag_rewrites(resource: &Value, live: &Live) -> Vec<TagRewrite> {
+    let Some(tags) = live.at_provider["tags"].as_object() else {
+        return Vec::new();
+    };
+    let kind = format!(
+        "{}.{}",
+        resource["kind"].as_str().unwrap_or_default(),
+        group_of(resource["apiVersion"].as_str().unwrap_or_default())
+    )
+    .to_lowercase();
+    let text = |value: &Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_string);
+    let config = &resource["spec"]["providerConfigRef"];
+    let would_write = [
+        Some(kind),
+        text(&resource["metadata"]["name"]),
+        text(&resource["metadata"]["namespace"]),
+        text(&config["name"]),
+        text(&config["kind"]),
+    ];
+    PROVIDER_TAGS
+        .iter()
+        .zip(would_write)
+        .filter_map(|(key, would_write)| {
+            let (live, would_write) = (tags.get(*key)?, would_write?);
+            (live.as_str() != Some(would_write.as_str())).then(|| TagRewrite {
+                key: key.to_string(),
+                live: live.clone(),
+                would_write,
+            })
+        })
+        .collect()
 }
 
 /// Every managed resource an expansion rendered, with the XRs that compose
@@ -478,7 +608,9 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
                 let kind = format!("{}.{group}", resource.kind);
                 *report.unchecked_kinds.entry(kind).or_default() += 1;
             }
-            if let Some(live) = &resource.live {
+            // A resource that cannot be found still stands between the live
+            // resource it is part of and "proven".
+            if let Some(live) = resource.stands_for() {
                 imports.push((resource, live));
             }
         }
@@ -594,6 +726,101 @@ impl PlanReport {
         }
     }
 
+    /// Parameters no AWS API returns, by kind and field.
+    fn write_only(&self, md: &mut String) {
+        let mut fields: BTreeMap<(&str, &str), Vec<(&ResourcePlan, &WriteOnly)>> = BTreeMap::new();
+        for resource in self.xrs.iter().flat_map(|xr| &xr.resources) {
+            for parameter in &resource.write_only {
+                fields
+                    .entry((resource.kind.as_str(), parameter.path.as_str()))
+                    .or_default()
+                    .push((resource, parameter));
+            }
+        }
+        if fields.is_empty() {
+            return;
+        }
+        let _ = writeln!(
+            md,
+            "\n### Set by the package, cannot be read back from AWS\n\nNo AWS API returns these parameters, so nothing here was compared and none of it counts as a difference: the provider keeps what the spec says and plans no change. The value still takes effect on the next create or update of the resource. Where the scan could tell from elsewhere what AWS holds, that is shown.\n"
+        );
+        let _ = writeln!(md, "| Kind | Parameter | Managed resources | The package sets | The scan read elsewhere |\n|---|---|---:|---|---|");
+        for ((kind, path), found) in fields {
+            let mut values: Vec<String> = found.iter().map(|(_, parameter)| code(&parameter.rendered)).collect();
+            values.sort();
+            values.dedup();
+            let more = match values.len().saturating_sub(3) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let held = found.iter().filter(|(_, parameter)| parameter.held.is_some()).count();
+            let other = found
+                .iter()
+                .find(|(_, parameter)| parameter.held.as_ref().is_some_and(|held| *held != parameter.rendered));
+            let read = match (held, other) {
+                (0, _) => "nothing".to_string(),
+                (held, None) => format!("the same, for {held}"),
+                (_, Some((resource, parameter))) => format!(
+                    "another value for `{}`: {} where the package sets {}",
+                    resource.name,
+                    parameter.held.as_ref().map(code).unwrap_or_default(),
+                    code(&parameter.rendered)
+                ),
+            };
+            let _ = writeln!(
+                md,
+                "| `{kind}` | `{path}` | {} | {}{more} | {read} |",
+                found.len(),
+                values.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+
+    /// What the provider's tagger will do, stated once.
+    fn provider_tags(&self, md: &mut String) {
+        let carrying: Vec<&ResourcePlan> = self
+            .xrs
+            .iter()
+            .flat_map(|xr| &xr.resources)
+            .filter(|resource| !resource.provider_tags.is_empty())
+            .collect();
+        let _ = writeln!(
+            md,
+            "\n### The provider's own tags\n\nThe provider tags every resource it manages with {}, taken from the managed resource's kind, name, namespace and provider config. It does not do so while a resource is observe-only. The first time one of these resources is managed (any management policy beyond `Observe`), the provider adds these tags to it, and rewrites them where the live resource already carries another value.",
+            PROVIDER_TAGS.map(|tag| format!("`{tag}`")).join(", ")
+        );
+        // Several managed resources may import one live resource.
+        let mut live: Vec<&Resource> = carrying.iter().filter_map(|resource| resource.live.as_ref()).collect();
+        live.sort_by_key(|resource| (&resource.kind, &resource.account, &resource.region, &resource.id));
+        live.dedup_by(|a, b| same_resource(a, b));
+        match carrying.first() {
+            None => {
+                let _ = writeln!(md, "\nNo live resource the plan imports carries one of them with another value than would be written.");
+            }
+            Some(first) => {
+                let rewrite = &first.provider_tags[0];
+                let _ = writeln!(
+                    md,
+                    "\n{} live resources already carry one of them with another value than would be written, and would have it rewritten. For example {} `{}`: `{}` is {} and would become `{}`.",
+                    live.len(),
+                    first.kind,
+                    first.name,
+                    rewrite.key,
+                    code(&rewrite.live),
+                    rewrite.would_write
+                );
+                let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+                for resource in &carrying {
+                    *kinds.entry(resource.kind.as_str()).or_default() += 1;
+                }
+                let _ = writeln!(md);
+                for (kind, count) in kinds {
+                    let _ = writeln!(md, "- {count} `{kind}`");
+                }
+            }
+        }
+    }
+
     /// The figures alone, for the scan report; `markdown` has every finding.
     pub fn summary_markdown(&self) -> String {
         let mut md = "### Plan check\n\n".to_string();
@@ -673,6 +900,19 @@ impl PlanReport {
             );
         }
 
+        let _ = writeln!(
+            md,
+            "\n### What was assumed\n\nThe rules this check judged by. Each is a reading of the provider's code at one version, not something confirmed against a cluster.\n\n\
+- **Identifiers.** How the provider finds each kind (its external name, the object's name, or its own fields) is read from {source}.\n\
+- **References.** A field set through a `*Ref` or `*Selector` is resolved within the resources this plan rendered, to what the provider's resolver would copy.\n\
+- **Policy documents** are compared by meaning, as the provider's diff suppression does (hashicorp/awspolicyequivalence v1.8.0): whitespace, key order, statement order, a single value or a list of one, the letter case of `Effect`, and an account id or that account's root ARN as a principal make no difference. Which fields are policy documents is declared per kind.\n\
+- **Parameters AWS never returns** are not compared: the provider starts an import from the spec's parameters and reads back only what AWS returns, so it plans nothing for them. They are listed below with the value the package sets.\n\
+- **The provider's own tags** ({tags}) are ignored on both sides of every tag comparison: the provider writes them, no composition does. What happens to them is stated below.\n\
+- **Tags and other maps** are replaced whole, so a live entry the composition does not set is a difference; live `aws:` tags are ignored. Lists are compared in order unless the kind declares them a set.",
+            source = identity::SOURCE,
+            tags = PROVIDER_TAGS.map(|tag| format!("`{tag}`")).join(", "),
+        );
+
         self.list(
             md,
             "Not observe-only",
@@ -691,6 +931,34 @@ impl PlanReport {
             "A gap in the package: AWS assigns the identifier of these kinds, the package renders no external name for them, and the provider has nothing to derive one from. Each counts against the figure.",
             Status::WouldNotFind,
         );
+
+        // Which live resource each one stands in the way of.
+        let mut blocked: BTreeMap<(&str, &str), Vec<&ResourcePlan>> = BTreeMap::new();
+        for resource in self.with_status(Status::WouldNotFind) {
+            if let Some(live) = &resource.blocks {
+                blocked.entry((live.kind.as_str(), live.id.as_str())).or_default().push(resource);
+            }
+        }
+        if !blocked.is_empty() {
+            let _ = writeln!(
+                md,
+                "\nLive resources that are not counted as proven while a managed resource that is part of them cannot be found:\n"
+            );
+            for ((kind, id), resources) in blocked {
+                let names: Vec<String> = resources.iter().take(3).map(|resource| format!("`{}`", resource.name)).collect();
+                let more = match resources.len().saturating_sub(names.len()) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let _ = writeln!(
+                    md,
+                    "- {kind} `{id}`: {} `{}` ({}{more})",
+                    resources.len(),
+                    resources[0].kind,
+                    names.join(", ")
+                );
+            }
+        }
 
         // One row per kind and field: an organization with two hundred
         // accounts has the same few differences two hundred times. The JSON
@@ -733,6 +1001,9 @@ impl PlanReport {
             }
         }
 
+        self.write_only(md);
+        self.provider_tags(md);
+
         self.list(
             md,
             "Could not be checked",
@@ -764,6 +1035,14 @@ impl PlanReport {
                     more => format!(" and {more} more"),
                 };
                 let _ = writeln!(md, "- {} `{kind}` ({}{more}): {detail}", names.len(), shown.join(", "));
+                let templates: std::collections::BTreeSet<&String> = self
+                    .with_status(Status::OutsideAws)
+                    .filter(|resource| resource.kind == kind && resource.detail == detail)
+                    .flat_map(|resource| &resource.template)
+                    .collect();
+                for template in templates {
+                    let _ = writeln!(md, "  - `{template}`");
+                }
             }
         }
 
