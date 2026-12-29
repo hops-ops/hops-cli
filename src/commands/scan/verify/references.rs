@@ -583,11 +583,13 @@ mod tests {
         assert_eq!(resolved.resource["spec"]["forProvider"], json!({ "subnetIds": ["subnet-a", "subnet-b"] }));
         assert_eq!(resolved.resource["spec"]["initProvider"], json!({ "subnetIds": ["subnet-b"] }));
 
-        // An ARN is only known from the live resource, and IAM roles have no entry yet.
+        // An ARN is only known from the live resource, and this scan saw no
+        // role `node` (whether or not the plan check has an entry for roles).
         let unknown = resolve(&pool, &managed("eks.aws.m.upbound.io/v1beta1", "NodeGroup", "w", None, json!({
             "nodeRoleArnRef": { "name": "node" },
         })));
-        assert!(unknown.unresolved["spec.forProvider.nodeRoleArnRef"].contains("no entry for Role yet"));
+        assert!(unknown.unresolved.contains_key("spec.forProvider.nodeRoleArnRef"));
+        assert_eq!(unknown.resource["spec"]["forProvider"], json!({ "nodeRoleArnRef": { "name": "node" } }));
 
         // A cycle ends instead of recursing forever.
         let looped = [
