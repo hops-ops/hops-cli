@@ -58,7 +58,7 @@ pub struct Allocation {
 /// Reads the allocations of every pool whose locale is one of `regions`.
 pub fn collect(ctx: &Ctx, ipam: &ipam::Inventory, regions: &BTreeSet<&str>) -> Vec<PoolAllocations> {
     let text = |value: &serde_json::Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
-    let mut read = Vec::new();
+    let mut asked = Vec::new();
     for owner in &ipam.ipams {
         for pool in owner.pools.iter().flatten() {
             let Some(locale) = pool.locale.as_deref().filter(|locale| regions.contains(locale)) else {
@@ -68,34 +68,36 @@ pub fn collect(ctx: &Ctx, ipam: &ipam::Inventory, regions: &BTreeSet<&str>) -> V
             if pool.state.starts_with("delete") {
                 continue;
             }
-            let call = AwsCall::new("ec2", "get-ipam-pool-allocations")
-                .account(&owner.account)
-                .region(locale)
-                .arg("--ipam-pool-id", &pool.id);
-            let allocations = ctx.read(call).map(|answer| {
-                answer["IpamPoolAllocations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| matches!(item["ResourceType"].as_str(), Some("vpc" | "subnet")))
-                    .map(|item| Allocation {
-                        cidr: text(item, "Cidr"),
-                        resource_type: text(item, "ResourceType"),
-                        resource_id: text(item, "ResourceId"),
-                        resource_region: text(item, "ResourceRegion"),
-                        resource_owner: text(item, "ResourceOwner"),
-                    })
-                    .collect()
-            });
-            read.push(PoolAllocations {
-                pool_id: pool.id.clone(),
-                account: owner.account.clone(),
-                region: locale.to_string(),
-                allocations,
-            });
+            asked.push((owner.account.as_str(), locale, pool.id.as_str()));
         }
     }
-    read
+    ctx.for_each_parallel(asked, |ctx, (account, locale, pool_id)| {
+        let call = AwsCall::new("ec2", "get-ipam-pool-allocations")
+            .account(account)
+            .region(locale)
+            .arg("--ipam-pool-id", pool_id);
+        let allocations = ctx.read(call).map(|answer| {
+            answer["IpamPoolAllocations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| matches!(item["ResourceType"].as_str(), Some("vpc" | "subnet")))
+                .map(|item| Allocation {
+                    cidr: text(item, "Cidr"),
+                    resource_type: text(item, "ResourceType"),
+                    resource_id: text(item, "ResourceId"),
+                    resource_region: text(item, "ResourceRegion"),
+                    resource_owner: text(item, "ResourceOwner"),
+                })
+                .collect()
+        });
+        PoolAllocations {
+            pool_id: pool_id.to_string(),
+            account: account.to_string(),
+            region: locale.to_string(),
+            allocations,
+        }
+    })
 }
 
 /// A range by value: AWS may spell the same IPv6 range in more than one way.

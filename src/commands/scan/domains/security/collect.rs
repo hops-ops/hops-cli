@@ -20,8 +20,8 @@ use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
 use crate::commands::scan::domains::Scope;
 use serde_json::Value;
-use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `iam get-account-password-policy` and `iam get-login-profile` answer
@@ -66,16 +66,34 @@ const UNEXPECTED: &str = "UnexpectedAnswer";
 type Read<T> = Result<T, String>;
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
-    let reader = Reader {
-        ctx,
-        reads: Cell::new(0),
-    };
+    let reads = AtomicUsize::new(0);
+    let reader = Reader { ctx, reads: &reads };
     let in_scope = scope.accounts();
-    let mut trail_logging = BTreeMap::new();
-    let accounts = in_scope
-        .iter()
-        .map(|account| reader.account(account, &in_scope, &mut trail_logging))
-        .collect();
+    // Accounts side by side, all but whether their trails are logging.
+    let read = reader.each(in_scope.clone(), |reader, account| reader.account(&account));
+    // An organization trail shows up in every account and is asked about
+    // once, by the first account that lists it. So: account after account.
+    let mut trail_logging: BTreeMap<String, Fact<bool>> = BTreeMap::new();
+    let mut accounts = Vec::new();
+    for (mut posture, listed) in read {
+        if let Some(listed) = listed {
+            let reader = Reader {
+                ctx: &listed.place,
+                reads: &reads,
+            };
+            for (arn, home_region) in &listed.multi_region {
+                trail_logging
+                    .entry(arn.clone())
+                    .or_insert_with(|| reader.trail_logging(arn, home_region, &posture.account, &in_scope));
+            }
+            if let Fact::Known(trails) = &mut posture.trails {
+                for trail in trails.iter_mut().filter(|trail| trail.multi_region) {
+                    trail.logging = trail_logging.get(&trail.arn).cloned();
+                }
+            }
+        }
+        accounts.push(posture);
+    }
     let service_control_policies = scope
         .organization
         .present
@@ -85,21 +103,38 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
             .duration_since(UNIX_EPOCH)
             .map(|since| since.as_secs())
             .unwrap_or_default(),
-        reads: reader.reads.get(),
+        reads: reads.load(Ordering::Relaxed),
         accounts,
         service_control_policies,
     }
 }
 
-struct Reader<'a> {
-    ctx: &'a Ctx<'a>,
-    reads: Cell<usize>,
+/// The multi-region trails one account lists. Whether they are logging is
+/// read after every account's other facts.
+struct ListedTrails<'a> {
+    /// Where those reads go in the unread list: where the trails were listed.
+    place: Ctx<'a>,
+    /// (ARN, home region), in the order listed.
+    multi_region: Vec<(String, String)>,
 }
 
-impl Reader<'_> {
+struct Reader<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    /// Reads made by every reader of this scan together.
+    reads: &'c AtomicUsize,
+}
+
+impl<'a> Reader<'_, 'a> {
     fn attempt(&self, call: &AwsCall) -> Result<Value, AwsError> {
-        self.reads.set(self.reads.get() + 1);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.ctx.try_read(call)
+    }
+
+    /// Runs `f` on every item side by side, each with a reader of its own.
+    fn each<I: Send, T: Send>(&self, items: Vec<I>, f: impl Fn(&Reader<'_, 'a>, I) -> T + Sync) -> Vec<T> {
+        let reads = self.reads;
+        self.ctx
+            .for_each_parallel(items, |ctx, item| f(&Reader { ctx, reads }, item))
     }
 
     /// Notes the failed read and returns the reason its fact is unknown.
@@ -133,18 +168,15 @@ impl Reader<'_> {
             .ok_or_else(|| self.odd(call, &format!("no `{key}` list")))
     }
 
-    fn account(
-        &self,
-        account: &str,
-        in_scope: &[String],
-        trail_logging: &mut BTreeMap<String, Fact<bool>>,
-    ) -> AccountPosture {
+    /// Everything about one account except whether its multi-region trails
+    /// are logging; those trails are returned for the caller to ask about.
+    fn account(&self, account: &str) -> (AccountPosture, Option<ListedTrails<'a>>) {
         // The first read doubles as the probe for "can the scan get in".
         let summary = calls::account_summary(account);
         let root = match self.attempt(&summary) {
             Ok(answer) => self.root_user(&summary, &answer).into(),
             Err(error) if cannot_enter(&error) => {
-                return AccountPosture::unread(account, &self.failed(&summary, &error));
+                return (AccountPosture::unread(account, &self.failed(&summary, &error)), None);
             }
             Err(error) => Fact::Unknown(self.failed(&summary, &error)),
         };
@@ -153,19 +185,21 @@ impl Reader<'_> {
         // S3 Control and CloudTrail give account-wide answers but have to be
         // asked in some region; any region of the account will do.
         let home = regions.first().map(String::as_str);
-        AccountPosture {
+        let mut listed = None;
+        let posture = AccountPosture {
             account: account.to_string(),
             root,
             password_policy: self.password_policy(account).into(),
             s3_public_access_block: self.public_access_block(account, home).into(),
             users: self.users(account).into(),
-            trails: self.trails(account, home, in_scope, trail_logging).into(),
+            trails: self.trails(account, home, &mut listed).into(),
             regions: if regions.is_empty() {
                 Fact::Unknown(NO_REGION.to_string())
             } else {
-                Fact::Known(regions.iter().map(|region| self.region(account, region)).collect())
+                Fact::Known(self.each(regions.clone(), |reader, region| reader.region(account, &region)))
             },
-        }
+        };
+        (posture, listed)
     }
 
     fn root_user(&self, call: &AwsCall, answer: &Value) -> Read<RootUser> {
@@ -224,12 +258,16 @@ impl Reader<'_> {
         let call = calls::users(account);
         let answer = self.read(&call)?;
         let listed = self.list(&call, &answer, "Users")?;
-        let mut examined = Vec::new();
-        for user in listed.iter().take(USER_LIMIT) {
-            let name = user["UserName"]
-                .as_str()
-                .ok_or_else(|| self.odd(&call, "a user without UserName"))?;
-            examined.push(self.user(account, name));
+        // Side by side, up to the limit or the first user without a name.
+        let within_limit = listed.len().min(USER_LIMIT);
+        let names: Vec<&str> = listed[..within_limit]
+            .iter()
+            .map_while(|user| user["UserName"].as_str())
+            .collect();
+        let nameless = names.len() < within_limit;
+        let examined = self.each(names, |reader, name| reader.user(account, name));
+        if nameless {
+            return Err(self.odd(&call, "a user without UserName"));
         }
         Ok(Users {
             total: listed.len(),
@@ -282,18 +320,21 @@ impl Reader<'_> {
             .collect()
     }
 
-    fn trails(
-        &self,
-        account: &str,
-        home: Option<&str>,
-        in_scope: &[String],
-        trail_logging: &mut BTreeMap<String, Fact<bool>>,
-    ) -> Read<Vec<Trail>> {
+    /// The account's trails, each multi-region one with `logging` still to
+    /// be filled in from what `listed` is set to.
+    fn trails(&self, account: &str, home: Option<&str>, listed: &mut Option<ListedTrails<'a>>) -> Read<Vec<Trail>> {
         let region = home.ok_or(NO_REGION)?;
         let call = calls::trails(account, region);
         let answer = self.read(&call)?;
         let mut trails = Vec::new();
-        for trail in self.list(&call, &answer, "trailList")? {
+        let list = self.list(&call, &answer, "trailList")?;
+        // Taken before any trail is looked at: a scan that reads one thing at
+        // a time asks about a trail before it looks at the next one.
+        let listed = listed.insert(ListedTrails {
+            place: self.ctx.fork(),
+            multi_region: Vec::new(),
+        });
+        for trail in list {
             let (Some(arn), Some(multi_region), Some(log_file_validation)) = (
                 trail["TrailARN"].as_str(),
                 trail["IsMultiRegionTrail"].as_bool(),
@@ -304,16 +345,10 @@ impl Reader<'_> {
                     "a trail without TrailARN, IsMultiRegionTrail or LogFileValidationEnabled",
                 ));
             };
-            // An organization trail shows up in every account. Ask once.
-            let logging = multi_region.then(|| {
-                trail_logging
-                    .entry(arn.to_string())
-                    .or_insert_with(|| {
-                        let home_region = trail["HomeRegion"].as_str().unwrap_or(region);
-                        self.trail_logging(arn, home_region, account, in_scope)
-                    })
-                    .clone()
-            });
+            if multi_region {
+                let home_region = trail["HomeRegion"].as_str().unwrap_or(region);
+                listed.multi_region.push((arn.to_string(), home_region.to_string()));
+            }
             trails.push(Trail {
                 arn: arn.to_string(),
                 name: trail["Name"].as_str().unwrap_or_default().to_string(),
@@ -322,7 +357,7 @@ impl Reader<'_> {
                 log_file_validation,
                 // AWS leaves the key out when the trail has no KMS key.
                 kms_key: trail["KmsKeyId"].as_str().map(str::to_string),
-                logging,
+                logging: None,
             });
         }
         Ok(trails)

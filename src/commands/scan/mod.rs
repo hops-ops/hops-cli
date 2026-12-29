@@ -63,6 +63,10 @@ pub struct ScanArgs {
     #[arg(long = "only", value_name = "PART")]
     pub only: Vec<String>,
 
+    /// How many AWS reads to keep in flight at once. 1 reads one at a time.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_CONCURRENCY, value_parser = clap::value_parser!(u8).range(1..=MAX_CONCURRENCY))]
+    pub concurrency: u8,
+
     /// Name of the generated Foundation
     #[arg(long, default_value = "foundation")]
     pub name: String,
@@ -93,6 +97,11 @@ pub(crate) struct ScanOptions<'a> {
     pub only: Vec<String>,
 }
 
+/// Each read in flight is one `aws` process, and AWS throttles an account
+/// that is asked too much at once.
+const DEFAULT_CONCURRENCY: u8 = 8;
+const MAX_CONCURRENCY: i64 = 64;
+
 const DOMAIN_NAMES: &[&str] = &["identity_center", "ipam", "network", "eks", "ecr", "security"];
 
 pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
@@ -107,18 +116,20 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         regions: args.regions.clone(),
     };
 
+    let concurrency = usize::from(args.concurrency);
+
     let result = if args.demo {
         // The made-up organization only has answers for these regions.
         let options = ScanOptions {
             regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
             ..options
         };
-        scan(&synth::acme(), &options)?
+        scan_with(&synth::acme(), &options, concurrency)?
     } else if let Some(root) = &args.replay {
         if !root.is_dir() {
             return Err(format!("--replay {} is not a directory", root.display()).into());
         }
-        scan(&ReplayAws::new(root.clone()), &options)?
+        scan_with(&ReplayAws::new(root.clone()), &options, concurrency)?
     } else {
         let mut account_profiles = HashMap::new();
         for pair in &args.account_profiles {
@@ -134,7 +145,7 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
             member_role: args.member_role.clone(),
             record: args.record.clone(),
         });
-        scan(&live, &options)?
+        scan_with(&live, &options, concurrency)?
     };
 
     write_output(&args.output, &result)?;
@@ -155,7 +166,19 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A scan as `hops scan` runs it when not told how many reads to keep in flight.
+#[cfg(test)]
 pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanResult, Box<dyn Error>> {
+    scan_with(aws, options, usize::from(DEFAULT_CONCURRENCY))
+}
+
+/// Scans with up to `concurrency` reads in flight. The result does not depend
+/// on `concurrency`: 1 makes the same reads one at a time.
+pub(crate) fn scan_with(
+    aws: &dyn AwsReader,
+    options: &ScanOptions,
+    concurrency: usize,
+) -> Result<ScanResult, Box<dyn Error>> {
     // Without an identity nothing else is trustworthy, so this one read is fatal.
     let identity = aws
         .call(&AwsCall::new("sts", "get-caller-identity"))
@@ -165,9 +188,10 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
         arn: identity["Arn"].as_str().unwrap_or_default().to_string(),
     };
 
-    let ctx = Ctx::new(aws, options.regions.clone());
+    let ctx = Ctx::new(aws, options.regions.clone()).concurrency(concurrency);
+    // First and on its own: every other domain asks which accounts there are.
     let organization = domains::organization::collect(&ctx);
-    let mut scope = Scope {
+    let scope = Scope {
         caller: &caller,
         organization: &organization,
         ipam: None,
@@ -176,22 +200,36 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
     // A domain that is not wanted reads nothing and keeps an empty inventory,
     // which its `map` turns into nothing.
     macro_rules! collect {
-        ($domain:ident) => {
+        ($domain:ident, $ctx:expr, $scope:expr) => {
             if wanted(stringify!($domain)) {
-                domains::$domain::collect(&ctx, &scope)
+                domains::$domain::collect($ctx, $scope)
             } else {
                 Default::default()
             }
         };
     }
-    let identity_center = collect!(identity_center);
-    let ipam = collect!(ipam);
-    // The domains read from here on may ask which IPAM pool a range came from.
-    scope.ipam = wanted("ipam").then_some(&ipam);
-    let network = collect!(network);
-    let eks = collect!(eks);
-    let ecr = collect!(ecr);
-    let security = collect!(security);
+    let (mut identity_center, mut ipam, mut network) = Default::default();
+    let (mut eks, mut ecr, mut security) = Default::default();
+    // The domains are read side by side, each into its own inventory. Listed
+    // in the order their failed reads are reported in.
+    let domains: Vec<Box<dyn FnOnce(&Ctx) + Send + '_>> = vec![
+        Box::new(|ctx: &Ctx| identity_center = collect!(identity_center, ctx, &scope)),
+        // Network asks which IPAM pool a range came from, so it is read after
+        // IPAM. It is the only domain that asks; one that starts to belongs
+        // in this task too.
+        Box::new(|ctx: &Ctx| {
+            ipam = collect!(ipam, ctx, &scope);
+            let scope = Scope {
+                ipam: wanted("ipam").then_some(&ipam),
+                ..scope
+            };
+            network = collect!(network, ctx, &scope);
+        }),
+        Box::new(|ctx: &Ctx| eks = collect!(eks, ctx, &scope)),
+        Box::new(|ctx: &Ctx| ecr = collect!(ecr, ctx, &scope)),
+        Box::new(|ctx: &Ctx| security = collect!(security, ctx, &scope)),
+    ];
+    ctx.for_each_parallel(domains, |ctx, domain| domain(ctx));
     let inventory = Inventory {
         caller,
         organization,

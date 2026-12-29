@@ -153,88 +153,89 @@ fn filters(value: &Value, key: &str) -> Vec<Filter> {
 }
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
-    let mut inventory = Inventory::default();
-    for account in scope.accounts() {
-        for region in ctx.regions(&account) {
-            let call = |operation: &str| AwsCall::new("ecr", operation).account(&account).region(&region);
-
-            let Some(answer) = ctx.read(call("describe-pull-through-cache-rules")) else {
-                continue;
-            };
-            let mut rules: Vec<Rule> = items(&answer, "pullThroughCacheRules")
-                .iter()
-                .map(|rule| Rule {
-                    prefix: text(rule, "ecrRepositoryPrefix"),
-                    upstream_registry: text(rule, "upstreamRegistry"),
-                    upstream_registry_url: text(rule, "upstreamRegistryUrl"),
-                    credential_arn: optional(rule, "credentialArn"),
-                    custom_role_arn: optional(rule, "customRoleArn"),
-                    upstream_repository_prefix: optional(rule, "upstreamRepositoryPrefix"),
-                })
-                .collect();
-            if rules.is_empty() {
-                continue;
-            }
-            rules.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-
-            let answer = ctx.read(call("describe-repository-creation-templates"));
-            let templates = answer
-                .iter()
-                .flat_map(|answer| items(answer, "repositoryCreationTemplates"))
-                .map(|template| Template {
-                    prefix: text(template, "prefix"),
-                    applied_for: items(template, "appliedFor")
-                        .iter()
-                        .filter_map(|feature| feature.as_str().map(str::to_string))
-                        .collect(),
-                    description: optional(template, "description"),
-                    custom_role_arn: optional(template, "customRoleArn"),
-                    encryption_type: optional(&template["encryptionConfiguration"], "encryptionType"),
-                    kms_key: optional(&template["encryptionConfiguration"], "kmsKey"),
-                    image_tag_mutability: optional(template, "imageTagMutability"),
-                    exclusion_filters: filters(template, "imageTagMutabilityExclusionFilters"),
-                    lifecycle_policy: optional(template, "lifecyclePolicy"),
-                    repository_policy: optional(template, "repositoryPolicy"),
-                    resource_tags: items(template, "resourceTags")
-                        .iter()
-                        .map(|tag| (text(tag, "Key"), text(tag, "Value")))
-                        .collect(),
-                })
-                .collect();
-
-            let scanning_call = call("get-registry-scanning-configuration");
-            let scanning = ctx.read(scanning_call.clone()).and_then(|answer| {
-                let configuration = &answer["scanningConfiguration"];
-                let Some(scan_type) = optional(configuration, "scanType") else {
-                    // Not an answer this code understands: unread, not "basic".
-                    ctx.note_unread(
-                        &scanning_call,
-                        &AwsError::new("UnexpectedAnswer", "the answer has no scanningConfiguration.scanType"),
-                    );
-                    return None;
-                };
-                Some(Scanning {
-                    scan_type,
-                    rules: items(configuration, "rules")
-                        .iter()
-                        .map(|rule| ScanRule {
-                            frequency: text(rule, "scanFrequency"),
-                            filters: filters(rule, "repositoryFilters"),
-                        })
-                        .collect(),
-                })
-            });
-
-            inventory.registries.push(Registry {
-                account: account.clone(),
-                region,
-                rules,
-                templates,
-                scanning,
-            });
-        }
+    let registries = ctx.for_each_region(scope.accounts(), registry);
+    Inventory {
+        registries: registries.into_iter().flatten().collect(),
     }
-    inventory
+}
+
+/// The registry of one account in one region. `None` when it has no
+/// pull-through cache rules, or they could not be read (noted as unread).
+fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
+    let call = |operation: &str| AwsCall::new("ecr", operation).account(account).region(region);
+
+    let answer = ctx.read(call("describe-pull-through-cache-rules"))?;
+    let mut rules: Vec<Rule> = items(&answer, "pullThroughCacheRules")
+        .iter()
+        .map(|rule| Rule {
+            prefix: text(rule, "ecrRepositoryPrefix"),
+            upstream_registry: text(rule, "upstreamRegistry"),
+            upstream_registry_url: text(rule, "upstreamRegistryUrl"),
+            credential_arn: optional(rule, "credentialArn"),
+            custom_role_arn: optional(rule, "customRoleArn"),
+            upstream_repository_prefix: optional(rule, "upstreamRepositoryPrefix"),
+        })
+        .collect();
+    if rules.is_empty() {
+        return None;
+    }
+    rules.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+
+    let answer = ctx.read(call("describe-repository-creation-templates"));
+    let templates = answer
+        .iter()
+        .flat_map(|answer| items(answer, "repositoryCreationTemplates"))
+        .map(|template| Template {
+            prefix: text(template, "prefix"),
+            applied_for: items(template, "appliedFor")
+                .iter()
+                .filter_map(|feature| feature.as_str().map(str::to_string))
+                .collect(),
+            description: optional(template, "description"),
+            custom_role_arn: optional(template, "customRoleArn"),
+            encryption_type: optional(&template["encryptionConfiguration"], "encryptionType"),
+            kms_key: optional(&template["encryptionConfiguration"], "kmsKey"),
+            image_tag_mutability: optional(template, "imageTagMutability"),
+            exclusion_filters: filters(template, "imageTagMutabilityExclusionFilters"),
+            lifecycle_policy: optional(template, "lifecyclePolicy"),
+            repository_policy: optional(template, "repositoryPolicy"),
+            resource_tags: items(template, "resourceTags")
+                .iter()
+                .map(|tag| (text(tag, "Key"), text(tag, "Value")))
+                .collect(),
+        })
+        .collect();
+
+    let scanning_call = call("get-registry-scanning-configuration");
+    let scanning = ctx.read(scanning_call.clone()).and_then(|answer| {
+        let configuration = &answer["scanningConfiguration"];
+        let Some(scan_type) = optional(configuration, "scanType") else {
+            // Not an answer this code understands: unread, not "basic".
+            ctx.note_unread(
+                &scanning_call,
+                &AwsError::new("UnexpectedAnswer", "the answer has no scanningConfiguration.scanType"),
+            );
+            return None;
+        };
+        Some(Scanning {
+            scan_type,
+            rules: items(configuration, "rules")
+                .iter()
+                .map(|rule| ScanRule {
+                    frequency: text(rule, "scanFrequency"),
+                    filters: filters(rule, "repositoryFilters"),
+                })
+                .collect(),
+        })
+    });
+
+    Some(Registry {
+        account: account.to_string(),
+        region: region.to_string(),
+        rules,
+        templates,
+        scanning,
+    })
 }
 
 /// Whether YAML 1.1 (what the composition function parses its rendered

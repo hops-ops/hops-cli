@@ -181,23 +181,44 @@ fn odd(ctx: &Ctx, call: &AwsCall, what: &str) {
     ctx.note_unread(call, &AwsError::new("UnexpectedAnswer", what));
 }
 
+fn describe_ipams(account: &str, region: &str) -> AwsCall {
+    AwsCall::new("ec2", "describe-ipams").account(account).region(region)
+}
+
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
+    // Side by side for every account and region: which IPAMs are listed
+    // there, and the shares. What an IPAM holds is read afterwards, one
+    // account and region after the other, because an id that was seen once
+    // is not taken again. `rest` keeps the place of those reads in the unread
+    // list: after the IPAMs, before the shares.
+    let read = ctx.for_each_region(scope.accounts(), |ctx, account, region| {
+        let ipams = ctx.read(describe_ipams(account, region));
+        let rest = ctx.fork();
+        let mut shares = Vec::new();
+        collect_shares(ctx, account, region, &mut shares);
+        (account.to_string(), region.to_string(), ipams, rest, shares)
+    });
     let mut inventory = Inventory::default();
     let mut seen = BTreeSet::new();
-    for account in scope.accounts() {
-        for region in ctx.regions(&account) {
-            collect_ipams(ctx, &account, &region, &mut seen, &mut inventory.ipams);
-            collect_shares(ctx, &account, &region, &mut inventory.shares);
-        }
+    for (account, region, ipams, rest, shares) in read {
+        collect_ipams(&rest, &account, &region, ipams, &mut seen, &mut inventory.ipams);
+        inventory.shares.extend(shares);
     }
     inventory
 }
 
-fn collect_ipams(ctx: &Ctx, account: &str, region: &str, seen: &mut BTreeSet<String>, into: &mut Vec<Ipam>) {
+/// `answer` is what `describe-ipams` said in `account` and `region`.
+fn collect_ipams(
+    ctx: &Ctx,
+    account: &str,
+    region: &str,
+    answer: Option<Value>,
+    seen: &mut BTreeSet<String>,
+    into: &mut Vec<Ipam>,
+) {
     let at = |operation: &str| AwsCall::new("ec2", operation).account(account).region(region);
 
-    let call = at("describe-ipams");
-    let answer = ctx.read(call.clone());
+    let call = describe_ipams(account, region);
     let mut ipams = Vec::new();
     for item in items(&answer, "Ipams") {
         if !owned_here(item, account, region) {
@@ -259,6 +280,9 @@ fn collect_ipams(ctx: &Ctx, account: &str, region: &str, seen: &mut BTreeSet<Str
             ipam.pools = Some(Vec::new());
         }
     }
+    // Pool id -> the place of the read of its CIDRs in the unread list. The
+    // CIDRs are read below, for all the pools side by side.
+    let mut cidrs_asked: BTreeMap<String, Ctx> = BTreeMap::new();
     for item in items(&answer, "IpamPools") {
         if !owned_here(item, account, region) {
             continue;
@@ -275,24 +299,7 @@ fn collect_ipams(ctx: &Ctx, account: &str, region: &str, seen: &mut BTreeSet<Str
         if !seen.insert(id.clone()) {
             continue;
         }
-        // A CIDR that was removed and added again is listed twice. Keep each
-        // once, and the entry that is in the pool now over an older one.
-        let cidrs = ctx
-            .read(at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &id))
-            .map(|answer| {
-                let mut cidrs: BTreeMap<String, String> = BTreeMap::new();
-                for cidr in items(&Some(answer), "IpamPoolCidrs") {
-                    let (cidr, state) = (text(cidr, "Cidr"), text(cidr, "State"));
-                    // A CIDR still being picked by length has no value yet.
-                    if cidr.is_empty() {
-                        continue;
-                    }
-                    if state == "provisioned" || !cidrs.contains_key(&cidr) {
-                        cidrs.insert(cidr, state);
-                    }
-                }
-                cidrs.into_iter().map(|(cidr, state)| PoolCidr { cidr, state }).collect()
-            });
+        cidrs_asked.insert(id.clone(), ctx.fork());
         pools.push(Pool {
             // arn:aws:ec2::<account>:ipam-scope/<scope id>
             scope_id: text(item, "IpamScopeArn")
@@ -313,10 +320,35 @@ fn collect_ipams(ctx: &Ctx, account: &str, region: &str, seen: &mut BTreeSet<Str
             allocation_max_netmask_length: item["AllocationMaxNetmaskLength"].as_u64(),
             allocation_resource_tags: tags(item, "AllocationResourceTags"),
             tags: tags(item, "Tags"),
-            cidrs,
+            cidrs: None,
             id,
         });
     }
+    let pools = ipams
+        .iter_mut()
+        .flat_map(|ipam| ipam.pools.iter_mut().flatten())
+        .filter_map(|pool| Some((cidrs_asked.remove(&pool.id)?, pool)))
+        .collect();
+    ctx.for_each_placed(pools, |ctx, pool| {
+        // A CIDR that was removed and added again is listed twice. Keep each
+        // once, and the entry that is in the pool now over an older one.
+        pool.cidrs = ctx
+            .read(at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &pool.id))
+            .map(|answer| {
+                let mut cidrs: BTreeMap<String, String> = BTreeMap::new();
+                for cidr in items(&Some(answer), "IpamPoolCidrs") {
+                    let (cidr, state) = (text(cidr, "Cidr"), text(cidr, "State"));
+                    // A CIDR still being picked by length has no value yet.
+                    if cidr.is_empty() {
+                        continue;
+                    }
+                    if state == "provisioned" || !cidrs.contains_key(&cidr) {
+                        cidrs.insert(cidr, state);
+                    }
+                }
+                cidrs.into_iter().map(|(cidr, state)| PoolCidr { cidr, state }).collect()
+            });
+    });
 
     into.extend(ipams);
 }
