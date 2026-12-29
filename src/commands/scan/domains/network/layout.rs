@@ -1,6 +1,11 @@
-//! Does a live VPC have the shape the Network package's layout renders?
+//! Does a live VPC have a shape the Network package renders?
 //!
-//! What a Foundation network renders, read from the released Network package
+//! The package has two forms. The *layout* form (`subnetLayout`) computes the
+//! subnets, and is the only one a Foundation network can ask for. The *listed*
+//! form (an explicit `subnets` list) takes each subnet as written, and only a
+//! Network of its own can use it. A VPC is tried against the layout first.
+//!
+//! What the layout form renders, read from the released Network package
 //! (`xrs/aws/network` at `origin/main`, `functions/render`; the file each rule
 //! comes from is named with it). `i` is the position of a zone in the zone
 //! letters sorted alphabetically, `o1.o2` the first two octets of the VPC
@@ -55,11 +60,48 @@
 //!     gateways, and each NAT gateway and elastic IP by zone letter. There are
 //!     none for routes, the transit gateway attachment or the flow log.
 //!
-//! A VPC fits when its subnets fill exactly those slots. NAT gateways that do
-//! not match rule 11 do not stop the VPC from fitting: the network is written
-//! with NAT off, which renders none, and the gateways are reported one by one.
+//! A VPC fits the layout when its subnets fill exactly those slots. NAT
+//! gateways that do not match rule 11 do not stop the VPC from fitting: the
+//! network is written with NAT off, which renders none, and the gateways are
+//! reported one by one.
+//!
+//! What the listed form renders instead. It is chosen by a written-out
+//! `vpc.cidr` together with a non-empty `subnets` list; `ipam.ipv4` always
+//! means the layout (005). Rules 1, 3, 5 and 12 hold as they are, and:
+//!
+//! - L1. One subnet per item, with the IPv4 range, zone and tier (`public`)
+//!   the item gives; an item without a range renders nothing. Zones need not
+//!   hold both tiers, and a tier may be missing altogether (007, 50).
+//! - L2. A listed subnet never gets an IPv6 range and never assigns IPv6
+//!   addresses on creation, whatever range the VPC has: the item's `ipv6`
+//!   block is accepted and then read by no template (007 builds the subnet
+//!   without `ipv6CidrBlock`; 50 renders IPv6 only from that).
+//! - L3. The VPC's own IPv6 range is as in rule 6, and here `ipam.ipv6Gua`
+//!   can be said as well (10).
+//! - L4. With a public subnet: one internet gateway and the public route
+//!   table of rule 8. Without: neither (008, 60, 80).
+//! - L5. One private route table per zone that has a private subnet (rule 9);
+//!   with an IPv6 range and a private subnet, the egress-only gateway of rule
+//!   10 (008, 61).
+//! - L6. NAT as in rule 11, and only with both tiers present. Gateways go in
+//!   public subnets, so `HighlyAvailable` is one per zone that has a public
+//!   subnet; the private route table of a zone without one then gets no NAT
+//!   route. "The first zone" is the first of all zones, public subnet or not
+//!   (008, 70).
+//! - L7. A subnet's external name is on its item. A route table association
+//!   is still imported under `<tier>-<zone>`, so two subnets of one tier in
+//!   one zone would be handed the same association: the list holds one subnet
+//!   per tier and zone when it imports (80).
+//! - L8. The item's name is used bare for the subnet resource and its `Name`
+//!   tag, with no network name in front (007, 50). The scan writes
+//!   `<network>-<tier>-<zone>`, which is what the layout would call it.
+//!
+//! IPv4 ranges from an IPAM pool are written out in the listed form (it has
+//! no other way). That plans no change: EC2 does not report the pool of an
+//! IPv4 range and the provider does not read it back, so a stated range
+//! describes the live VPC or subnet exactly; the pool keeps its allocation.
 
-use super::pools::{Holder, Pools};
+use super::pools::{Holder, Pools, Source};
 use super::{Gateway, NatGateway, RegionScan, RouteTable, Subnet, Vpc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
@@ -132,38 +174,50 @@ pub enum Ipv4 {
 pub enum Ipv6 {
     None,
     Amazon,
-    /// A private range taken from an IPAM pool, `netmask` bits long.
-    Pool { pool: String, netmask: u8 },
+    /// A range taken from an IPAM pool, `netmask` bits long. `public` when the
+    /// pool is in the public scope (`ipam.ipv6Gua`, not `ipam.ipv6Ula`).
+    Pool { pool: String, netmask: u8, public: bool },
 }
 
-/// How a live VPC fills the layout.
+/// Which of the package's two forms holds the VPC.
+pub enum Form {
+    /// `subnetLayout`: one netmask length per tier, ranges computed.
+    Layout {
+        public_netmask: u8,
+        private_netmask: u8,
+        /// The IPAM pool every subnet takes its IPv4 range from. `None` when
+        /// the ranges are the ones computed from the VPC range.
+        subnet_ipv4_pool: Option<String>,
+        /// The IPAM pool every subnet takes its IPv6 range from, and how long
+        /// those ranges are.
+        subnet_ipv6_pool: Option<(String, u8)>,
+    },
+    /// An explicit `subnets` list.
+    Listed,
+}
+
+/// How a live VPC fills a Network.
 pub struct Plan<'a> {
-    /// Zone letters, sorted.
+    pub form: Form,
+    /// Letters of every zone that holds a subnet, sorted.
     pub zones: Vec<String>,
-    /// Zone letter -> slot.
+    /// Zone letter -> slot. The layout form has both tiers in every zone.
     pub public: BTreeMap<String, Slot<'a>>,
     pub private: BTreeMap<String, Slot<'a>>,
-    pub public_netmask: u8,
-    pub private_netmask: u8,
     pub ipv4: Ipv4,
     pub ipv6: Ipv6,
-    /// The IPAM pool every subnet takes its IPv4 range from. `None` when the
-    /// ranges are the ones computed from the VPC range.
-    pub subnet_ipv4_pool: Option<String>,
-    /// The IPAM pool every subnet takes its IPv6 range from, and how long
-    /// those ranges are.
-    pub subnet_ipv6_pool: Option<(String, u8)>,
-    pub igw: &'a Gateway,
-    /// Present exactly when the VPC has an IPv6 range.
+    /// Present exactly when there is a public subnet.
+    pub igw: Option<&'a Gateway>,
+    /// Present exactly when the VPC has an IPv6 range and a private subnet.
     pub eigw: Option<&'a Gateway>,
     pub nat: Nat<'a>,
 }
 
 impl<'a> Plan<'a> {
-    /// Every subnet slot under its external-name key (`public-a`, `private-b`).
-    pub fn slots(&self) -> Vec<(String, &Slot<'a>)> {
-        let public = self.public.iter().map(|(zone, slot)| (format!("public-{zone}"), slot));
-        let private = self.private.iter().map(|(zone, slot)| (format!("private-{zone}"), slot));
+    /// Every subnet slot with its tier (`public`, `private`) and zone letter.
+    pub fn slots(&self) -> Vec<(&'static str, &str, &Slot<'a>)> {
+        let public = self.public.iter().map(|(zone, slot)| ("public", zone.as_str(), slot));
+        let private = self.private.iter().map(|(zone, slot)| ("private", zone.as_str(), slot));
         public.chain(private).collect()
     }
 
@@ -181,14 +235,16 @@ impl<'a> Plan<'a> {
         self.tables().into_iter().find(|(_, table)| table.id == id).map(|(key, _)| key)
     }
 
-    /// The routes the layout renders into a route table: (destination, target).
+    /// The routes the package renders into a route table: (destination, target).
     pub fn routes(&self, table_key: &str) -> Vec<(String, String)> {
         let mut routes = Vec::new();
         match table_key.strip_prefix("private-") {
             None => {
-                routes.push((ANY_IPV4.to_string(), self.igw.id.clone()));
-                if self.eigw.is_some() {
-                    routes.push((ANY_IPV6.to_string(), self.igw.id.clone()));
+                if let Some(igw) = self.igw {
+                    routes.push((ANY_IPV4.to_string(), igw.id.clone()));
+                    if !matches!(self.ipv6, Ipv6::None) {
+                        routes.push((ANY_IPV6.to_string(), igw.id.clone()));
+                    }
                 }
             }
             Some(zone) => {
@@ -261,19 +317,23 @@ fn ipv6_range(text: &str) -> Option<(Ipv6Addr, u8)> {
     Some((address.parse().ok()?, length.parse().ok()?))
 }
 
-/// Decides whether the VPC fits. `Err` is the reason, written for its owner
-/// and phrased to follow the VPC's id ("vpc-1 has ...").
+/// The pool that lists this range for this resource, if a scanned one does.
+fn source<'p>(pools: &Pools<'p>, bundle: &Bundle, region: &str, kind: &str, id: &str, cidr: &str) -> Option<Source<'p>> {
+    pools.source(&Holder {
+        kind,
+        id,
+        account: bundle.account,
+        region,
+        cidr,
+    })
+}
+
+type Slots<'a> = BTreeMap<String, Slot<'a>>;
+
+/// Decides whether the VPC fits, and in which form. `Err` is the reason,
+/// written for its owner and phrased to follow the VPC's id ("vpc-1 has ...").
 pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<Plan<'a>, String> {
     let vpc = bundle.vpc;
-    let source = |kind: &str, id: &str, cidr: &str| {
-        pools.source(&Holder {
-            kind,
-            id,
-            account: bundle.account,
-            region,
-            cidr,
-        })
-    };
 
     // Rule 1.
     match (vpc.dns_support, vpc.dns_hostnames) {
@@ -290,7 +350,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     }
 
     // Rule 1: a range a pool lists is stated as that pool and its length.
-    let ipv4 = match source("vpc", &vpc.id, &vpc.cidr) {
+    let ipv4 = match source(pools, bundle, region, "vpc", &vpc.id, &vpc.cidr) {
         Some(found) => Ipv4::Pool {
             pool: found.pool.id.clone(),
             netmask: netmask(&vpc.cidr)
@@ -299,45 +359,42 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         None => Ipv4::Stated,
     };
 
-    // Rule 6.
+    // Rule 6, L3.
     let names_its_pool = "a Network names the pool it takes its range from";
     let ipv6 = match vpc.ipv6.as_slice() {
         [] => Ipv6::None,
         [block] if block.pool.eq_ignore_ascii_case("amazon") => Ipv6::Amazon,
-        [block] if block.pool.eq_ignore_ascii_case(IPAM_MANAGED) => match source("vpc", &vpc.id, &block.cidr) {
-            Some(found) if !found.public => Ipv6::Pool {
-                pool: found.pool.id.clone(),
-                netmask: netmask(&block.cidr)
-                    .ok_or_else(|| format!("has an IPv6 range ({}) the scan cannot make sense of", block.cidr))?,
-            },
-            Some(found) => {
-                return Err(format!(
-                    "its IPv6 range {} is a public one from IPAM pool {}. The Network package can take such a range (ipam.ipv6Gua), but a Foundation network passes only ipam.ipv4 and ipam.ipv6Ula on to it",
-                    block.cidr, found.pool.id
-                ));
-            }
-            None if !pools.scanned => {
-                return Err(format!(
-                    "its IPv6 range {} comes from an IPAM pool, and which pool is unknown because IPAM was not scanned (--only left it out); {names_its_pool}",
-                    block.cidr
-                ));
-            }
-            None => {
-                let unread = pools.unread(region);
-                return Err(if unread.is_empty() {
-                    format!(
-                        "its IPv6 range {} comes from an IPAM pool, but no IPAM pool this scan read lists it, so the pool belongs to an IPAM outside the scan (owned by an account, or homed in a region, that was not scanned); {names_its_pool}",
+        [block] if block.pool.eq_ignore_ascii_case(IPAM_MANAGED) => {
+            match source(pools, bundle, region, "vpc", &vpc.id, &block.cidr) {
+                Some(found) => Ipv6::Pool {
+                    pool: found.pool.id.clone(),
+                    netmask: netmask(&block.cidr)
+                        .ok_or_else(|| format!("has an IPv6 range ({}) the scan cannot make sense of", block.cidr))?,
+                    public: found.public,
+                },
+                None if !pools.scanned => {
+                    return Err(format!(
+                        "its IPv6 range {} comes from an IPAM pool, and which pool is unknown because IPAM was not scanned (--only left it out); {names_its_pool}",
                         block.cidr
-                    )
-                } else {
-                    format!(
-                        "its IPv6 range {} comes from an IPAM pool, and the scan could not read what {} gave out, so it cannot tell which pool; {names_its_pool}",
-                        block.cidr,
-                        unread.join(", ")
-                    )
-                });
+                    ));
+                }
+                None => {
+                    let unread = pools.unread(region);
+                    return Err(if unread.is_empty() {
+                        format!(
+                            "its IPv6 range {} comes from an IPAM pool, but no IPAM pool this scan read lists it, so the pool belongs to an IPAM outside the scan (owned by an account, or homed in a region, that was not scanned); {names_its_pool}",
+                            block.cidr
+                        )
+                    } else {
+                        format!(
+                            "its IPv6 range {} comes from an IPAM pool, and the scan could not read what {} gave out, so it cannot tell which pool; {names_its_pool}",
+                            block.cidr,
+                            unread.join(", ")
+                        )
+                    });
+                }
             }
-        },
+        }
         [block] => {
             return Err(format!(
                 "its IPv6 range {} comes from address pool \"{}\", which is neither Amazon's nor an IPAM pool; a Network takes its IPv6 range from one of those two",
@@ -350,18 +407,19 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     };
     let dual_stack = !matches!(ipv6, Ipv6::None);
 
+    // With no subnet listed a Network is in the layout form, which has some.
     if bundle.subnets.is_empty() {
-        return Err("has no subnets; a Network always has a public and a private subnet in each of its zones".to_string());
+        return Err("has no subnets; a Network always has some: with none listed it lays out a public and a private subnet in each of its zones".to_string());
     }
 
-    // Rules 2, 3, 8, 9: put every subnet in a slot. A subnet is public when
-    // its route table sends 0.0.0.0/0 to an internet gateway.
+    // Rules 3, 8, 9: put every subnet in a slot. A subnet is public when its
+    // route table sends 0.0.0.0/0 to an internet gateway.
     let mut public: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
     let mut private: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
     for subnet in bundle.subnets.iter().copied() {
         let zone = zone_letter(region, &subnet.zone).ok_or_else(|| {
             format!(
-                "subnet {} is in zone \"{}\", which is not a lettered availability zone of {region}; the layout only places subnets in those",
+                "subnet {} is in zone \"{}\", which is not a lettered availability zone of {region}; the scan only places subnets in those",
                 subnet.id, subnet.zone
             )
         })?;
@@ -378,7 +436,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
             })
             .ok_or_else(|| {
                 format!(
-                    "subnet {} has no route table association of its own (it follows the VPC's main route table); the layout associates every subnet with a route table explicitly",
+                    "subnet {} has no route table association of its own (it follows the VPC's main route table); a Network associates every subnet with a route table explicitly",
                     subnet.id
                 )
             })?;
@@ -391,18 +449,13 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         tier.entry(zone).or_default().push(slot);
     }
 
-    if public.is_empty() {
-        return Err("has only private subnets (none routes 0.0.0.0/0 to an internet gateway); a Network always has a public and a private subnet in each of its zones".to_string());
-    }
-    if private.is_empty() {
-        return Err("has only public subnets; a Network always has a public and a private subnet in each of its zones".to_string());
-    }
+    // Rule 2, L7.
     let single = |tier: &str, slots: BTreeMap<String, Vec<Slot<'a>>>| {
         let mut one_each = BTreeMap::new();
         for (zone, mut slots) in slots {
             if slots.len() > 1 {
                 return Err(format!(
-                    "has {} subnets in {region}{zone} that are {} {tier}; the Network layout holds one {tier} subnet per zone",
+                    "has {} subnets in {region}{zone} that are {} {tier}; a Network holds one {tier} subnet per zone: its layout has one, and of an explicit subnets list it can import only one route table association per tier and zone (routeTables.associationExternalNames.{tier}-{zone})",
                     slots.len(),
                     if slots.len() == 2 { "both" } else { "all" }
                 ));
@@ -411,18 +464,11 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         }
         Ok(one_each)
     };
-    let public = single("public", public)?;
-    let private = single("private", private)?;
-    for (has, lacks, zones, others) in [("public", "private", &public, &private), ("private", "public", &private, &public)] {
-        if let Some(zone) = zones.keys().find(|zone| !others.contains_key(*zone)) {
-            return Err(format!(
-                "has a {has} subnet but no {lacks} subnet in {region}{zone}; the Network layout holds one public and one private subnet in every zone it uses"
-            ));
-        }
-    }
-    let zones: Vec<String> = public.keys().cloned().collect();
+    let public: Slots<'a> = single("public", public)?;
+    let private: Slots<'a> = single("private", private)?;
 
-    let public_table = public[&zones[0]].table;
+    // Rule 8, L4.
+    let public_table = public.values().next().map(|slot| slot.table);
     let public_tables: Vec<&str> = {
         let mut ids: Vec<&str> = public.values().map(|slot| slot.table.id.as_str()).collect();
         ids.sort();
@@ -431,16 +477,17 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     };
     if public_tables.len() > 1 {
         return Err(format!(
-            "its public subnets use {} route tables ({}); the Network layout holds one public route table for all of them",
+            "its public subnets use {} route tables ({}); a Network holds one public route table for all of them",
             public_tables.len(),
             public_tables.join(", ")
         ));
     }
+    // Rule 9, L5.
     let mut private_tables: BTreeMap<&str, &str> = BTreeMap::new();
     for (zone, slot) in &private {
         if let Some(other) = private_tables.insert(slot.table.id.as_str(), zone.as_str()) {
             return Err(format!(
-                "the private subnets in {region}{other} and {region}{zone} share route table {}; the Network layout holds one private route table per zone",
+                "the private subnets in {region}{other} and {region}{zone} share route table {}; a Network holds one private route table per zone",
                 slot.table.id
             ));
         }
@@ -449,33 +496,140 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     // Rule 5.
     if let Some(slot) = public.values().find(|slot| !slot.subnet.map_public_ip) {
         return Err(format!(
-            "public subnet {} does not give instances a public IP on launch; the Network layout turns that on for every public subnet",
+            "public subnet {} does not give instances a public IP on launch; a Network turns that on for every public subnet",
             slot.subnet.id
         ));
     }
     if let Some(slot) = private.values().find(|slot| slot.subnet.map_public_ip) {
         return Err(format!(
-            "private subnet {} gives instances a public IP on launch; the Network layout turns that off for every private subnet",
+            "private subnet {} gives instances a public IP on launch; a Network turns that off for every private subnet",
             slot.subnet.id
         ));
     }
 
+    // Rules 7 and 8, L4. A public table routes to an internet gateway by definition.
+    let igw = match public_table {
+        None => None,
+        Some(table) => {
+            let id = target(table, ANY_IPV4).unwrap_or_default();
+            let igw = bundle.igws.iter().copied().find(|igw| igw.id == id).ok_or_else(|| {
+                format!(
+                    "its public route table {} routes to internet gateway {id}, which is not attached to this VPC",
+                    table.id
+                )
+            })?;
+            if dual_stack && target(table, ANY_IPV6) != Some(id) {
+                return Err(format!(
+                    "has an IPv6 range, but its public route table {} does not send ::/0 to the internet gateway; a Network always adds that route",
+                    table.id
+                ));
+            }
+            Some(igw)
+        }
+    };
+
+    // Rule 10, L5.
+    let mut eigw = None;
+    if dual_stack {
+        for (zone, slot) in &private {
+            let found = target(slot.table, ANY_IPV6)
+                .and_then(|id| bundle.eigws.iter().copied().find(|eigw| eigw.id == id));
+            match (found, eigw) {
+                (Some(found), None) => eigw = Some(found),
+                (Some(found), Some(first)) if found.id == first.id => {}
+                (Some(_), Some(_)) => {
+                    return Err("its private route tables use more than one egress-only internet gateway; a Network has one".to_string());
+                }
+                (None, _) => {
+                    return Err(format!(
+                        "has an IPv6 range, but the private route table in {region}{zone} ({}) does not send ::/0 to an egress-only internet gateway of this VPC; a Network always adds that route",
+                        slot.table.id
+                    ));
+                }
+            }
+        }
+    }
+
+    let form = match layout_form(region, bundle, pools, &public, &private, &ipv6) {
+        Ok(form) => form,
+        Err(layout) => match listed_form(&public, &private) {
+            Ok(()) => Form::Listed,
+            Err(listed) => {
+                return Err(format!(
+                    "{layout}. A Network with an explicit subnets list cannot hold this VPC either: {listed}"
+                ));
+            }
+        },
+    };
+
+    let zones: BTreeSet<&String> = public.keys().chain(private.keys()).collect();
+    let mut plan = Plan {
+        form,
+        zones: zones.into_iter().cloned().collect(),
+        public,
+        private,
+        ipv4,
+        ipv6,
+        igw,
+        eigw,
+        nat: Nat::Off,
+    };
+    plan.nat = place_nat(region, &plan, &bundle.nats);
+    Ok(plan)
+}
+
+/// Rules 2, 4 and 6: do the subnets sit where the layout form puts them? Also
+/// refuses what a Foundation network, the only user of this form, cannot say.
+fn layout_form(
+    region: &str,
+    bundle: &Bundle,
+    pools: &Pools,
+    public: &Slots,
+    private: &Slots,
+    ipv6: &Ipv6,
+) -> Result<Form, String> {
+    let vpc = bundle.vpc;
+    if let Ipv6::Pool { pool, public: true, .. } = ipv6 {
+        return Err(format!(
+            "its IPv6 range {} is a public one from IPAM pool {pool}. The Network package can take such a range (ipam.ipv6Gua), but a Foundation network passes only ipam.ipv4 and ipam.ipv6Ula on to it",
+            vpc.ipv6[0].cidr
+        ));
+    }
+
+    // Rule 2.
+    if public.is_empty() {
+        return Err("has only private subnets (none routes 0.0.0.0/0 to an internet gateway); the Network layout always has a public and a private subnet in each of its zones".to_string());
+    }
+    if private.is_empty() {
+        return Err("has only public subnets; the Network layout always has a public and a private subnet in each of its zones".to_string());
+    }
+    for (has, lacks, zones, others) in [("public", "private", public, private), ("private", "public", private, public)] {
+        if let Some(zone) = zones.keys().find(|zone| !others.contains_key(*zone)) {
+            return Err(format!(
+                "has a {has} subnet but no {lacks} subnet in {region}{zone}; the Network layout holds one public and one private subnet in every zone it uses"
+            ));
+        }
+    }
+    let zones: Vec<&String> = public.keys().collect();
+
     // Rules 4 and 6.
-    let netmask_of = |slots: &BTreeMap<String, Slot<'a>>| {
-        let subnet = slots[&zones[0]].subnet;
+    let netmask_of = |slots: &Slots| {
+        let subnet = slots[zones[0]].subnet;
         netmask(&subnet.cidr).ok_or_else(|| format!("subnet {} has no IPv4 range; the Network layout gives every subnet one", subnet.id))
     };
-    let public_netmask = netmask_of(&public)?;
-    let private_netmask = netmask_of(&private)?;
+    let public_netmask = netmask_of(public)?;
+    let private_netmask = netmask_of(private)?;
 
     // Subnets take their ranges from a pool all together or not at all.
     let mut ipv4_from: BTreeSet<Option<&str>> = BTreeSet::new();
     let mut ipv6_from: BTreeSet<Option<(&str, u8)>> = BTreeSet::new();
     for subnet in public.values().chain(private.values()).map(|slot| slot.subnet) {
-        ipv4_from.insert(source("subnet", &subnet.id, &subnet.cidr).map(|found| found.pool.id.as_str()));
+        ipv4_from.insert(
+            source(pools, bundle, region, "subnet", &subnet.id, &subnet.cidr).map(|found| found.pool.id.as_str()),
+        );
         ipv6_from.insert(match subnet.ipv6_cidrs.as_slice() {
             [] => None,
-            [cidr] => source("subnet", &subnet.id, cidr)
+            [cidr] => source(pools, bundle, region, "subnet", &subnet.id, cidr)
                 .map(|found| (found.pool.id.as_str(), netmask(cidr).unwrap_or_default())),
             ranges => {
                 return Err(format!(
@@ -499,7 +653,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         }
     };
 
-    for (index, zone) in zones.iter().enumerate() {
+    for (index, zone) in zones.iter().copied().enumerate() {
         for (tier, slot, third_octet, length, amazon_index) in [
             ("public", &public[zone], index, public_netmask, index),
             ("private", &private[zone], 16 * (index + 1), private_netmask, index + zones.len()),
@@ -540,7 +694,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
             } else if subnet_ipv4_pool.is_some() {
                 Err("the Network layout gives subnets that take their IPv4 range from an IPAM pool an IPv6 range only from an IPAM pool as well")
             } else {
-                match (&ipv6, tier) {
+                match (ipv6, tier) {
                     (Ipv6::None, _) => Err("its VPC has no IPv6 range, and the Network layout then gives no subnet one"),
                     (Ipv6::Amazon, _) => Ok(amazon_index),
                     (Ipv6::Pool { .. }, "public") => Err("the VPC's IPv6 range is a private one from an IPAM pool, and the Network layout then gives only the private subnets an IPv6 range"),
@@ -585,65 +739,53 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         }
     }
 
-    // Rules 7 and 8. The public table routes to an internet gateway by definition.
-    let igw_id = target(public_table, ANY_IPV4).unwrap_or_default();
-    let igw = bundle.igws.iter().copied().find(|igw| igw.id == igw_id).ok_or_else(|| {
-        format!(
-            "its public route table {} routes to internet gateway {igw_id}, which is not attached to this VPC",
-            public_table.id
-        )
-    })?;
-
-    // Rule 10.
-    let mut eigw = None;
-    if dual_stack {
-        if target(public_table, ANY_IPV6) != Some(igw_id) {
-            return Err(format!(
-                "has an IPv6 range, but its public route table {} does not send ::/0 to the internet gateway; the Network layout always adds that route",
-                public_table.id
-            ));
-        }
-        for (zone, slot) in &private {
-            let found = target(slot.table, ANY_IPV6)
-                .and_then(|id| bundle.eigws.iter().copied().find(|eigw| eigw.id == id));
-            match (found, eigw) {
-                (Some(found), None) => eigw = Some(found),
-                (Some(found), Some(first)) if found.id == first.id => {}
-                (Some(_), Some(_)) => {
-                    return Err("its private route tables use more than one egress-only internet gateway; the Network layout has one".to_string());
-                }
-                (None, _) => {
-                    return Err(format!(
-                        "has an IPv6 range, but the private route table in {region}{zone} ({}) does not send ::/0 to an egress-only internet gateway of this VPC; the Network layout always adds that route",
-                        slot.table.id
-                    ));
-                }
-            }
-        }
-    }
-
-    let mut plan = Plan {
-        zones,
-        public,
-        private,
+    Ok(Form::Layout {
         public_netmask,
         private_netmask,
-        ipv4,
-        ipv6,
         subnet_ipv4_pool,
         subnet_ipv6_pool,
-        igw,
-        eigw,
-        nat: Nat::Off,
-    };
-    plan.nat = place_nat(region, &plan, &bundle.nats);
-    Ok(plan)
+    })
 }
 
-/// Rule 11.
+/// L1 and L2: can an explicit `subnets` list say each subnet as it is? What
+/// the list does not constrain (zones, tiers, ranges) needs no check, and the
+/// rest of the listed form is what `classify` checks for both forms.
+fn listed_form(public: &Slots, private: &Slots) -> Result<(), String> {
+    let tiers = [("public", public), ("private", private)];
+    for (tier, slot) in tiers.iter().flat_map(|(tier, slots)| slots.values().map(move |slot| (tier, slot))) {
+        let subnet = slot.subnet;
+        if subnet.cidr.is_empty() {
+            return Err(format!(
+                "{tier} subnet {} has no IPv4 range, and a Network renders nothing for a listed subnet without one",
+                subnet.id
+            ));
+        }
+        if let Some(cidr) = subnet.ipv6_cidrs.first() {
+            return Err(format!(
+                "{tier} subnet {} has IPv6 range {cidr}, and a Network gives a listed subnet no IPv6 range (it accepts subnets[].ipv6 and renders nothing from it)",
+                subnet.id
+            ));
+        }
+        if subnet.assign_ipv6 {
+            return Err(format!(
+                "{tier} subnet {} assigns IPv6 addresses on creation, and a Network never turns that on for a listed subnet",
+                subnet.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rule 11, L6.
 fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<'a> {
     if nats.is_empty() {
         return Nat::Off;
+    }
+    if plan.private.is_empty() {
+        return Nat::Unplaced(
+            "the VPC has no private subnet, and a Network only has NAT gateways when it has public and private subnets both"
+                .to_string(),
+        );
     }
     let mut by_zone: BTreeMap<String, &'a NatGateway> = BTreeMap::new();
     for nat in nats.iter().copied() {
@@ -652,19 +794,19 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
         }
         if nat.regional {
             return Nat::Unplaced(format!(
-                "NAT gateway {} is a regional NAT gateway (one gateway for every zone) and the Network layout only has NAT gateways that sit in one public subnet",
+                "NAT gateway {} is a regional NAT gateway (one gateway for every zone) and a Network only has NAT gateways that sit in one public subnet",
                 nat.id
             ));
         }
         if nat.connectivity != "public" {
             return Nat::Unplaced(format!(
-                "NAT gateway {} is a {} NAT gateway and the Network layout only has public ones",
+                "NAT gateway {} is a {} NAT gateway and a Network only has public ones",
                 nat.id, nat.connectivity
             ));
         }
         if nat.allocation_ids.len() != 1 {
             return Nat::Unplaced(format!(
-                "NAT gateway {} has {} elastic IPs and the Network layout gives each NAT gateway one",
+                "NAT gateway {} has {} elastic IPs and a Network gives each NAT gateway one",
                 nat.id,
                 nat.allocation_ids.len()
             ));
@@ -676,34 +818,41 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
             .map(|(zone, _)| zone.clone());
         let Some(zone) = zone else {
             return Nat::Unplaced(format!(
-                "NAT gateway {} is not in a public subnet, where the Network layout puts NAT gateways",
+                "NAT gateway {} is not in a public subnet, where a Network puts NAT gateways",
                 nat.id
             ));
         };
         if by_zone.insert(zone.clone(), nat).is_some() {
             return Nat::Unplaced(format!(
-                "{region}{zone} has more than one NAT gateway and the Network layout has at most one per zone"
+                "{region}{zone} has more than one NAT gateway and a Network has at most one per zone"
             ));
         }
     }
 
-    let sends_to = |zone: &str, nat: &NatGateway| target(plan.private[zone].table, ANY_IPV4) == Some(nat.id.as_str());
+    let default_route = |zone: &str| target(plan.private[zone].table, ANY_IPV4);
     // One gateway that every private route table uses is SingleAz, wherever it
     // sits; gateways beside it that no route table uses are its "additional"
     // ones. With one zone this is also what HighlyAvailable renders; SingleAz
     // is the default.
     let single = by_zone
         .iter()
-        .find(|(_, nat)| plan.zones.iter().all(|zone| sends_to(zone, nat)))
+        .find(|(_, nat)| plan.private.keys().all(|zone| default_route(zone) == Some(nat.id.as_str())))
         .map(|(zone, _)| zone.clone());
     if single.is_some() {
         return Nat::Placed { strategy: "SingleAz", single, by_zone };
     }
-    if by_zone.len() == plan.zones.len() && plan.zones.iter().all(|zone| sends_to(zone, by_zone[zone.as_str()])) {
+    // HighlyAvailable puts a gateway in every zone with a public subnet. A
+    // private route table uses the one in its own zone, and none at all where
+    // its zone has no public subnet (only the listed form has such zones).
+    let uses_its_own = |zone: &String| match by_zone.get(zone) {
+        Some(nat) => default_route(zone) == Some(nat.id.as_str()),
+        None => !default_route(zone).is_some_and(|target| target.starts_with("nat-")),
+    };
+    if by_zone.len() == plan.public.len() && plan.private.keys().all(uses_its_own) {
         return Nat::Placed { strategy: "HighlyAvailable", single: None, by_zone };
     }
     Nat::Unplaced(format!(
-        "there {} for {} zone(s), and the private route tables neither all send 0.0.0.0/0 to the same one nor each to the one in their own zone; the Network layout has either one NAT gateway that every private route table uses or one in every zone, each used by its zone's route table",
+        "there {} for {} zone(s), and the private route tables neither all send 0.0.0.0/0 to the same one nor each to the one in their own zone; a Network has either one NAT gateway that every private route table uses or one in every zone, each used by its zone's route table",
         if by_zone.len() == 1 { "is 1 NAT gateway".to_string() } else { format!("are {} NAT gateways", by_zone.len()) },
         plan.zones.len()
     ))
