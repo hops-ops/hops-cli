@@ -97,6 +97,15 @@ pub struct ScanArgs {
     /// define, the one under --packages-dir (repeatable)
     #[arg(long = "package", value_name = "DIR", requires = "plan")]
     pub packages: Vec<PathBuf>,
+
+    /// A Terraform state file that manages some of what is scanned
+    /// (repeatable): a state file as Terraform or OpenTofu writes it, or as
+    /// `terraform state pull` or `terraform show -json` prints it. The scan
+    /// then writes report/leave-terraform.md: what the generated files take
+    /// over from Terraform, the steps that make Terraform forget those
+    /// without destroying them, and what stays in Terraform and why.
+    #[arg(long = "terraform-state", value_name = "FILE")]
+    pub terraform_state: Vec<PathBuf>,
 }
 
 /// Everything one scan produced, before it is written anywhere.
@@ -107,6 +116,9 @@ pub(crate) struct ScanResult {
     pub unread: Vec<Unread>,
     /// The plan check, when `--plan` asked for it.
     pub plan: Option<verify::PlanReport>,
+    /// What becomes of the resources Terraform manages, when
+    /// `--terraform-state` gave its state.
+    pub terraform: Option<tfstate::LeavePlan>,
 }
 
 pub(crate) struct ScanOptions<'a> {
@@ -138,6 +150,13 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
     };
 
     let concurrency = usize::from(args.concurrency);
+
+    // Before the scan: a file that is not Terraform state should not cost a scan.
+    let terraform = match args.terraform_state.is_empty() {
+        true => None,
+        // As text: the error names the file and what is wrong with it.
+        false => Some(tfstate::load(&args.terraform_state).map_err(|error| error.to_string())?),
+    };
 
     // Before the scan: a missing tool or package should not cost a scan.
     let checker = match args.plan {
@@ -182,6 +201,10 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
         result.plan = Some(checker.check(&result));
     }
+    // After the plan check: only what it proved exact is handed over.
+    if let Some(terraform) = &terraform {
+        result.terraform = Some(terraform.leave_plan(&result.ledger, result.plan.as_ref()));
+    }
 
     write_output(&args.output, &result)?;
 
@@ -198,6 +221,16 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
     }
     if let Some(plan) = &result.plan {
         log::info!("Plan check: {}", plan.headline.sentence());
+    }
+    if let Some(terraform) = &result.terraform {
+        let summary = terraform.summary();
+        log::info!(
+            "Terraform state: {} of {} managed AWS resources are taken over, {} stay; see {}/report/leave-terraform.md",
+            summary.taken_over,
+            summary.managed,
+            summary.stay,
+            args.output.display()
+        );
     }
     log::info!("Wrote {}", args.output.display());
     log::info!("Read {}/report/report.md first", args.output.display());
@@ -316,6 +349,7 @@ pub(crate) fn scan_with(
         ledger: out.ledger,
         unread: ctx.unread(),
         plan: None,
+        terraform: None,
     })
 }
 
@@ -343,6 +377,9 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
     )?;
     if let Some(plan) = &result.plan {
         fs::write(report_dir.join("plan.md"), plan.markdown())?;
+    }
+    if let Some(terraform) = &result.terraform {
+        fs::write(report_dir.join("leave-terraform.md"), terraform.markdown())?;
     }
     fs::write(
         report_dir.join("inventory.json"),

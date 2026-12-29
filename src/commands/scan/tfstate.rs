@@ -1,6 +1,6 @@
 //! Terraform state, read so a team can leave Terraform without rebuilding:
-//! which Terraform address manages each live AWS resource, and the steps that
-//! hand the adopted ones to Hops without destroying anything.
+//! which Terraform address manages each live AWS resource the scan saw, and
+//! the steps that hand the adopted ones to Hops without destroying anything.
 //!
 //! Assumptions, and what happens outside them:
 //! - Input is state format version 4 (Terraform 0.12+, OpenTofu), as a local
@@ -16,55 +16,101 @@
 //! - A resource is the AWS provider's when its provider source ends in
 //!   `/aws`. Resources of other providers (`awscc` included) are counted,
 //!   never identified.
-//! - Ledger ids in [`TABLE`] are globally unique (AWS ids and ARNs), except
-//!   the kinds in [`SCOPED`], whose ids repeat per account and region.
-//! - An id that matches more than one address in the state (a resource
+//! - [`TABLE`] follows the ledger: a test scans the demo organization and
+//!   fails when a ledger kind has neither a Terraform type here nor a reason
+//!   in [`NO_TERRAFORM`], or when the plan check's registry imports a kind
+//!   through a Terraform type this table does not tie to it.
+//! - Ledger ids are globally unique (AWS ids and ARNs), except the kinds in
+//!   [`SCOPED`], whose ids repeat per account and region.
+//! - A ledger resource that more than one address claims to be (a resource
 //!   imported into two states, a copy of a state under another lineage, a
-//!   scoped id whose region the state does not record) is never guessed:
-//!   `address_of` answers `None` and the plan lists the candidates.
+//!   scoped id whose region the state does not record) is never guessed: it
+//!   is not handed over, and the plan lists the candidates.
+//! - Some Terraform resources are pieces of one ledger resource: a route of
+//!   a route table, a policy attachment of a role. A piece goes where its
+//!   owner goes, unless the ledger accounts for the piece itself (a route
+//!   the scan reported as not fitting stays, with that reason). A piece that
+//!   names its owner only by name (`aws_iam_role_policy_attachment.role`)
+//!   finds it through the owner's resource in the same state and the same
+//!   provider configuration; with the owner in another state, or the name
+//!   used twice, the piece counts as not seen by the scan.
+//! - With a plan check, an adopted resource is handed over only when the
+//!   check proved it exact. There is no way to override that here.
 //! - `removed` blocks cannot name one instance of a `count`/`for_each`
 //!   resource (checked against Terraform 1.17), so a resource whose instances
-//!   were only partly adopted is handed over with `terraform state rm` alone.
+//!   are only partly handed over gets `terraform state rm` alone.
 //! - Not handled: `attributes_flat` (state last written by Terraform 0.11 and
 //!   never refreshed) gives a resource without identifier, which is listed as
-//!   staying in Terraform. Routes written inline in an `aws_route_table` are
+//!   not seen by the scan. Routes written inline in an `aws_route_table` are
 //!   part of that resource and have no address of their own.
 
-// Wired into the scan pipeline and the command line by the lead on merge.
-#![allow(dead_code)]
-
-use super::core::Resource;
+use super::core::{Disposition, Ledger, Resource};
+use super::verify::{PlanReport, Status};
+use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::PathBuf;
 
+/// How a Terraform resource type relates to the ledger kind of its row.
+#[derive(Clone, Copy, Debug)]
+enum Tie {
+    /// It is that ledger resource.
+    Is,
+    /// It is a piece of that ledger resource, whose id it spells.
+    PartOf,
+    /// A piece that names its owner by something else than the ledger id.
+    /// `(the owner's Terraform type, how the owner spells that name)`: the
+    /// owner is the one resource of that type, in the same state and
+    /// provider configuration, whose spelling equals this row's.
+    PartVia(&'static str, &'static str),
+}
+
+struct Row {
+    tf_type: &'static str,
+    kind: &'static str,
+    tie: Tie,
+    /// Spellings from the resource's state attributes (`{attribute}`); a
+    /// later one is another spelling of the same thing.
+    forms: &'static [&'static str],
+}
+
+const fn is(tf_type: &'static str, kind: &'static str, forms: &'static [&'static str]) -> Row {
+    Row { tf_type, kind, tie: Tie::Is, forms }
+}
+
+const fn part(tf_type: &'static str, kind: &'static str, forms: &'static [&'static str]) -> Row {
+    Row { tf_type, kind, tie: Tie::PartOf, forms }
+}
+
 /// Terraform resource type -> ledger kind -> how the ledger id of that kind
-/// is spelled from the resource's state attributes (`{attribute}`). The first
-/// form is the id the scan domains use; a second form is another spelling of
-/// the same resource. Nothing else is ever read from a resource's attributes.
-const TABLE: &[(&str, &str, &[&str])] = &[
-    ("aws_organizations_organization", "organizations:organization", &["{id}"]),
-    ("aws_organizations_organizational_unit", "organizations:organizational-unit", &["{id}"]),
-    ("aws_organizations_account", "organizations:account", &["{id}"]),
-    (
-        "aws_organizations_delegated_administrator",
-        "organizations:delegated-administrator",
-        &["{account_id}/{service_principal}"],
-    ),
-    ("aws_vpc", "ec2:vpc", &["{id}"]),
-    ("aws_default_vpc", "ec2:vpc", &["{id}"]),
-    ("aws_vpc_ipv4_cidr_block_association", "ec2:vpc-cidr-block-association", &["{id}"]),
-    ("aws_vpc_ipv6_cidr_block_association", "ec2:vpc-cidr-block-association", &["{id}"]),
-    ("aws_subnet", "ec2:subnet", &["{id}"]),
-    ("aws_default_subnet", "ec2:subnet", &["{id}"]),
-    ("aws_route_table", "ec2:route-table", &["{id}"]),
-    ("aws_default_route_table", "ec2:route-table", &["{id}"]),
-    ("aws_route_table_association", "ec2:route-table-association", &["{id}"]),
-    ("aws_main_route_table_association", "ec2:route-table-association", &["{id}"]),
-    // Exactly one of the three destinations is set on a route.
-    (
+/// is spelled from the resource's state attributes. The ledger ids are the
+/// ones the scan domains record; most are the provider's own `id`. Nothing
+/// else is ever read from a resource's attributes.
+///
+/// Attribute names are checked against the provider's schema
+/// (`upbound/terraform-provider-aws` at 70894c6370d2, a fork that tracks
+/// `hashicorp/terraform-provider-aws`).
+const TABLE: &[Row] = &[
+    is("aws_organizations_organization", "organizations:organization", &["{id}"]),
+    is("aws_organizations_organizational_unit", "organizations:organizational-unit", &["{id}"]),
+    is("aws_organizations_account", "organizations:account", &["{id}"]),
+    // `<account id>/<service principal>`.
+    is("aws_organizations_delegated_administrator", "organizations:delegated-administrator", &["{id}"]),
+    is("aws_vpc", "ec2:vpc", &["{id}"]),
+    is("aws_default_vpc", "ec2:vpc", &["{id}"]),
+    is("aws_vpc_ipv4_cidr_block_association", "ec2:vpc-cidr-block-association", &["{id}"]),
+    is("aws_vpc_ipv6_cidr_block_association", "ec2:vpc-cidr-block-association", &["{id}"]),
+    is("aws_subnet", "ec2:subnet", &["{id}"]),
+    is("aws_default_subnet", "ec2:subnet", &["{id}"]),
+    is("aws_route_table", "ec2:route-table", &["{id}"]),
+    is("aws_default_route_table", "ec2:route-table", &["{id}"]),
+    is("aws_route_table_association", "ec2:route-table-association", &["{id}"]),
+    is("aws_main_route_table_association", "ec2:route-table-association", &["{id}"]),
+    // The ledger has a route of its own only when it does not fit; every
+    // other route is a line of its table. Exactly one destination is set.
+    is(
         "aws_route",
         "ec2:route",
         &[
@@ -73,41 +119,72 @@ const TABLE: &[(&str, &str, &[&str])] = &[
             "{route_table_id}/{destination_prefix_list_id}",
         ],
     ),
-    ("aws_internet_gateway", "ec2:internet-gateway", &["{id}"]),
-    ("aws_egress_only_internet_gateway", "ec2:egress-only-internet-gateway", &["{id}"]),
-    ("aws_nat_gateway", "ec2:nat-gateway", &["{id}"]),
-    ("aws_eip", "ec2:elastic-ip", &["{allocation_id}", "{id}"]),
-    ("aws_vpc_endpoint", "ec2:vpc-endpoint", &["{id}"]),
-    ("aws_ec2_transit_gateway_vpc_attachment", "ec2:transit-gateway-vpc-attachment", &["{id}"]),
-    ("aws_flow_log", "ec2:flow-log", &["{id}"]),
-    ("aws_vpc_ipam", "ec2:ipam", &["{id}"]),
-    ("aws_vpc_ipam_scope", "ec2:ipam-scope", &["{id}"]),
-    ("aws_vpc_ipam_pool", "ec2:ipam-pool", &["{id}"]),
-    ("aws_vpc_ipam_pool_cidr", "ec2:ipam-pool-cidr", &["{cidr}_{ipam_pool_id}", "{id}"]),
-    ("aws_ram_resource_share", "ram:resource-share", &["{arn}", "{id}"]),
-    ("aws_ram_resource_association", "ram:resource-association", &["{resource_share_arn},{resource_arn}"]),
-    ("aws_ram_principal_association", "ram:principal-association", &["{resource_share_arn},{principal}"]),
-    ("aws_eks_cluster", "eks:cluster", &["{arn}"]),
-    ("aws_eks_node_group", "eks:nodegroup", &["{arn}"]),
-    ("aws_eks_addon", "eks:addon", &["{arn}"]),
-    ("aws_eks_access_entry", "eks:access-entry", &["{access_entry_arn}"]),
-    ("aws_eks_pod_identity_association", "eks:pod-identity-association", &["{association_arn}"]),
-    ("aws_iam_role", "iam:role", &["{arn}"]),
-    ("aws_iam_openid_connect_provider", "iam:oidc-provider", &["{arn}"]),
-    ("aws_kms_key", "kms:key", &["{arn}"]),
-    ("aws_ecr_pull_through_cache_rule", "ecr:pull-through-cache-rule", &["{ecr_repository_prefix}"]),
-    ("aws_ecr_repository_creation_template", "ecr:repository-creation-template", &["{prefix}"]),
-    ("aws_ecr_registry_scanning_configuration", "ecr:registry-scanning-configuration", &["{registry_id}"]),
-    ("aws_ssoadmin_permission_set", "sso:permission-set", &["{arn}"]),
-    (
-        "aws_ssoadmin_account_assignment",
-        "sso:account-assignment",
-        &["{permission_set_arn}/{target_id}/{principal_type}/{principal_id}"],
-    ),
-    ("aws_identitystore_group", "identitystore:group", &["{group_id}"]),
-    ("aws_identitystore_user", "identitystore:user", &["{user_id}"]),
-    ("aws_identitystore_group_membership", "identitystore:group-membership", &["{membership_id}"]),
+    part("aws_route", "ec2:route-table", &["{route_table_id}"]),
+    is("aws_internet_gateway", "ec2:internet-gateway", &["{id}"]),
+    is("aws_egress_only_internet_gateway", "ec2:egress-only-internet-gateway", &["{id}"]),
+    is("aws_nat_gateway", "ec2:nat-gateway", &["{id}"]),
+    is("aws_eip", "ec2:elastic-ip", &["{allocation_id}", "{id}"]),
+    is("aws_vpc_endpoint", "ec2:vpc-endpoint", &["{id}"]),
+    is("aws_ec2_transit_gateway_vpc_attachment", "ec2:transit-gateway-vpc-attachment", &["{id}"]),
+    is("aws_flow_log", "ec2:flow-log", &["{id}"]),
+    is("aws_vpc_ipam", "ec2:ipam", &["{id}"]),
+    is("aws_vpc_ipam_scope", "ec2:ipam-scope", &["{id}"]),
+    is("aws_vpc_ipam_pool", "ec2:ipam-pool", &["{id}"]),
+    // `<cidr>_<pool id>`.
+    is("aws_vpc_ipam_pool_cidr", "ec2:ipam-pool-cidr", &["{id}"]),
+    is("aws_ram_resource_share", "ram:resource-share", &["{arn}", "{id}"]),
+    // `<share ARN>,<resource ARN>` and `<share ARN>,<principal>`.
+    is("aws_ram_resource_association", "ram:resource-association", &["{id}"]),
+    is("aws_ram_principal_association", "ram:principal-association", &["{id}"]),
+    is("aws_eks_cluster", "eks:cluster", &["{arn}"]),
+    is("aws_eks_node_group", "eks:nodegroup", &["{arn}"]),
+    is("aws_eks_addon", "eks:addon", &["{arn}"]),
+    is("aws_eks_access_entry", "eks:access-entry", &["{access_entry_arn}"]),
+    // The association has its entry's cluster and principal, not its ARN.
+    Row {
+        tf_type: "aws_eks_access_policy_association",
+        kind: "eks:access-entry",
+        tie: Tie::PartVia("aws_eks_access_entry", "{cluster_name}:{principal_arn}"),
+        forms: &["{cluster_name}:{principal_arn}"],
+    },
+    is("aws_eks_pod_identity_association", "eks:pod-identity-association", &["{association_arn}"]),
+    is("aws_iam_role", "iam:role", &["{arn}"]),
+    // The attachment has its role's name, not its ARN.
+    Row {
+        tf_type: "aws_iam_role_policy_attachment",
+        kind: "iam:role",
+        tie: Tie::PartVia("aws_iam_role", "{name}"),
+        forms: &["{role}"],
+    },
+    is("aws_iam_policy", "iam:policy", &["{arn}"]),
+    is("aws_iam_openid_connect_provider", "iam:oidc-provider", &["{arn}"]),
+    is("aws_kms_key", "kms:key", &["{arn}"]),
+    part("aws_kms_alias", "kms:key", &["{target_key_arn}"]),
+    is("aws_ecr_pull_through_cache_rule", "ecr:pull-through-cache-rule", &["{ecr_repository_prefix}"]),
+    is("aws_ecr_repository_creation_template", "ecr:repository-creation-template", &["{prefix}"]),
+    is("aws_ecr_registry_scanning_configuration", "ecr:registry-scanning-configuration", &["{registry_id}"]),
+    is("aws_ssoadmin_permission_set", "sso:permission-set", &["{arn}"]),
+    // `<principal id>,<principal type>,<target id>,<target type>,<permission set ARN>,<instance ARN>`.
+    is("aws_ssoadmin_account_assignment", "sso:account-assignment", &["{id}"]),
+    // `<policy ARN>,<permission set ARN>,<instance ARN>`.
+    is("aws_ssoadmin_managed_policy_attachment", "sso:managed-policy-attachment", &["{id}"]),
+    // `<policy name>,<policy path>,<permission set ARN>,<instance ARN>`.
+    is("aws_ssoadmin_customer_managed_policy_attachment", "sso:customer-managed-policy-attachment", &["{id}"]),
+    // `<permission set ARN>,<instance ARN>`, both.
+    is("aws_ssoadmin_permission_set_inline_policy", "sso:permission-set-inline-policy", &["{id}"]),
+    is("aws_ssoadmin_permissions_boundary_attachment", "sso:permissions-boundary-attachment", &["{id}"]),
+    is("aws_identitystore_group", "identitystore:group", &["{group_id}"]),
+    is("aws_identitystore_user", "identitystore:user", &["{user_id}"]),
+    is("aws_identitystore_group_membership", "identitystore:group-membership", &["{membership_id}"]),
 ];
+
+/// Ledger kinds no Terraform resource type manages, and why. Only the test
+/// that holds [`TABLE`] to the ledger reads it.
+#[cfg(test)]
+const NO_TERRAFORM: &[(&str, &str)] = &[(
+    "sso:instance",
+    "an organization's Identity Center instance is enabled in the console; Terraform only reads it (`aws_ssoadmin_instances` is a data source)",
+)];
 
 /// Kinds whose ledger id repeats per account and region (an ECR prefix, a
 /// registry's account id). For these the account and region of the resource
@@ -138,6 +215,14 @@ impl fmt::Display for TfStateError {
 
 impl std::error::Error for TfStateError {}
 
+/// A ledger resource a Terraform object is, or is a piece of.
+#[derive(Clone, Debug, PartialEq)]
+struct Key {
+    kind: &'static str,
+    id: String,
+    part: bool,
+}
+
 /// One object Terraform manages. Holds identifiers only, never attributes.
 #[derive(Clone, Debug)]
 struct Instance {
@@ -149,9 +234,9 @@ struct Instance {
     modules: Vec<String>,
     tf_type: String,
     aws: bool,
-    kind: Option<&'static str>,
-    /// Every spelling of the ledger id from [`TABLE`] the state could give.
-    ids: Vec<String>,
+    /// Every spelling [`TABLE`] gives for what this object is, then for what
+    /// it is a piece of.
+    keys: Vec<Key>,
     account: Option<String>,
     region: Option<String>,
     /// A leftover of an interrupted replace that Terraform still means to destroy.
@@ -171,8 +256,8 @@ type At = (usize, usize);
 #[derive(Debug)]
 pub struct TfState {
     files: Vec<StateFile>,
-    /// kind -> ledger id -> where.
-    index: BTreeMap<&'static str, BTreeMap<String, Vec<At>>>,
+    /// kind -> ledger id -> where, and whether as a piece.
+    index: BTreeMap<&'static str, BTreeMap<String, Vec<(At, bool)>>>,
 }
 
 pub fn load(paths: &[PathBuf]) -> Result<TfState, TfStateError> {
@@ -203,12 +288,12 @@ pub fn load(paths: &[PathBuf]) -> Result<TfState, TfStateError> {
         files.push(StateFile { path: path.clone(), instances });
     }
 
-    let mut index: BTreeMap<&'static str, BTreeMap<String, Vec<At>>> = BTreeMap::new();
+    let mut index: BTreeMap<&'static str, BTreeMap<String, Vec<(At, bool)>>> = BTreeMap::new();
     for (file, state) in files.iter().enumerate() {
         for (position, instance) in state.instances.iter().enumerate() {
-            let Some(kind) = instance.kind else { continue };
-            for id in &instance.ids {
-                index.entry(kind).or_default().entry(id.clone()).or_default().push((file, position));
+            for key in &instance.keys {
+                let found = index.entry(key.kind).or_default().entry(key.id.clone()).or_default();
+                found.push(((file, position), key.part));
             }
         }
     }
@@ -222,27 +307,31 @@ fn read_document(document: &Value) -> Result<Vec<Instance>, String> {
     if top.contains_key("encrypted_data") {
         return Err("is encrypted OpenTofu state; give the decrypted state (`tofu state pull`)".to_string());
     }
+    let mut reader = Reader::default();
     if let Some(version) = top.get("version") {
-        return match version.as_u64() {
-            Some(4) if top.contains_key("lineage") => read_v4(top),
-            Some(4) | None => Err("is not a Terraform state file: `version` is not a number, or there is no `lineage`".to_string()),
-            Some(other) => Err(format!(
-                "is Terraform state format version {other}; only version 4 (Terraform 0.12 and later, OpenTofu) is read"
-            )),
-        };
-    }
-    if top.contains_key("format_version") {
+        match version.as_u64() {
+            Some(4) if top.contains_key("lineage") => read_v4(top, &mut reader)?,
+            Some(4) | None => {
+                return Err("is not a Terraform state file: `version` is not a number, or there is no `lineage`".to_string())
+            }
+            Some(other) => {
+                return Err(format!(
+                    "is Terraform state format version {other}; only version 4 (Terraform 0.12 and later, OpenTofu) is read"
+                ))
+            }
+        }
+    } else if top.contains_key("format_version") {
         if top.contains_key("planned_values") || top.contains_key("resource_changes") {
             return Err("is a Terraform plan, not a state; give `terraform show -json` without a plan file".to_string());
         }
-        let mut instances = Vec::new();
         // An empty state is shown as `{"format_version":"1.0"}`, with no values.
         if let Some(root) = top.get("values").and_then(|values| values.get("root_module")) {
-            read_show_module(root, "", &mut instances)?;
+            read_show_module(root, "", &mut reader)?;
         }
-        return Ok(instances);
+    } else {
+        return Err("is not a Terraform state file: it has neither `version` nor `format_version`".to_string());
     }
-    Err("is not a Terraform state file: it has neither `version` nor `format_version`".to_string())
+    Ok(reader.finish())
 }
 
 /// `resources` of a module or state: absent and `null` both mean none.
@@ -263,8 +352,7 @@ fn name_of<'v>(value: &'v Value, key: &str, place: &str) -> Result<&'v str, Stri
 }
 
 /// State format version 4, as Terraform and OpenTofu write it.
-fn read_v4(top: &Map<String, Value>) -> Result<Vec<Instance>, String> {
-    let mut instances = Vec::new();
+fn read_v4(top: &Map<String, Value>, reader: &mut Reader) -> Result<(), String> {
     for (number, resource) in list(top, "resources", "")?.iter().enumerate() {
         let place = format!("resources[{number}]");
         // Data sources are read, not managed; so is anything that is not `managed`.
@@ -288,7 +376,7 @@ fn read_v4(top: &Map<String, Value>) -> Result<Vec<Instance>, String> {
                     ))
                 }
             };
-            instances.push(instance_of(
+            reader.add(
                 format!("{prefix}{tf_type}.{name}{key}"),
                 module,
                 tf_type,
@@ -296,15 +384,15 @@ fn read_v4(top: &Map<String, Value>) -> Result<Vec<Instance>, String> {
                 provider,
                 instance.get("attributes").and_then(Value::as_object),
                 instance.get("deposed").is_some_and(Value::is_string),
-            ));
+            );
         }
     }
-    Ok(instances)
+    Ok(())
 }
 
 /// One module of `terraform show -json`, and the modules inside it. The depth
 /// of nesting is bounded by serde_json's own limit on parsing.
-fn read_show_module(module: &Value, module_address: &str, instances: &mut Vec<Instance>) -> Result<(), String> {
+fn read_show_module(module: &Value, module_address: &str, reader: &mut Reader) -> Result<(), String> {
     let place = if module_address.is_empty() { "the root module".to_string() } else { strip_keys(module_address) };
     let Some(module) = module.as_object() else {
         return Err(format!("is not a Terraform state file: {place} is not an object"));
@@ -314,7 +402,7 @@ fn read_show_module(module: &Value, module_address: &str, instances: &mut Vec<In
         if resource.get("mode").and_then(Value::as_str) != Some("managed") {
             continue;
         }
-        instances.push(instance_of(
+        reader.add(
             name_of(resource, "address", &place)?.to_string(),
             module_address,
             name_of(resource, "type", &place)?,
@@ -322,64 +410,114 @@ fn read_show_module(module: &Value, module_address: &str, instances: &mut Vec<In
             resource.get("provider_name").and_then(Value::as_str).unwrap_or_default(),
             resource.get("values").and_then(Value::as_object),
             resource.get("deposed_key").is_some_and(Value::is_string),
-        ));
+        );
     }
     for (number, child) in list(module, "child_modules", "")?.iter().enumerate() {
         let address = name_of(child, "address", &format!("child module {number} of {place}"))?;
-        read_show_module(child, address, instances)?;
+        read_show_module(child, address, reader)?;
     }
     Ok(())
 }
 
-/// The one place attribute values are read. Takes what [`TABLE`] and
-/// [`SCOPED`] name for this resource type and nothing else.
-fn instance_of(
-    address: String,
-    module: &str,
-    tf_type: &str,
-    name: &str,
-    provider: &str,
-    attributes: Option<&Map<String, Value>>,
-    deposed: bool,
-) -> Instance {
-    let module = strip_keys(module);
-    let mut modules = Vec::new();
-    // `module.a.module.b`: names hold no dots, so every second dot ends a module.
-    for (position, _) in module.match_indices('.').skip(1).step_by(2) {
-        modules.push(module[..position].to_string());
-    }
-    if !module.is_empty() {
-        modules.push(module.clone());
-    }
-    let resource = if module.is_empty() { format!("{tf_type}.{name}") } else { format!("{module}.{tf_type}.{name}") };
+/// The objects of one state file, and what is needed to tie a piece to its
+/// owner once the whole file is read.
+#[derive(Default)]
+struct Reader {
+    instances: Vec<Instance>,
+    /// (Terraform type, provider configuration, what the owner is named by, the owner).
+    owners: Vec<(&'static str, String, String, usize)>,
+    /// (the piece, its owner's Terraform type, provider configuration, the owner's name).
+    pieces: Vec<(usize, &'static str, String, String)>,
+}
 
-    let aws = is_aws(provider, tf_type);
-    let mapping = TABLE.iter().find(|(mapped, _, _)| aws && *mapped == tf_type);
-    let mut ids: Vec<String> = Vec::new();
-    let (mut account, mut region) = (None, None);
-    if let (Some((_, kind, forms)), Some(attributes)) = (mapping, attributes) {
-        for form in forms.iter() {
-            if let Some(id) = spell(form, attributes).filter(|id| !ids.contains(id)) {
-                ids.push(id);
+impl Reader {
+    /// The one place attribute values are read. Takes what [`TABLE`] and
+    /// [`SCOPED`] name for this resource type and nothing else.
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        address: String,
+        module: &str,
+        tf_type: &str,
+        name: &str,
+        provider: &str,
+        attributes: Option<&Map<String, Value>>,
+        deposed: bool,
+    ) {
+        let module = strip_keys(module);
+        let mut modules = Vec::new();
+        // `module.a.module.b`: names hold no dots, so every second dot ends a module.
+        for (position, _) in module.match_indices('.').skip(1).step_by(2) {
+            modules.push(module[..position].to_string());
+        }
+        if !module.is_empty() {
+            modules.push(module.clone());
+        }
+        let resource = if module.is_empty() { format!("{tf_type}.{name}") } else { format!("{module}.{tf_type}.{name}") };
+
+        let at = self.instances.len();
+        let aws = is_aws(provider, tf_type);
+        let mut keys: Vec<Key> = Vec::new();
+        let (mut account, mut region) = (None, None);
+        if let (true, Some(attributes)) = (aws, attributes) {
+            for row in TABLE.iter().filter(|row| row.tf_type == tf_type) {
+                for id in row.forms.iter().filter_map(|form| spell(form, attributes)) {
+                    match row.tie {
+                        Tie::Is | Tie::PartOf => {
+                            let key = Key { kind: row.kind, id, part: matches!(row.tie, Tie::PartOf) };
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                        Tie::PartVia(owner, _) => self.pieces.push((at, owner, provider.to_string(), id)),
+                    }
+                }
+                if SCOPED.contains(&row.kind) {
+                    let text = |key: &str| attributes.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+                    account = text(SCOPE_ACCOUNT).map(str::to_string);
+                    region = text(SCOPE_REGION).map(str::to_string);
+                }
+            }
+            for row in TABLE {
+                if let Tie::PartVia(owner, form) = row.tie {
+                    if let Some(named) = spell(form, attributes).filter(|_| owner == tf_type) {
+                        self.owners.push((owner, provider.to_string(), named, at));
+                    }
+                }
             }
         }
-        if SCOPED.contains(kind) {
-            let text = |key: &str| attributes.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
-            account = text(SCOPE_ACCOUNT).map(str::to_string);
-            region = text(SCOPE_REGION).map(str::to_string);
-        }
+        self.instances.push(Instance {
+            address,
+            resource,
+            modules,
+            tf_type: tf_type.to_string(),
+            aws,
+            keys,
+            account,
+            region,
+            deposed,
+        });
     }
-    Instance {
-        address,
-        resource,
-        modules,
-        tf_type: tf_type.to_string(),
-        aws,
-        kind: mapping.map(|(_, kind, _)| *kind),
-        ids,
-        account,
-        region,
-        deposed,
+
+    /// Gives every piece the ledger ids of its owner, when exactly one
+    /// resource in this state can be that owner.
+    fn finish(mut self) -> Vec<Instance> {
+        for (piece, owner_type, provider, named) in &self.pieces {
+            let mut found = self
+                .owners
+                .iter()
+                .filter(|(tf_type, config, name, _)| tf_type == owner_type && config == provider && name == named)
+                .map(|(.., owner)| *owner);
+            let (Some(owner), None) = (found.next(), found.next()) else { continue };
+            let inherited: Vec<Key> = self.instances[owner]
+                .keys
+                .iter()
+                .filter(|key| !key.part)
+                .map(|key| Key { part: true, ..key.clone() })
+                .collect();
+            self.instances[*piece].keys.extend(inherited);
+        }
+        self.instances
     }
 }
 
@@ -463,101 +601,119 @@ fn strip_keys(address: &str) -> String {
     out
 }
 
+/// Why the plan check does not prove `resource` exact, if it does not: the
+/// rule of the check's own headline. A resource and an import are the same
+/// when account and region agree wherever both state them.
+fn not_exact(check: &PlanReport, resource: &Resource) -> Option<String> {
+    let agree = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+    let statuses: Vec<Status> = check
+        .xrs
+        .iter()
+        .flat_map(|xr| &xr.resources)
+        .filter(|rendered| {
+            rendered.live.as_ref().is_some_and(|live| {
+                live.kind == resource.kind
+                    && live.id == resource.id
+                    && agree(&live.account, &resource.account)
+                    && agree(&live.region, &resource.region)
+            })
+        })
+        .map(|rendered| rendered.status)
+        .collect();
+    let off = statuses.iter().filter(|status| **status != Status::AdoptedExact).count();
+    match (statuses.len(), off) {
+        (0, _) => Some("nothing the generated manifests render is known to import it".to_string()),
+        (_, 0) => None,
+        (all, off) => Some(format!("{off} of the {all} managed resources that import it differ from it")),
+    }
+}
+
 impl TfState {
     fn instance(&self, (file, position): At) -> &Instance {
         &self.files[file].instances[position]
     }
 
-    /// Every object in the state that `kind` + `id` could be. Account and
-    /// region only narrow the kinds in [`SCOPED`], and only rule out an
-    /// object whose own account or region the state records as different.
-    fn find(&self, kind: &str, id: &str, account: Option<&str>, region: Option<&str>) -> Vec<At> {
+    /// Every object in the state that is the ledger resource (`part` false)
+    /// or is a piece of it (`part` true). Account and region only narrow the
+    /// kinds in [`SCOPED`], and only rule out an object whose own account or
+    /// region the state records as different.
+    fn find(&self, resource: &Resource, part: bool) -> Vec<At> {
+        let kind = resource.kind.as_str();
         let mut found: Vec<At> = self
             .index
             .get(kind)
-            .and_then(|ids| ids.get(id))
-            .cloned()
-            .unwrap_or_default();
+            .and_then(|ids| ids.get(&resource.id))
+            .into_iter()
+            .flatten()
+            .filter(|(_, as_part)| *as_part == part)
+            .map(|(at, _)| *at)
+            .collect();
         if SCOPED.contains(&kind) {
-            let differs = |wanted: Option<&str>, has: &Option<String>| match (wanted, has) {
+            let differs = |wanted: &Option<String>, has: &Option<String>| match (wanted, has) {
                 (Some(wanted), Some(has)) => wanted != has,
                 _ => false,
             };
             found.retain(|at| {
                 let instance = self.instance(*at);
-                !differs(account, &instance.account) && !differs(region, &instance.region)
+                !differs(&resource.account, &instance.account) && !differs(&resource.region, &instance.region)
             });
         }
         found.dedup();
         found
     }
 
-    fn only(&self, found: Vec<At>) -> Option<&str> {
-        match found.as_slice() {
+    /// The Terraform address that manages the live resource, when exactly one does.
+    #[cfg(test)]
+    pub fn address_of(&self, resource: &Resource) -> Option<&str> {
+        match self.find(resource, false).as_slice() {
             [one] => Some(self.instance(*one).address.as_str()),
             _ => None,
         }
     }
 
-    /// The Terraform address that manages the live resource, when exactly one does.
-    pub fn address_of(&self, kind: &str, id: &str) -> Option<&str> {
-        self.only(self.find(kind, id, None, None))
-    }
-
-    /// As [`TfState::address_of`], telling apart ids that repeat per account
-    /// and region (see [`SCOPED`]) by the resource's own account and region.
-    pub fn address_of_resource(&self, resource: &Resource) -> Option<&str> {
-        self.only(self.find(
-            &resource.kind,
-            &resource.id,
-            resource.account.as_deref(),
-            resource.region.as_deref(),
-        ))
-    }
-
-    /// The steps that hand the adopted resources from Terraform to Hops.
-    pub fn leave_plan(&self, adopted: &[(String, String)]) -> LeavePlan {
-        self.plan(adopted.iter().map(|(kind, id)| (kind.as_str(), id.as_str(), None, None)))
-    }
-
-    /// As [`TfState::leave_plan`], from ledger resources (see [`TfState::address_of_resource`]).
-    pub fn leave_plan_for(&self, adopted: &[Resource]) -> LeavePlan {
-        self.plan(adopted.iter().map(|resource| {
-            (
-                resource.kind.as_str(),
-                resource.id.as_str(),
-                resource.account.as_deref(),
-                resource.region.as_deref(),
-            )
-        }))
-    }
-
-    fn plan<'a>(
-        &self,
-        adopted: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>, Option<&'a str>)>,
-    ) -> LeavePlan {
-        let mut handed: BTreeSet<At> = BTreeSet::new();
-        let mut plan = LeavePlan::default();
-        for (kind, id, account, region) in adopted {
-            let found = self.find(kind, id, account, region);
-            match found.as_slice() {
-                [] => plan.not_in_state += 1,
-                [one] => {
-                    handed.insert(*one);
+    /// What becomes of everything these states manage, given what the scan
+    /// did with every live resource (`ledger`) and, when it ran, whether the
+    /// plan check proved each import exact (`check`).
+    pub fn leave_plan(&self, ledger: &Ledger, check: Option<&PlanReport>) -> LeavePlan {
+        let mut plan = LeavePlan { plan_checked: check.is_some(), ..LeavePlan::default() };
+        // What the ledger says of each entry: `None` hands it over.
+        let mut verdicts: Vec<Option<Why>> = Vec::new();
+        // The ledger entry an object follows, and whether as a piece of it.
+        let mut fates: BTreeMap<At, (usize, bool)> = BTreeMap::new();
+        for (number, entry) in ledger.entries.iter().enumerate() {
+            let owners = self.find(&entry.resource, false);
+            verdicts.push(match &entry.disposition {
+                Disposition::Adopted { .. } if owners.len() > 1 => {
+                    plan.ambiguous.push(Ambiguous {
+                        kind: entry.resource.kind.clone(),
+                        id: entry.resource.id.clone(),
+                        candidates: owners
+                            .iter()
+                            .map(|at| format!("{} in {}", self.instance(*at).address, self.files[at.0].path.display()))
+                            .collect(),
+                    });
+                    Some(Why::Ambiguous)
                 }
-                several => plan.ambiguous.push(Ambiguous {
-                    kind: kind.to_string(),
-                    id: id.to_string(),
-                    candidates: several
-                        .iter()
-                        .map(|at| format!("{} in {}", self.instance(*at).address, self.files[at.0].path.display()))
-                        .collect(),
-                }),
+                Disposition::Adopted { .. } => {
+                    plan.not_in_state += usize::from(owners.is_empty());
+                    check.and_then(|check| not_exact(check, &entry.resource)).map(Why::Differs)
+                }
+                Disposition::Misfit { reason } => Some(Why::DidNotFit(reason.clone())),
+                Disposition::OutOfScope { reason } => Some(Why::OutOfScope(reason.clone())),
+            });
+            for at in owners {
+                fates.entry(at).or_insert((number, false));
             }
         }
+        // A piece follows its owner only when the ledger has no entry for the piece itself.
+        for (number, entry) in ledger.entries.iter().enumerate() {
+            for at in self.find(&entry.resource, true) {
+                fates.entry(at).or_insert((number, true));
+            }
+        }
+        let handed = |at: At| fates.get(&at).is_some_and(|(entry, _)| verdicts[*entry].is_none());
 
         for (file, state) in self.files.iter().enumerate() {
-            let is_handed = |position: usize| handed.contains(&(file, position));
             // (objects, objects handed over) per resource and per module.
             let mut tally: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
             for (position, instance) in state.instances.iter().enumerate() {
@@ -565,28 +721,24 @@ impl TfState {
                 for group in groups {
                     let count = tally.entry(group).or_default();
                     count.0 += 1;
-                    count.1 += usize::from(is_handed(position));
+                    count.1 += usize::from(handed((file, position)));
                 }
             }
             let whole = |group: &str| tally.get(group).is_some_and(|(all, handed)| all == handed);
 
             let mut out = FilePlan { path: state.path.clone(), ..FilePlan::default() };
             for (position, instance) in state.instances.iter().enumerate() {
-                if !is_handed(position) {
-                    if !instance.aws {
-                        out.other_providers += 1;
-                    } else {
-                        out.staying.push(Staying {
-                            address: instance.address.clone(),
-                            tf_type: instance.tf_type.clone(),
-                            kind: instance.kind.map(str::to_string),
-                            id: instance.ids.first().cloned(),
-                        });
-                    }
+                if !instance.aws {
+                    out.other_providers += 1;
+                    continue;
+                }
+                out.managed += 1;
+                if !handed((file, position)) {
+                    out.kept.push(self.kept(instance, fates.get(&(file, position)), ledger, &verdicts));
                     continue;
                 }
                 out.handed += 1;
-                // Outermost module first, so a wholly adopted module covers what is in it.
+                // Outermost module first, so a module handed over whole covers what is in it.
                 let block = instance
                     .modules
                     .iter()
@@ -605,6 +757,31 @@ impl TfState {
         }
         plan
     }
+
+    /// An object that stays in Terraform, and why.
+    fn kept(&self, instance: &Instance, fate: Option<&(usize, bool)>, ledger: &Ledger, verdicts: &[Option<Why>]) -> Kept {
+        let kept = |kind: Option<&str>, id: Option<&str>, part: bool, why: Why| Kept {
+            address: instance.address.clone(),
+            kind: kind.map(str::to_string),
+            id: id.map(str::to_string),
+            part,
+            why,
+        };
+        if let Some((entry, part)) = fate {
+            let resource = &ledger.entries[*entry].resource;
+            let why = verdicts[*entry].clone().unwrap_or(Why::NotSeen);
+            return kept(Some(&resource.kind), Some(&resource.id), *part, why);
+        }
+        // What the state says it is, for a kind the scan reads; else the
+        // kind alone, when the state does not give its id.
+        match instance.keys.first() {
+            Some(key) => kept(Some(key.kind), Some(&key.id), key.part, Why::NotSeen),
+            None => {
+                let row = TABLE.iter().find(|row| row.tf_type == instance.tf_type);
+                kept(row.map(|row| row.kind), None, row.is_some_and(|row| !matches!(row.tie, Tie::Is)), Why::NotSeen)
+            }
+        }
+    }
 }
 
 /// How to hand adopted resources from Terraform to Hops, per state file.
@@ -613,37 +790,58 @@ pub struct LeavePlan {
     pub files: Vec<FilePlan>,
     /// Adopted resources that none of the given states manage.
     pub not_in_state: usize,
-    /// Adopted resources that more than one address could be. Not handed over.
+    /// Adopted resources that more than one address claims to be. Not handed over.
     pub ambiguous: Vec<Ambiguous>,
+    /// Whether the plan check ran, so that only proven imports are handed over.
+    pub plan_checked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct FilePlan {
     pub path: PathBuf,
-    /// Objects of this state the scan adopted.
+    /// AWS resources this state manages.
+    pub managed: usize,
+    /// Of `managed`: taken over by the generated manifests.
     pub handed: usize,
     /// Addresses for `removed` blocks: whole resources and whole modules.
     pub removed: Vec<String>,
-    /// Adopted instances of resources adopted only in part. A `removed` block
-    /// cannot name them; `terraform state rm` can.
+    /// Handed-over instances of resources handed over only in part. A
+    /// `removed` block cannot name them; `terraform state rm` can.
     pub state_rm_only: Vec<String>,
-    /// Every adopted instance address, for `terraform state rm`.
+    /// Every handed-over instance address, for `terraform state rm`.
     pub state_rm: Vec<String>,
     /// Handed-over addresses that also hold an object Terraform means to destroy.
     pub deposed: Vec<String>,
-    /// AWS resources the scan did not adopt: these stay in Terraform.
-    pub staying: Vec<Staying>,
+    /// Of `managed`: what stays in Terraform, each with the reason.
+    pub kept: Vec<Kept>,
     /// Resources of other providers, which a scan of AWS never adopts.
     pub other_providers: usize,
 }
 
 #[derive(Clone, Debug)]
-pub struct Staying {
+pub struct Kept {
     pub address: String,
-    pub tf_type: String,
-    /// The ledger kind and id, for types the scan knows.
+    /// The ledger resource it is or is a piece of, as far as known.
     pub kind: Option<String>,
     pub id: Option<String>,
+    /// It is a piece of that resource (a route of a route table).
+    pub part: bool,
+    pub why: Why,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Why {
+    /// Adopted, but the plan check did not prove the import exact.
+    Differs(String),
+    /// Adopted, but more than one address claims to be it.
+    Ambiguous,
+    /// The scan saw it and it does not fit a Hops package: the scan's reason.
+    DidNotFit(String),
+    /// The scan saw it and left it out of scope: the scan's reason.
+    OutOfScope(String),
+    /// Not in the scan's ledger: a type the scan does not read, or a
+    /// resource in an account or region it did not read.
+    NotSeen,
 }
 
 #[derive(Clone, Debug)]
@@ -651,6 +849,33 @@ pub struct Ambiguous {
     pub kind: String,
     pub id: String,
     pub candidates: Vec<String>,
+}
+
+/// The figures of a [`LeavePlan`], for the report.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub files: usize,
+    /// AWS resources the given states manage.
+    pub managed: usize,
+    /// Of `managed`: the generated manifests take them over.
+    pub taken_over: usize,
+    /// Of `managed`: everything else. The five figures below add up to it.
+    pub stay: usize,
+    pub adopted_with_differences: usize,
+    pub adopted_at_several_addresses: usize,
+    pub did_not_fit: usize,
+    pub out_of_scope: usize,
+    pub not_seen: usize,
+    pub other_providers: usize,
+    /// Adopted resources that none of the given states manage.
+    pub adopted_in_no_state: usize,
+    pub plan_checked: bool,
+}
+
+/// "1 file", "3 files".
+pub fn files(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
 }
 
 fn push_once(list: &mut Vec<String>, address: &str) {
@@ -674,16 +899,114 @@ fn state_rm(out: &mut String, addresses: &[String]) {
     out.push_str("\n```\n\n");
 }
 
+impl Kept {
+    /// One line: the address, and the ledger resource it is, as far as known.
+    fn line(&self) -> String {
+        let of = if self.part { "part of " } else { "" };
+        match (&self.kind, &self.id) {
+            (Some(kind), Some(id)) => format!("{}  # {of}{kind} {id}", self.address),
+            (Some(kind), None) if self.part => {
+                format!("{}  # part of a resource of kind {kind} that this state does not identify", self.address)
+            }
+            (Some(kind), None) => format!("{}  # {kind}, no identifier in the state", self.address),
+            _ => self.address.clone(),
+        }
+    }
+}
+
 impl LeavePlan {
-    pub fn markdown(&self) -> String {
-        let mut out = String::from("# Leaving Terraform\n\n");
-        let handed: usize = self.files.iter().map(|file| file.handed).sum();
+    pub fn summary(&self) -> Summary {
+        let mut summary = Summary {
+            files: self.files.len(),
+            adopted_in_no_state: self.not_in_state,
+            plan_checked: self.plan_checked,
+            ..Summary::default()
+        };
+        for file in &self.files {
+            summary.managed += file.managed;
+            summary.taken_over += file.handed;
+            summary.stay += file.kept.len();
+            summary.other_providers += file.other_providers;
+            for kept in &file.kept {
+                let count = match kept.why {
+                    Why::Differs(_) => &mut summary.adopted_with_differences,
+                    Why::Ambiguous => &mut summary.adopted_at_several_addresses,
+                    Why::DidNotFit(_) => &mut summary.did_not_fit,
+                    Why::OutOfScope(_) => &mut summary.out_of_scope,
+                    Why::NotSeen => &mut summary.not_seen,
+                };
+                *count += 1;
+            }
+        }
+        summary
+    }
+
+    /// The section of `report.md`: the figures, and where the steps are.
+    pub fn summary_markdown(&self) -> String {
+        let summary = self.summary();
+        let mut out = String::from("## Terraform state\n\n");
         let _ = writeln!(
             out,
-            "The scan adopted {handed} resources that the given Terraform state manages. \
-             The steps below make Terraform forget them without destroying them. \
-             Nothing here has been run.\n"
+            "The given Terraform state ({}) manages {} AWS resources.\n",
+            files(summary.files),
+            summary.managed
         );
+        let _ = writeln!(
+            out,
+            "- {} are taken over by the generated files. `report/leave-terraform.md` has the steps that make Terraform forget them without destroying them.",
+            summary.taken_over
+        );
+        let _ = writeln!(out, "- {} stay in Terraform:", summary.stay);
+        let reasons = [
+            (summary.adopted_with_differences, "are adopted, but the plan check shows differences: hand over after they are resolved"),
+            (summary.adopted_at_several_addresses, "are adopted, but more than one Terraform address claims each: decide by hand"),
+            (summary.did_not_fit, "were seen by the scan and did not fit"),
+            (summary.out_of_scope, "were seen by the scan and left out of scope"),
+            (summary.not_seen, "were not seen by the scan (types it does not read, other accounts or regions)"),
+        ];
+        for (count, what) in reasons {
+            if count > 0 {
+                let _ = writeln!(out, "  - {count} {what}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "- {} adopted resources are in none of the given state files.",
+            summary.adopted_in_no_state
+        );
+        if summary.other_providers > 0 {
+            let _ = writeln!(out, "- {} resources of other providers are in the state too.", summary.other_providers);
+        }
+        if !summary.plan_checked {
+            let _ = writeln!(
+                out,
+                "\nThe plan check did not run, so \"taken over\" means an import was written, not that it is exact. Run with `--plan` before handing anything over."
+            );
+        }
+        out
+    }
+
+    pub fn markdown(&self) -> String {
+        let summary = self.summary();
+        let mut out = String::from("# Leaving Terraform\n\n");
+        let _ = writeln!(
+            out,
+            "The generated files take over {} of the {} AWS resources the given Terraform state manages. \
+             The steps below make Terraform forget those without destroying them. \
+             Nothing here has been run.\n",
+            summary.taken_over, summary.managed
+        );
+        if self.plan_checked {
+            out.push_str(
+                "Only resources the plan check proved exact are handed over. An adopted resource whose import \
+                 shows differences is listed under its state file and left in Terraform until they are resolved.\n\n",
+            );
+        } else {
+            out.push_str(
+                "The plan check did not run: an adopted resource is one the scan wrote an import for, not one \
+                 whose import is known to be exact. Run the scan with `--plan` before using these steps.\n\n",
+            );
+        }
         if self.not_in_state > 0 {
             let _ = writeln!(
                 out,
@@ -708,8 +1031,8 @@ impl LeavePlan {
         if !self.ambiguous.is_empty() {
             out.push_str(
                 "## Not handed over: more than one Terraform address\n\n\
-                 Each of these adopted resources matches more than one address in the given state, so no step \
-                 was written for it. Decide by hand which address manages it.\n\n```text\n",
+                 More than one address in the given state claims to be each of these adopted resources, so no \
+                 step was written for it or for its parts. Decide by hand which address manages it.\n\n```text\n",
             );
             for item in &self.ambiguous {
                 let _ = writeln!(out, "{} {}", item.kind, item.id);
@@ -726,7 +1049,7 @@ impl LeavePlan {
                 out,
                 "{} handed to Hops, {} AWS resources stay in Terraform, {} resources of other providers.\n",
                 file.handed,
-                file.staying.len(),
+                file.kept.len(),
                 file.other_providers
             );
             if !file.removed.is_empty() {
@@ -740,7 +1063,7 @@ impl LeavePlan {
             if !file.state_rm_only.is_empty() {
                 out.push_str(
                     "### Instances a `removed` block cannot name\n\n\
-                     Only some instances of these `count` / `for_each` resources (or modules) were adopted. \
+                     Only some instances of these `count` / `for_each` resources (or modules) are handed over. \
                      A `removed` block takes a whole resource, so whichever way you chose above, remove these \
                      with `terraform state rm`, and take them out of the resource's `count` or `for_each`:\n\n",
                 );
@@ -761,23 +1084,57 @@ impl LeavePlan {
                 }
                 out.push_str("```\n\n");
             }
-            if !file.staying.is_empty() {
-                out.push_str("### Stays in Terraform\n\nAWS resources in this state that the scan did not adopt:\n\n```text\n");
-                for staying in &file.staying {
-                    match (&staying.kind, &staying.id) {
-                        (Some(kind), Some(id)) => {
-                            let _ = writeln!(out, "{}  # {kind} {id}", staying.address);
-                        }
-                        (Some(kind), None) => {
-                            let _ = writeln!(out, "{}  # {kind}, no identifier in the state", staying.address);
-                        }
-                        _ => {
-                            let _ = writeln!(out, "{}", staying.address);
-                        }
+
+            let section = |out: &mut String, title: &str, intro: &str, wanted: &dyn Fn(&Why) -> Option<String>| {
+                let listed: Vec<(&Kept, String)> =
+                    file.kept.iter().filter_map(|kept| Some((kept, wanted(&kept.why)?))).collect();
+                if listed.is_empty() {
+                    return;
+                }
+                let _ = write!(out, "### {title}\n\n{intro}\n\n```text\n");
+                for (kept, reason) in listed {
+                    let _ = writeln!(out, "{}", kept.line());
+                    if !reason.is_empty() {
+                        // One line each, so nothing a reason holds can end the block.
+                        let _ = writeln!(out, "    {}", reason.replace(['\n', '\r'], " "));
                     }
                 }
                 out.push_str("```\n\n");
-            }
+            };
+            section(
+                &mut out,
+                "Adopted, but not handed over yet",
+                "Adopted, but the plan check shows differences: hand over after they are resolved. \
+                 `report/plan.md` has the differences. These are in no `removed` block and no `terraform state rm` above.",
+                &|why| match why {
+                    Why::Differs(detail) => Some(detail.clone()),
+                    _ => None,
+                },
+            );
+            section(
+                &mut out,
+                "Adopted, at more than one address",
+                "See \"Not handed over: more than one Terraform address\" above. These are the addresses in this state, and the parts that go with them.",
+                &|why| matches!(why, Why::Ambiguous).then(String::new),
+            );
+            section(
+                &mut out,
+                "Stays in Terraform: the scan saw it and did not adopt it",
+                "What keeps these in Terraform is the reason the scan gave for each.",
+                &|why| match why {
+                    Why::DidNotFit(reason) => Some(format!("did not fit: {reason}")),
+                    Why::OutOfScope(reason) => Some(format!("out of scope: {reason}")),
+                    _ => None,
+                },
+            );
+            section(
+                &mut out,
+                "Stays in Terraform: the scan did not see it",
+                "A line with a kind is a resource of a kind the scan reads that was not among what it read: \
+                 it is in an account or region outside the scan, or a read failed (see \"Could not read\" in the report). \
+                 A line without one is a type of resource the scan does not read.",
+                &|why| matches!(why, Why::NotSeen).then(String::new),
+            );
         }
         out.truncate(out.trim_end().len());
         out.push('\n');
@@ -837,8 +1194,21 @@ mod tests {
         resource(module, "aws_vpc", name, one(json!({ "id": id, "cidr_block": "10.0.0.0/16" })))
     }
 
-    fn pairs(adopted: &[(&str, &str)]) -> Vec<(String, String)> {
-        adopted.iter().map(|(kind, id)| (kind.to_string(), id.to_string())).collect()
+    fn at(kind: &str, id: &str) -> Resource {
+        Resource::new(kind, id)
+    }
+
+    /// A ledger in which the scan adopted exactly these.
+    fn ledger(resources: Vec<Resource>) -> Ledger {
+        let mut ledger = Ledger::default();
+        for resource in resources {
+            ledger.adopted(resource, "Foundation/acme", "spec");
+        }
+        ledger
+    }
+
+    fn adopted(resources: &[(&str, &str)]) -> Ledger {
+        ledger(resources.iter().map(|(kind, id)| at(kind, id)).collect())
     }
 
     fn problem(text: &str) -> String {
@@ -882,10 +1252,10 @@ mod tests {
             ("subnet-newline", r#"module.many["eu-west-1"].module.inner[0].aws_subnet.each["new\nline"]"#),
         ] {
             let kind = if id.starts_with("vpc") { "ec2:vpc" } else { "ec2:subnet" };
-            assert_eq!(state.address_of(kind, id), Some(address));
+            assert_eq!(state.address_of(&at(kind, id)), Some(address));
         }
-        assert_eq!(state.address_of("ec2:subnet", "vpc-root"), None, "the kind is part of the key");
-        assert_eq!(state.address_of("ec2:vpc", "vpc-absent"), None);
+        assert_eq!(state.address_of(&at("ec2:subnet", "vpc-root")), None, "the kind is part of the key");
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-absent")), None);
     }
 
     #[test]
@@ -908,14 +1278,14 @@ mod tests {
         cloud_control["provider"] = json!(r#"provider["registry.terraform.io/hashicorp/awscc"]"#);
         let state = load(&[state(json!([data, random, cloud_control, vpc("", "main", "vpc-main")]))]).unwrap();
 
-        assert_eq!(state.address_of("ec2:vpc", "vpc-data"), None);
-        assert_eq!(state.address_of("ec2:vpc", "vpc-random"), None);
-        assert_eq!(state.address_of("ec2:vpc", "vpc-awscc"), None);
-        assert_eq!(state.address_of("ec2:vpc", "vpc-main"), Some("aws_vpc.main"));
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-data")), None);
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-random")), None);
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-awscc")), None);
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-main")), Some("aws_vpc.main"));
 
-        let plan = state.leave_plan(&[]);
+        let plan = state.leave_plan(&Ledger::default(), None);
         assert_eq!(plan.files[0].other_providers, 2, "counted, and the data source is not");
-        assert_eq!(plan.files[0].staying.len(), 1);
+        assert_eq!(plan.files[0].kept.len(), 1);
     }
 
     #[test]
@@ -939,7 +1309,7 @@ mod tests {
             .collect();
         let state = load(&[state(json!(resources))]).unwrap();
         for (name, _) in providers {
-            assert_eq!(state.address_of("ec2:vpc", &format!("vpc-{name}")), Some(format!("aws_vpc.{name}").as_str()));
+            assert_eq!(state.address_of(&at("ec2:vpc", &format!("vpc-{name}"))), Some(format!("aws_vpc.{name}").as_str()));
         }
         assert!(!is_aws("provider.awscc", "awscc_ec2_vpc"));
         assert!(!is_aws(r#"provider["registry.terraform.io/hashicorp/google"]"#, "aws_vpc"));
@@ -957,15 +1327,15 @@ mod tests {
             state(json!([resource("", "aws_vpc", "none", json!([]))])),
         ];
         let state = load(&paths).unwrap();
-        let plan = state.leave_plan(&pairs(&[("ec2:vpc", "vpc-1")]));
+        let plan = state.leave_plan(&adopted(&[("ec2:vpc", "vpc-1")]), None);
         assert_eq!(plan.files.len(), 5);
         assert_eq!(plan.not_in_state, 1);
-        assert!(plan.files.iter().all(|file| file.handed == 0 && file.staying.is_empty() && file.state_rm.is_empty()));
+        assert!(plan.files.iter().all(|file| file.handed == 0 && file.kept.is_empty() && file.state_rm.is_empty()));
         assert!(!plan.markdown().contains("```"), "nothing to run");
 
         let none = load(&[]).unwrap();
-        assert_eq!(none.address_of("ec2:vpc", "vpc-1"), None);
-        assert!(none.leave_plan(&[]).files.is_empty());
+        assert_eq!(none.address_of(&at("ec2:vpc", "vpc-1")), None);
+        assert!(none.leave_plan(&Ledger::default(), None).files.is_empty());
     }
 
     #[test]
@@ -1003,7 +1373,7 @@ mod tests {
             { "mode": "managed", "type": "aws_vpc", "name": "odd", "provider": 7, "instances": ["x", { "attributes": "x" }, { "attributes": { "id": 5 } }] },
         ]));
         let state = load(&[odd]).unwrap();
-        assert_eq!(state.leave_plan(&[]).files[0].staying.len(), 3, "three objects without identifier");
+        assert_eq!(state.leave_plan(&Ledger::default(), None).files[0].kept.len(), 3, "three objects without identifier");
     }
 
     #[test]
@@ -1056,14 +1426,14 @@ mod tests {
             .to_string(),
         );
         let state = load(&[shown]).unwrap();
-        assert_eq!(state.address_of("ec2:vpc", "vpc-root"), Some("aws_vpc.main"));
-        assert_eq!(state.address_of("ec2:vpc", "vpc-data"), None);
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-root")), Some("aws_vpc.main"));
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-data")), None);
         assert_eq!(
-            state.address_of("ec2:subnet", "subnet-k"),
+            state.address_of(&at("ec2:subnet", "subnet-k")),
             Some(r#"module.many["eu-west-1"].module.inner[0].aws_subnet.each["k"]"#)
         );
         // Module keys are stripped for the `removed` block, as for version 4 state.
-        let plan = state.leave_plan(&pairs(&[("ec2:subnet", "subnet-k"), ("ec2:subnet", "subnet-l")]));
+        let plan = state.leave_plan(&adopted(&[("ec2:subnet", "subnet-k"), ("ec2:subnet", "subnet-l")]), None);
         assert_eq!(plan.files[0].removed, ["module.many"]);
         assert_eq!(plan.files[0].other_providers, 1);
     }
@@ -1114,21 +1484,29 @@ mod tests {
             ("aws_eks_access_entry", json!({ "id": format!("prod:{role}"), "cluster_name": "prod", "principal_arn": role, "access_entry_arn": "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/prod-cluster/5cb3" }), "eks:access-entry", "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/prod-cluster/5cb3".into()),
             ("aws_eks_pod_identity_association", json!({ "id": "a-9njhzpnpnekxo1kxx", "association_id": "a-9njhzpnpnekxo1kxx", "association_arn": "arn:aws:eks:us-east-1:222222222222:podidentityassociation/prod/a-9njhzpnpnekxo1kxx" }), "eks:pod-identity-association", "arn:aws:eks:us-east-1:222222222222:podidentityassociation/prod/a-9njhzpnpnekxo1kxx".into()),
             ("aws_iam_role", json!({ "id": "prod-cluster", "name": "prod-cluster", "arn": role, "unique_id": "AROAEXAMPLE" }), "iam:role", role.into()),
+            ("aws_iam_policy", json!({ "id": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "arn": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "name": "prod-ebs-csi", "policy": "{}" }), "iam:policy", "arn:aws:iam::222222222222:policy/prod-ebs-csi".into()),
             ("aws_iam_openid_connect_provider", json!({ "id": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD", "arn": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD" }), "iam:oidc-provider", "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD".into()),
             ("aws_kms_key", json!({ "id": "1234abcd-12ab", "key_id": "1234abcd-12ab", "arn": "arn:aws:kms:us-east-1:222222222222:key/1234abcd-12ab" }), "kms:key", "arn:aws:kms:us-east-1:222222222222:key/1234abcd-12ab".into()),
             ("aws_ecr_pull_through_cache_rule", json!({ "id": "ecr-public", "ecr_repository_prefix": "ecr-public", "registry_id": "222222222222", "upstream_registry_url": "public.ecr.aws" }), "ecr:pull-through-cache-rule", "ecr-public".into()),
             ("aws_ecr_repository_creation_template", json!({ "id": "ecr-public", "prefix": "ecr-public", "registry_id": "222222222222" }), "ecr:repository-creation-template", "ecr-public".into()),
             ("aws_ecr_registry_scanning_configuration", json!({ "id": "222222222222", "registry_id": "222222222222", "scan_type": "ENHANCED" }), "ecr:registry-scanning-configuration", "222222222222".into()),
             ("aws_ssoadmin_permission_set", json!({ "id": format!("{set},{instance}"), "arn": set, "instance_arn": instance, "name": "Admin" }), "sso:permission-set", set.into()),
-            ("aws_ssoadmin_account_assignment", json!({ "id": format!("g-1,GROUP,222222222222,AWS_ACCOUNT,{set},{instance}"), "instance_arn": instance, "permission_set_arn": set, "principal_id": "g-1", "principal_type": "GROUP", "target_id": "222222222222", "target_type": "AWS_ACCOUNT" }), "sso:account-assignment", format!("{set}/222222222222/GROUP/g-1")),
+            ("aws_ssoadmin_account_assignment", json!({ "id": format!("g-1,GROUP,222222222222,AWS_ACCOUNT,{set},{instance}"), "instance_arn": instance, "permission_set_arn": set, "principal_id": "g-1", "principal_type": "GROUP", "target_id": "222222222222", "target_type": "AWS_ACCOUNT" }), "sso:account-assignment", format!("g-1,GROUP,222222222222,AWS_ACCOUNT,{set},{instance}")),
+            ("aws_ssoadmin_managed_policy_attachment", json!({ "id": format!("arn:aws:iam::aws:policy/ReadOnlyAccess,{set},{instance}"), "managed_policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess", "managed_policy_name": "ReadOnlyAccess", "permission_set_arn": set, "instance_arn": instance }), "sso:managed-policy-attachment", format!("arn:aws:iam::aws:policy/ReadOnlyAccess,{set},{instance}")),
+            ("aws_ssoadmin_customer_managed_policy_attachment", json!({ "id": format!("Guardrails,/team/,{set},{instance}"), "customer_managed_policy_reference": [{ "name": "Guardrails", "path": "/team/" }], "permission_set_arn": set, "instance_arn": instance }), "sso:customer-managed-policy-attachment", format!("Guardrails,/team/,{set},{instance}")),
+            ("aws_ssoadmin_permission_set_inline_policy", json!({ "id": format!("{set},{instance}"), "inline_policy": "{}", "permission_set_arn": set, "instance_arn": instance }), "sso:permission-set-inline-policy", format!("{set},{instance}")),
+            ("aws_ssoadmin_permissions_boundary_attachment", json!({ "id": format!("{set},{instance}"), "permissions_boundary": [{ "managed_policy_arn": "arn:aws:iam::aws:policy/PowerUserAccess" }], "permission_set_arn": set, "instance_arn": instance }), "sso:permissions-boundary-attachment", format!("{set},{instance}")),
             ("aws_identitystore_group", json!({ "id": "d-9067/g-1", "group_id": "g-1", "identity_store_id": "d-9067", "display_name": "Admins" }), "identitystore:group", "g-1".into()),
             ("aws_identitystore_user", json!({ "id": "d-9067/u-1", "user_id": "u-1", "identity_store_id": "d-9067", "user_name": "ana" }), "identitystore:user", "u-1".into()),
             ("aws_identitystore_group_membership", json!({ "id": "d-9067/m-1", "membership_id": "m-1", "group_id": "g-1", "member_id": "u-1", "identity_store_id": "d-9067" }), "identitystore:group-membership", "m-1".into()),
         ];
-        for (tf_type, _, _) in TABLE {
-            assert!(cases.iter().any(|(case, ..)| case == tf_type), "no fixture for {tf_type}");
+        // Every Terraform type that is a ledger resource has a fixture here;
+        // the ones that are pieces of one are in `pieces_go_where_their_owner_goes`.
+        let own: Vec<&Row> = TABLE.iter().filter(|row| matches!(row.tie, Tie::Is)).collect();
+        for row in &own {
+            assert!(cases.iter().any(|(case, _, kind, _)| *case == row.tf_type && *kind == row.kind), "no fixture for {}", row.tf_type);
         }
-        assert_eq!(cases.len(), TABLE.len());
+        assert_eq!(cases.len(), own.len());
 
         let resources: Vec<Value> = cases
             .iter()
@@ -1136,17 +1514,17 @@ mod tests {
             .collect();
         let state = load(&[state(json!(resources))]).unwrap();
         for (tf_type, _, kind, id) in &cases {
-            assert_eq!(state.address_of(kind, id), Some(format!("{tf_type}.this").as_str()), "{kind} {id}");
+            assert_eq!(state.address_of(&at(kind, id)), Some(format!("{tf_type}.this").as_str()), "{kind} {id}");
         }
         // The other spellings: an IPv6 route, a prefix-list route, the provider's own id.
-        assert_eq!(state.address_of("ec2:route", "rtb-0a1/"), None, "an empty destination is no id");
+        assert_eq!(state.address_of(&at("ec2:route", "rtb-0a1/")), None, "an empty destination is no id");
         let routes = load(&[self::state(json!([
             resource("", "aws_route", "v6", one(json!({ "route_table_id": "rtb-1", "destination_cidr_block": "", "destination_ipv6_cidr_block": "::/0" }))),
             resource("", "aws_route", "pl", one(json!({ "route_table_id": "rtb-1", "destination_prefix_list_id": "pl-0a1" }))),
         ]))])
         .unwrap();
-        assert_eq!(routes.address_of("ec2:route", "rtb-1/::/0"), Some("aws_route.v6"));
-        assert_eq!(routes.address_of("ec2:route", "rtb-1/pl-0a1"), Some("aws_route.pl"));
+        assert_eq!(routes.address_of(&at("ec2:route", "rtb-1/::/0")), Some("aws_route.v6"));
+        assert_eq!(routes.address_of(&at("ec2:route", "rtb-1/pl-0a1")), Some("aws_route.pl"));
     }
 
     #[test]
@@ -1157,11 +1535,11 @@ mod tests {
             resource("", "aws_subnet", "broken", one(json!({ "cidr_block": "10.0.0.0/24" }))),
         ]))])
         .unwrap();
-        let plan = state.leave_plan(&[]);
+        let plan = state.leave_plan(&Ledger::default(), None);
         let staying: Vec<_> = plan.files[0]
-            .staying
+            .kept
             .iter()
-            .map(|staying| (staying.address.as_str(), staying.kind.as_deref(), staying.id.as_deref()))
+            .map(|kept| (kept.address.as_str(), kept.kind.as_deref(), kept.id.as_deref()))
             .collect();
         assert_eq!(
             staying,
@@ -1205,7 +1583,7 @@ mod tests {
             resource("", "aws_db_instance", "main", one(json!({ "id": "db-1" }))),
         ]));
         let state = load(&[path.clone()]).unwrap();
-        let plan = state.leave_plan(&pairs(&[
+        let plan = state.leave_plan(&adopted(&[
             ("ec2:vpc", "vpc-root"),
             ("ec2:subnet", "subnet-w1"),
             ("ec2:subnet", "subnet-w2"),
@@ -1218,7 +1596,7 @@ mod tests {
             ("ec2:vpc", "vpc-mixed"),
             ("ec2:vpc", "vpc-root"),          // named twice: counted once
             ("ec2:vpc", "vpc-somewhere-else"), // not in this state
-        ]));
+        ]), None);
         let file = &plan.files[0];
         assert_eq!(plan.not_in_state, 1);
         assert!(plan.ambiguous.is_empty());
@@ -1243,7 +1621,7 @@ mod tests {
                 "module.mixed.aws_vpc.this",
             ]
         );
-        let staying: Vec<&str> = file.staying.iter().map(|staying| staying.address.as_str()).collect();
+        let staying: Vec<&str> = file.kept.iter().map(|kept| kept.address.as_str()).collect();
         assert_eq!(staying, [r#"aws_subnet.partial["a"]"#, "module.outer.aws_vpc.kept", "aws_db_instance.main"]);
         assert_eq!(file.other_providers, 1);
 
@@ -1272,9 +1650,9 @@ mod tests {
     fn an_id_in_two_states_is_reported_not_guessed() {
         let (first, second) = (state(json!([vpc("", "main", "vpc-1")])), state(json!([vpc("module.copy", "this", "vpc-1")])));
         let state = load(&[first.clone(), second.clone()]).unwrap();
-        assert_eq!(state.address_of("ec2:vpc", "vpc-1"), None);
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-1")), None);
 
-        let plan = state.leave_plan(&pairs(&[("ec2:vpc", "vpc-1")]));
+        let plan = state.leave_plan(&adopted(&[("ec2:vpc", "vpc-1")]), None);
         assert_eq!(plan.ambiguous.len(), 1);
         assert_eq!(
             plan.ambiguous[0].candidates,
@@ -1284,7 +1662,7 @@ mod tests {
             ]
         );
         assert!(plan.files.iter().all(|file| file.handed == 0 && file.removed.is_empty() && file.state_rm.is_empty()));
-        assert!(plan.files.iter().all(|file| file.staying.len() == 1), "still listed as staying");
+        assert!(plan.files.iter().all(|file| file.kept.len() == 1), "still listed as staying");
         let text = plan.markdown();
         assert!(text.contains("## Not handed over: more than one Terraform address"), "{text}");
         assert!(!text.contains("removed {") && !text.contains("terraform state rm \\"), "{text}");
@@ -1308,33 +1686,33 @@ mod tests {
         let live = |account: &str, region: &str| {
             Resource::new("ecr:pull-through-cache-rule", "ecr-public").in_account(account).in_region(region)
         };
-        assert_eq!(state.address_of("ecr:pull-through-cache-rule", "ecr-public"), None, "three rules share the prefix");
+        assert_eq!(state.address_of(&at("ecr:pull-through-cache-rule", "ecr-public")), None, "three rules share the prefix");
         assert_eq!(
-            state.address_of_resource(&live("222222222222", "eu-west-1")),
+            state.address_of(&live("222222222222", "eu-west-1")),
             Some("aws_ecr_pull_through_cache_rule.euw1")
         );
         assert_eq!(
-            state.address_of_resource(&live("333333333333", "us-east-1")),
+            state.address_of(&live("333333333333", "us-east-1")),
             Some("aws_ecr_pull_through_cache_rule.other")
         );
-        assert_eq!(state.address_of_resource(&live("444444444444", "us-east-1")), None, "another account's rule");
+        assert_eq!(state.address_of(&live("444444444444", "us-east-1")), None, "another account's rule");
 
-        let plan = state.leave_plan_for(&[live("222222222222", "us-east-1"), live("222222222222", "eu-west-1")]);
+        let plan = state.leave_plan(&ledger(vec![live("222222222222", "us-east-1"), live("222222222222", "eu-west-1")]), None);
         assert_eq!(
             plan.files[0].removed,
             ["aws_ecr_pull_through_cache_rule.use1", "aws_ecr_pull_through_cache_rule.euw1"]
         );
-        assert_eq!(plan.files[0].staying.len(), 1);
+        assert_eq!(plan.files[0].kept.len(), 1);
 
         // AWS provider before 6: the state does not say which region.
         let old = load(&[self::state(json!([rule("a", "222222222222", None), rule("b", "222222222222", None)]))]).unwrap();
-        assert_eq!(old.address_of_resource(&live("222222222222", "us-east-1")), None);
-        assert_eq!(old.leave_plan_for(&[live("222222222222", "us-east-1")]).ambiguous.len(), 1);
+        assert_eq!(old.address_of(&live("222222222222", "us-east-1")), None);
+        assert_eq!(old.leave_plan(&ledger(vec![live("222222222222", "us-east-1")]), None).ambiguous.len(), 1);
 
         // Account and region never rule out a globally unique id.
         let vpcs = load(&[self::state(json!([vpc("", "main", "vpc-1")]))]).unwrap();
         let shared = Resource::new("ec2:vpc", "vpc-1").in_account("999999999999").in_region("ap-south-1");
-        assert_eq!(vpcs.address_of_resource(&shared), Some("aws_vpc.main"));
+        assert_eq!(vpcs.address_of(&shared), Some("aws_vpc.main"));
     }
 
     #[test]
@@ -1349,8 +1727,8 @@ mod tests {
             ])
         )]))])
         .unwrap();
-        assert_eq!(state.address_of("ec2:nat-gateway", "nat-old"), Some("aws_nat_gateway.this"));
-        let plan = state.leave_plan(&pairs(&[("ec2:nat-gateway", "nat-new")]));
+        assert_eq!(state.address_of(&at("ec2:nat-gateway", "nat-old")), Some("aws_nat_gateway.this"));
+        let plan = state.leave_plan(&adopted(&[("ec2:nat-gateway", "nat-new")]), None);
         let file = &plan.files[0];
         // The older object was not adopted, so the resource is not handed over whole.
         assert!(file.removed.is_empty());
@@ -1407,17 +1785,17 @@ mod tests {
         let state = load(&[state(resources.clone())]).unwrap();
         clean("Debug of TfState", &format!("{state:?}"));
 
-        for adopted in [
-            pairs(&[]),
-            pairs(&[("ec2:vpc", "vpc-1"), ("iam:role", "arn:aws:iam::222222222222:role/ci")]),
+        for ledger in [
+            adopted(&[]),
+            adopted(&[("ec2:vpc", "vpc-1"), ("iam:role", "arn:aws:iam::222222222222:role/ci")]),
         ] {
-            let plan = state.leave_plan(&adopted);
+            let plan = state.leave_plan(&ledger, None);
             clean("Debug of LeavePlan", &format!("{plan:?}"));
             clean("the leave plan", &plan.markdown());
         }
         // What is kept is what the table names.
-        assert_eq!(state.address_of("ec2:vpc", "vpc-1"), Some("aws_vpc.main"));
-        assert_eq!(state.address_of("iam:role", "arn:aws:iam::222222222222:role/ci"), Some("aws_iam_role.ci"));
+        assert_eq!(state.address_of(&at("ec2:vpc", "vpc-1")), Some("aws_vpc.main"));
+        assert_eq!(state.address_of(&at("iam:role", "arn:aws:iam::222222222222:role/ci")), Some("aws_iam_role.ci"));
 
         // Errors: a state that is broken in the middle, cut short, of the
         // wrong version, or holding a secret where a name belongs.
@@ -1442,6 +1820,616 @@ mod tests {
             let error = load(&[file(text)]).expect_err("should be refused");
             clean("an error", &error.to_string());
             clean("Debug of an error", &format!("{error:?}"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The table against the scan: what follows is generated from the demo
+    // organization's ledger, so it moves when a domain changes its ids.
+    // ------------------------------------------------------------------
+
+    use crate::commands::scan::core::Entry;
+    use crate::commands::scan::verify::testing::{demo, ResourcePlan};
+    use crate::commands::scan::verify::{identity, live};
+    use crate::commands::scan::{run, ScanArgs};
+    use std::collections::BTreeSet;
+
+    fn own_row(kind: &str) -> Option<&'static Row> {
+        TABLE.iter().find(|row| row.kind == kind && matches!(row.tie, Tie::Is))
+    }
+
+    /// The attributes that `form` spells `id` from: `spell` backwards. Each
+    /// place but the last ends where the text after it in `form` first shows.
+    fn unspell(form: &str, id: &str) -> Map<String, Value> {
+        let mut attributes = Map::new();
+        let (mut form, mut id) = (form, id);
+        while let Some(open) = form.find('{') {
+            let close = form.find('}').unwrap();
+            id = id.strip_prefix(&form[..open]).unwrap();
+            let name = &form[open + 1..close];
+            form = &form[close + 1..];
+            let literal = &form[..form.find('{').unwrap_or(form.len())];
+            let end = if literal.is_empty() { id.len() } else { id.find(literal).unwrap() };
+            attributes.insert(name.to_string(), json!(id[..end]));
+            id = &id[end..];
+        }
+        assert_eq!(form, id);
+        attributes
+    }
+
+    /// The `resources` of a state that manages each of these ledger
+    /// resources with the first Terraform type the table has for its kind.
+    /// A resource of a kind without one is left out.
+    fn resources_managing<'a>(live: impl Iterator<Item = &'a Resource>) -> Vec<Value> {
+        let mut resources = Vec::new();
+        for (number, live) in live.enumerate() {
+            let Some(row) = own_row(&live.kind) else { continue };
+            let mut attributes = unspell(row.forms[0], &live.id);
+            if SCOPED.contains(&row.kind) {
+                attributes.insert(SCOPE_ACCOUNT.to_string(), json!(live.account));
+                attributes.insert(SCOPE_REGION.to_string(), json!(live.region));
+            }
+            // What sits next to an identifier in real state.
+            attributes.insert("tags".to_string(), json!({ "Name": live.name }));
+            resources.push(resource("", row.tf_type, &format!("r{number}"), one(Value::Object(attributes))));
+        }
+        resources
+    }
+
+    /// The demo organization under Terraform: every resource in the scan's
+    /// ledger that Terraform can manage, and four resources the scan never
+    /// sees (two types it does not read, another provider's, and a VPC in an
+    /// account outside the organization).
+    fn demo_state(ledger: &Ledger) -> Vec<Value> {
+        let mut resources = resources_managing(ledger.entries.iter().map(|entry| &entry.resource));
+        let mut random = resource("", "random_pet", "suffix", one(json!({ "id": "calm-otter" })));
+        random["provider"] = json!(r#"provider["registry.terraform.io/hashicorp/random"]"#);
+        resources.extend([
+            resource("", "aws_db_instance", "orders", one(json!({ "id": "db-ORDERS", "password": "hunter2" }))),
+            resource("", "aws_s3_bucket", "logs", one(json!({ "id": "acme-logs", "bucket": "acme-logs" }))),
+            resource("", "aws_vpc", "elsewhere", one(json!({ "id": "vpc-0elsewhere", "owner_id": "000000000000" }))),
+            random,
+        ]);
+        resources
+    }
+
+    fn count(entries: &[Entry], wanted: fn(&Disposition) -> bool) -> usize {
+        entries.iter().filter(|entry| wanted(&entry.disposition) && own_row(&entry.resource.kind).is_some()).count()
+    }
+
+    #[test]
+    fn the_table_follows_the_ledger_and_the_plan_checks_registry() {
+        let result = demo();
+        let ledger_kinds: BTreeSet<&str> = result.ledger.entries.iter().map(|entry| entry.resource.kind.as_str()).collect();
+        assert!(ledger_kinds.len() > 40, "the demo has every kind a domain records: {}", ledger_kinds.len());
+
+        // Every kind the scan records is one Terraform can manage, or is
+        // named as one it cannot, with the reason.
+        for kind in &ledger_kinds {
+            let none = NO_TERRAFORM.iter().find(|(none, _)| none == kind);
+            match own_row(kind) {
+                Some(row) => assert!(none.is_none(), "{kind} is in the table as {} and in NO_TERRAFORM", row.tf_type),
+                None => assert!(
+                    none.is_some_and(|(_, why)| !why.is_empty()),
+                    "the ledger has {kind}; give it a Terraform type in TABLE, or a reason in NO_TERRAFORM"
+                ),
+            }
+        }
+        // Nothing in the table names a kind no domain records.
+        for row in TABLE {
+            assert!(ledger_kinds.contains(row.kind), "{} is tied to {}, which no domain records", row.tf_type, row.kind);
+            assert!(row.tf_type.starts_with("aws_") && !row.forms.is_empty());
+            if let Tie::PartVia(owner, _) = row.tie {
+                assert!(
+                    TABLE.iter().any(|other| other.tf_type == owner && other.kind == row.kind && matches!(other.tie, Tie::Is)),
+                    "{} finds its owner through {owner}, which is not a {} in the table",
+                    row.tf_type,
+                    row.kind
+                );
+            }
+        }
+        for (kind, _) in NO_TERRAFORM {
+            assert!(ledger_kinds.contains(kind), "{kind} in NO_TERRAFORM is not a kind any domain records");
+        }
+
+        // Every managed resource kind the plan check registers imports a
+        // ledger kind; the Terraform type behind it (the provider's own
+        // name for the kind) is tied to that ledger kind here.
+        for known in live::kinds() {
+            let terraform = identity::rule_of(known.group, known.kind)
+                .unwrap_or_else(|| panic!("{}.{} has no Terraform type in verify/identity.rs", known.kind, known.group))
+                .terraform;
+            assert!(
+                TABLE.iter().any(|row| row.tf_type == terraform && row.kind == known.ledger),
+                "{}.{} imports {}; TABLE does not tie {terraform} to it",
+                known.kind,
+                known.group,
+                known.ledger
+            );
+        }
+    }
+
+    #[test]
+    fn every_resource_of_the_demo_resolves_to_exactly_one_address() {
+        let result = demo();
+        let entries = &result.ledger.entries;
+        let state = load(&[self::state(json!(demo_state(&result.ledger)))]).unwrap();
+
+        let mut addresses = BTreeSet::new();
+        for entry in entries {
+            let address = state.address_of(&entry.resource);
+            match own_row(&entry.resource.kind) {
+                Some(_) => {
+                    let address = address.unwrap_or_else(|| panic!("{:?} resolves to no single address", entry.resource));
+                    assert!(addresses.insert(address), "{address} is two ledger resources");
+                }
+                None => assert_eq!(address, None),
+            }
+        }
+
+        let plan = state.leave_plan(&result.ledger, None);
+        let (adopted, misfit, out_of_scope) = result.ledger.counts();
+        let summary = plan.summary();
+        assert!(plan.ambiguous.is_empty(), "{:?}", plan.ambiguous);
+        // Every adopted kind is one Terraform can manage, so all of them are here.
+        assert_eq!(count(entries, |disposition| matches!(disposition, Disposition::Adopted { .. })), adopted);
+        assert_eq!(
+            summary,
+            Summary {
+                files: 1,
+                managed: summary.taken_over + summary.stay,
+                taken_over: adopted,
+                stay: summary.did_not_fit + summary.out_of_scope + 3,
+                adopted_with_differences: 0,
+                adopted_at_several_addresses: 0,
+                did_not_fit: misfit,
+                out_of_scope: count(entries, |disposition| matches!(disposition, Disposition::OutOfScope { .. })),
+                not_seen: 3,
+                other_providers: 1,
+                adopted_in_no_state: 0,
+                plan_checked: false,
+            }
+        );
+        // Only the Identity Center instance is something Terraform cannot manage.
+        assert_eq!(summary.out_of_scope, out_of_scope - 1);
+        let file = &plan.files[0];
+        assert_eq!(file.removed.len(), adopted, "one resource each, so each is a whole resource");
+        assert_eq!(file.state_rm.len(), adopted);
+        assert!(file.state_rm_only.is_empty());
+
+        // Each resource that stays says why, in the scan's words.
+        let mut said: Vec<(&str, &str, String)> = file
+            .kept
+            .iter()
+            .filter_map(|kept| {
+                let why = match &kept.why {
+                    Why::DidNotFit(reason) => format!("did not fit: {reason}"),
+                    Why::OutOfScope(reason) => format!("out of scope: {reason}"),
+                    Why::NotSeen => return None,
+                    other => panic!("{}: {other:?}", kept.address),
+                };
+                Some((kept.kind.as_deref().unwrap(), kept.id.as_deref().unwrap(), why))
+            })
+            .collect();
+        let mut scan_said: Vec<(&str, &str, String)> = entries
+            .iter()
+            .filter(|entry| own_row(&entry.resource.kind).is_some())
+            .filter_map(|entry| {
+                let why = match &entry.disposition {
+                    Disposition::Misfit { reason } => format!("did not fit: {reason}"),
+                    Disposition::OutOfScope { reason } => format!("out of scope: {reason}"),
+                    Disposition::Adopted { .. } => return None,
+                };
+                Some((entry.resource.kind.as_str(), entry.resource.id.as_str(), why))
+            })
+            .collect();
+        said.sort();
+        scan_said.sort();
+        assert_eq!(said, scan_said);
+        let text = plan.markdown();
+        assert!(text.contains("### Stays in Terraform: the scan saw it and did not adopt it"), "{text}");
+        assert!(text.contains("### Stays in Terraform: the scan did not see it"), "{text}");
+        assert!(text.contains("aws_vpc.elsewhere  # ec2:vpc vpc-0elsewhere\n"), "{text}");
+        assert!(text.contains("aws_db_instance.orders\naws_s3_bucket.logs\n"), "{text}");
+        assert!(!text.contains("hunter2") && !text.contains("calm-otter"), "{text}");
+    }
+
+    /// Writes the state `hops scan --demo --terraform-state` can be tried with.
+    #[test]
+    #[ignore = "writes the demo organization's Terraform state to $HOPS_SCAN_DEMO_TFSTATE"]
+    fn write_the_demo_state() {
+        let path = std::env::var("HOPS_SCAN_DEMO_TFSTATE").expect("HOPS_SCAN_DEMO_TFSTATE names the file to write");
+        fs::copy(state(json!(demo_state(&demo().ledger))), path).unwrap();
+    }
+
+    #[test]
+    fn pieces_go_where_their_owner_goes() {
+        let role = |name: &str, account: &str| {
+            json!({ "id": name, "name": name, "arn": format!("arn:aws:iam::{account}:role/{name}") })
+        };
+        let attachment = |role: &str| json!({ "id": format!("{role}/arn:aws:iam::aws:policy/X"), "role": role, "policy_arn": "arn:aws:iam::aws:policy/X" });
+        let aliased = |mut resource: Value| {
+            resource["provider"] = json!(r#"provider["registry.terraform.io/hashicorp/aws"].other"#);
+            resource
+        };
+        let route = |table: &str, destination: &str| json!({ "id": "r-1", "route_table_id": table, "destination_cidr_block": destination });
+        let key = "arn:aws:kms:us-east-1:222222222222:key/1234";
+        let entry = "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/admin/5cb3";
+        let principal = "arn:aws:iam::222222222222:role/admin";
+        let state = load(&[state(json!([
+            resource("", "aws_route_table", "adopted", one(json!({ "id": "rtb-adopted" }))),
+            resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0"))),
+            resource("", "aws_route", "stray", one(route("rtb-adopted", "10.0.0.0/8"))),
+            resource("", "aws_route_table", "misfit", one(json!({ "id": "rtb-misfit" }))),
+            resource("", "aws_route", "of_misfit", one(route("rtb-misfit", "0.0.0.0/0"))),
+            resource("", "aws_route", "of_unseen", one(route("rtb-unseen", "0.0.0.0/0"))),
+            resource("", "aws_kms_key", "this", one(json!({ "id": "1234", "arn": key }))),
+            resource("", "aws_kms_alias", "this", one(json!({ "id": "alias/prod", "name": "alias/prod", "target_key_id": "1234", "target_key_arn": key }))),
+            // The same role name in two accounts, each through its own provider configuration.
+            resource("", "aws_iam_role", "node", one(role("node", "222222222222"))),
+            resource("", "aws_iam_role_policy_attachment", "node", one(attachment("node"))),
+            aliased(resource("", "aws_iam_role", "other_node", one(role("node", "333333333333")))),
+            aliased(resource("", "aws_iam_role_policy_attachment", "other_node", one(attachment("node")))),
+            // An attachment to a role this state does not hold.
+            resource("", "aws_iam_role_policy_attachment", "foreign", one(attachment("someone-elses"))),
+            resource("", "aws_eks_access_entry", "admin", one(json!({ "id": format!("prod:{principal}"), "cluster_name": "prod", "principal_arn": principal, "access_entry_arn": entry }))),
+            resource("", "aws_eks_access_policy_association", "admin", one(json!({ "id": format!("prod#{principal}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"), "cluster_name": "prod", "principal_arn": principal, "policy_arn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" }))),
+        ]))])
+        .unwrap();
+
+        // A piece is not the resource: only the owner answers for the id.
+        assert_eq!(state.address_of(&at("ec2:route-table", "rtb-adopted")), Some("aws_route_table.adopted"));
+        assert_eq!(state.address_of(&at("iam:role", "arn:aws:iam::222222222222:role/node")), Some("aws_iam_role.node"));
+        assert_eq!(state.address_of(&at("kms:key", key)), Some("aws_kms_key.this"));
+
+        let mut ledger = adopted(&[
+            ("ec2:route-table", "rtb-adopted"),
+            ("kms:key", key),
+            ("iam:role", "arn:aws:iam::222222222222:role/node"),
+            ("eks:access-entry", entry),
+        ]);
+        ledger.misfit(at("ec2:route", "rtb-adopted/10.0.0.0/8"), "sends 10.0.0.0/8 to a peering connection");
+        ledger.misfit(at("ec2:route-table", "rtb-misfit"), "has a route to a virtual private gateway");
+        let plan = state.leave_plan(&ledger, None);
+        let file = &plan.files[0];
+        assert_eq!(plan.not_in_state, 0);
+        assert_eq!(
+            file.removed,
+            [
+                "aws_route_table.adopted",
+                "aws_route.default",
+                "aws_kms_key.this",
+                "aws_kms_alias.this",
+                "aws_iam_role.node",
+                "aws_iam_role_policy_attachment.node",
+                "aws_eks_access_entry.admin",
+                "aws_eks_access_policy_association.admin",
+            ]
+        );
+        let kept: Vec<(&str, Option<&str>, bool, &Why)> = file
+            .kept
+            .iter()
+            .map(|kept| (kept.address.as_str(), kept.id.as_deref(), kept.part, &kept.why))
+            .collect();
+        let stray = Why::DidNotFit("sends 10.0.0.0/8 to a peering connection".into());
+        let misfit = Why::DidNotFit("has a route to a virtual private gateway".into());
+        assert_eq!(
+            kept,
+            [
+                // The ledger accounts for this route itself, so it does not follow its table.
+                ("aws_route.stray", Some("rtb-adopted/10.0.0.0/8"), false, &stray),
+                ("aws_route_table.misfit", Some("rtb-misfit"), false, &misfit),
+                ("aws_route.of_misfit", Some("rtb-misfit"), true, &misfit),
+                ("aws_route.of_unseen", Some("rtb-unseen/0.0.0.0/0"), false, &Why::NotSeen),
+                ("aws_iam_role.other_node", Some("arn:aws:iam::333333333333:role/node"), false, &Why::NotSeen),
+                // Its own role was not adopted; the adopted role of the same name is another account's.
+                ("aws_iam_role_policy_attachment.other_node", Some("arn:aws:iam::333333333333:role/node"), true, &Why::NotSeen),
+                ("aws_iam_role_policy_attachment.foreign", None, true, &Why::NotSeen),
+            ]
+        );
+        let text = plan.markdown();
+        assert!(text.contains("aws_route.of_misfit  # part of ec2:route-table rtb-misfit\n    did not fit: has a route to a virtual private gateway\n"), "{text}");
+        assert!(text.contains("aws_iam_role_policy_attachment.foreign  # part of a resource of kind iam:role that this state does not identify\n"), "{text}");
+
+        // Adopted pieces whose owner is in another state are still handed over.
+        let lone = load(&[self::state(json!([resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0")))]))]).unwrap();
+        let plan = lone.leave_plan(&ledger, None);
+        assert_eq!(plan.files[0].removed, ["aws_route.default"]);
+        assert_eq!(plan.not_in_state, 4, "none of the four adopted resources themselves");
+
+        // A role name used twice under one provider configuration names no one role.
+        let twice = load(&[self::state(json!([
+            resource("", "aws_iam_role", "a", one(role("node", "222222222222"))),
+            resource("", "aws_iam_role", "b", one(role("node", "333333333333"))),
+            resource("", "aws_iam_role_policy_attachment", "node", one(attachment("node"))),
+        ]))])
+        .unwrap();
+        let plan = twice.leave_plan(&ledger, None);
+        assert_eq!(plan.files[0].removed, ["aws_iam_role.a"]);
+        assert_eq!(plan.files[0].kept.len(), 2);
+    }
+
+    fn rendered(live: &Resource, status: Status) -> ResourcePlan {
+        ResourcePlan {
+            owner: "Foundation/acme".to_string(),
+            api_version: "ec2.aws.m.upbound.io/v1beta1".to_string(),
+            kind: "VPC".to_string(),
+            name: "x".to_string(),
+            resource_name: "x".to_string(),
+            external_name: None,
+            template: Vec::new(),
+            management_policies: vec!["Observe".to_string()],
+            status,
+            detail: String::new(),
+            live: Some(live.clone()),
+            differences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn with_a_plan_check_only_proven_imports_are_handed_over() {
+        let role = "arn:aws:iam::222222222222:role/node";
+        let state = load(&[state(json!([
+            vpc("", "exact", "vpc-exact"),
+            vpc("", "differs", "vpc-differs"),
+            vpc("", "unimported", "vpc-unimported"),
+            vpc("module.net", "this", "vpc-module"),
+            resource("module.net", "aws_subnet", "this", one(json!({ "id": "subnet-module" }))),
+            resource("", "aws_iam_role", "node", one(json!({ "id": "node", "name": "node", "arn": role }))),
+            resource("", "aws_iam_role_policy_attachment", "node", one(json!({ "role": "node", "policy_arn": "arn:aws:iam::aws:policy/X" }))),
+        ]))])
+        .unwrap();
+        let ledger = adopted(&[
+            ("ec2:vpc", "vpc-exact"),
+            ("ec2:vpc", "vpc-differs"),
+            ("ec2:vpc", "vpc-unimported"),
+            ("ec2:vpc", "vpc-module"),
+            ("ec2:subnet", "subnet-module"),
+            ("iam:role", role),
+        ]);
+
+        // Without a plan check every adopted resource is handed over, and the plan says so.
+        let unchecked = state.leave_plan(&ledger, None);
+        assert_eq!(unchecked.files[0].handed, 7);
+        assert_eq!(unchecked.files[0].removed.len(), 6, "module.net whole, and five resources");
+        assert!(unchecked.markdown().contains("The plan check did not run"));
+        assert!(unchecked.summary_markdown().contains("Run with `--plan` before handing anything over"));
+
+        let mut check = PlanReport::default();
+        check.xrs.push(Default::default());
+        check.xrs[0].resources = vec![
+            rendered(&at("ec2:vpc", "vpc-exact"), Status::AdoptedExact),
+            rendered(&at("ec2:vpc", "vpc-differs"), Status::AdoptedWithDifferences),
+            rendered(&at("ec2:vpc", "vpc-module"), Status::AdoptedExact),
+            rendered(&at("ec2:subnet", "subnet-module"), Status::NotObserveOnly),
+            // The role itself is exact; one of its policy attachments is not.
+            rendered(&at("iam:role", role), Status::AdoptedExact),
+            rendered(&at("iam:role", role), Status::WouldCreate),
+            // An import of the same id in another region is not this resource.
+            rendered(&at("ec2:vpc", "vpc-exact").in_region("eu-west-1"), Status::AdoptedExact),
+        ];
+        let mut ledger = Ledger::default();
+        for (kind, id) in [("ec2:vpc", "vpc-exact"), ("ec2:vpc", "vpc-differs"), ("ec2:vpc", "vpc-unimported"), ("ec2:vpc", "vpc-module"), ("ec2:subnet", "subnet-module"), ("iam:role", role)] {
+            ledger.adopted(at(kind, id).in_region("us-east-1"), "Foundation/acme", "spec");
+        }
+        // The vpc-exact import in eu-west-1 is another resource; the one without a region is this one.
+        let plan = state.leave_plan(&ledger, Some(&check));
+        let file = &plan.files[0];
+        assert!(plan.plan_checked);
+        // module.net is no longer whole: its subnet is held back.
+        assert_eq!(file.removed, ["aws_vpc.exact", "module.net.aws_vpc.this"]);
+        assert_eq!(file.state_rm, ["aws_vpc.exact", "module.net.aws_vpc.this"]);
+        let held: Vec<(&str, bool, &Why)> = file.kept.iter().map(|kept| (kept.address.as_str(), kept.part, &kept.why)).collect();
+        assert_eq!(
+            held,
+            [
+                ("aws_vpc.differs", false, &Why::Differs("1 of the 1 managed resources that import it differ from it".into())),
+                ("aws_vpc.unimported", false, &Why::Differs("nothing the generated manifests render is known to import it".into())),
+                ("module.net.aws_subnet.this", false, &Why::Differs("1 of the 1 managed resources that import it differ from it".into())),
+                ("aws_iam_role.node", false, &Why::Differs("1 of the 2 managed resources that import it differ from it".into())),
+                ("aws_iam_role_policy_attachment.node", true, &Why::Differs("1 of the 2 managed resources that import it differ from it".into())),
+            ]
+        );
+        assert_eq!(
+            plan.summary(),
+            Summary { files: 1, managed: 7, taken_over: 2, stay: 5, adopted_with_differences: 5, plan_checked: true, ..Summary::default() }
+        );
+        let text = plan.markdown();
+        assert!(text.contains("### Adopted, but not handed over yet\n\nAdopted, but the plan check shows differences: hand over after they are resolved."), "{text}");
+        assert!(text.contains("aws_vpc.differs  # ec2:vpc vpc-differs\n    1 of the 1 managed resources that import it differ from it\n"), "{text}");
+        assert!(!text.contains("from = aws_vpc.differs") && !text.contains("'aws_vpc.differs'"), "{text}");
+        assert!(!text.contains("from = module.net\n"), "{text}");
+        let section = plan.summary_markdown();
+        assert!(section.contains("- 2 are taken over by the generated files."), "{section}");
+        assert!(section.contains("  - 5 are adopted, but the plan check shows differences: hand over after they are resolved"), "{section}");
+        assert!(!section.contains("--plan"), "{section}");
+    }
+
+    #[test]
+    fn the_report_section_gives_each_figure_once() {
+        let state = load(&[state(json!([
+            vpc("", "adopted", "vpc-adopted"),
+            vpc("", "misfit", "vpc-misfit"),
+            vpc("", "default", "vpc-default"),
+            vpc("", "elsewhere", "vpc-elsewhere"),
+            resource("", "aws_db_instance", "main", one(json!({ "id": "db-1" }))),
+        ]))])
+        .unwrap();
+        let mut ledger = adopted(&[("ec2:vpc", "vpc-adopted"), ("ec2:vpc", "vpc-not-in-terraform")]);
+        ledger.misfit(at("ec2:vpc", "vpc-misfit"), "has dedicated tenancy,\nwhich a Network cannot state");
+        ledger.out_of_scope(at("ec2:vpc", "vpc-default"), "is the account's default VPC");
+        let plan = state.leave_plan(&ledger, None);
+        assert_eq!(
+            plan.summary(),
+            Summary { files: 1, managed: 5, taken_over: 1, stay: 4, did_not_fit: 1, out_of_scope: 1, not_seen: 2, adopted_in_no_state: 1, ..Summary::default() }
+        );
+        let section = plan.summary_markdown();
+        for line in [
+            "## Terraform state\n\nThe given Terraform state (1 file) manages 5 AWS resources.\n",
+            "- 1 are taken over by the generated files. `report/leave-terraform.md` has the steps",
+            "- 4 stay in Terraform:\n  - 1 were seen by the scan and did not fit\n  - 1 were seen by the scan and left out of scope\n  - 2 were not seen by the scan",
+            "- 1 adopted resources are in none of the given state files.",
+        ] {
+            assert!(section.contains(line), "{line}\n---\n{section}");
+        }
+        let text = plan.markdown();
+        // A reason is one line, whatever it holds.
+        assert!(
+            text.contains("aws_vpc.misfit  # ec2:vpc vpc-misfit\n    did not fit: has dedicated tenancy, which a Network cannot state\naws_vpc.default  # ec2:vpc vpc-default\n    out of scope: is the account's default VPC\n"),
+            "{text}"
+        );
+        assert!(text.contains("aws_vpc.elsewhere  # ec2:vpc vpc-elsewhere\naws_db_instance.main\n"), "{text}");
+        assert_eq!(serde_json::to_value(plan.summary()).unwrap()["adoptedInNoState"], 1);
+    }
+
+    fn args(output: PathBuf, terraform_state: Vec<PathBuf>) -> ScanArgs {
+        ScanArgs {
+            output,
+            profile: None,
+            regions: Vec::new(),
+            member_role: None,
+            account_profiles: Vec::new(),
+            record: None,
+            replay: None,
+            demo: true,
+            only: Vec::new(),
+            concurrency: 4,
+            name: "acme".to_string(),
+            namespace: "default".to_string(),
+            provider_config: "default".to_string(),
+            plan: false,
+            packages_dir: None,
+            packages: Vec::new(),
+            terraform_state,
+        }
+    }
+
+    #[test]
+    fn terraform_state_given_to_a_scan_adds_the_leave_plan_to_its_report() {
+        let result = demo();
+        let (adopted, ..) = result.ledger.counts();
+        let fixture = state(json!(demo_state(&result.ledger)));
+        let dir = fixture.parent().unwrap().to_path_buf();
+
+        // A file that is not state fails before anything is scanned or written.
+        let bad = file("not state");
+        let error = run(&args(dir.join("bad"), vec![fixture.clone(), bad.clone()])).unwrap_err().to_string();
+        assert!(error.starts_with(&bad.display().to_string()), "{error}");
+        assert!(!dir.join("bad").exists());
+
+        run(&args(dir.join("with"), vec![fixture.clone()])).unwrap();
+        let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
+        let steps = read("with/report/leave-terraform.md");
+        assert!(steps.starts_with("# Leaving Terraform\n"), "{steps}");
+        assert!(steps.contains(&format!("## {}\n", fixture.display())), "{steps}");
+        assert_eq!(steps.matches("removed {").count(), adopted);
+        let report = read("with/report/report.md");
+        assert!(report.contains("- Terraform state: 1 file read\n"), "{report}");
+        assert!(report.contains("## Terraform state\n\nThe given Terraform state (1 file) manages"), "{report}");
+        assert!(report.contains(&format!("- {adopted} are taken over by the generated files.")), "{report}");
+        assert!(report.contains("- 0 adopted resources are in none of the given state files."), "{report}");
+        let json: Value = serde_json::from_str(&read("with/report/report.json")).unwrap();
+        let figures = &json["terraformState"];
+        assert_eq!(figures["takenOver"], adopted);
+        assert_eq!(figures["notSeen"], 3);
+        assert_eq!(figures["adoptedInNoState"], 0);
+        assert_eq!(figures["planChecked"], false);
+        assert_eq!(figures["managed"].as_u64().unwrap(), figures["takenOver"].as_u64().unwrap() + figures["stay"].as_u64().unwrap());
+        for text in [&steps, &report, &read("with/report/report.json")] {
+            assert!(!text.contains("hunter2"), "a state attribute reached the report");
+        }
+
+        // Without the flag the report is what it was.
+        run(&args(dir.join("without"), Vec::new())).unwrap();
+        assert!(!dir.join("without/report/leave-terraform.md").exists());
+        let report = read("without/report/report.md");
+        assert!(report.contains("- Terraform state: not read yet\n") && !report.contains("## Terraform state"), "{report}");
+        let json: Value = serde_json::from_str(&read("without/report/report.json")).unwrap();
+        assert!(json.get("terraformState").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn snake(camel: &str) -> String {
+        let mut out = String::new();
+        for ch in camel.chars() {
+            if ch.is_ascii_uppercase() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        }
+        out
+    }
+
+    /// The demo fixture above is spelled backwards from the table, so it
+    /// cannot tell a wrong spelling from a right one. This can: the plan
+    /// check's registry says, per live resource, what the provider observes
+    /// (`atProvider`, the camelCase of the Terraform attributes). Spelling
+    /// the ledger id from that must give the ledger's own id.
+    #[test]
+    fn every_spelling_gives_the_ledger_id_from_what_the_provider_observes() {
+        /// Kinds the registry cannot vouch for, and why.
+        const NOT_VOUCHED: &[(&str, &str)] = &[
+            ("ec2:route", "the ledger has a route of its own only when it does not fit, and nothing imports those"),
+            ("ec2:vpc-endpoint", "no package imports one, so the registry has no kind for it"),
+            ("ec2:vpc-cidr-block-association", "no package imports one, so the registry has no kind for it"),
+        ];
+        let result = demo();
+        let mut vouched: BTreeMap<&str, usize> = BTreeMap::new();
+        for entry in &result.ledger.entries {
+            let wanted = &entry.resource;
+            let Some(row) = own_row(&wanted.kind) else { continue };
+            *vouched.entry(row.kind).or_default() += 0;
+            // The registry finds a resource by the provider's external name,
+            // which for some kinds is not the ledger id. These are the ways
+            // one is made from the other; a wrong guess finds nothing, and a
+            // find counts only when it is this very ledger resource.
+            let segment = |text: &str, n: usize| text.split('/').nth(n).unwrap_or_default().to_string();
+            let name = wanted.name.clone().unwrap_or_default();
+            let names = [
+                wanted.id.clone(),
+                name.clone(),
+                wanted.id.rsplit('/').next().unwrap_or_default().to_string(),
+                name.rsplit('/').next().unwrap_or_default().to_string(),
+                name.replace('/', ":"),
+                format!("{}:{name}", segment(&wanted.id, 1)),
+                format!("{},arn:aws:sso:::instance/{}", wanted.id, segment(&wanted.id, 1)),
+                wanted.id.split(',').next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string(),
+            ];
+            let rendered = json!({ "spec": { "forProvider": { "region": wanted.region, "clusterName": segment(&wanted.id, 1) } } });
+            let observed = live::kinds()
+                .filter(|known| known.ledger == row.kind)
+                .filter(|known| {
+                    identity::rule_of(known.group, known.kind).is_some_and(|rule| {
+                        TABLE.iter().any(|row| row.tf_type == rule.terraform && matches!(row.tie, Tie::Is))
+                    })
+                })
+                .find_map(|known| {
+                    names
+                        .iter()
+                        .filter_map(|name| (known.live)(&result.inventory, name, &rendered))
+                        .find(|found| found.resource.kind == wanted.kind && found.resource.id == wanted.id)
+                });
+            let Some(observed) = observed else { continue };
+            let attributes: Map<String, Value> = observed
+                .at_provider
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (snake(key), value.clone()))
+                .collect();
+            let spelled: Vec<String> = row.forms.iter().filter_map(|form| spell(form, &attributes)).collect();
+            assert!(
+                spelled.contains(&wanted.id),
+                "{} {}: {:?} spell {spelled:?} from what the provider observes",
+                row.kind,
+                wanted.id,
+                row.forms
+            );
+            *vouched.entry(row.kind).or_default() += 1;
+        }
+        for (kind, count) in vouched {
+            let excused = NOT_VOUCHED.iter().any(|(excused, why)| *excused == kind && !why.is_empty());
+            assert_eq!(count == 0, excused, "{kind}: {count} of its demo resources vouch for its spelling");
         }
     }
 }
