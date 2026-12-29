@@ -82,8 +82,8 @@
 
 mod compare;
 mod expand;
-mod identity;
-mod live;
+pub(super) mod identity;
+pub(super) mod live;
 mod packages;
 mod plan;
 mod policy;
@@ -94,7 +94,7 @@ pub(crate) mod testing;
 
 use self::expand::{Driver, MAX_PASSES};
 use self::packages::Packages;
-pub use self::plan::PlanReport;
+pub use self::plan::{PlanReport, Status};
 use self::render::{CrossplaneRender, Renderer};
 use super::ScanResult;
 use std::path::{Path, PathBuf};
@@ -762,6 +762,7 @@ mod tests {
             plan: true,
             packages_dir,
             packages: Vec::new(),
+            terraform_state: Vec::new(),
         };
         let error = run(&args(None)).unwrap_err().to_string();
         assert!(error.contains("--plan needs the Hops packages"), "{error}");
