@@ -2,10 +2,10 @@
 //! against the live resource it imports, and the headline number that
 //! follows from it.
 
-use super::compare::{differences, Difference, Why};
+use super::compare::{differences_at, Difference, Why};
 use super::expand::{label, Composed, Expansion};
 use super::identity::{self, identify, rule_of, Identity};
-use super::live::{importers_of, kind_of, Live};
+use super::live::{importers_of, kind_of, Kind, Live};
 use super::packages::Packages;
 use super::references::{Rendered, Resolver};
 use super::packages::group_of;
@@ -172,6 +172,14 @@ pub struct Context<'a> {
     /// Every managed resource the plan rendered: references resolve among them.
     pub pool: &'a [Rendered<'a>],
     pub packages: &'a Packages,
+    pub ambiguous: Option<&'a Ambiguous>,
+}
+
+/// A provider config name that is both the Foundation's own and the one the
+/// Foundation creates for a member account (`live::ambiguous_provider_config`).
+pub struct Ambiguous {
+    pub provider_config: String,
+    pub member_account: String,
 }
 
 /// The live resource a rendered managed resource imports, or why there is
@@ -179,9 +187,24 @@ pub struct Context<'a> {
 fn imported(
     resource: &Value,
     inventory: &Inventory,
-) -> Result<(String, Live, &'static [&'static str]), (Status, String, Option<String>)> {
+    ambiguous: Option<&Ambiguous>,
+) -> Result<(String, Live, &'static Kind), (Status, String, Option<String>)> {
     let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
     let kind = resource["kind"].as_str().unwrap_or_default();
+    let config = &resource["spec"]["providerConfigRef"];
+    if let Some(ambiguous) = ambiguous.filter(|ambiguous| {
+        config["name"] == ambiguous.provider_config.as_str()
+            && config["kind"].as_str().is_none_or(|kind| kind == "ProviderConfig")
+    }) {
+        return Err((
+            Status::CouldNotCheck,
+            format!(
+                "which account it is in is not known: provider config `{}` is the Foundation's own and also the one the Foundation creates for member account {}",
+                ambiguous.provider_config, ambiguous.member_account
+            ),
+            None,
+        ));
+    }
     let external_name = match identify(resource) {
         Identity::Found(name) => name,
         Identity::Unfindable => {
@@ -206,7 +229,7 @@ fn imported(
         ));
     };
     match (known.live)(inventory, &external_name, resource) {
-        Some(live) => Ok((external_name, live, known.sets)),
+        Some(live) => Ok((external_name, live, known)),
         None => Err((
             Status::WouldCreate,
             format!("the scan saw no live {kind} with the id `{external_name}`"),
@@ -223,13 +246,20 @@ fn imported(
 /// reference to a resource another XR composes is not resolved here (it is
 /// when the finished plan is judged), so a resource identified only through
 /// one is not observed ready while expanding.
-pub fn observed_at_provider(resource: &Value, siblings: &[Value], inventory: &Inventory) -> Option<Value> {
+pub fn observed_at_provider(
+    resource: &Value,
+    siblings: &[Value],
+    inventory: &Inventory,
+    ambiguous: Option<&Ambiguous>,
+) -> Option<Value> {
     if !is_aws(group_of(resource["apiVersion"].as_str().unwrap_or_default())) {
         return Some(resource["spec"]["forProvider"].clone());
     }
     let pool: Vec<Rendered> = siblings.iter().map(|resource| Rendered { owner: "", resource }).collect();
     let resolved = Resolver { inventory, pool: &pool }.resolve(resource, "");
-    imported(&resolved.resource, inventory).ok().map(|(_, live, _)| live.at_provider)
+    imported(&resolved.resource, inventory, ambiguous)
+        .ok()
+        .map(|(_, live, _)| live.at_provider)
 }
 
 pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &Context) -> ResourcePlan {
@@ -268,14 +298,14 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
     }
     let resolver = Resolver { inventory: context.inventory, pool: context.pool };
     let resolved = resolver.resolve(resource, owner);
-    match imported(&resolved.resource, context.inventory) {
-        Ok((external_name, live, sets)) => {
+    match imported(&resolved.resource, context.inventory, context.ambiguous) {
+        Ok((external_name, live, known)) => {
             plan.external_name = Some(external_name);
             for root in ["forProvider", "initProvider"] {
                 let parameters = &resolved.resource["spec"][root];
                 if parameters.is_object() {
                     plan.differences
-                        .extend(differences(&format!("spec.{root}"), parameters, &live, sets));
+                        .extend(differences_at(&format!("spec.{root}"), parameters, &live, known.sets));
                 }
             }
             for difference in &mut plan.differences {

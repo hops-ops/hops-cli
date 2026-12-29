@@ -22,25 +22,20 @@
 //!
 //! Every `forProvider` field the templates set is one the scan reads, so
 //! nothing is `unread`. None of the three takes tags: a template's
-//! `resourceTags` are tags for repositories it creates, and are compared.
+//! `resourceTags` are tags for repositories it creates. They are a map the
+//! provider replaces whole, so they are named in `sets`.
 //!
 //! Assumptions:
 //! - Prefixes repeat across accounts and regions, so a resource is looked up
 //!   in the region it renders and in the account its provider config
-//!   reaches. A member account's provider config has the account's
-//!   Foundation name, which the organization's `map` assigns and the
-//!   inventory alone decides. The Foundation's own provider config reaches
-//!   the management account (or the one account there is, with no
-//!   organization); its name is the user's choice and not in the inventory,
-//!   so any name that is not a member's is taken for it. A Foundation
-//!   provider config named like a member account would be read as the
-//!   member's.
+//!   reaches (`live::account_of`, which says how a provider config's name
+//!   decides the account).
 //! - A private registry's id is its account id.
 
-use super::{Kind, Live};
-use crate::commands::scan::core::{MapCtx, Resource};
+use super::{account_of, Kind, Live};
+use crate::commands::scan::core::Resource;
 use crate::commands::scan::domains::ecr::{Filter, Registry};
-use crate::commands::scan::domains::{organization, Inventory};
+use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
 
 const GROUP: &str = "ecr.aws.m.upbound.io";
@@ -60,7 +55,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "RepositoryCreationTemplate",
         ledger: TEMPLATE,
-        sets: &["appliedFor"],
+        sets: &["appliedFor", "resourceTags"],
         live: template,
     },
     Kind {
@@ -76,30 +71,20 @@ pub(super) const KINDS: &[Kind] = &[
 /// that `holds` accepts, the one its provider config reaches.
 fn registry<'i>(inventory: &'i Inventory, rendered: &Value, holds: impl Fn(&Registry) -> bool) -> Option<&'i Registry> {
     let region = rendered["spec"]["forProvider"]["region"].as_str()?;
-    let held: Vec<&Registry> = inventory
+    let mut held = inventory
         .ecr
         .registries
         .iter()
-        .filter(|registry| registry.region == region && holds(registry))
-        .collect();
-    let Some(config) = rendered["spec"]["providerConfigRef"]["name"].as_str() else {
-        // No account to go by: only an id that one registry has is an answer.
-        return match held.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        };
-    };
-    let mut foundation = MapCtx::new("", "", "");
-    organization::map(inventory, &mut foundation);
-    let named = |registry: &&&Registry| foundation.accounts.get(&registry.account) == Some(config);
-    let own = |registry: &&&Registry| {
-        foundation.accounts.get(&registry.account).is_none()
-            && foundation
-                .management_account
-                .as_ref()
-                .is_none_or(|management| *management == registry.account)
-    };
-    held.iter().find(named).or_else(|| held.iter().find(own)).copied()
+        .filter(|registry| registry.region == region && holds(registry));
+    if rendered["spec"]["providerConfigRef"]["name"].is_string() {
+        let account = account_of(inventory, rendered)?;
+        return held.find(|registry| registry.account == account);
+    }
+    // No account to go by: only an id that one registry has is an answer.
+    match (held.next(), held.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 fn at(kind: &str, id: &str, registry: &Registry) -> Resource {
@@ -345,6 +330,7 @@ mod tests {
     #[test]
     fn a_lone_account_is_reached_by_the_foundations_own_provider_config() {
         let mut inventory = Inventory::default();
+        inventory.caller.account = "100000000001".to_string();
         inventory.ecr.registries.push(Registry {
             account: "100000000001".to_string(),
             region: "us-east-1".to_string(),
@@ -393,8 +379,12 @@ mod tests {
         let live = template(inventory, "mirrors/k8s.io", &rendered("eu-west-1", "shared-services")).unwrap();
         let applied_for = json!({ "prefix": "mirrors/k8s.io", "appliedFor": ["PULL_THROUGH_CACHE", "REPLICATION"] });
         assert_eq!(paths(kind("RepositoryCreationTemplate"), &live, applied_for), none);
-        let fewer = json!({ "appliedFor": ["PULL_THROUGH_CACHE"], "resourceTags": {} });
-        assert_eq!(paths(kind("RepositoryCreationTemplate"), &live, fewer), ["spec.forProvider.appliedFor"]);
+        // Tags the template does not set would be removed: the map is replaced whole.
+        let fewer = json!({ "appliedFor": ["PULL_THROUGH_CACHE"], "resourceTags": { "team": "platform" } });
+        assert_eq!(
+            paths(kind("RepositoryCreationTemplate"), &live, fewer),
+            ["spec.forProvider.appliedFor", "spec.forProvider.resourceTags.source"]
+        );
     }
 
     // Run with the packages the generated specs target (see `testing.rs`):
@@ -424,17 +414,11 @@ mod tests {
             assert_eq!(resource.status, Status::AdoptedExact, "{}/{}", resource.kind, resource.name);
             assert!(resource.live.is_some());
         }
-        // The package renders no external name for a template. It is exact
-        // once the check derives the provider's id (`forProvider.prefix`),
-        // and has no external name until then; it must never differ.
+        // The package renders no external name for a template: the provider
+        // takes `forProvider.prefix`, and so does the check.
         for resource in of_kind("RepositoryCreationTemplate") {
-            assert!(
-                matches!(resource.status, Status::AdoptedExact | Status::NoExternalName),
-                "{}: {:?} {:?}",
-                resource.name,
-                resource.status,
-                resource.differences
-            );
+            assert_eq!(resource.status, Status::AdoptedExact, "{}: {:?}", resource.name, resource.differences);
+            assert_eq!(resource.external_name.as_deref(), resource.live.as_ref().map(|live| live.id.as_str()));
         }
 
         let ecr = |kind: &str| kind.starts_with("ecr:");
@@ -445,11 +429,11 @@ mod tests {
             .filter(|import| ecr(&import.live.kind))
             .collect();
         assert!(unledgered.is_empty(), "{unledgered:?}");
-        // And every adopted rule and scanning configuration is imported.
+        // And every adopted rule, template and scanning configuration is imported.
         let not_imported: Vec<_> = report
             .adopted_but_not_imported
             .iter()
-            .filter(|missing| ecr(&missing.live.kind) && missing.live.kind != TEMPLATE)
+            .filter(|missing| ecr(&missing.live.kind))
             .collect();
         assert!(not_imported.is_empty(), "{not_imported:?}");
     }

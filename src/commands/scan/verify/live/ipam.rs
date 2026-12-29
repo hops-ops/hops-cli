@@ -291,7 +291,6 @@ fn principal_association(inventory: &Inventory, external_name: &str, _: &Value) 
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::compare::Why;
     use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
     use std::collections::BTreeSet;
 
@@ -552,39 +551,18 @@ mod tests {
         for resource in &rendered {
             println!("{}/{}: {:?} {}", resource.kind, resource.name, resource.status, resource.detail);
             assert_eq!(resource.management_policies, ["Observe"], "{}", resource.name);
-            // The only thing between a rendered import and "no change" is a
-            // field set through a reference, which the check does not resolve.
-            for difference in &resource.differences {
-                assert_eq!(difference.why, Why::Reference, "{}/{}: {}", resource.kind, resource.name, difference.path);
-            }
-            match resource.kind.as_str() {
-                // No reference in them: exact, tags and unstated permissions included.
-                "VPCIpam" | "ResourceShare" => assert_eq!(resource.status, Status::AdoptedExact, "{}", resource.name),
-                // Until the check derives `<share ARN>,<entity>`, an
-                // association has no external name to look up.
-                "ResourceAssociation" | "PrincipalAssociation" => assert!(
-                    matches!(
-                        resource.status,
-                        Status::AdoptedExact | Status::AdoptedWithDifferences | Status::NoExternalName
-                    ),
-                    "{}: {:?}",
-                    resource.name,
-                    resource.status
-                ),
-                _ => assert!(
-                    matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences),
-                    "{}: {:?}",
-                    resource.name,
-                    resource.status
-                ),
-            }
+            // References are resolved within the render (a pool's scope, an
+            // association's share), and an association is found by the id
+            // the provider derives, `<share ARN>,<entity>`: nothing differs.
+            assert_eq!(
+                (resource.status, &resource.differences),
+                (Status::AdoptedExact, &Vec::new()),
+                "{}/{}: {}",
+                resource.kind,
+                resource.name,
+                resource.detail
+            );
         }
-        // Seven of the eight pools take their scope by id; the lab pool by reference.
-        let exact_pools = rendered
-            .iter()
-            .filter(|resource| resource.kind == "VPCIpamPool" && resource.status == Status::AdoptedExact)
-            .count();
-        assert!(exact_pools >= 7, "{exact_pools} pools exact");
 
         // The ledger and the render agree on IPAM resources and shares.
         let mine = |kind: &str| kind.starts_with("ec2:ipam") || kind == "ram:resource-share";

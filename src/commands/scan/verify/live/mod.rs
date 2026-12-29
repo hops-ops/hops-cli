@@ -8,6 +8,35 @@
 //! `eks.rs`, `ecr.rs`. Each exposes `pub(super) const KINDS: &[Kind]`, which
 //! this file chains. Adding a kind never touches this file.
 //!
+//! # API changes since bfa3d81 (the first version of these instructions)
+//! What a domain file written against that version must change:
+//! - `Status::NoExternalName` is gone. A resource that renders no external
+//!   name is now `Status::AdoptedExact` / `AdoptedWithDifferences` /
+//!   `WouldCreate` like any other when the provider derives its identifier
+//!   (`Route`, `AccountAssignment`, the RAM associations, `Addon`, ...; see
+//!   "Finding the live resource"), `Status::WouldNotFind` when AWS assigns
+//!   the identifier (a package gap), and `Status::CouldNotCheck` when the
+//!   identifier could not be worked out (`detail` says why). In a test,
+//!   replace `Status::AdoptedExact | Status::NoExternalName` with the one
+//!   you now expect.
+//! - `Totals.no_external_name` is `Totals.would_not_find`.
+//! - `external_name` passed to a synthesizer may be a derived identifier
+//!   rather than the annotation, in the provider's format for the kind.
+//!   A kind identified by its fields ignores the annotation, as the
+//!   provider does.
+//! - `rendered` and the compared parameters have their references
+//!   resolved: `Why::Reference` now only marks one that could not be, with
+//!   the reason in `Difference.note` (a new field, `None` otherwise).
+//! - `spec.initProvider` is compared too; its paths start `spec.initProvider`.
+//! - `Kind.sets` also names map fields (`resourceTags`); see "The `Kind`
+//!   line".
+//! - New: [`account_of`]`(inventory, rendered)`, the account a provider
+//!   config reaches. Use it instead of mapping the organization yourself.
+//!
+//! Unchanged: `Kind`, `Live`, the synthesizer signature,
+//! `compare::differences(&for_provider, &live, kind.sets)`,
+//! `testing::{demo, plan_of, under}`.
+//!
 //! # What a kind without an entry costs
 //! Every managed resource of that kind is reported as "could not be
 //! checked", is never observed ready, and so hides whatever its composition
@@ -58,8 +87,9 @@
 //! `rendered` is the whole managed resource as the composition rendered it.
 //! Use it only to tell apart live resources that share an external name:
 //! `rendered["spec"]["forProvider"]["region"]` for a regional kind whose
-//! names repeat across regions, `rendered["spec"]["providerConfigRef"]
-//! ["name"]` for the account. Do not compare fields here; `compare` does.
+//! names repeat across regions, and [`account_of`]`(inventory, rendered)`
+//! for the account its provider config reaches, when ids repeat across
+//! accounts. Do not compare fields here; `compare` does.
 //!
 //! ## What to return
 //! - `resource`: the identity the ledger knows it by. The same
@@ -97,6 +127,13 @@
 //!   without list indexes (`securityGroupIds`, `ingress.cidrBlocks`). Every
 //!   other list is compared in order, so a list AWS returns in its own order
 //!   must be named here or it will differ.
+//!   Name here too every field that is a map in the provider's schema
+//!   rather than a block (`resourceTags`, `labels`): a map is a set of
+//!   entries. The provider replaces a map whole, so a live entry the
+//!   composition does not set is a difference; an object not named here is
+//!   compared as a block, over the rendered keys only, and a rendered `{}`
+//!   would pass against anything. `tags` is always a map; do not list it.
+//!   `tagsAll` is never compared.
 //!
 //! ## References
 //! Do nothing for them in a synthesizer. When a composition sets a field
@@ -157,8 +194,8 @@ mod ipam;
 mod network;
 mod organization;
 
-use crate::commands::scan::core::Resource;
-use crate::commands::scan::domains::Inventory;
+use crate::commands::scan::core::{MapCtx, Resource};
+use crate::commands::scan::domains::{self, Inventory};
 use serde_json::Value;
 
 /// The live resource a managed resource imports.
@@ -179,8 +216,11 @@ pub struct Kind {
     pub kind: &'static str,
     /// The ledger kind of the live resources it imports (`ec2:subnet`).
     pub ledger: &'static str,
-    /// `forProvider` lists whose order AWS ignores, as dotted paths without
-    /// list indexes. Every other list is compared in order.
+    /// `forProvider` collections compared as sets, as dotted paths without
+    /// list indexes: lists whose order AWS ignores (every other list is
+    /// compared in order), and maps (`resourceTags`, `labels`), which the
+    /// provider replaces whole (every other object is a block, compared
+    /// over the rendered keys only). `tags` is always a map.
     pub sets: &'static [&'static str],
     /// The live resource the provider would find under this external name,
     /// if the inventory has it.
@@ -214,6 +254,70 @@ pub fn importers_of(ledger: &str) -> Vec<String> {
         .collect()
 }
 
+/// The Foundation name of every member account that has one, by account id,
+/// and the account the Foundation's own provider config reaches.
+///
+/// The names are the organization domain's, which the inventory alone
+/// decides, so mapping it again here gives what the scan wrote.
+fn foundation_accounts(inventory: &Inventory) -> (MapCtx, Option<String>) {
+    let mut foundation = MapCtx::new("", "", "");
+    domains::organization::map(inventory, &mut foundation);
+    // With no organization there is one account, the one the scan ran in.
+    let own = foundation
+        .management_account
+        .clone()
+        .or_else(|| Some(inventory.caller.account.clone()).filter(|account| !account.is_empty()));
+    (foundation, own)
+}
+
+fn member_named(inventory: &Inventory, foundation: &MapCtx, name: &str) -> Option<String> {
+    let accounts = &inventory.organization.accounts;
+    accounts
+        .iter()
+        .find(|account| foundation.accounts.get(&account.id) == Some(name))
+        .map(|account| account.id.clone())
+}
+
+/// The id of the account a rendered managed resource's provider config
+/// reaches: where to look for a live resource whose id repeats across
+/// accounts.
+///
+/// It follows what the scan generates (`MapCtx::provider_config_for`) and
+/// what the Foundation composes (`400-account-providerconfigs`): a
+/// namespaced `ProviderConfig` named after a member account's Foundation
+/// name reaches that account; any other provider config is taken for the
+/// Foundation's own, whose name is the user's choice, and reaches the
+/// management account, or with no organization the account the scan ran in.
+///
+/// `None` when the resource names no provider config, and with no
+/// organization when the caller's account is unknown. A member account
+/// that is not in the Foundation is reached by no provider config.
+///
+/// A Foundation whose own provider config has a member account's name is
+/// ambiguous. This function is never asked about that name: the plan check
+/// reports every resource that uses it as "could not be checked" before a
+/// synthesizer runs (see [`ambiguous_provider_config`]).
+pub fn account_of(inventory: &Inventory, rendered: &Value) -> Option<String> {
+    let config = &rendered["spec"]["providerConfigRef"];
+    let name = config["name"].as_str()?;
+    let (foundation, own) = foundation_accounts(inventory);
+    // The Foundation creates no ClusterProviderConfig, so one is not a member's.
+    let namespaced = config["kind"].as_str().is_none_or(|kind| kind == "ProviderConfig");
+    namespaced
+        .then(|| member_named(inventory, &foundation, name))
+        .flatten()
+        .or(own)
+}
+
+/// The member account whose provider config has the same name as the
+/// Foundation's own, `own`. The Foundation would then compose a
+/// ProviderConfig over the one it runs with, and which account that name
+/// reaches is not something a plan can know.
+pub fn ambiguous_provider_config(inventory: &Inventory, own: &str) -> Option<String> {
+    let (foundation, _) = foundation_accounts(inventory);
+    member_named(inventory, &foundation, own)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +336,51 @@ mod tests {
             ["Account.organizations.aws.m.upbound.io"]
         );
         assert!(importers_of("organizations:policy").is_empty());
+    }
+
+    #[test]
+    fn a_provider_config_reaches_the_member_it_is_named_after_or_the_foundations_account() {
+        let result = demo();
+        let inventory = &result.inventory;
+        let resource = |config: Value| serde_json::json!({ "spec": { "providerConfigRef": config } });
+        let named = |name: &str| account_of(inventory, &resource(serde_json::json!({ "name": name, "kind": "ProviderConfig" })));
+
+        assert_eq!(named("shared-services").as_deref(), Some("555555555555"));
+        assert_eq!(named("network").as_deref(), Some("444444444444"));
+        // Any other name is the Foundation's own, which reaches the management account.
+        assert_eq!(named("default").as_deref(), Some("111111111111"));
+        // An account outside the Foundation has no provider config: its name is just another name.
+        assert_eq!(named("legacy-app").as_deref(), Some("111111111111"));
+        // Without a kind it is a ProviderConfig; a ClusterProviderConfig is nobody's member config.
+        let account = account_of(inventory, &resource(serde_json::json!({ "name": "network" })));
+        assert_eq!(account.as_deref(), Some("444444444444"));
+        let cluster = serde_json::json!({ "name": "network", "kind": "ClusterProviderConfig" });
+        assert_eq!(account_of(inventory, &resource(cluster)).as_deref(), Some("111111111111"));
+        // No provider config, no account.
+        assert_eq!(account_of(inventory, &serde_json::json!({ "spec": {} })), None);
+        assert_eq!(account_of(inventory, &Value::Null), None);
+
+        // The names are the ones the scan wrote into the Foundation.
+        let accounts = result.manifests[0].document["spec"]["accounts"].as_array().unwrap();
+        assert!(!accounts.is_empty());
+        for account in accounts {
+            let (name, id) = (account["name"].as_str().unwrap(), account["externalName"].as_str().unwrap());
+            assert_eq!(named(name).as_deref(), Some(id), "{name}");
+        }
+
+        assert_eq!(ambiguous_provider_config(inventory, "network").as_deref(), Some("444444444444"));
+        assert_eq!(ambiguous_provider_config(inventory, "default"), None);
+    }
+
+    #[test]
+    fn with_no_organization_every_provider_config_reaches_the_callers_account() {
+        let mut inventory = Inventory::default();
+        let resource = serde_json::json!({ "spec": { "providerConfigRef": { "name": "default" } } });
+        // The caller is not known: nothing to go by.
+        assert_eq!(account_of(&inventory, &resource), None);
+        inventory.caller.account = "100000000001".to_string();
+        assert_eq!(account_of(&inventory, &resource).as_deref(), Some("100000000001"));
+        assert_eq!(ambiguous_provider_config(&inventory, "default"), None);
     }
 
     #[test]
