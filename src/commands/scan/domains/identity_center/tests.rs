@@ -1,7 +1,7 @@
 use super::demo::Store;
 use super::*;
 use crate::commands::scan::aws::MemoryAws;
-use crate::commands::scan::core::Disposition;
+use crate::commands::scan::core::{Disposition, Unread};
 use crate::commands::scan::synth::{self, OrgBuilder};
 use crate::commands::scan::{scan, ScanOptions, ScanResult};
 
@@ -72,6 +72,29 @@ fn ours(result: &ScanResult) -> Vec<&crate::commands::scan::core::Entry> {
         .collect()
 }
 
+/// Reads this domain made that failed. Other domains read during the same
+/// scan, so the whole `unread` list says nothing about this one.
+fn our_unread(result: &ScanResult) -> Vec<&Unread> {
+    result
+        .unread
+        .iter()
+        .filter(|unread| {
+            unread.call.starts_with("sso-admin ") || unread.call.starts_with("identitystore ")
+        })
+        .collect()
+}
+
+/// Ledger errors about this domain's resources ("<kind> <id> was accounted
+/// for twice").
+fn our_errors(result: &ScanResult) -> Vec<&String> {
+    result
+        .ledger
+        .errors
+        .iter()
+        .filter(|error| error.starts_with("sso:") || error.starts_with("identitystore:"))
+        .collect()
+}
+
 /// (adopted, misfit, out of scope) of one kind.
 fn counts(result: &ScanResult, kind: &str) -> (usize, usize, usize) {
     let mut counts = (0, 0, 0);
@@ -132,12 +155,8 @@ fn assert_adopted(result: &ScanResult, kind: &str, name: &str) {
 #[test]
 fn demo_instance_maps_to_observe_only_imports() {
     let result = acme(synth::DEMO_REGIONS);
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
-    assert!(
-        result.ledger.errors.is_empty(),
-        "{:?}",
-        result.ledger.errors
-    );
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
 
     let spec = identity_center(&result);
     assert_eq!(spec["region"], "us-east-1");
@@ -260,11 +279,7 @@ fn demo_instance_maps_to_observe_only_imports() {
 #[test]
 fn demo_instance_accounts_for_every_resource_once() {
     let result = acme(synth::DEMO_REGIONS);
-    assert!(
-        result.ledger.errors.is_empty(),
-        "{:?}",
-        result.ledger.errors
-    );
+    assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
     assert_eq!(ours(&result).len(), 40);
     assert_eq!(counts(&result, "sso:instance"), (1, 0, 0));
     assert_eq!(counts(&result, "identitystore:group"), (3, 1, 1));
@@ -359,7 +374,7 @@ fn demo_instance_accounts_for_every_resource_once() {
 #[test]
 fn demo_instance_is_found_without_a_region_list() {
     let result = acme(&[]);
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_eq!(ours(&result).len(), 40);
     assert_eq!(
         identity_center(&result),
@@ -369,14 +384,23 @@ fn demo_instance_is_found_without_a_region_list() {
 
 #[test]
 fn an_organization_that_does_not_use_identity_center_is_not_read() {
-    // No trusted access and no delegated administrator: no answers are
-    // needed, because no question is asked.
+    // No trusted access and no delegated administrator. An instance is there
+    // to be found all the same: had the scan asked, it would have read and
+    // mapped it. A reader that answers "nothing there" to an unknown call
+    // could not show the difference; a planted instance does.
     let mut org = OrgBuilder::new("o-test", MANAGEMENT);
     let root = org.root();
     let unit = org.unit(&root, "ou-apps", "Apps");
     org.account(&unit, MEMBER, "App", "app@example.com", "ACTIVE");
-    let result = scan(&org.build(), &options(&[REGION])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    let mut aws = org.build();
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store.group("g-1", "Admins", "", false);
+    store.install(&mut aws);
+
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert!(result.inventory.identity_center.instance.is_none());
+    assert!(result.inventory.identity_center.groups.is_empty());
     assert!(ours(&result).is_empty());
     assert!(identity_center(&result).is_null());
 }
@@ -391,16 +415,77 @@ fn an_organization_without_an_instance_maps_nothing() {
         );
     }
     let result = scan(&aws, &options(&[REGION, "us-east-1"])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert!(ours(&result).is_empty());
     assert!(identity_center(&result).is_null());
     assert!(result.inventory.identity_center.instance.is_none());
 }
 
+/// A reader may answer `{}` for "nothing there". Every list then reads as
+/// empty, and nothing is invented from it.
+#[test]
+fn empty_answers_read_as_nothing_there() {
+    // No instance list at all.
+    let mut aws = org().build();
+    aws.answer(list_instances(MANAGEMENT, REGION), json!({}));
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert!(result.inventory.identity_center.instance.is_none());
+    assert!(ours(&result).is_empty());
+    assert!(identity_center(&result).is_null());
+
+    // An instance whose every list is `{}`.
+    let store = Store::new(MANAGEMENT, REGION);
+    let mut aws = org().build();
+    store.install(&mut aws);
+    aws.answer(store.instance.store("list-groups"), json!({}));
+    aws.answer(store.instance.store("list-users"), json!({}));
+    aws.answer(
+        store
+            .instance
+            .call("sso-admin", "list-permission-sets")
+            .arg("--instance-arn", &store.instance.arn),
+        json!({}),
+    );
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert_eq!(ours(&result).len(), 1);
+    assert_eq!(
+        identity_center(&result),
+        &json!({
+            "region": REGION,
+            "identityStoreId": "d-9067a1b2c3",
+            "instanceArn": "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6",
+        })
+    );
+
+    // A listed permission set about which every question answers `{}` was
+    // not read: it is reported, not written as an empty one.
+    let mut store = Store::new(MANAGEMENT, REGION);
+    let arn = store.set("Blank", "Answers nothing").arn.clone();
+    let mut aws = org().build();
+    store.install(&mut aws);
+    for operation in [
+        "describe-permission-set",
+        "list-managed-policies-in-permission-set",
+        "list-customer-managed-policy-references-in-permission-set",
+        "get-inline-policy-for-permission-set",
+        "get-permissions-boundary-for-permission-set",
+        "list-accounts-for-provisioned-permission-set",
+    ] {
+        aws.answer(store.instance.set(operation, &arn), json!({}));
+    }
+    let result = scan(&aws, &options(&[REGION])).unwrap();
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert_eq!(counts(&result, "sso:permission-set"), (0, 1, 0));
+    assert_eq!(counts(&result, "sso:account-assignment"), (0, 0, 0));
+    assert!(identity_center(&result).get("permissionSets").is_none());
+}
+
 #[test]
 fn an_empty_instance_maps_to_its_ids_alone() {
     let result = scan_store(&Store::new(MANAGEMENT, REGION));
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_eq!(
         identity_center(&result),
         &json!({
@@ -430,9 +515,11 @@ fn the_delegated_administrator_is_asked_when_the_management_account_cannot_be_re
     store.install(&mut aws);
 
     let result = scan(&aws, &options(&[REGION])).unwrap();
-    assert_eq!(result.unread.len(), 1, "{:?}", result.unread);
-    assert!(result.unread[0].call.contains("list-instances"));
-    assert_eq!(result.unread[0].code, "AccessDeniedException");
+    let unread = our_unread(&result);
+    assert_eq!(unread.len(), 1, "{:?}", result.unread);
+    assert!(unread[0].call.starts_with("sso-admin list-instances"));
+    assert!(unread[0].call.contains(MANAGEMENT));
+    assert_eq!(unread[0].code, "AccessDeniedException");
     let instance = result.inventory.identity_center.instance.as_ref().unwrap();
     assert_eq!(instance.read_via, MEMBER);
     assert_adopted(&result, "identitystore:group", "Admins");
@@ -443,15 +530,24 @@ fn the_delegated_administrator_is_not_asked_when_the_management_account_has_no_i
     let mut org = org();
     org.delegate(MEMBER, SSO);
     let mut aws = org.build();
+    // An instance that only the delegated administrator's answers show. The
+    // management account answered in full and has none, so the delegated
+    // administrator is not asked and this instance is never seen. (Not a
+    // shape AWS produces; it is here to tell "asked" from "not asked".)
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store.instance.read_via = MEMBER.to_string();
+    store.group("g-1", "Admins", "", false);
+    store.install(&mut aws);
     aws.answer(
         list_instances(MANAGEMENT, REGION),
         json!({ "Instances": [] }),
     );
-    // Nothing is recorded for the delegated administrator: asking it would
-    // show up as an unread call.
+
     let result = scan(&aws, &options(&[REGION])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert!(result.inventory.identity_center.instance.is_none());
     assert!(ours(&result).is_empty());
+    assert!(identity_center(&result).is_null());
 }
 
 #[test]
@@ -479,7 +575,7 @@ fn only_the_organizations_active_instance_is_read() {
         ]}),
     );
     let result = scan(&aws, &options(&[REGION])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_eq!(counts(&result, "sso:instance"), (1, 1, 0));
     assert_misfit(
         &result,
@@ -502,7 +598,7 @@ fn only_the_organizations_active_instance_is_read() {
         }]}),
     );
     let result = scan(&aws, &options(&[REGION])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_misfit(&result, "sso:instance", "going", "DELETE_IN_PROGRESS");
     assert!(identity_center(&result).is_null());
 }
@@ -524,7 +620,7 @@ fn a_replicated_instance_is_read_once_in_its_primary_region() {
         }]}),
     );
     let result = scan(&aws, &options(&["ap-southeast-2", REGION])).unwrap();
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_eq!(counts(&result, "sso:instance"), (1, 0, 0));
     assert_eq!(identity_center(&result)["region"], REGION);
 }
@@ -545,7 +641,7 @@ fn an_identity_providers_principals_stay_out_unless_access_refers_to_them() {
         .assign(MEMBER, "GROUP", "g-assigned")
         .assign(MEMBER, "USER", "u-assigned");
     let result = scan_store(&store);
-    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
 
     assert_adopted(&result, "identitystore:group", "Assigned");
     assert_out_of_scope(
@@ -601,11 +697,7 @@ fn assignments_outside_the_largest_grid_do_not_fit() {
         // AWS repeating itself must not count an assignment twice.
         .assign("200000000001", "GROUP", "g-wide");
     let result = scan_store(&store);
-    assert!(
-        result.ledger.errors.is_empty(),
-        "{:?}",
-        result.ledger.errors
-    );
+    assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
 
     let set = entry(
         &identity_center(&result)["permissionSets"],
@@ -953,8 +1045,7 @@ fn a_permission_set_that_could_not_be_read_is_reported_and_does_not_fit() {
     );
     let result = scan(&aws, &options(&[REGION])).unwrap();
 
-    let codes: Vec<&str> = result
-        .unread
+    let codes: Vec<&str> = our_unread(&result)
         .iter()
         .map(|unread| unread.code.as_str())
         .collect();
@@ -986,7 +1077,9 @@ fn unreadable_groups_leave_their_assignments_unplaced_not_lost() {
     );
     let result = scan(&aws, &options(&[REGION])).unwrap();
 
-    assert_eq!(result.unread.len(), 1, "{:?}", result.unread);
+    let unread = our_unread(&result);
+    assert_eq!(unread.len(), 1, "{:?}", result.unread);
+    assert!(unread[0].call.starts_with("identitystore list-groups"));
     assert_eq!(counts(&result, "identitystore:group"), (0, 0, 0));
     assert_adopted(&result, "sso:permission-set", "Access");
     assert_misfit(
@@ -1012,7 +1105,7 @@ fn a_recorded_scan_replays_to_the_same_manifest() {
     aws.dump(&dir).unwrap();
     let replayed = scan(&ReplayAws::new(dir.clone()), &options(synth::DEMO_REGIONS)).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(replayed.unread.is_empty(), "{:?}", replayed.unread);
+    assert!(our_unread(&replayed).is_empty(), "{:?}", replayed.unread);
     assert_eq!(
         identity_center(&replayed),
         identity_center(&acme(synth::DEMO_REGIONS))

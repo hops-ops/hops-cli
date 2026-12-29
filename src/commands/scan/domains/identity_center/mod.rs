@@ -423,7 +423,9 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
                 .map(|answer| text(answer, "InlinePolicy"))
                 .unwrap_or_default(),
             permissions_boundary: boundary.as_ref().and_then(boundary_policy),
-            complete: described.is_some()
+            // A listed permission set always has a description to read; an
+            // answer without one (an empty `{}`) is not a read of it.
+            complete: details.is_object()
                 && managed.is_some()
                 && customer.is_some()
                 && inline.is_some()
