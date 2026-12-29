@@ -73,10 +73,17 @@ pub fn markdown(result: &ScanResult) -> String {
             let _ = writeln!(md, "The scan found no resources Hops models.");
         }
     }
-    let _ = writeln!(
-        md,
-        "\nNot yet checked: whether each import shows zero planned change once rendered. Treat the figure above as \"an import was written\", not \"the import is exact\"."
-    );
+    match &result.plan {
+        Some(plan) => {
+            let _ = writeln!(md, "\n{}", plan.summary_markdown().trim_end());
+        }
+        None => {
+            let _ = writeln!(
+                md,
+                "\nNot yet checked: whether each import shows zero planned change once rendered. Treat the figure above as \"an import was written\", not \"the import is exact\"."
+            );
+        }
+    }
 
     let _ = writeln!(md, "\n| Kind | Adopted | Did not fit | Out of scope |");
     let _ = writeln!(md, "|---|---:|---:|---:|");
@@ -170,8 +177,9 @@ pub fn json(result: &ScanResult) -> Value {
             "misfit": misfit,
             "outOfScope": out_of_scope,
             "adoptionPercent": adoption_percent(adopted, misfit),
-            "planChecked": false,
+            "planChecked": result.plan.is_some(),
         },
+        "plan": result.plan,
         "kinds": kinds,
         "securityScore": domains::security::score(&result.inventory),
         "coverage": domains::coverage()

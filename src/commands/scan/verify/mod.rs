@@ -55,29 +55,9 @@
 //!   package versions a cluster has installed.
 //!
 //! # Adding a kind (for domain builders)
-//! A managed resource kind is checked once it has an entry in
-//! `live::KINDS`. Until then every resource of that kind is reported as
-//! "could not be checked", is never observed ready, and so hides whatever its
-//! composition renders after it. To add one:
-//! 1. In `live.rs`, write one function
-//!    `fn(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live>`
-//!    that finds the live resource by the id the provider uses as external
-//!    name and returns a [`live::Live`]:
-//!    - `resource`: the same `core::Resource` kind and id your domain's `map`
-//!      gave the ledger (set account and region if your ledger entries do);
-//!    - `at_provider`: the provider's `status.atProvider` for it, in the
-//!      provider's field names (the camelCase of the Terraform attribute:
-//!      `cidrBlock`, `vpcId`, `tags`), holding only what your inventory
-//!      knows. Compositions read these to gate and to wire ids, so include
-//!      the ones your package's templates read;
-//!    - `unread`: top-level `forProvider` fields your domain does not
-//!      collect (so a rendered value is reported as unread, not as absent).
-//!    Return `None` when the inventory has no such resource.
-//! 2. Add one `Kind { group, kind, sets, live }` line to `live::KINDS`.
-//!    `sets` lists the `forProvider` lists whose order AWS ignores.
-
-// Nothing here is called until the lead wires `check` into the command.
-#![allow(dead_code)]
+//! A managed resource kind is checked once its domain's file under `live/`
+//! has an entry for it: one function and one line. `live/mod.rs` says how,
+//! and `testing.rs` has the helpers to test it.
 
 mod compare;
 mod expand;
@@ -85,6 +65,8 @@ mod live;
 mod packages;
 mod plan;
 mod render;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use self::expand::{Driver, MAX_PASSES};
 use self::packages::Packages;
@@ -93,24 +75,43 @@ use self::render::{CrossplaneRender, Renderer};
 use super::ScanResult;
 use std::path::{Path, PathBuf};
 
-/// Renders every generated XR and compares it with what the scan saw.
+/// A plan check that is ready to run: the packages are found, and
+/// `crossplane` and Docker answer. Made before a scan, so that a missing
+/// tool is reported before the scan spends an hour reading AWS.
 ///
-/// `packages_dir` is the directory holding the Hops packages (`xrs` or
-/// `xrs/aws`, or an export of them). Each directory in `overrides` holds
-/// package checkouts that replace, kind by kind, the ones under
-/// `packages_dir`: this is how a kind is rendered from an unreleased branch
-/// (a package's git worktree) while the rest come from elsewhere.
+/// `packages_dir` is the directory holding the Hops packages (`xrs/aws`, or
+/// an export of it). Each directory in `overrides` holds package checkouts
+/// that replace, kind by kind, the ones under `packages_dir`: this is how a
+/// kind is rendered from an unreleased branch (a package's git worktree)
+/// while the rest come from elsewhere.
 ///
-/// The error is about the environment (no packages, no `crossplane`, no
-/// Docker); what goes wrong with a single XR is in the report, under that
-/// XR's problems.
-pub fn check(result: &ScanResult, packages_dir: &Path, overrides: &[PathBuf]) -> Result<PlanReport, String> {
-    let packages = Packages::discover_with(packages_dir, overrides)?;
-    let renderer = CrossplaneRender::new()?;
-    Ok(check_with(result, &packages, &renderer))
+/// An error from `new` is about the environment (no packages, no
+/// `crossplane`, no Docker); what goes wrong with a single XR is in the
+/// report, under that XR's problems.
+pub struct Checker {
+    packages: Packages,
+    renderer: CrossplaneRender,
 }
 
-fn check_with(result: &ScanResult, packages: &Packages, renderer: &dyn Renderer) -> PlanReport {
+impl Checker {
+    pub fn new(packages_dir: Option<&Path>, overrides: &[PathBuf]) -> Result<Self, String> {
+        let packages = Packages::discover_with(packages_dir, overrides)?;
+        let renderer = CrossplaneRender::new()?;
+        Ok(Self { packages, renderer })
+    }
+
+    pub fn check(&self, result: &ScanResult) -> PlanReport {
+        check_with(result, &self.packages, &self.renderer, &|_| true)
+    }
+}
+
+/// The plan of the generated XRs `keep` accepts.
+fn check_with(
+    result: &ScanResult,
+    packages: &Packages,
+    renderer: &dyn Renderer,
+    keep: &dyn Fn(&serde_json::Value) -> bool,
+) -> PlanReport {
     let inventory = &result.inventory;
     let at_provider = |resource: &serde_json::Value| plan::observed_at_provider(resource, inventory);
     let driver = Driver {
@@ -122,6 +123,7 @@ fn check_with(result: &ScanResult, packages: &Packages, renderer: &dyn Renderer)
     let xrs = result
         .manifests
         .iter()
+        .filter(|manifest| keep(&manifest.document))
         .map(|manifest| plan::xr_plan(&manifest.path, &driver.expand(&manifest.document), inventory))
         .collect();
     plan::report(xrs, &result.ledger)
@@ -134,23 +136,11 @@ mod tests {
     use super::plan::Status;
     use super::render::{parse_output, Rendered};
     use super::*;
+    use super::testing::{demo_organization as demo_scan, package_overrides, packages_dir};
     use crate::commands::scan::{scan, synth, ScanOptions};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::time::Instant;
-
-    pub fn demo_scan() -> ScanResult {
-        let options = ScanOptions {
-            name: "acme",
-            namespace: "default",
-            provider_config: "default",
-            regions: Vec::new(),
-            // The organization is always scanned; naming no real domain
-            // leaves it alone, which is all these tests model.
-            only: vec!["organization alone".to_string()],
-        };
-        scan(&synth::acme(), &options).unwrap()
-    }
 
     fn managed(kind: &str, name: &str, external_name: Option<&str>, policies: Value, for_provider: Value) -> Value {
         let mut resource = composed(
@@ -207,7 +197,7 @@ mod tests {
         let renderer = FakeRenderer::new(move |xr: &Value, _: &BTreeMap<String, Value>| {
             Ok(Rendered { xr: xr.clone(), resources: resources.clone() })
         });
-        let report = check_with(result, &packages, &renderer);
+        let report = check_with(result, &packages, &renderer, &|_| true);
         std::fs::remove_dir_all(dir).unwrap();
         report
     }
@@ -271,7 +261,7 @@ mod tests {
         assert!(report
             .adopted_but_not_imported
             .iter()
-            .any(|resource| resource.kind == "organizations:delegated-administrator"));
+            .any(|missing| missing.live.kind == "organizations:delegated-administrator"));
 
         assert_eq!(report.imported_but_not_adopted.len(), 1);
         assert_eq!(report.imported_but_not_adopted[0].live.id, "111111111111");
@@ -334,7 +324,7 @@ mod tests {
         let packages = Packages::discover(&dir).unwrap();
         let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("template: line 3: boom".to_string()));
 
-        let report = check_with(&result, &packages, &renderer);
+        let report = check_with(&result, &packages, &renderer, &|_| true);
 
         assert_eq!(report.headline.exact, 0);
         assert_eq!(report.totals.problems, 1);
@@ -352,7 +342,7 @@ mod tests {
         write_package(&dir, "account", "Account", "");
         let packages = Packages::discover(&dir).unwrap();
         let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("never called".to_string()));
-        let report = check_with(&result, &packages, &renderer);
+        let report = check_with(&result, &packages, &renderer, &|_| true);
         assert_eq!(report.xrs[0].problems, vec!["Foundation/acme: no package defines Foundation/acme"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -369,20 +359,23 @@ mod tests {
         let report = check_fixed(&demo_scan(), every_outcome());
         let markdown = report.markdown();
         for expected in [
-            "2 of 19 live resources of kinds Hops models would be adopted with zero planned change (10.5%).",
+            "Of 19 live resources of kinds Hops models, the scan adopted 15 (wrote an import), and 2 of those are proven to plan no change once rendered: 10.5% of the 19.",
+            "| Adopted, but its rendered import is not exact | 2 |",
+            "| Adopted, but nothing rendered is known to import it | 11 |",
             "| Adopted, with differences | 1 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
             "### Not observe-only",
             "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
             "### Imports nothing the scan saw",
             "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: renders no external name, so what it would import is unknown",
-            "- 6 organizations:account, for example organizations:account `444444444444` (Network)",
+            "| organizations:account | `Foundation/acme` | 6 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none of them with this id |",
+            "| organizations:delegated-administrator | `Foundation/acme` | 1 | `444444444444/ipam.amazonaws.com` at `spec.delegatedAdministrators` | no managed resource kind is registered as importing organizations:delegated-administrator, so the check cannot tell whether Foundation/acme renders one (of its 9 managed resources, 1 could not be checked and 1 have no external name) |",
             "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
             "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | not read by the scan |",
             "- `Policy.organizations.aws.m.upbound.io`: 1",
             "- 1 `Object` (`acme-pc-audit`): managementPolicies is [*]; it writes to a cluster, not to AWS",
             "### Adopted by the scan, imported by nothing",
-            "- organizations:account `111111111111` (Management) (out of scope), by Foundation/acme > Account/management",
+            "| organizations:account | `Foundation/acme` | 1 | `111111111111` (Management), by `Account/management` | out of scope |",
         ] {
             assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
         }
@@ -392,6 +385,105 @@ mod tests {
         assert_eq!(json["xrs"][0]["resources"][2]["status"], "adopted-with-differences");
         assert_eq!(json["xrs"][0]["resources"][2]["differences"][0]["why"], "differs");
         assert_eq!(json["xrs"][0]["resources"][2]["live"]["id"], "222222222222");
+    }
+
+    #[test]
+    fn the_three_figures_add_up() {
+        let report = check_fixed(&demo_scan(), every_outcome());
+        let headline = &report.headline;
+        assert_eq!((headline.modeled, headline.adopted, headline.exact), (19, 15, 2));
+        assert_eq!(headline.adopted, headline.exact + headline.not_exact + headline.not_imported);
+        assert_eq!(headline.not_imported, report.adopted_but_not_imported.len());
+    }
+
+    #[test]
+    fn what_was_not_imported_says_which_xr_and_why() {
+        let scan = demo_scan();
+        // Nothing of the kind rendered at all: a gate, or no resource for it.
+        let report = check_fixed(&scan, every_outcome().into_iter().filter(|resource| resource["kind"] != "OrganizationalUnit").collect());
+        let unit = report
+            .adopted_but_not_imported
+            .iter()
+            .find(|missing| missing.live.kind == "organizations:organizational-unit")
+            .unwrap();
+        assert_eq!((unit.xr.as_str(), unit.path.as_str()), ("Foundation/acme", "spec.organizationalUnits"));
+        assert!(unit.reason.contains("rendered no OrganizationalUnit.organizations.aws.m.upbound.io"), "{}", unit.reason);
+        assert!(unit.reason.contains("(1 of its resources could not be checked"), "{}", unit.reason);
+
+        // Rendered, but without an external name.
+        let mut resources = every_outcome();
+        resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = Value::Null;
+        let report = check_fixed(&scan, resources);
+        let unit = report
+            .adopted_but_not_imported
+            .iter()
+            .find(|missing| missing.live.kind == "organizations:organizational-unit")
+            .unwrap();
+        assert!(unit.reason.contains("without an external name (1 of them)"), "{}", unit.reason);
+
+        // The XR that adopted it was not rendered.
+        let report = check_with(&scan, &Packages::default(), &FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("unused".to_string())), &|_| false);
+        assert!(report.adopted_but_not_imported[0].reason.contains("is not among the XRs this check rendered"));
+    }
+
+    #[test]
+    fn the_scan_report_carries_the_plan_only_when_there_is_one() {
+        use crate::commands::scan::{report, write_output};
+        let mut result = demo_scan();
+        assert!(report::markdown(&result).contains("Not yet checked"));
+        assert_eq!(report::json(&result)["summary"]["planChecked"], false);
+        assert_eq!(report::json(&result)["plan"], Value::Null);
+
+        result.plan = Some(check_fixed(&result, every_outcome()));
+        let markdown = report::markdown(&result);
+        assert!(!markdown.contains("Not yet checked"));
+        assert!(markdown.contains("### Plan check\n\nOf 19 live resources of kinds Hops models, the scan adopted 15"), "{markdown}");
+        assert!(markdown.contains("| Proven: its rendered import plans no change | 2 |"));
+        // The findings are in plan.md, not repeated here.
+        assert!(!markdown.contains("### Differences"));
+        let json = report::json(&result);
+        assert_eq!(json["summary"]["planChecked"], true);
+        assert_eq!(json["plan"]["headline"]["exact"], 2);
+        assert_eq!(json["plan"]["adoptedButNotImported"][0]["xr"], "Foundation/acme");
+
+        let dir = temp_dir();
+        write_output(&dir.join("with"), &result).unwrap();
+        assert!(std::fs::read_to_string(dir.join("with/report/plan.md")).unwrap().contains("### Differences"));
+        result.plan = None;
+        write_output(&dir.join("without"), &result).unwrap();
+        assert!(!dir.join("without/report/plan.md").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn asking_for_a_plan_without_packages_fails_before_anything_is_read() {
+        use crate::commands::scan::{run, ScanArgs};
+        let dir = temp_dir();
+        let args = |packages_dir: Option<PathBuf>| ScanArgs {
+            output: dir.join("out"),
+            profile: None,
+            regions: Vec::new(),
+            member_role: None,
+            account_profiles: Vec::new(),
+            record: None,
+            replay: None,
+            demo: true,
+            only: Vec::new(),
+            concurrency: 1,
+            name: "acme".to_string(),
+            namespace: "default".to_string(),
+            provider_config: "default".to_string(),
+            plan: true,
+            packages_dir,
+            packages: Vec::new(),
+        };
+        let error = run(&args(None)).unwrap_err().to_string();
+        assert!(error.contains("--plan needs the Hops packages"), "{error}");
+        let error = run(&args(Some(dir.join("missing")))).unwrap_err().to_string();
+        assert!(error.contains("does not exist"), "{error}");
+        // Nothing was scanned or written on the way to either error.
+        assert!(!dir.join("out").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // ------------------------------------------------------------------
@@ -406,26 +498,6 @@ mod tests {
     //   HOPS_PACKAGE_OVERRIDES  colon-separated package checkouts that
     //                           replace, kind by kind, the ones above
     // ------------------------------------------------------------------
-
-    fn packages_dir() -> PathBuf {
-        if let Ok(dir) = std::env::var("HOPS_PACKAGES_DIR") {
-            return PathBuf::from(dir);
-        }
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .map(|ancestor| ancestor.join("xrs/aws"))
-            .find(|candidate| candidate.is_dir())
-            .expect("set HOPS_PACKAGES_DIR to the directory holding the Hops packages")
-    }
-
-    fn package_overrides() -> Vec<PathBuf> {
-        std::env::var("HOPS_PACKAGE_OVERRIDES")
-            .unwrap_or_default()
-            .split(':')
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect()
-    }
 
     /// `up composition render` stamps conditions with the clock and
     /// `crossplane render` with a fixed date.
@@ -462,7 +534,7 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the foundation package at commit 7499739"]
     fn crossplane_render_matches_up_composition_render() {
         let xr: Value = serde_yaml::from_str(include_str!("fixtures/foundation-acme.xr.yaml")).unwrap();
-        let packages = Packages::discover_with(&packages_dir(), &package_overrides()).unwrap();
+        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
         let package = packages.find(&xr).unwrap().expect("the foundation package");
         let renderer = CrossplaneRender::new().unwrap();
 
@@ -482,7 +554,7 @@ mod tests {
     #[test]
     #[ignore = "needs the Hops packages"]
     fn which_packages_may_read_their_own_status() {
-        let packages = Packages::discover_with(&packages_dir(), &package_overrides()).unwrap();
+        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
         for kind in ["Foundation", "Organization", "Account"] {
             let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
             let package = packages.find(&xr).unwrap().unwrap_or_else(|| panic!("no package for {kind}"));
@@ -543,7 +615,7 @@ mod tests {
         println!("{} generated XRs", result.manifests.len());
 
         let started = Instant::now();
-        let report = check(&result, &packages_dir(), &package_overrides()).unwrap();
+        let report = Checker::new(Some(&packages_dir()), &package_overrides()).unwrap().check(&result);
         let elapsed = started.elapsed();
         println!("{}", report.markdown());
         println!("plan check: {elapsed:.1?} for {} render passes", report.totals.render_passes);

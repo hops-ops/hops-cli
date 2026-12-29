@@ -54,8 +54,15 @@ impl Packages {
     /// holding one or more package checkouts (a git worktree of a package,
     /// say); it replaces exactly the kinds its XRDs define. A kind defined
     /// by two overrides is ambiguous, and an error when it is looked up.
-    pub fn discover_with(dir: &Path, overrides: &[PathBuf]) -> Result<Self, String> {
-        let mut packages = Self::discover(dir)?;
+    /// Without `dir`, the overrides are all there is.
+    pub fn discover_with(dir: Option<&Path>, overrides: &[PathBuf]) -> Result<Self, String> {
+        let mut packages = match dir {
+            Some(dir) => Self::discover(dir)?,
+            None if overrides.is_empty() => {
+                return Err("no packages to render with: name a packages directory or a package".to_string())
+            }
+            None => Self::default(),
+        };
         let mut replaced = std::collections::BTreeSet::new();
         for over in overrides {
             for (kind, found) in Self::discover(over)?.by_kind {
@@ -350,7 +357,7 @@ pub(super) mod tests {
         let worktree = account.join(".worktrees/scan-import");
         write_package(&worktree, "account", "Account", "");
 
-        let packages = Packages::discover_with(&main, &[worktree.join("account")]).unwrap();
+        let packages = Packages::discover_with(Some(&main), &[worktree.join("account")]).unwrap();
         let root = |kind: &str| {
             let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
             packages.find(&xr).unwrap().unwrap().root.clone()
@@ -359,10 +366,10 @@ pub(super) mod tests {
         assert_eq!(root("Network"), main.join("network"));
 
         // Two overrides for one kind: nobody said which one wins.
-        let twice = Packages::discover_with(&main, &[worktree.join("account"), account.clone()]).unwrap();
+        let twice = Packages::discover_with(Some(&main), &[worktree.join("account"), account.clone()]).unwrap();
         let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
         assert!(twice.find(&xr).unwrap_err().contains("more than one package"));
-        assert!(Packages::discover_with(&main, &[dir.join("missing")]).is_err());
+        assert!(Packages::discover_with(Some(&main), &[dir.join("missing")]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

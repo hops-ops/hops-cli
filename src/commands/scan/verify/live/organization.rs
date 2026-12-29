@@ -1,72 +1,40 @@
-//! The registry of managed resource kinds the plan check can compare with
-//! live AWS: for each kind, how to find the live resource a rendered managed
-//! resource imports and what the provider would report as its
-//! `status.atProvider`.
+//! AWS Organizations: `Organization`, `OrganizationalUnit` and `Account`,
+//! from `domains::organization::Inventory`.
 //!
-//! See the module doc of `verify` for how a domain adds a kind.
+//! The scan reads no tags of Organizations resources, so `tags` is unread
+//! for the unit and the account. This file is also the worked example the
+//! instructions in `live/mod.rs` point at.
 
+use super::{Kind, Live};
 use crate::commands::scan::core::Resource;
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
 
-/// The live resource a managed resource imports.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Live {
-    /// Its identity in the scan's ledger: the same kind and id (and account
-    /// and region, when the domain's ledger entries carry them) the domain's
-    /// `map` used.
-    pub resource: Resource,
-    /// What the provider would observe, in the provider's `atProvider` field
-    /// names. Hold only what the inventory really knows.
-    pub at_provider: Value,
-    /// Top-level `forProvider` fields the scan does not read for this kind.
-    /// A rendered value for one of them is reported as "not read by the
-    /// scan" rather than as absent from AWS.
-    pub unread: &'static [&'static str],
-}
+const GROUP: &str = "organizations.aws.m.upbound.io";
 
-pub struct Kind {
-    /// API group of the managed resource, without the version.
-    pub group: &'static str,
-    pub kind: &'static str,
-    /// `forProvider` lists whose order AWS ignores, as dotted paths without
-    /// list indexes (`awsServiceAccessPrincipals`, `ingress.cidrBlocks`).
-    /// Every other list is compared in order.
-    pub sets: &'static [&'static str],
-    /// The live resource with this external name, if the inventory has it.
-    /// The rendered managed resource is passed for kinds whose external name
-    /// alone is not an identity (pass over `forProvider.region`, say).
-    pub live: fn(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live>,
-}
-
-/// One line per kind. Keep the groups together.
-pub const KINDS: &[Kind] = &[
+pub(super) const KINDS: &[Kind] = &[
     Kind {
-        group: "organizations.aws.m.upbound.io",
+        group: GROUP,
         kind: "Organization",
+        ledger: "organizations:organization",
         sets: &["awsServiceAccessPrincipals", "enabledPolicyTypes"],
         live: organization,
     },
     Kind {
-        group: "organizations.aws.m.upbound.io",
+        group: GROUP,
         kind: "OrganizationalUnit",
+        ledger: "organizations:organizational-unit",
         sets: &[],
         live: organizational_unit,
     },
     Kind {
-        group: "organizations.aws.m.upbound.io",
+        group: GROUP,
         kind: "Account",
+        ledger: "organizations:account",
         sets: &[],
         live: account,
     },
 ];
-
-pub fn kind_of(group: &str, kind: &str) -> Option<&'static Kind> {
-    KINDS.iter().find(|known| known.group == group && known.kind == kind)
-}
-
-// AWS Organizations (`domains::organization::Inventory`). The scan reads no
-// tags of organizations resources, so `tags` is unread for all three kinds.
 
 fn organization(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
     let org = &inventory.organization;
@@ -139,11 +107,12 @@ fn account(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::tests::demo_scan;
+    use crate::commands::scan::verify::testing::{demo, demo_organization, plan_of, under, Status};
 
+    // The pure pattern: an inventory in, a `Live` out. No Docker, no packages.
     #[test]
     fn organization_kinds_are_synthesized_from_the_inventory() {
-        let result = demo_scan();
+        let result = demo();
         let inventory = &result.inventory;
         let rendered = Value::Null;
 
@@ -174,11 +143,31 @@ mod tests {
         assert!(organization(&inventory, "", &Value::Null).is_none());
     }
 
+    // The Docker pattern: render the generated XRs and look at what the
+    // check made of this domain's managed resources. Run with:
+    //
+    //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
+    //     cargo test --bin hops-cli scan::verify::live::organization -- --ignored --nocapture
     #[test]
-    fn kinds_are_looked_up_by_group_and_kind() {
-        assert!(kind_of("organizations.aws.m.upbound.io", "Account").is_some());
-        // The Hops XR of the same kind is not a managed resource.
-        assert!(kind_of("aws.hops.ops.com.ai", "Account").is_none());
-        assert!(kind_of("organizations.aws.m.upbound.io", "Policy").is_none());
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn every_rendered_organization_resource_reaches_the_comparison() {
+        let report = plan_of(&demo_organization(), &["Foundation"]);
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let resources = under(&report, "Organization");
+        for kind in ["Organization", "OrganizationalUnit", "Account"] {
+            let of_kind: Vec<_> = resources.iter().filter(|resource| resource.kind == kind).collect();
+            assert!(!of_kind.is_empty(), "no {kind} rendered");
+            for resource in of_kind {
+                println!("{kind}/{}: {:?} {}", resource.name, resource.status, resource.detail);
+                // Found live and compared, whatever the comparison said.
+                assert!(
+                    matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences),
+                    "{kind}/{}: {:?}",
+                    resource.name,
+                    resource.status
+                );
+                assert!(resource.live.is_some());
+            }
+        }
     }
 }

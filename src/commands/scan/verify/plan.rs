@@ -4,7 +4,7 @@
 
 use super::compare::{differences, Difference, Why};
 use super::expand::{label, Composed, Expansion};
-use super::live::{kind_of, Live};
+use super::live::{importers_of, kind_of, Live};
 use super::packages::group_of;
 use super::render::RESOURCE_NAME_ANNOTATION;
 use crate::commands::scan::core::{Disposition, Ledger, Resource};
@@ -82,10 +82,17 @@ pub struct XrPlan {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Headline {
-    /// Live resources the scan adopted whose every rendered import is exact.
-    pub exact: usize,
     /// Live resources of kinds Hops models: adopted + did not fit, from the ledger.
     pub modeled: usize,
+    /// Of `modeled`: the scan wrote an import for it (the ledger's adopted).
+    pub adopted: usize,
+    /// Of `adopted`: proven. A rendered managed resource imports it, and
+    /// every one that does plans no change.
+    pub exact: usize,
+    /// Of `adopted`: a rendered managed resource imports it, but not exactly.
+    pub not_exact: usize,
+    /// Of `adopted`: no rendered managed resource is known to import it.
+    pub not_imported: usize,
     /// `None` when there is nothing to take a share of.
     pub percent: Option<f64>,
 }
@@ -109,10 +116,25 @@ pub struct Totals {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Unledgered {
+    /// The XRs that compose the managed resource, outermost first.
+    pub xr: String,
     pub managed_resource: String,
     pub live: Resource,
     /// `misfit`, `out of scope` or `not in the ledger`.
     pub ledger: String,
+}
+
+/// A live resource the scan adopted that no rendered managed resource is
+/// known to import.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotImported {
+    pub live: Resource,
+    /// The generated XR the ledger says adopted it, and where in its spec.
+    pub xr: String,
+    pub path: String,
+    /// The likely reason, from what that XR rendered.
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -126,7 +148,7 @@ pub struct PlanReport {
     pub unchecked_kinds: BTreeMap<String, usize>,
     /// Adopted according to the ledger, yet no rendered managed resource
     /// imports them: the mapper and the composition disagree.
-    pub adopted_but_not_imported: Vec<Resource>,
+    pub adopted_but_not_imported: Vec<NotImported>,
     /// The disagreement the other way round.
     pub imported_but_not_adopted: Vec<Unledgered>,
 }
@@ -272,6 +294,54 @@ fn same_resource(entry: &Resource, live: &Resource) -> bool {
         && agree(&entry.region, &live.region)
 }
 
+/// Why nothing rendered is known to import a live resource of ledger kind
+/// `ledger` that the generated XR `xr` adopted. A likely reason, from what
+/// that XR rendered: the check does not know which managed resource the
+/// composition means for an import.
+fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
+    let below = format!("{xr} > ");
+    let rendered: Vec<&ResourcePlan> = xrs
+        .iter()
+        .flat_map(|plan| &plan.resources)
+        .filter(|resource| resource.owner == xr || resource.owner.starts_with(&below))
+        .collect();
+    if rendered.is_empty() {
+        return if xrs.iter().any(|plan| plan.xr == xr) {
+            format!("{xr} rendered no managed resources")
+        } else {
+            format!("{xr} is not among the XRs this check rendered")
+        };
+    }
+    let count = |status: Status| rendered.iter().filter(|resource| resource.status == status).count();
+    let importers = importers_of(ledger);
+    if importers.is_empty() {
+        return format!(
+            "no managed resource kind is registered as importing {ledger}, so the check cannot tell whether {xr} renders one (of its {} managed resources, {} could not be checked and {} have no external name)",
+            rendered.len(),
+            count(Status::CouldNotCheck),
+            count(Status::NoExternalName)
+        );
+    }
+    let kinds = importers.join(" or ");
+    let of_kind: Vec<&&ResourcePlan> = rendered
+        .iter()
+        .filter(|resource| importers.contains(&format!("{}.{}", resource.kind, group_of(&resource.api_version))))
+        .collect();
+    if of_kind.is_empty() {
+        let gate = match count(Status::CouldNotCheck) {
+            0 => String::new(),
+            blind => format!(" ({blind} of its resources could not be checked, so they were never observed ready)"),
+        };
+        return format!(
+            "{xr} rendered no {kinds}: its composition has no managed resource for this import, or renders it only after something this check did not observe ready{gate}"
+        );
+    }
+    if of_kind.iter().all(|resource| resource.status == Status::NoExternalName) {
+        return format!("{xr} renders {kinds} without an external name ({} of them)", of_kind.len());
+    }
+    format!("{xr} rendered {} {kinds}, none of them with this id", of_kind.len())
+}
+
 pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
     let mut report = PlanReport { xrs, ..PlanReport::default() };
     let mut imports: Vec<(&ResourcePlan, &Resource)> = Vec::new();
@@ -302,18 +372,25 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
 
     let (adopted, misfit, _) = ledger.counts();
     for entry in &ledger.entries {
-        if !matches!(entry.disposition, Disposition::Adopted { .. }) {
+        let Disposition::Adopted { xr, path } = &entry.disposition else {
             continue;
-        }
+        };
         let mut statuses = imports
             .iter()
             .filter(|(_, live)| same_resource(&entry.resource, live))
             .map(|(resource, _)| resource.status)
             .peekable();
         if statuses.peek().is_none() {
-            report.adopted_but_not_imported.push(entry.resource.clone());
+            report.adopted_but_not_imported.push(NotImported {
+                live: entry.resource.clone(),
+                xr: xr.clone(),
+                path: path.clone(),
+                reason: why_not_imported(&report.xrs, xr, &entry.resource.kind),
+            });
         } else if statuses.all(|status| status == Status::AdoptedExact) {
             report.headline.exact += 1;
+        } else {
+            report.headline.not_exact += 1;
         }
     }
     for (resource, live) in &imports {
@@ -328,6 +405,7 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
             None => "not in the ledger",
         };
         report.imported_but_not_adopted.push(Unledgered {
+            xr: resource.owner.clone(),
             managed_resource: format!("{} > {}/{}", resource.owner, resource.kind, resource.name),
             // The ledger's own entry, when there is one: it carries the name.
             live: entry.map_or_else(|| (*live).clone(), |entry| entry.resource.clone()),
@@ -335,6 +413,8 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
         });
     }
     report.headline.modeled = adopted + misfit;
+    report.headline.adopted = adopted;
+    report.headline.not_imported = report.adopted_but_not_imported.len();
     report.headline.percent =
         (report.headline.modeled > 0).then(|| report.headline.exact as f64 * 100.0 / report.headline.modeled as f64);
     report
@@ -344,10 +424,23 @@ fn code(value: &Value) -> String {
     format!("`{}`", value.to_string().replace('|', "\\|"))
 }
 
-fn live_label(resource: &Resource) -> String {
+fn live_name(resource: &Resource) -> String {
     match &resource.name {
-        Some(name) => format!("{} `{}` ({name})", resource.kind, resource.id),
-        None => format!("{} `{}`", resource.kind, resource.id),
+        Some(name) if !name.is_empty() => format!("`{}` ({name})", resource.id),
+        _ => format!("`{}`", resource.id),
+    }
+}
+
+impl Headline {
+    /// The three figures and how they relate, in one sentence.
+    pub fn sentence(&self) -> String {
+        match self.percent {
+            Some(percent) => format!(
+                "Of {} live resources of kinds Hops models, the scan adopted {} (wrote an import), and {} of those are proven to plan no change once rendered: {percent:.1}% of the {}.",
+                self.modeled, self.adopted, self.exact, self.modeled
+            ),
+            None => "The scan found no live resources of kinds Hops models.".to_string(),
+        }
     }
 }
 
@@ -382,20 +475,35 @@ impl PlanReport {
         }
     }
 
+    /// The figures alone, for the scan report; `markdown` has every finding.
+    pub fn summary_markdown(&self) -> String {
+        let mut md = "### Plan check\n\n".to_string();
+        self.summary(&mut md);
+        let _ = writeln!(md, "\nEvery finding is in `plan.md`, next to this report.");
+        md
+    }
+
     pub fn markdown(&self) -> String {
-        let mut md = String::new();
+        let mut md = "## Plan check\n\n".to_string();
+        self.summary(&mut md);
+        self.findings(&mut md);
+        md
+    }
+
+    fn summary(&self, md: &mut String) {
         let totals = &self.totals;
-        let _ = writeln!(md, "## Plan check\n");
-        match self.headline.percent {
-            Some(percent) => {
-                let _ = writeln!(
-                    md,
-                    "{} of {} live resources of kinds Hops models would be adopted with zero planned change ({percent:.1}%).",
-                    self.headline.exact, self.headline.modeled
-                );
-            }
-            None => {
-                let _ = writeln!(md, "The scan found no live resources of kinds Hops models.");
+        let _ = writeln!(md, "{}", self.headline.sentence());
+        let headline = &self.headline;
+        if headline.modeled > 0 {
+            let _ = writeln!(md, "\n| Live resources | |\n|---|---:|");
+            for (what, count) in [
+                ("Of kinds Hops models (adopted + did not fit)", headline.modeled),
+                ("Adopted: the scan wrote an import", headline.adopted),
+                ("Proven: its rendered import plans no change", headline.exact),
+                ("Adopted, but its rendered import is not exact", headline.not_exact),
+                ("Adopted, but nothing rendered is known to import it", headline.not_imported),
+            ] {
+                let _ = writeln!(md, "| {what} | {count} |");
             }
         }
         if totals.problems > 0 || totals.could_not_check > 0 {
@@ -422,6 +530,9 @@ impl PlanReport {
         ] {
             let _ = writeln!(md, "| {outcome} | {count} |");
         }
+    }
+
+    fn findings(&self, md: &mut String) {
 
         let _ = writeln!(
             md,
@@ -444,19 +555,19 @@ impl PlanReport {
         }
 
         self.list(
-            &mut md,
+            md,
             "Not observe-only",
             "Applying these could write to AWS.",
             Status::NotObserveOnly,
         );
         self.list(
-            &mut md,
+            md,
             "Imports nothing the scan saw",
             "The external name is not a live resource the scan saw. Where creating is allowed, applying would create one.",
             Status::WouldCreate,
         );
         self.list(
-            &mut md,
+            md,
             "No external name",
             "These render no external name, so this check cannot tell which live resource they would import, if any. A provider derives the identity of some kinds from their fields; that is not modelled, so none of these counts as adopted.",
             Status::NoExternalName,
@@ -534,32 +645,52 @@ impl PlanReport {
             }
         }
 
+        // One line per kind, XR and reason; the JSON report lists every resource.
         if !self.adopted_but_not_imported.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Adopted by the scan, imported by nothing\n\nThe generated manifests claim these, but no rendered managed resource is known to import them: none names them, or the one that does is of a kind listed above as not checked or without an external name.\n"
+                "\n### Adopted by the scan, imported by nothing\n\nThe scan wrote an import for each of these, but no rendered managed resource is known to import it. By kind and generated XR, with the likely reason.\n"
             );
-            // One line per kind; the JSON report lists every resource.
-            let mut kinds: BTreeMap<&str, Vec<&Resource>> = BTreeMap::new();
-            for resource in &self.adopted_but_not_imported {
-                kinds.entry(resource.kind.as_str()).or_default().push(resource);
+            let mut groups: BTreeMap<(&str, &str, &str), Vec<&NotImported>> = BTreeMap::new();
+            for missing in &self.adopted_but_not_imported {
+                groups
+                    .entry((missing.live.kind.as_str(), missing.xr.as_str(), missing.reason.as_str()))
+                    .or_default()
+                    .push(missing);
             }
-            for (kind, resources) in kinds {
-                let _ = writeln!(md, "- {} {kind}, for example {}", resources.len(), live_label(resources[0]));
+            let _ = writeln!(md, "| Kind | Generated XR | Live resources | For example | Likely reason |\n|---|---|---:|---|---|");
+            for ((kind, xr, reason), missing) in groups {
+                let first = missing[0];
+                let _ = writeln!(
+                    md,
+                    "| {kind} | `{xr}` | {} | {} at `{}` | {reason} |",
+                    missing.len(),
+                    live_name(&first.live).replace('|', "\\|"),
+                    first.path
+                );
             }
         }
         if !self.imported_but_not_adopted.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Imported, but not adopted by the scan\n\nA rendered managed resource imports these, but the scan did not record them as adopted.\n"
+                "\n### Imported, but not adopted by the scan\n\nA rendered managed resource imports each of these, but the scan did not record it as adopted. By kind, composing XR and what the ledger says.\n"
             );
+            let mut groups: BTreeMap<(&str, &str, &str), Vec<&Unledgered>> = BTreeMap::new();
             for unledgered in &self.imported_but_not_adopted {
+                groups
+                    .entry((unledgered.live.kind.as_str(), unledgered.xr.as_str(), unledgered.ledger.as_str()))
+                    .or_default()
+                    .push(unledgered);
+            }
+            let _ = writeln!(md, "| Kind | Composed under | Live resources | For example | Ledger |\n|---|---|---:|---|---|");
+            for ((kind, xr, ledger), unledgered) in groups {
+                let first = unledgered[0];
                 let _ = writeln!(
                     md,
-                    "- {} ({}), by {}",
-                    live_label(&unledgered.live),
-                    unledgered.ledger,
-                    unledgered.managed_resource
+                    "| {kind} | `{xr}` | {} | {}, by `{}` | {ledger} |",
+                    unledgered.len(),
+                    live_name(&first.live).replace('|', "\\|"),
+                    first.managed_resource.rsplit(" > ").next().unwrap_or_default()
                 );
             }
         }
@@ -571,6 +702,5 @@ impl PlanReport {
                 let _ = writeln!(md, "- {problem}");
             }
         }
-        md
     }
 }
