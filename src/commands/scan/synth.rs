@@ -20,6 +20,10 @@ pub struct OrgBuilder {
     parents: Vec<String>,
     principals: Vec<String>,
     delegations: BTreeMap<String, Vec<String>>,
+    /// Unit or account id -> its tags.
+    tags: BTreeMap<String, Vec<(String, String)>>,
+    /// Accounts that do not have the role `OrganizationAccountAccessRole`.
+    without_access_role: Vec<String>,
 }
 
 impl OrgBuilder {
@@ -35,6 +39,8 @@ impl OrgBuilder {
             parents: vec![root_id],
             principals: Vec::new(),
             delegations: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            without_access_role: Vec::new(),
         };
         let root = builder.root_id.clone();
         builder.account(&root, management_account, "Management", "aws@acme.example", "ACTIVE");
@@ -76,6 +82,27 @@ impl OrgBuilder {
             .entry(account.to_string())
             .or_default()
             .push(principal.to_string());
+    }
+
+    /// Tags a unit or an account. One that is never tagged has no tags.
+    pub fn tag(&mut self, resource: &str, key: &str, value: &str) {
+        self.tags
+            .entry(resource.to_string())
+            .or_default()
+            .push((key.to_string(), value.to_string()));
+    }
+
+    /// The policy types enabled on the root. Service control policies only,
+    /// unless this says otherwise.
+    #[cfg(test)]
+    pub fn policy_types(&mut self, types: &[&'static str]) {
+        self.policy_types = types.to_vec();
+    }
+
+    /// An account that joined by invitation: AWS made no
+    /// `OrganizationAccountAccessRole` in it.
+    pub fn without_access_role(&mut self, account: &str) {
+        self.without_access_role.push(account.to_string());
     }
 
     pub fn build(self) -> MemoryAws {
@@ -131,10 +158,70 @@ impl OrgBuilder {
                 "Id": id, "Status": "ACTIVE",
             })).collect::<Vec<_>>() }),
         );
-        // Every account answers which regions it has enabled.
+        // Each policy type has the policy AWS makes with it, where it makes one.
+        for kind in &self.policy_types {
+            let full_access = json!({
+                "Id": "p-FullAWSAccess",
+                "Arn": "arn:aws:organizations::aws:policy/service_control_policy/p-FullAWSAccess",
+                "Name": "FullAWSAccess",
+                "Description": "Allows access to every operation",
+                "Type": "SERVICE_CONTROL_POLICY",
+                "AwsManaged": true,
+            });
+            let policies = if *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
+            aws.answer(
+                AwsCall::new("organizations", "list-policies").arg("--filter", kind),
+                json!({ "Policies": policies }),
+            );
+        }
+        let tags_of = |id: &str| {
+            let tags = self.tags.get(id).map(Vec::as_slice).unwrap_or_default();
+            let tags: Vec<Value> = tags.iter().map(|(key, value)| json!({ "Key": key, "Value": value })).collect();
+            json!({ "Tags": tags })
+        };
+        // Every unit answers what tags it has (so does the root, which is not asked).
+        for unit in &self.parents {
+            aws.answer(
+                AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", unit),
+                tags_of(unit),
+            );
+        }
+        // Every account answers which regions it has enabled, what tags it
+        // has, and whether it has the role AWS makes in an account it creates.
         for accounts in self.accounts.values() {
             for account in accounts {
                 let id = account["Id"].as_str().unwrap_or_default();
+                aws.answer(
+                    AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", id),
+                    tags_of(id),
+                );
+                let role = AwsCall::new("iam", "get-role")
+                    .account(id)
+                    .arg("--role-name", "OrganizationAccountAccessRole");
+                if self.without_access_role.iter().any(|without| without == id) {
+                    let message = "The role with name OrganizationAccountAccessRole cannot be found.";
+                    aws.fail(role, "NoSuchEntity", message);
+                } else {
+                    aws.answer(
+                        role,
+                        json!({ "Role": {
+                            "Path": "/",
+                            "RoleName": "OrganizationAccountAccessRole",
+                            "RoleId": "AROADEMOORGACCESS",
+                            "Arn": format!("arn:aws:iam::{id}:role/OrganizationAccountAccessRole"),
+                            "CreateDate": "2023-04-01T12:00:00+00:00",
+                            "AssumeRolePolicyDocument": {
+                                "Version": "2012-10-17",
+                                "Statement": [{
+                                    "Effect": "Allow",
+                                    "Principal": { "AWS": format!("arn:aws:iam::{}:root", self.management_account) },
+                                    "Action": "sts:AssumeRole",
+                                }],
+                            },
+                            "MaxSessionDuration": 3600,
+                        }}),
+                    );
+                }
                 aws.answer(
                     AwsCall::new("ec2", "describe-regions").account(id).region("us-east-1"),
                     json!({ "Regions": DEMO_REGIONS.iter().map(|region| json!({
@@ -160,7 +247,9 @@ impl OrgBuilder {
 
 /// The `--demo` organization: mostly tidy, with the untidy corners real
 /// organizations have (an account under the root, an OU name with a space,
-/// a closed account).
+/// a closed account, tags on some units and accounts and none on others, an
+/// account that joined by invitation, a service delegated to an account
+/// that is not in the Foundation).
 pub fn acme() -> MemoryAws {
     let mut org = OrgBuilder::new("o-acme0demo1", "111111111111");
     let root = org.root();
@@ -188,6 +277,16 @@ pub fn acme() -> MemoryAws {
     // so every domain has a case of "an account nothing generated can reach".
     org.account(&sandbox, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
+    // It was invited into the organization, so AWS made no access role in it.
+    org.without_access_role("131313131313");
+
+    // Tags as people write them. Most units and accounts have none.
+    org.tag(&workloads, "Owner", "Team: Platform");
+    org.tag(&prod, "Environment", "prod");
+    org.tag("333333333333", "Compliance", "SOC 2");
+    org.tag("666666666666", "CostCenter", "1234");
+    org.tag("666666666666", "Owner", "Team: Payments");
+    org.tag("999999999999", "Environment", "dev");
 
     for principal in [
         "sso.amazonaws.com",
