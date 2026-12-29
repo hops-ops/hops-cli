@@ -148,6 +148,47 @@ impl Packages {
     }
 }
 
+impl Package {
+    /// Where this package's templates write a managed resource of this
+    /// kind: `<file>:<line>` of each `kind:` line that has the group's
+    /// `apiVersion:` right next to it. Empty when none is found (a kind
+    /// taken from a variable, say).
+    pub fn renders(&self, group: &str, kind: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut files = Vec::new();
+        template_files(&self.root.join("functions"), &mut files);
+        for path in files {
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let lines: Vec<&str> = text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.trim_end() != format!("kind: {kind}") {
+                    continue;
+                }
+                let near = lines[index.saturating_sub(1)..(index + 2).min(lines.len())]
+                    .iter()
+                    .any(|near| near.starts_with("apiVersion:") && near.contains(&format!(" {group}/")));
+                if near {
+                    found.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        found
+    }
+}
+
+fn template_files(dir: &Path, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            template_files(&path, into);
+        } else if path.extension().is_some_and(|extension| extension == "gotmpl") {
+            into.push(path);
+        }
+    }
+}
+
 /// Every non-hidden file under `dir` as one template, the way
 /// function-go-templating's filesystem source builds it: in lexical order,
 /// each file followed by `\n---\n`.

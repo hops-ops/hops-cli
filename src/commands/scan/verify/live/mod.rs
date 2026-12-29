@@ -23,19 +23,37 @@
 //! ```
 //!
 //! ## Finding the live resource
-//! `external_name` is the identifier the provider would use for the managed
-//! resource: the `crossplane.io/external-name` annotation the composition
-//! rendered. For a kind that renders none, it is the identifier the provider
-//! derives from the resource's own fields, once `verify/identity.rs` knows
-//! the rule for that kind (a route table association is
-//! `<subnet id>/<route table id>`, say); until then such a resource never
-//! reaches your function and is reported as having no external name.
+//! `external_name` is the identifier the provider would look the managed
+//! resource up by, as `verify/identity.rs` works it out from the provider's
+//! own external-name configuration (the table there has every kind the
+//! packages render, with its source line):
+//! - for most kinds, the `crossplane.io/external-name` annotation the
+//!   composition rendered (an id AWS assigned: `vpc-...`, `rtbassoc-...`);
+//! - for a kind the user names (`Role.iam`, `Alias.kms`, `Policy.iam`,
+//!   `NodeGroup.eks`), the annotation, or without one the object's
+//!   `metadata.name`;
+//! - for a kind the provider identifies by its fields, those fields joined
+//!   in the provider's format, with or without an annotation:
+//!   `AccountAssignment.ssoadmin` is `<principal id>,<principal type>,
+//!   <target id>,<target type>,<permission set ARN>,<instance ARN>`,
+//!   `ManagedPolicyAttachment.ssoadmin` is `<policy ARN>,<permission set
+//!   ARN>,<instance ARN>`, `ResourceAssociation.ram` is `<share ARN>,
+//!   <resource ARN>`, `PrincipalAssociation.ram` is `<share ARN>,
+//!   <principal>`, `Addon.eks` is `<cluster>:<addon>`, `AccessEntry.eks` is
+//!   `<cluster>:<principal ARN>`, `Route.ec2` without an annotation is
+//!   `<route table id>_<destination>`, `RepositoryCreationTemplate.ecr`
+//!   without one is its `prefix`.
 //!
-//! So match your inventory on that one string, in the provider's own format
-//! for the kind (`config/externalname.go` of provider-upjet-aws says what it
-//! is: an id, an ARN, a name, or several parameters joined). Return `None`
-//! when the inventory holds no such resource; the resource is then reported
-//! as importing nothing the scan saw.
+//! A resource whose identifier AWS assigns and which renders no annotation
+//! never reaches your function: it is reported as a package gap ("would not
+//! find the live resource"). One whose identifier cannot be worked out (a
+//! field it is derived from is missing or an unresolved reference) is
+//! reported as "could not be checked", with the reason.
+//!
+//! So match your inventory on that one string, in the format above for the
+//! kind, and map it to the ledger's id yourself when the two differ. Return
+//! `None` when the inventory holds no such resource; the resource is then
+//! reported as importing nothing the scan saw.
 //!
 //! `rendered` is the whole managed resource as the composition rendered it.
 //! Use it only to tell apart live resources that share an external name:
@@ -82,12 +100,16 @@
 //!
 //! ## References
 //! Do nothing for them in a synthesizer. When a composition sets a field
-//! through a reference (`vpcIdRef`, `subnetIdSelector`) instead of a value,
-//! the check resolves it within the rendered set and compares the result
-//! with your `at_provider` value of the field without the suffix (`vpcId`).
-//! Until that is built, such a field is reported as an unresolved reference
-//! and its resource is not exact. Either way your part is the same: put the
-//! plain field in `at_provider`.
+//! through a reference (`vpcIdRef`, `subnetIdSelector`, `subnetIdRefs`)
+//! instead of a value, `verify/references.rs` resolves it within the
+//! rendered set before your function is called and before the comparison:
+//! `rendered` and the compared parameters hold `vpcId`, not `vpcIdRef`.
+//! What a reference copies is the target's external name, or a field of the
+//! target's `at_provider` (`id`, `arn`, per the provider's resolver). So a
+//! kind other resources point at must put `id`, and `arn` when the
+//! inventory knows it, in its `at_provider`: until `PermissionSet` does,
+//! nothing that takes `permissionSetArnRef` can be identified. A reference
+//! that cannot be resolved stays in place and is reported with the reason.
 //!
 //! ## How the comparison reads your values
 //! Rules are in `compare.rs`. In short: only fields the composition sets
