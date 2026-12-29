@@ -32,10 +32,11 @@
 //!
 //! `Route`, `TransitGatewayVPCAttachment` and `FlowLog` are rendered without
 //! an external name: the package has no field for one. The provider finds a
-//! route by its route table and destination, so a route is imported all the
-//! same; the other two would be created. They reach a synthesizer only once
-//! the check derives that identity (`live/mod.rs`), and the scan adopts no
-//! attachment and no flow log.
+//! route by its route table and destination (`verify/identity.rs` derives
+//! the same), so a route is imported all the same. AWS assigns the ids of
+//! the other two, so without a name they are never found ("would not find"
+//! in the plan) and never reach a synthesizer; the scan adopts no attachment
+//! and no flow log, and writes no network that asks for either.
 //!
 //! # A route imports its route table
 //! A route has no id in AWS: it is a line of a route table, and the ledger
@@ -520,7 +521,6 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
 mod tests {
     use super::*;
     use crate::commands::scan::core::{Disposition, Resource};
-    use crate::commands::scan::verify::compare::Why;
     use crate::commands::scan::verify::live::kind_of;
     use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
 
@@ -784,15 +784,16 @@ mod tests {
     //     cargo test --bin hops-cli scan::verify::live::network -- --ignored --nocapture
     //
     // What stands between the demo's networks and a plan with no change is
-    // listed here by cause, so a new cause fails the test: the tags the
-    // package stamps on everything it renders, the references the check does
-    // not resolve, and routes, which the package renders without an external
-    // name. Nothing else differs, and nothing rendered would be created.
+    // one thing, so anything else fails the test: the tags the package stamps
+    // on everything it renders that takes tags. What takes none (a route, a
+    // route table association) plans no change; nothing rendered would be
+    // created; nothing adopted is left without an import.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn rendered_networks_differ_from_live_only_by_stamped_tags_and_references() {
+    fn rendered_networks_differ_from_live_only_by_the_tags_the_package_stamps() {
         let report = plan_of(&demo(), &["Network", "Foundation"]);
-        for xr in &report.xrs {
+        // The Foundation composes other domains' XRs too; theirs to assert on.
+        for xr in report.xrs.iter().filter(|xr| xr.xr.starts_with("Network/")) {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
         let resources: Vec<_> = under(&report, "Network")
@@ -804,22 +805,11 @@ mod tests {
         assert!(resources.iter().any(|resource| resource.owner.starts_with("Foundation/")));
         for resource in &resources {
             let label = format!("{} > {}/{}", resource.owner, resource.kind, resource.name);
-            if resource.kind == "Route" {
-                assert_eq!(resource.status, Status::NoExternalName, "{label}");
-                continue;
-            }
             assert!(kind_of(GROUP, &resource.kind).is_some(), "{label} is not registered");
-            assert!(
-                matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences),
-                "{label}: {:?} {}",
-                resource.status,
-                resource.detail
-            );
-            assert!(resource.live.is_some(), "{label}");
+            assert!(resource.live.is_some(), "{label}: {:?} {}", resource.status, resource.detail);
             for difference in &resource.differences {
-                let stamped_tag = difference.path.starts_with("spec.forProvider.tags");
                 assert!(
-                    stamped_tag || difference.why == Why::Reference,
+                    difference.path.starts_with("spec.forProvider.tags"),
                     "{label}: {} is {:?} (rendered {}, live {:?})",
                     difference.path,
                     difference.why,
@@ -827,13 +817,20 @@ mod tests {
                     difference.live
                 );
             }
+            let untagged = matches!(resource.kind.as_str(), "Route" | "RouteTableAssociation");
+            let wanted = if untagged { Status::AdoptedExact } else { Status::AdoptedWithDifferences };
+            assert_eq!(resource.status, wanted, "{label}: {}", resource.detail);
         }
-        // Every piece of a network written on its own is imported by something.
+        for kind in ["VPC", "Subnet", "RouteTable", "RouteTableAssociation", "Route", "NATGateway", "EIP"] {
+            assert!(resources.iter().any(|resource| resource.kind == kind), "no {kind} rendered");
+        }
+        // Every adopted piece of a network is imported by something rendered,
+        // and nothing rendered imports what the scan did not adopt.
         let ours = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
         let orphans: Vec<_> = report
             .adopted_but_not_imported
             .iter()
-            .filter(|orphan| ours(&orphan.live.kind) && orphan.xr.starts_with("Network/"))
+            .filter(|orphan| ours(&orphan.live.kind))
             .map(|orphan| format!("{} {}: {}", orphan.live.kind, orphan.live.id, orphan.reason))
             .collect();
         assert_eq!(orphans, Vec::<String>::new());

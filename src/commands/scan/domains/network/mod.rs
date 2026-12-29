@@ -812,25 +812,36 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             verdicts.push((scan, bundle, verdict));
         }
     }
-    // Account by account as the scan read them, and within an account by VPC
-    // id, whichever region a VPC is in. The regions are read in the order
-    // `--region` names them, or the order AWS lists them in when it names
-    // none, and AWS answers in an order of its own; neither which of two VPCs
-    // keeps a name they both want nor the order the networks are written in
-    // may follow any of that.
+    // Names are a function of the live VPCs alone: they are given in the order
+    // of the VPC ids, so which of two VPCs keeps a name they both want follows
+    // neither the order the regions were read in (`--region`, or AWS's own
+    // when it names none) nor the order AWS lists accounts or VPCs in. First
+    // the Foundation's networks, whose XR names a Network of its own may not
+    // take; `adopt` then finds every name already given.
+    let mut by_id: Vec<_> = verdicts
+        .iter()
+        .filter_map(|(scan, bundle, verdict)| match verdict {
+            Some(Ok((_, plan))) => Some((&bundle.vpc.id, &scan.region, *scan, bundle.vpc, plan.own())),
+            _ => None,
+        })
+        .collect();
+    by_id.sort_by_key(|(id, region, ..)| (*id, *region));
+    let mut naming = Naming::default();
+    for (_, _, scan, vpc, _) in by_id.iter().filter(|(.., own)| !own) {
+        let name = network_name(&mut naming.networks, &out.name, scan, vpc);
+        naming.xrs.assign(&format!("foundation/{name}"), &format!("{}-{name}", out.name), "network");
+    }
+    for (_, _, scan, vpc, _) in by_id.iter().filter(|(.., own)| *own) {
+        standalone_name(&mut naming.xrs, scan, vpc);
+    }
+
+    // What is written is in an order of its own too: account by account as the
+    // organization lists them, and within an account by VPC id, whichever
+    // region a VPC is in.
     let order = account_order(scans);
     verdicts.sort_by(|(a, one, _), (b, other, _)| {
         (order[a.account.as_str()], &one.vpc.id, &a.region).cmp(&(order[b.account.as_str()], &other.vpc.id, &b.region))
     });
-    let mut naming = Naming::default();
-    for (scan, bundle, verdict) in &verdicts {
-        if let Some(Ok((_, plan))) = verdict {
-            if !plan.own() {
-                let name = network_name(&mut naming.networks, &out.name, scan, bundle.vpc);
-                naming.xrs.assign(&format!("foundation/{name}"), &format!("{}-{name}", out.name), "network");
-            }
-        }
-    }
 
     let mut networks = Vec::new();
     let mut books = Books {
