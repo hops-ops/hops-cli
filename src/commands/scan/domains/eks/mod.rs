@@ -137,7 +137,6 @@ pub struct Cluster {
     pub enabled_log_types: Vec<String>,
     pub encryption: Vec<Encryption>,
     pub authentication_mode: String,
-    pub creator_admin: Option<bool>,
     pub auto_mode: AutoMode,
     pub upgrade_support_type: String,
     /// With its `https://` prefix, as EKS reports it.

@@ -45,8 +45,10 @@
 //!
 //! # What the provider reports and the scan cannot know
 //! AWS returns no value for these, so none is synthesized: the cluster's
-//! `bootstrapSelfManagedAddons`, an add-on's `resolveConflictsOnCreate` and
-//! `resolveConflictsOnUpdate`, a key's `deletionWindowInDays`. The provider
+//! `bootstrapSelfManagedAddons` and
+//! `accessConfig.bootstrapClusterCreatorAdminPermissions`, an add-on's
+//! `resolveConflictsOnCreate` and `resolveConflictsOnUpdate`, a key's
+//! `deletionWindowInDays`. The provider
 //! starts an import from the parameters of the spec and its read does not
 //! overwrite them (`internal/service/eks/cluster.go:1163`,
 //! `internal/service/eks/addon.go`, `internal/service/kms/key.go:40` of
@@ -54,6 +56,15 @@
 //! spec says and plans nothing. Each is declared `write-only:` on its
 //! `Kind` line: not compared, and listed in the plan with the value the
 //! package sets.
+//!
+//! For the creator's admin permissions: `eks describe-cluster` answers
+//! `accessConfig` with `authenticationMode` alone, and the Terraform read
+//! says so and puts back what the configuration holds
+//! (`resourceClusterFlatten`, `internal/service/eks/cluster.go:985-995`, and
+//! `flattenAccessConfigResponse`, `:1804-1820`, of
+//! upbound/terraform-provider-aws at 70894c6370d2: "isn't returned from the
+//! AWS API"). So whether a live cluster was created with or without them is
+//! not known to the scan, to the provider or to this check.
 //!
 //! # Policy documents
 //! A role's `assumeRolePolicy`, the `policy` of each of its inline policies
@@ -146,6 +157,7 @@ pub(super) const KINDS: &[Kind] = &[
             "vpcConfig.publicAccessCidrs",
             "vpcConfig.subnetIds",
             "write-only:bootstrapSelfManagedAddons",
+            "write-only:accessConfig.bootstrapClusterCreatorAdminPermissions",
         ],
         live: cluster,
     },
@@ -386,10 +398,7 @@ fn cluster(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opti
             "endpoint": cluster.endpoint,
             "version": cluster.version,
             "roleArn": cluster.role_arn,
-            "accessConfig": known(json!({
-                "authenticationMode": cluster.authentication_mode,
-                "bootstrapClusterCreatorAdminPermissions": cluster.creator_admin,
-            })),
+            "accessConfig": { "authenticationMode": cluster.authentication_mode },
             "vpcConfig": known(json!({
                 "subnetIds": cluster.subnet_ids,
                 "clusterSecurityGroupId": cluster.cluster_security_group_id,
@@ -741,10 +750,8 @@ mod tests {
         let issuer = observed["identity"][0]["oidc"][0]["issuer"].as_str().unwrap();
         assert!(issuer.starts_with("https://oidc.eks.eu-west-1.amazonaws.com/id/"));
         assert!(observed["vpcConfig"]["clusterSecurityGroupId"].as_str().unwrap().starts_with("sg-"));
-        assert_eq!(
-            observed["accessConfig"],
-            json!({ "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true })
-        );
+        // Whether the creator was made admin is never reported by EKS.
+        assert_eq!(observed["accessConfig"], json!({ "authenticationMode": "API" }));
         assert_eq!(observed["vpcConfig"]["endpointPublicAccess"], false);
         assert_eq!(observed["vpcConfig"]["endpointPrivateAccess"], true);
         assert_eq!(observed["vpcConfig"]["subnetIds"].as_array().unwrap().len(), 3);
@@ -1070,7 +1077,6 @@ mod tests {
             policy.document = None;
         }
         for cluster in eks.clusters.iter_mut().filter(|cluster| cluster.name == "data") {
-            cluster.creator_admin = None;
             cluster.endpoint_public_access = None;
             cluster.encryption.clear();
             for entry in &mut cluster.access_entries {
@@ -1346,7 +1352,7 @@ mod tests {
         // Parameters no API returns are listed, not compared.
         let set_only = |kind: &str| -> &[&str] {
             match kind {
-                "Cluster" => &["bootstrapSelfManagedAddons"],
+                "Cluster" => &["accessConfig.bootstrapClusterCreatorAdminPermissions", "bootstrapSelfManagedAddons"],
                 "Key" => &["deletionWindowInDays"],
                 "Addon" => &["resolveConflictsOnCreate", "resolveConflictsOnUpdate"],
                 _ => &[],
