@@ -1269,7 +1269,8 @@ mod tests {
         );
         let result = scan(&aws, &one_region()).unwrap();
         // Templates and scanning have no answer: asking would show up as unread.
-        assert!(result.unread.is_empty(), "{:?}", result.unread);
+        // (Other domains read too; only ECR reads count here.)
+        assert!(!result.unread.iter().any(|unread| unread.call.starts_with("ecr ")), "{:?}", result.unread);
         assert!(result.inventory.ecr.registries.is_empty());
         assert!(result.manifests.is_empty());
         assert!(result.ledger.entries.is_empty());
@@ -1288,8 +1289,9 @@ mod tests {
         );
         let result = scan(&aws, &one_region()).unwrap();
         assert!(result.ledger.entries.is_empty());
-        assert_eq!(result.unread.len(), 1);
-        assert!(result.unread[0].call.contains("describe-pull-through-cache-rules"));
+        let unread: Vec<_> = result.unread.iter().filter(|unread| unread.call.starts_with("ecr ")).collect();
+        assert_eq!(unread.len(), 1);
+        assert!(unread[0].call.contains("describe-pull-through-cache-rules"));
 
         // Rules readable, the rest not (one denied, one in a shape this code
         // does not know): the rule is imported, without template or scanning.
@@ -1316,7 +1318,12 @@ mod tests {
             json!({ "registryId": "100000000001" }),
         );
         let result = scan(&aws, &one_region()).unwrap();
-        let codes: Vec<&str> = result.unread.iter().map(|unread| unread.code.as_str()).collect();
+        let codes: Vec<&str> = result
+            .unread
+            .iter()
+            .filter(|unread| unread.call.starts_with("ecr "))
+            .map(|unread| unread.code.as_str())
+            .collect();
         assert_eq!(codes, ["AccessDeniedException", "UnexpectedAnswer"]);
         assert_eq!(result.ledger.counts(), (1, 0, 0));
         assert_eq!(

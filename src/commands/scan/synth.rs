@@ -80,6 +80,7 @@ impl OrgBuilder {
 
     pub fn build(self) -> MemoryAws {
         let mut aws = MemoryAws::default();
+        aws.quiet = true;
         aws.answer(
             AwsCall::new("sts", "get-caller-identity"),
             json!({
@@ -200,5 +201,6 @@ pub fn acme() -> MemoryAws {
     let mut aws = org.build();
     // Each scanned domain adds its own made-up resources.
     super::domains::ecr::demo(&mut aws);
+    super::domains::ipam::demo(&mut aws);
     aws
 }

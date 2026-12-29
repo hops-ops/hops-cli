@@ -1279,8 +1279,17 @@ mod tests {
         }
     }
 
+    /// Other domains read too, and a small test organization does not answer
+    /// them; only this domain's own reads count here.
     fn clean(result: &ScanResult) {
-        assert!(result.unread.is_empty(), "{:?}", result.unread);
+        let unread: Vec<_> = result
+            .unread
+            .iter()
+            .filter(|unread| unread.call.starts_with("ec2 describe-ipam")
+                || unread.call.starts_with("ec2 get-ipam")
+                || unread.call.starts_with("ram "))
+            .collect();
+        assert!(unread.is_empty(), "{unread:?}");
         assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
     }
 

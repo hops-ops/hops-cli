@@ -452,6 +452,10 @@ impl AwsReader for ReplayAws {
 #[derive(Default)]
 pub struct MemoryAws {
     answers: HashMap<PathBuf, (AwsCall, Result<Value, AwsError>)>,
+    /// When set, a call with no answer gets an empty answer ("nothing there")
+    /// instead of `NotRecorded`. Made-up organizations set this so one
+    /// domain's test data does not have to answer every other domain's reads.
+    pub quiet: bool,
 }
 
 impl MemoryAws {
@@ -478,6 +482,7 @@ impl AwsReader for MemoryAws {
         ensure_read_only(&call.service, &call.operation)?;
         match self.answers.get(&call.transcript_path()) {
             Some((_, result)) => result.clone(),
+            None if self.quiet => Ok(json!({})),
             None => Err(AwsError::new("NotRecorded", format!("no answer for {call}"))),
         }
     }
