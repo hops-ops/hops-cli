@@ -46,7 +46,6 @@
 
 mod collect;
 // Used by tests, and by `--demo` once `synth::acme()` calls it.
-#[allow(dead_code)]
 mod demo;
 mod map;
 
@@ -55,7 +54,6 @@ mod tests;
 
 pub use collect::collect;
 // Unused until `synth::acme()` calls it.
-#[allow(unused_imports)]
 pub use demo::demo;
 pub use map::map;
 

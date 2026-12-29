@@ -204,6 +204,7 @@ pub fn acme() -> MemoryAws {
     super::domains::ipam::demo(&mut aws);
     super::domains::identity_center::demo(&mut aws);
     super::domains::network::demo(&mut aws);
+    super::domains::eks::demo(&mut aws);
     super::domains::security::demo(&mut aws);
     aws
 }
