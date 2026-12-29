@@ -10,10 +10,11 @@
 //! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
 //!
 //! Both cluster packages render much more than the cluster, and most of it
-//! unconditionally. A cluster is adopted only when every AWS resource its
-//! composition would render already exists with the values the composition
-//! writes; otherwise the cluster is a misfit and the reason says what would
-//! change. `map.rs` holds that inversion, template by template.
+//! unconditionally. A cluster is adopted when every AWS resource its
+//! composition would render already exists; what each is like is stated in
+//! the manifest from what the scan read, so nothing depends on Hops having
+//! created it. Otherwise the cluster is a misfit and the reason says what an
+//! import would create. `map.rs` holds that, template by template.
 //!
 //! Assumptions:
 //! - Only the AWS API is read. What lives inside a cluster (Karpenter
@@ -24,21 +25,18 @@
 //!   Karpenter interruption queue and its IAM role, IRSA roles other than the
 //!   EBS CSI driver's. `fargate` and `karpenter` are switched off in an
 //!   `EKSCluster` so the composition renders none of them; a node group that
-//!   uses a launch template is a misfit.
+//!   uses a launch template states the reference EKS reports (id and
+//!   version) and leaves the template itself alone.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
-//!   so a cluster in another partition never matches and ends up a misfit.
-//! - Tags: every composition writes `Name`, `hops.ops.com.ai/managed` and
-//!   `hops.ops.com.ai/<kind>: <XR name>` on what it renders, next to
-//!   `spec.tags`, and a spec cannot switch that off. A resource is therefore
-//!   imported only when it already carries exactly those tags, which in
-//!   practice means Hops created it; the XR is named after the kind tag so
-//!   that it does. `aws:` and `crossplane-` tags are AWS's and the
-//!   provider's, and are ignored.
+//!   so a cluster in another partition is a misfit.
+//! - Tags: a manifest states the whole tag map of each resource it imports,
+//!   without the keys nobody can state: `aws:` tags, which the provider
+//!   neither sends nor reports, and the five `crossplane-*` tags it writes
+//!   itself.
 //! - A customer managed policy attached to a role the scan reads is read
 //!   too: both cluster packages and the IRSA of the EBS CSI driver render
-//!   one, with a fixed name. That a policy with that name is attached decides
-//!   whether the cluster fits; whether its document and tags are the ones the
-//!   composition writes is left to the plan check, which renders them.
+//!   one and attach it. An import takes a policy attached to the role for
+//!   it, under its real name and path and with its document stated.
 //! - A subnet shared from another account is referred to by id like any other.
 //!
 //! What would break this: an AWS answer whose shape differs from the AWS CLI
@@ -57,6 +55,8 @@ mod tests;
 pub use collect::collect;
 // Unused until `synth::acme()` calls it.
 pub use demo::demo;
+#[cfg(test)]
+pub(crate) use demo::demo_with_edge_cases;
 pub use map::map;
 pub(crate) use map::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
@@ -341,4 +341,14 @@ fn role_name<'a>(arn: &'a str, account: &str) -> Option<&'a str> {
     let (head, path) = arn.split_once(":role/")?;
     let name = path.rsplit('/').next().filter(|name| !name.is_empty())?;
     (head.starts_with("arn:") && head.ends_with(&format!(":iam::{account}"))).then_some(name)
+}
+
+/// The path of the IAM role `arn` names: `/` unless it has one, else the
+/// text between `role` and the name, with both slashes.
+pub(crate) fn role_path(arn: &str) -> &str {
+    let resource = arn.split_once(":role").map_or("", |(_, resource)| resource);
+    match resource.rfind('/') {
+        Some(last) if resource.starts_with('/') => &resource[..=last],
+        _ => "/",
+    }
 }
