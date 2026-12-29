@@ -126,9 +126,19 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
 #[test]
 fn every_resource_is_accounted_for_once_with_a_reason() {
     let result = scan(&synth::acme(), &options()).unwrap();
+    // Organization kinds only; other domains test their own resources.
     // 1 organization + 6 units + 12 accounts + 2 delegations
-    assert_eq!(result.ledger.entries.len(), 21);
-    assert_eq!(result.ledger.counts(), (15, 4, 2));
+    let mut counts = (0, 0, 0);
+    for entry in &result.ledger.entries {
+        if entry.resource.kind.starts_with("organizations:") {
+            match entry.disposition {
+                Disposition::Adopted { .. } => counts.0 += 1,
+                Disposition::Misfit { .. } => counts.1 += 1,
+                Disposition::OutOfScope { .. } => counts.2 += 1,
+            }
+        }
+    }
+    assert_eq!(counts, (15, 4, 2));
 
     assert!(matches!(disposition(&result, "111111111111"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "141414141414"), Disposition::OutOfScope { .. }));

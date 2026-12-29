@@ -197,5 +197,8 @@ pub fn acme() -> MemoryAws {
     org.delegate("444444444444", "ipam.amazonaws.com");
     org.delegate("121212121212", "sso.amazonaws.com");
 
-    org.build()
+    let mut aws = org.build();
+    // Each scanned domain adds its own made-up resources.
+    super::domains::ecr::demo(&mut aws);
+    aws
 }
