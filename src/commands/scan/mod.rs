@@ -8,7 +8,10 @@ mod aws;
 mod cluster;
 mod core;
 mod domains;
+mod pricing;
+mod readme;
 mod report;
+mod requirements;
 mod synth;
 mod tfstate;
 mod verify;
@@ -132,6 +135,14 @@ pub struct ScanArgs {
     /// without destroying them, and what stays in Terraform and why.
     #[arg(long = "terraform-state", value_name = "FILE")]
     pub terraform_state: Vec<PathBuf>,
+
+    /// A pricing file (YAML): a currency, an optional base fee and a rate
+    /// for each unit the scan counts. With it the report ends with the
+    /// fixed price to move to managed mode; without it the report lists
+    /// what was counted, says the price is not set, and the scan writes a
+    /// template to fill in as report/pricing.example.yaml.
+    #[arg(long, value_name = "FILE")]
+    pub pricing: Option<PathBuf>,
 }
 
 /// Everything one scan produced, before it is written anywhere.
@@ -148,6 +159,11 @@ pub(crate) struct ScanResult {
     /// What becomes of the resources Terraform manages, when
     /// `--terraform-state` gave its state.
     pub terraform: Option<tfstate::LeavePlan>,
+    /// The rates of `--pricing`, when it gave them.
+    pub pricing: Option<pricing::Pricing>,
+    /// What the files need installed, when `--plan` gave the packages to
+    /// work it out from.
+    pub requirements: Option<requirements::Requirements>,
 }
 
 pub(crate) struct ScanOptions<'a> {
@@ -187,6 +203,9 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         false => Some(tfstate::load(&args.terraform_state).map_err(|error| error.to_string())?),
     };
 
+    // Before the scan: a pricing file that is wrong should not cost a scan.
+    let pricing = args.pricing.as_deref().map(pricing::load).transpose()?;
+
     // Before the scan: a missing tool or package should not cost a scan.
     let checker = match args.plan {
         true if args.packages_dir.is_none() && args.packages.is_empty() => {
@@ -194,6 +213,12 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         }
         true => Some(verify::Checker::new(args.packages_dir.as_deref(), &args.packages)?),
         false => None,
+    };
+    // The packages a --package took the place of: what the files need that
+    // those lack is how a newer version is told to be needed.
+    let replaced = match &args.packages_dir {
+        Some(dir) if checker.is_some() && !args.packages.is_empty() => Some(verify::packages::Packages::discover(dir)?),
+        _ => None,
     };
 
     let mut result = if args.demo {
@@ -233,8 +258,11 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
 
     if let Some(checker) = &checker {
         log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
-        result.plan = Some(checker.check(&result));
+        let plan = checker.check(&result);
+        result.requirements = Some(requirements::of(checker.packages(), replaced.as_ref(), &result.manifests, &plan.composed_xrs));
+        result.plan = Some(plan);
     }
+    result.pricing = pricing;
     // After the plan check: only what it proved exact is handed over.
     if let Some(terraform) = &terraform {
         result.terraform = Some(terraform.leave_plan(&result.ledger, result.plan.as_ref()));
@@ -267,7 +295,7 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         );
     }
     log::info!("Wrote {}", args.output.display());
-    log::info!("Read {}/report/report.md first", args.output.display());
+    log::info!("Read {}/report/report.md first; {}/README.md is for whoever commits the files", args.output.display(), args.output.display());
     Ok(())
 }
 
@@ -387,6 +415,8 @@ pub(crate) fn scan_with(
         notes,
         plan: None,
         terraform: None,
+        pricing: None,
+        requirements: None,
     })
 }
 
@@ -405,8 +435,16 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
         fs::create_dir_all(path.parent().unwrap_or(root))?;
         fs::write(path, serde_yaml::to_string(&manifest.document)?)?;
     }
+    // Next to the manifests, for whoever commits them. Neither is a
+    // manifest: `report.json` does not list them under `files`.
+    fs::create_dir_all(root)?;
+    fs::write(root.join("README.md"), readme::markdown(result))?;
+    fs::write(root.join(".gitignore"), readme::GITIGNORE)?;
     let report_dir = root.join("report");
     fs::create_dir_all(&report_dir)?;
+    if result.pricing.is_none() {
+        fs::write(report_dir.join(report::PRICING_TEMPLATE), pricing::template())?;
+    }
     fs::write(report_dir.join("report.md"), report::markdown(result))?;
     fs::write(
         report_dir.join("report.json"),

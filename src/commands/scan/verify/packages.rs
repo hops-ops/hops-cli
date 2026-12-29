@@ -296,7 +296,7 @@ fn find_definitions(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::commands::scan) mod tests {
     use super::*;
     use serde_json::json;
 

@@ -36,9 +36,9 @@
 //! - Only `mutations` talks to AWS from this process, through the scan's
 //!   own read-only `AwsReader`. Only `start` reads the credentials file.
 
-mod apply;
+pub(super) mod apply;
 mod check;
-mod install;
+pub(super) mod install;
 mod kube;
 pub mod limits;
 mod mutations;

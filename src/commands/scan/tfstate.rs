@@ -2310,6 +2310,7 @@ mod tests {
             packages_dir: None,
             packages: Vec::new(),
             terraform_state,
+            pricing: None,
         }
     }
 

@@ -127,6 +127,11 @@ impl Checker {
     pub fn check(&self, result: &ScanResult) -> PlanReport {
         check_with(result, &self.packages, &self.renderer, &|_| true)
     }
+
+    /// The packages the plan is made with.
+    pub fn packages(&self) -> &Packages {
+        &self.packages
+    }
 }
 
 /// The plan of the generated XRs `keep` accepts.
@@ -178,7 +183,21 @@ fn check_with(
         .iter()
         .map(|(manifest, expansion)| plan::xr_plan(&manifest.path, expansion, &context))
         .collect();
-    plan::report(xrs, &result.ledger)
+    let mut report = plan::report(xrs, &result.ledger);
+    for (manifest, expansion) in &expansions {
+        composed_xrs(expansion, &manifest.path, &mut report.composed_xrs);
+    }
+    report
+}
+
+/// The Hops XRs an expansion composed, at any depth, as rendered.
+fn composed_xrs(expansion: &expand::Expansion, manifest: &str, into: &mut Vec<(String, serde_json::Value)>) {
+    for composed in &expansion.composed {
+        if let expand::Composed::Xr(xr, child) = composed {
+            into.push((manifest.to_string(), xr.clone()));
+            composed_xrs(child, manifest, into);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -763,6 +782,7 @@ mod tests {
             packages_dir,
             packages: Vec::new(),
             terraform_state: Vec::new(),
+            pricing: None,
         };
         let error = run(&args(None)).unwrap_err().to_string();
         assert!(error.contains("--plan needs the Hops packages"), "{error}");

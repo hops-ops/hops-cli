@@ -223,6 +223,12 @@ pub struct PlanReport {
     pub adopted_but_not_imported: Vec<NotImported>,
     /// The disagreement the other way round.
     pub imported_but_not_adopted: Vec<Unledgered>,
+    /// Every Hops XR the generated ones compose, at any depth, as its
+    /// parent's templates rendered it, with the generated file it came
+    /// from. Not part of the report: `requirements` checks each against
+    /// the XRD of its package.
+    #[serde(skip)]
+    pub composed_xrs: Vec<(String, Value)>,
 }
 
 /// True for the API groups of AWS providers (`ec2.aws.m.upbound.io`).

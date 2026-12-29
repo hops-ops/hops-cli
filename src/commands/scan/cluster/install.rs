@@ -130,6 +130,47 @@ pub fn provider_dependencies(project: &Value) -> Vec<String> {
         .collect()
 }
 
+/// A provider these packages need, as this check installs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedProvider {
+    /// The version this check installs. `None`: it has no pin for it.
+    pub version: Option<&'static str>,
+    /// The package directories whose `upbound.yaml` names it.
+    pub wanted_by: Vec<String>,
+    /// The versions those files ask for (`>=v2`), as written.
+    pub constraints: BTreeSet<String>,
+}
+
+/// The providers the packages depend on, by package: what [`install`] puts
+/// into the check cluster, and what a scan's README says a control plane
+/// needs. The AWS family provider is always among them: every AWS provider
+/// needs it, and no `upbound.yaml` names it.
+pub fn providers(needed: &[&Package]) -> Result<BTreeMap<String, PinnedProvider>, String> {
+    let mut providers = BTreeMap::from([(
+        AWS_FAMILY.to_string(),
+        PinnedProvider { version: Some(AWS_PROVIDER_VERSION), ..PinnedProvider::default() },
+    )]);
+    for package in needed {
+        let project = read_yaml(&package.root.join("upbound.yaml"))?;
+        for name in provider_dependencies(&project) {
+            let constraint = project["spec"]["dependsOn"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|dependency| dependency["kind"] == "Provider" && dependency["package"] == name.as_str())
+                .and_then(|dependency| dependency["version"].as_str());
+            let provider = providers.entry(name.clone()).or_default();
+            provider.version = provider_version(&name);
+            let wanted_by = package.root.display().to_string();
+            if !provider.wanted_by.contains(&wanted_by) {
+                provider.wanted_by.push(wanted_by);
+            }
+            provider.constraints.extend(constraint.map(str::to_string));
+        }
+    }
+    Ok(providers)
+}
+
 /// Every `(apiVersion, kind)` a template text writes as two literal lines
 /// next to each other, in either order.
 pub fn written_kinds(template: &str) -> BTreeSet<(String, String)> {
@@ -298,15 +339,16 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
     let (needed, written) = needed(packages, &scan.manifests)?;
     log::info!("Installing {} packages: {}", needed.len(), needed.iter().map(|package| package.kind.as_str()).collect::<Vec<_>>().join(", "));
 
-    let mut providers = BTreeMap::from([(AWS_FAMILY.to_string(), AWS_PROVIDER_VERSION)]);
+    let mut providers = BTreeMap::new();
+    for (provider, pinned) in self::providers(&needed)? {
+        let version = pinned.version.ok_or_else(|| {
+            format!("{} depends on provider {provider}, which this check has no pinned version for", pinned.wanted_by.join(", "))
+        })?;
+        providers.insert(provider, version);
+    }
     let mut functions: BTreeMap<String, Value> = BTreeMap::new();
     let mut compositions = Vec::new();
     for package in &needed {
-        for dependency in provider_dependencies(&read_yaml(&package.root.join("upbound.yaml"))?) {
-            let version = provider_version(&dependency)
-                .ok_or_else(|| format!("{} depends on provider {dependency}, which this check has no pinned version for", package.root.display()))?;
-            providers.insert(dependency, version);
-        }
         let (composition, needs) = pipeline(package)?;
         for function in needs {
             functions.insert(function["metadata"]["name"].as_str().unwrap_or_default().to_string(), function);

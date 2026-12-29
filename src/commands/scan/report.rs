@@ -6,11 +6,16 @@
 
 use super::core::{Disposition, Entry};
 use super::domains;
+use super::pricing;
+use super::requirements;
 use super::tfstate;
 use super::ScanResult;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+/// The pricing template a scan without `--pricing` writes next to the report.
+pub const PRICING_TEMPLATE: &str = "pricing.example.yaml";
 
 /// Share of resources Hops models that the scan wrote an import for.
 /// `None` when there is nothing to take a share of.
@@ -105,7 +110,14 @@ pub fn markdown(result: &ScanResult) -> String {
             let _ = writeln!(md, "- Terraform state: not read yet");
         }
     }
-    let _ = writeln!(md, "- Price to move to managed mode: not set yet");
+    match &result.pricing {
+        Some(_) => {
+            let _ = writeln!(md, "- Price to move to managed mode: set from the pricing file given; see the end of this report");
+        }
+        None => {
+            let _ = writeln!(md, "- Price to move to managed mode: not set, no pricing file was given; see the end of this report");
+        }
+    }
     let _ = writeln!(
         md,
         "\nThe scan only reads. It is able to make {} AWS operations, all of them reads; any other operation is refused before it runs.",
@@ -181,6 +193,18 @@ pub fn markdown(result: &ScanResult) -> String {
     for manifest in &result.manifests {
         let _ = writeln!(md, "- `{}`", manifest.path);
     }
+
+    let _ = writeln!(md, "\n## What the files need installed\n");
+    let _ = writeln!(md, "{}", requirements::markdown(result.requirements.as_ref(), &result.manifests).trim_end());
+
+    let counted = pricing::Counted {
+        adopted,
+        files: result.manifests.len(),
+        misfit,
+        out_of_scope,
+        unread: result.unread.len(),
+    };
+    let _ = writeln!(md, "\n{}", pricing::price(&result.ledger, result.pricing.as_ref()).markdown(&counted, PRICING_TEMPLATE).trim_end());
     md
 }
 
@@ -201,6 +225,11 @@ pub fn json(result: &ScanResult) -> Value {
             "planChecked": result.plan.is_some(),
         },
         "plan": result.plan,
+        // Null when no package was looked at (a scan without `--plan`).
+        "requirements": result.requirements,
+        // The units are always counted; rates, amounts and the total are
+        // null when no pricing file was given.
+        "price": pricing::price(&result.ledger, result.pricing.as_ref()),
         "kinds": kinds,
         "securityScore": domains::security::score(&result.inventory),
         "coverage": domains::coverage()
