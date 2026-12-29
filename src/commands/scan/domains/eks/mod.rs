@@ -33,10 +33,12 @@
 //!   imported only when it already carries exactly those tags, which in
 //!   practice means Hops created it; the XR is named after the kind tag so
 //!   that it does. `aws:` and `crossplane-` tags are AWS's and the
-//!   provider's, and are ignored. The tags of the IAM policies a cluster XR
-//!   renders are not read.
-//! - IAM policy documents of customer-managed policies are not read. That a
-//!   policy with the expected name is attached is checked; its content is not.
+//!   provider's, and are ignored.
+//! - A customer managed policy attached to a role the scan reads is read
+//!   too: both cluster packages and the IRSA of the EBS CSI driver render
+//!   one, with a fixed name. That a policy with that name is attached decides
+//!   whether the cluster fits; whether its document and tags are the ones the
+//!   composition writes is left to the plan check, which renders them.
 //! - A subnet shared from another account is referred to by id like any other.
 //!
 //! What would break this: an AWS answer whose shape differs from the AWS CLI
@@ -56,6 +58,10 @@ pub use collect::collect;
 // Unused until `synth::acme()` calls it.
 pub use demo::demo;
 pub use map::map;
+pub(crate) use map::{
+    addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
+    policy_resource, provider_resource, role_resource,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +85,8 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("iam", "list-attached-role-policies"),
     ("iam", "list-role-policies"),
     ("iam", "get-role-policy"),
+    ("iam", "get-policy"),
+    ("iam", "get-policy-version"),
     ("iam", "list-open-id-connect-providers"),
     ("iam", "get-open-id-connect-provider"),
     ("kms", "describe-key"),
@@ -96,6 +104,8 @@ pub struct Inventory {
     /// IAM roles that clusters, node groups, the EBS CSI add-on and pod
     /// identity associations refer to, in their own account.
     pub roles: Vec<Role>,
+    /// Customer managed policies attached to those roles.
+    pub policies: Vec<Policy>,
     /// IAM OIDC providers whose URL is an EKS cluster issuer.
     pub oidc_providers: Vec<OidcProvider>,
     /// KMS keys that encrypt cluster secrets.
@@ -112,7 +122,12 @@ pub struct Cluster {
     pub status: String,
     pub version: String,
     pub role_arn: String,
+    /// The API server URL. Not a secret; the compositions wait for it before
+    /// they render what needs a running cluster.
+    pub endpoint: String,
     pub subnet_ids: Vec<String>,
+    /// The security group EKS made for the cluster.
+    pub cluster_security_group_id: String,
     /// `None` when the answer did not say; never assumed.
     pub endpoint_public_access: Option<bool>,
     pub endpoint_private_access: Option<bool>,
@@ -278,6 +293,21 @@ pub struct Role {
 pub struct InlinePolicy {
     pub name: String,
     pub document: Value,
+}
+
+/// A customer managed IAM policy.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub account: String,
+    pub name: String,
+    pub arn: String,
+    pub path: String,
+    pub description: Option<String>,
+    /// The default version's document, as JSON. `None` when it could not be
+    /// read.
+    pub document: Option<Value>,
+    pub tags: Tags,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

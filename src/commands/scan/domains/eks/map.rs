@@ -43,7 +43,8 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    role_name, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Role, Tags,
+    role_name, AccessEntry, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider, PodIdentityAssociation, Policy,
+    Role, Tags,
 };
 use crate::commands::scan::core::{dns_label, observe_only, Manifest, MapCtx, Names, Resource};
 use crate::commands::scan::domains;
@@ -259,7 +260,10 @@ fn or_none(text: &str) -> &str {
     }
 }
 
-fn cluster_resource(cluster: &Cluster) -> Resource {
+// How the ledger identifies each kind of resource. The plan check's
+// synthesizers (`verify/live/eks.rs`) return the same identities.
+
+pub(crate) fn cluster_resource(cluster: &Cluster) -> Resource {
     child("eks:cluster", &cluster.arn, &cluster.name, cluster)
 }
 
@@ -270,19 +274,32 @@ fn child(kind: &str, id: &str, name: &str, cluster: &Cluster) -> Resource {
         .in_region(&cluster.region)
 }
 
-fn addon_resource(cluster: &Cluster, addon: &Addon) -> Resource {
+pub(crate) fn addon_resource(cluster: &Cluster, addon: &Addon) -> Resource {
     child("eks:addon", &addon.arn, &format!("{}/{}", cluster.name, addon.name), cluster)
 }
 
-fn role_resource(role: &Role) -> Resource {
+pub(crate) fn entry_resource(cluster: &Cluster, entry: &AccessEntry) -> Resource {
+    child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster)
+}
+
+pub(crate) fn nodegroup_resource(cluster: &Cluster, nodegroup: &NodeGroup) -> Resource {
+    let name = format!("{}/{}", cluster.name, nodegroup.name);
+    child("eks:nodegroup", &nodegroup.arn, &name, cluster)
+}
+
+pub(crate) fn role_resource(role: &Role) -> Resource {
     Resource::new("iam:role", &role.arn).named(&role.name).in_account(&role.account)
 }
 
-fn key_resource(key: &Key) -> Resource {
+pub(crate) fn policy_resource(policy: &Policy) -> Resource {
+    Resource::new("iam:policy", &policy.arn).named(&policy.name).in_account(&policy.account)
+}
+
+pub(crate) fn key_resource(key: &Key) -> Resource {
     Resource::new("kms:key", &key.arn).in_account(&key.account).in_region(&key.region)
 }
 
-fn provider_resource(provider: &OidcProvider) -> Resource {
+pub(crate) fn provider_resource(provider: &OidcProvider) -> Resource {
     Resource::new("iam:oidc-provider", &provider.arn).in_account(&provider.account)
 }
 
@@ -299,6 +316,8 @@ struct Mapper<'a, 'o> {
     out: &'o mut MapCtx,
     /// (account, role name) -> role
     roles: BTreeMap<(&'a str, &'a str), &'a Role>,
+    /// Policy ARN -> customer managed policy
+    policies: BTreeMap<&'a str, &'a Policy>,
     /// Key ARN, as clusters refer to it -> key
     keys: BTreeMap<&'a str, &'a Key>,
     /// (account, issuer without scheme) -> provider
@@ -336,6 +355,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 .iter()
                 .map(|role| ((role.account.as_str(), role.name.as_str()), role))
                 .collect(),
+            policies: eks.policies.iter().map(|policy| (policy.arn.as_str(), policy)).collect(),
             keys: eks.keys.iter().map(|key| (key.arn.as_str(), key)).collect(),
             providers: eks
                 .oidc_providers
@@ -480,11 +500,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.leave(addon_resource(cluster, addon), out_of_scope, reason);
         }
         for entry in &cluster.access_entries {
-            self.leave(
-                child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster),
-                out_of_scope,
-                reason,
-            );
+            self.leave(entry_resource(cluster, entry), out_of_scope, reason);
         }
         // Roles only the cluster XR could have imported. One that a node
         // group or pod identity association of the cluster uses is theirs.
@@ -530,8 +546,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     /// nothing can be generated for.
     fn leave_separate(&mut self, cluster: &Cluster, out_of_scope: bool, reason: &str) {
         for nodegroup in &cluster.nodegroups {
-            let name = format!("{}/{}", cluster.name, nodegroup.name);
-            self.leave(child("eks:nodegroup", &nodegroup.arn, &name, cluster), out_of_scope, reason);
+            self.leave(nodegroup_resource(cluster, nodegroup), out_of_scope, reason);
         }
         for association in &cluster.pod_identities {
             self.leave(association_resource(cluster, association), out_of_scope, reason);
@@ -758,6 +773,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 Ok(role) => {
                     iam.insert(key.to_string(), json!({ "externalName": role.name }));
                     adopted.push((role_resource(role), format!("spec.iam.{key}")));
+                    // The policy the composition renders for this role and
+                    // attaches to it; that it is attached is part of the fit.
+                    let rendered = match (key, auto) {
+                        ("controlPlaneRole", true) => Some((format!("{name}-resource-tagging"), "tagging policy")),
+                        ("nodeRole", false) if ipv6 => Some((format!("{name}-node-cni-ipv6"), "IPv6 CNI policy")),
+                        _ => None,
+                    };
+                    let policy = rendered.and_then(|(policy, what)| Some((self.policies.get(own(policy).as_str())?, what)));
+                    if let Some((policy, what)) = policy {
+                        adopted.push((policy_resource(policy), format!("spec.iam.{key} (its {what})")));
+                    }
                 }
                 Err(reasons) => why.extend(reasons),
             }
@@ -775,7 +801,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let mut node_entry = false;
         let mut entries = Vec::new();
         for entry in &cluster.access_entries {
-            let resource = child("eks:access-entry", &entry.arn, &entry.principal_arn, cluster);
+            let resource = entry_resource(cluster, entry);
             let Some(policies) = &entry.policies else {
                 why.push(format!(
                     "the scan could not read the access policies of {}",
@@ -909,6 +935,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
                             adopted.extend(
                                 role.map(|role| (role_resource(role), "spec.addons.ebsCsi (its IAM role)".to_string())),
                             );
+                            // The policy the nested IRSA renders next to the role.
+                            let policy = role.and_then(|_| self.policies.get(own(format!("{name}-ebs-csi")).as_str()));
+                            adopted.extend(policy.map(|policy| {
+                                (policy_resource(policy), "spec.addons.ebsCsi (its IAM policy)".to_string())
+                            }));
                             setting
                         }
                         Err(reason) => {
@@ -1180,12 +1211,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         cluster_type: &str,
         provider_config: &str,
     ) {
-        let resource = child(
-            "eks:nodegroup",
-            &nodegroup.arn,
-            &format!("{}/{}", cluster.name, nodegroup.name),
-            cluster,
-        );
+        let resource = nodegroup_resource(cluster, nodegroup);
         if !matches!(nodegroup.status.as_str(), "ACTIVE" | "UPDATING" | "DEGRADED") {
             let reason = format!("its status is {}; only running node groups are imported", or_none(&nodegroup.status));
             self.leave(resource, true, &reason);
@@ -1534,7 +1560,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         self.manifest(path, "PodIdentity", &name, spec);
     }
 
-    /// Roles and providers that were read but that nothing above owns.
+    /// Roles, policies, providers and keys that were read but that nothing above owns.
     fn leftovers(&mut self, eks: &Inventory) {
         for role in &eks.roles {
             if self.accounted.contains(&role.arn) {
@@ -1547,6 +1573,15 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     true,
                     "an access entry, add-on or pod identity association refers to it, but no generated manifest owns it",
                 ),
+            }
+        }
+        for policy in &eks.policies {
+            if !self.accounted.contains(&policy.arn) {
+                self.leave(
+                    policy_resource(policy),
+                    true,
+                    "a customer managed policy attached to a role the scan read; no generated manifest renders it",
+                );
             }
         }
         for provider in &eks.oidc_providers {
@@ -1566,7 +1601,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     }
 }
 
-fn association_resource(cluster: &Cluster, association: &PodIdentityAssociation) -> Resource {
+pub(crate) fn association_resource(cluster: &Cluster, association: &PodIdentityAssociation) -> Resource {
     let name = format!(
         "{}/{}/{}",
         cluster.name, association.namespace, association.service_account
