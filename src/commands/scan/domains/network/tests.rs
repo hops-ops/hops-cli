@@ -136,7 +136,8 @@ fn counts(result: &ScanResult) -> (usize, usize, usize) {
 }
 
 /// Reads of this domain that got no usable answer. Other domains read the
-/// same made-up accounts, where these tests answer nothing for them.
+/// same made-up accounts, where these tests answer nothing for them; one of
+/// them lists VPCs too, but with a filter, which this domain never uses.
 fn unread(result: &ScanResult) -> Vec<&Unread> {
     result
         .unread
@@ -144,7 +145,7 @@ fn unread(result: &ScanResult) -> Vec<&Unread> {
         .filter(|unread| {
             let mut words = unread.call.split(' ');
             let call = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
-            OPERATIONS.contains(&call)
+            OPERATIONS.contains(&call) && !unread.call.contains(" --filters ")
         })
         .collect()
 }
