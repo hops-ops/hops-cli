@@ -563,6 +563,7 @@ mod tests {
         let scope = Scope {
             caller: &caller,
             organization: &organization,
+            ipam: None,
         };
         (collect(&ctx, &scope), ctx.unread())
     }
