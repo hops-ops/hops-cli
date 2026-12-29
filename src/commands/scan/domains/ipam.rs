@@ -131,6 +131,9 @@ pub struct Ipam {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IpamScope {
     pub id: String,
+    /// `arn:aws:ec2::<account>:ipam-scope/<id>`, as AWS gave it.
+    #[serde(default)]
+    pub arn: String,
     pub description: String,
     pub state: String,
     pub tags: BTreeMap<String, String>,
@@ -139,6 +142,9 @@ pub struct IpamScope {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Pool {
     pub id: String,
+    /// `arn:aws:ec2::<account>:ipam-pool/<id>`, as AWS gave it.
+    #[serde(default)]
+    pub arn: String,
     pub scope_id: String,
     /// "public" or "private".
     pub scope_type: String,
@@ -316,6 +322,7 @@ fn collect_ipams(
                 if seen.insert(id.clone()) {
                     ipam.scopes.push(IpamScope {
                         id,
+                        arn: text(item, "IpamScopeArn"),
                         description: text(item, "Description"),
                         state: text(item, "State"),
                         tags: tags(item, "Tags"),
@@ -354,6 +361,7 @@ fn collect_ipams(
         }
         cidrs_asked.insert(id.clone(), ctx.fork());
         pools.push(Pool {
+            arn: text(item, "IpamPoolArn"),
             // arn:aws:ec2::<account>:ipam-scope/<scope id>
             scope_id: text(item, "IpamScopeArn")
                 .rsplit_once('/')
@@ -529,16 +537,43 @@ fn tagged(kind: &str, id: &str, ipam: &Ipam, tags: &BTreeMap<String, String>) ->
     }
 }
 
-fn ipam_resource(ipam: &Ipam) -> Resource {
+// The identities below are the ledger's, and the plan check's too
+// (`verify/live/ipam.rs`): a rendered import is tied to a ledger entry by
+// naming the same resource.
+
+pub(crate) fn ipam_resource(ipam: &Ipam) -> Resource {
     tagged("ec2:ipam", &ipam.id, ipam, &ipam.tags)
 }
 
-fn scope_resource(ipam: &Ipam, scope: &IpamScope) -> Resource {
+pub(crate) fn scope_resource(ipam: &Ipam, scope: &IpamScope) -> Resource {
     tagged("ec2:ipam-scope", &scope.id, ipam, &scope.tags)
 }
 
-fn pool_resource(ipam: &Ipam, pool: &Pool) -> Resource {
+pub(crate) fn pool_resource(ipam: &Ipam, pool: &Pool) -> Resource {
     tagged("ec2:ipam-pool", &pool.id, ipam, &pool.tags)
+}
+
+/// The id of a CIDR in a pool, as the provider builds it: `<cidr>_<pool id>`.
+pub(crate) fn cidr_resource(ipam: &Ipam, pool: &Pool, cidr: &str) -> Resource {
+    Resource::new("ec2:ipam-pool-cidr", &format!("{cidr}_{}", pool.id))
+        .in_account(&ipam.account)
+        .in_region(&ipam.region)
+}
+
+pub(crate) fn share_resource(share: &Share) -> Resource {
+    Resource::new("ram:resource-share", &share.arn)
+        .named(&share.name)
+        .in_account(&share.account)
+        .in_region(&share.region)
+}
+
+/// A resource or principal associated with `share`; `kind` is
+/// `ram:resource-association` or `ram:principal-association`. The id is the
+/// provider's: `<share ARN>,<resource ARN or principal>`.
+pub(crate) fn association_resource(share: &Share, kind: &str, entity: &str) -> Resource {
+    Resource::new(kind, &format!("{},{entity}", share.arn))
+        .in_account(&share.account)
+        .in_region(&share.region)
 }
 
 const DEFAULT_SCOPE: &str = "built-in default scope: it comes with its IPAM and is not a resource of its own";
@@ -679,9 +714,7 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
 /// states and where; every other provisioned CIDR is a misfit for `reason`.
 fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&str, &str)>, reason: &str) {
     for cidr in pool.cidrs.iter().flatten() {
-        let resource = Resource::new("ec2:ipam-pool-cidr", &format!("{}_{}", cidr.cidr, pool.id))
-            .in_account(&ipam.account)
-            .in_region(&ipam.region);
+        let resource = cidr_resource(ipam, pool, &cidr.cidr);
         match adopted {
             _ if cidr.state != "provisioned" => out
                 .ledger
@@ -933,15 +966,8 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
     let mut names = Names::default();
     let mut entries = Vec::new();
     for share in shares {
-        let resource = Resource::new("ram:resource-share", &share.arn)
-            .named(&share.name)
-            .in_account(&share.account)
-            .in_region(&share.region);
-        let association = |kind: &str, entity: &str| {
-            Resource::new(kind, &format!("{},{entity}", share.arn))
-                .in_account(&share.account)
-                .in_region(&share.region)
-        };
+        let resource = share_resource(share);
+        let association = |kind: &str, entity: &str| association_resource(share, kind, entity);
         let associated = [share.resources.as_deref().unwrap_or_default(), share.principals.as_deref().unwrap_or_default()];
 
         let mut reason = left_out(out, share);
