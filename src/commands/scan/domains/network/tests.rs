@@ -3,7 +3,7 @@ use super::OPERATIONS;
 use crate::commands::scan::aws::{AwsCall, MemoryAws, ReplayAws};
 use crate::commands::scan::core::{Disposition, Entry, Unread};
 use crate::commands::scan::synth::{self, OrgBuilder};
-use crate::commands::scan::{report, scan, ScanOptions, ScanResult};
+use crate::commands::scan::{scan, ScanOptions, ScanResult};
 use serde_json::{json, Value};
 
 const ACCOUNT: &str = "100000000001";
@@ -68,7 +68,12 @@ fn network(result: &ScanResult, name: &str) -> Value {
 }
 
 fn entries<'r>(result: &'r ScanResult, id: &str) -> Vec<&'r Entry> {
-    result.ledger.entries.iter().filter(|entry| entry.resource.id == id).collect()
+    result
+        .ledger
+        .entries
+        .iter()
+        .filter(|entry| entry.resource.id == id && KINDS.contains(&entry.resource.kind.as_str()))
+        .collect()
 }
 
 fn entry<'r>(result: &'r ScanResult, id: &str) -> &'r Entry {
@@ -144,9 +149,32 @@ fn unread(result: &ScanResult) -> Vec<&Unread> {
         .collect()
 }
 
+/// This domain read everything it asked for and entered nothing twice.
 fn clean(result: &ScanResult) {
     assert!(unread(result).is_empty(), "{:?}", unread(result));
-    assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
+    assert!(errors(result).is_empty(), "{:?}", errors(result));
+}
+
+/// Ledger errors about this domain's kinds.
+fn errors(result: &ScanResult) -> Vec<&String> {
+    result
+        .ledger
+        .errors
+        .iter()
+        .filter(|error| KINDS.iter().any(|kind| error.starts_with(&format!("{kind} "))))
+        .collect()
+}
+
+/// What this domain made of a scan: its networks and its ledger entries.
+fn outcome(result: &ScanResult) -> (Vec<Value>, Vec<Value>) {
+    let entries = result
+        .ledger
+        .entries
+        .iter()
+        .filter(|entry| KINDS.contains(&entry.resource.kind.as_str()))
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .collect();
+    (networks(result), entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -747,16 +775,17 @@ fn a_default_vpc_is_out_of_scope_and_its_pieces_are_not_read_for_it_alone() {
 
 #[test]
 fn a_region_without_vpcs_reads_nothing_more_and_reports_nothing() {
-    let mut aws = lone_account();
-    aws.answer(
-        AwsCall::new("ec2", "describe-vpcs").account(ACCOUNT).region(REGION),
-        json!({ "Vpcs": [] }),
-    );
-    let result = scan(&aws, &options(&[REGION])).unwrap();
-    clean(&result);
-    assert_eq!(counts(&result), (0, 0, 0));
-    assert_eq!(result.inventory.network.regions.len(), 1);
-    assert!(!result.inventory.network.regions[0].pieces_read);
+    // An empty list, and an answer with no list at all, both mean no VPCs.
+    for answer in [json!({ "Vpcs": [] }), json!({})] {
+        let mut aws = lone_account();
+        aws.answer(AwsCall::new("ec2", "describe-vpcs").account(ACCOUNT).region(REGION), answer);
+        let result = scan(&aws, &options(&[REGION])).unwrap();
+        clean(&result);
+        assert_eq!(counts(&result), (0, 0, 0));
+        assert!(networks(&result).is_empty());
+        assert_eq!(result.inventory.network.regions.len(), 1);
+        assert!(!result.inventory.network.regions[0].pieces_read);
+    }
 }
 
 /// Management account 100000000001; `owner` and `guest` in one unit; `stray`
@@ -973,7 +1002,7 @@ fn thin_and_odd_answers_do_not_crash_the_scan() {
     site.subnets.push(json!({ "SubnetId": "subnet-lost", "VpcId": "vpc-gone", "OwnerId": ACCOUNT }));
     site.internet_gateways.push(json!({ "Attachments": "not a list" }));
     let result = scan_site(&site);
-    assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
+    assert!(errors(&result).is_empty(), "{:?}", errors(&result));
 
     // No DNS answers were given for it, and one list was not fully readable.
     assert!(unread(&result).iter().any(|unread| unread.code == "UnexpectedShape"));
@@ -1104,7 +1133,7 @@ fn demo_networks_are_adopted_or_explained() {
 }
 
 #[test]
-fn a_recorded_demo_scan_replays_to_the_same_report() {
+fn a_recorded_demo_scan_replays_to_the_same_networks() {
     let mut aws = synth::acme();
     demo(&mut aws);
     let dir = std::env::temp_dir().join(format!("hops-scan-network-test-{}", uuid::Uuid::new_v4()));
@@ -1114,13 +1143,8 @@ fn a_recorded_demo_scan_replays_to_the_same_report() {
     std::fs::remove_dir_all(dir).unwrap();
     clean(&live);
     clean(&replayed);
-    // Reads without an answer are worded by the reader, and are not this domain's.
-    let report = |result: &ScanResult| {
-        let mut report = report::json(result);
-        report.as_object_mut().unwrap().remove("unread");
-        report
-    };
-    assert_eq!(report(&live), report(&replayed));
+    assert_eq!(outcome(&live), outcome(&replayed));
+    assert_eq!(counts(&replayed), (111, 114, 26));
     // The inventory is what gets written next to the report.
     assert!(serde_json::to_value(&live.inventory).unwrap()["network"]["regions"].is_array());
 }
