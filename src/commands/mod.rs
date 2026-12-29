@@ -4,6 +4,7 @@ pub mod config;
 pub mod import;
 pub mod local;
 pub mod provider;
+pub mod scan;
 pub mod secrets;
 pub mod validate;
 pub mod vars;

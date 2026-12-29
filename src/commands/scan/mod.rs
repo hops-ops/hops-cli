@@ -1,0 +1,229 @@
+//! `hops scan` reads an existing AWS organization and writes the Hops
+//! manifests that adopt it as observe-only imports, plus a report of what did
+//! not fit.
+//!
+//! The scan only reads. See `aws.rs` for how that is enforced.
+
+mod aws;
+mod core;
+mod domains;
+mod report;
+mod synth;
+
+#[cfg(test)]
+mod tests;
+
+use self::aws::{AwsCall, AwsReader, LiveAws, LiveAwsConfig, ReplayAws};
+use self::core::{observe_only, Ctx, Manifest, MapCtx, Unread};
+use self::domains::{Caller, Inventory};
+use clap::Args;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Args, Debug)]
+pub struct ScanArgs {
+    /// Directory to write the generated repository into
+    #[arg(long, default_value = "hops-scan")]
+    pub output: PathBuf,
+
+    /// AWS CLI profile for the organization's management account
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Region to scan for regional resources (repeatable)
+    #[arg(long = "region")]
+    pub regions: Vec<String>,
+
+    /// Role to assume in member accounts. The session is capped at the
+    /// AWS-managed ReadOnlyAccess policy, whatever the role allows.
+    #[arg(long)]
+    pub member_role: Option<String>,
+
+    /// AWS CLI profile for one member account, as ACCOUNT_ID=PROFILE (repeatable)
+    #[arg(long = "account-profile", value_name = "ACCOUNT_ID=PROFILE")]
+    pub account_profiles: Vec<String>,
+
+    /// Also save every AWS answer to this directory, for --replay
+    #[arg(long, value_name = "DIR")]
+    pub record: Option<PathBuf>,
+
+    /// Read answers from a directory saved by --record instead of AWS
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["profile", "member_role", "account_profiles", "record", "demo"])]
+    pub replay: Option<PathBuf>,
+
+    /// Scan a built-in made-up organization. Needs no AWS access.
+    #[arg(long, conflicts_with_all = ["profile", "member_role", "account_profiles", "record"])]
+    pub demo: bool,
+
+    /// Name of the generated Foundation
+    #[arg(long, default_value = "foundation")]
+    pub name: String,
+
+    /// Namespace of the generated manifests
+    #[arg(long, default_value = "default")]
+    pub namespace: String,
+
+    /// Name of the AWS ProviderConfig the generated Foundation uses
+    #[arg(long, default_value = "default")]
+    pub provider_config: String,
+}
+
+/// Everything one scan produced, before it is written anywhere.
+pub(crate) struct ScanResult {
+    pub inventory: Inventory,
+    pub manifests: Vec<Manifest>,
+    pub ledger: core::Ledger,
+    pub unread: Vec<Unread>,
+}
+
+pub(crate) struct ScanOptions<'a> {
+    pub name: &'a str,
+    pub namespace: &'a str,
+    pub provider_config: &'a str,
+    pub regions: Vec<String>,
+}
+
+pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
+    let options = ScanOptions {
+        name: &args.name,
+        namespace: &args.namespace,
+        provider_config: &args.provider_config,
+        regions: args.regions.clone(),
+    };
+
+    let result = if args.demo {
+        scan(&synth::acme(), &options)?
+    } else if let Some(root) = &args.replay {
+        if !root.is_dir() {
+            return Err(format!("--replay {} is not a directory", root.display()).into());
+        }
+        scan(&ReplayAws::new(root.clone()), &options)?
+    } else {
+        let mut account_profiles = HashMap::new();
+        for pair in &args.account_profiles {
+            let (account, profile) = pair
+                .split_once('=')
+                .filter(|(account, profile)| !account.is_empty() && !profile.is_empty())
+                .ok_or_else(|| format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`"))?;
+            account_profiles.insert(account.to_string(), profile.to_string());
+        }
+        let live = LiveAws::new(LiveAwsConfig {
+            profile: args.profile.clone(),
+            account_profiles,
+            member_role: args.member_role.clone(),
+            record: args.record.clone(),
+        });
+        scan(&live, &options)?
+    };
+
+    write_output(&args.output, &result)?;
+
+    let (adopted, misfit, out_of_scope) = result.ledger.counts();
+    log::info!(
+        "Scanned {} resources: {adopted} adopted, {misfit} did not fit, {out_of_scope} out of scope",
+        result.ledger.entries.len()
+    );
+    if !result.unread.is_empty() {
+        log::warn!(
+            "{} AWS reads got no answer; see the report for what the scan could not see",
+            result.unread.len()
+        );
+    }
+    log::info!("Wrote {}", args.output.display());
+    log::info!("Read {}/report/report.md first", args.output.display());
+    Ok(())
+}
+
+pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanResult, Box<dyn Error>> {
+    // Without an identity nothing else is trustworthy, so this one read is fatal.
+    let identity = aws
+        .call(&AwsCall::new("sts", "get-caller-identity"))
+        .map_err(|error| format!("could not identify the AWS caller: {error}"))?;
+    let caller = Caller {
+        account: identity["Account"].as_str().unwrap_or_default().to_string(),
+        arn: identity["Arn"].as_str().unwrap_or_default().to_string(),
+    };
+
+    let ctx = Ctx::new(aws, options.regions.clone());
+    let organization = domains::organization::collect(&ctx);
+    let inventory = Inventory {
+        caller,
+        identity_center: domains::identity_center::collect(&ctx, &organization),
+        ipam: domains::ipam::collect(&ctx, &organization),
+        network: domains::network::collect(&ctx, &organization),
+        eks: domains::eks::collect(&ctx, &organization),
+        ecr: domains::ecr::collect(&ctx, &organization),
+        security: domains::security::collect(&ctx, &organization),
+        organization,
+    };
+
+    let mut out = MapCtx::new(options.name, options.namespace);
+    out.foundation
+        .insert("managementPolicies".to_string(), observe_only());
+    out.foundation.insert(
+        "providerConfigRef".to_string(),
+        json!({ "name": options.provider_config, "kind": "ProviderConfig" }),
+    );
+    // Organization first: it names the accounts every other domain refers to.
+    domains::organization::map(&inventory, &mut out);
+    domains::identity_center::map(&inventory, &mut out);
+    domains::ipam::map(&inventory, &mut out);
+    domains::network::map(&inventory, &mut out);
+    domains::eks::map(&inventory, &mut out);
+    domains::ecr::map(&inventory, &mut out);
+    domains::security::map(&inventory, &mut out);
+
+    let mut manifests = Vec::new();
+    // A Foundation with nothing but its own defaults adopts nothing; skip it.
+    if out.foundation.len() > 2 {
+        manifests.push(Manifest {
+            path: format!("foundation/{}.yaml", out.name),
+            document: json!({
+                "apiVersion": "aws.hops.ops.com.ai/v1alpha1",
+                "kind": "Foundation",
+                "metadata": { "name": out.name, "namespace": out.namespace },
+                "spec": Value::Object(out.foundation),
+            }),
+        });
+    }
+    manifests.extend(out.manifests);
+
+    Ok(ScanResult {
+        inventory,
+        manifests,
+        ledger: out.ledger,
+        unread: ctx.unread(),
+    })
+}
+
+fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> {
+    // Never mix a new scan into an older one: a stale manifest left behind
+    // would look like part of this scan's answer.
+    if root.exists() && fs::read_dir(root)?.next().is_some() {
+        return Err(format!(
+            "{} already exists and is not empty; pass a new --output directory",
+            root.display()
+        )
+        .into());
+    }
+    for manifest in &result.manifests {
+        let path = root.join(&manifest.path);
+        fs::create_dir_all(path.parent().unwrap_or(root))?;
+        fs::write(path, serde_yaml::to_string(&manifest.document)?)?;
+    }
+    let report_dir = root.join("report");
+    fs::create_dir_all(&report_dir)?;
+    fs::write(report_dir.join("report.md"), report::markdown(result))?;
+    fs::write(
+        report_dir.join("report.json"),
+        serde_json::to_string_pretty(&report::json(result))? + "\n",
+    )?;
+    fs::write(
+        report_dir.join("inventory.json"),
+        serde_json::to_string_pretty(&result.inventory)? + "\n",
+    )?;
+    Ok(())
+}
