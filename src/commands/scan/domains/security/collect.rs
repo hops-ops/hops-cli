@@ -2,6 +2,15 @@
 //!
 //! Which error codes are answers rather than failed reads is decided by the
 //! four small functions below, and nowhere else.
+//!
+//! An empty answer (`{}`) is never a fact. The reader prints one when the
+//! CLI printed nothing, and made-up organizations answer one for calls they
+//! hold no data for. Every fact therefore needs a key the real answer always
+//! has; without it the fact is unknown (`UnexpectedAnswer`). The only keys
+//! whose absence is read as a value are ones AWS itself leaves out:
+//! `PasswordReusePrevention` (reuse not prevented), `KmsKeyId` (no key),
+//! `HttpTokens` inside a present `AccountLevel` (no default set), and
+//! `AccountPasswordPresent` (older summaries; read as "not said").
 
 use super::{
     calls, AccessKey, AccountPosture, Analyzer, DefaultSecurityGroup, Fact, Inventory, PasswordPolicy,
@@ -229,10 +238,7 @@ impl Reader<'_> {
     }
 
     fn user(&self, account: &str, name: &str) -> User {
-        let console_password: Fact<bool> = self
-            .read_unless(&calls::login_profile(account, name), no_such_entity)
-            .map(|profile| profile.is_some())
-            .into();
+        let console_password: Fact<bool> = self.console_password(account, name).into();
         // MFA only matters for a user who can sign in to the console.
         let mfa_devices = (console_password == Fact::Known(true)).then(|| {
             let call = calls::mfa_devices(account, name);
@@ -245,6 +251,16 @@ impl Reader<'_> {
             console_password,
             mfa_devices,
             access_keys: self.access_keys(account, name).into(),
+        }
+    }
+
+    fn console_password(&self, account: &str, user: &str) -> Read<bool> {
+        let call = calls::login_profile(account, user);
+        match self.read_unless(&call, no_such_entity)? {
+            None => Ok(false),
+            // As with the hub: only an answer that holds the profile counts.
+            Some(answer) if answer["LoginProfile"].is_object() => Ok(true),
+            Some(_) => Err(self.odd(&call, "no LoginProfile")),
         }
     }
 
@@ -339,10 +355,7 @@ impl Reader<'_> {
         RegionPosture {
             region: region.to_string(),
             guardduty_detectors: self.guardduty_detectors(account, region).into(),
-            security_hub: self
-                .read_unless(&calls::hub(account, region), security_hub_off)
-                .map(|hub| hub.is_some())
-                .into(),
+            security_hub: self.security_hub(account, region).into(),
             config_recorders: self.config_recorders(account, region).into(),
             analyzers: self.analyzers(account, region).into(),
             ebs_encryption_by_default: self.ebs_encryption(account, region).into(),
@@ -364,6 +377,17 @@ impl Reader<'_> {
             statuses.push(status.to_string());
         }
         Ok(statuses)
+    }
+
+    fn security_hub(&self, account: &str, region: &str) -> Read<bool> {
+        let call = calls::hub(account, region);
+        match self.read_unless(&call, security_hub_off)? {
+            None => Ok(false),
+            // "Enabled" is an answer that names the hub. An answer without
+            // one (an empty `{}`) says nothing either way.
+            Some(answer) if answer["HubArn"].is_string() => Ok(true),
+            Some(_) => Err(self.odd(&call, "no HubArn")),
+        }
     }
 
     fn config_recorders(&self, account: &str, region: &str) -> Read<Vec<bool>> {
@@ -486,10 +510,11 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::demo::{account_summary, default_security_group, tidy_account, trail, users};
+    use super::super::score::{score, Outcome, Score};
     use super::*;
-    use crate::commands::scan::aws::MemoryAws;
+    use crate::commands::scan::aws::{AwsReader, MemoryAws};
     use crate::commands::scan::core::Unread;
-    use crate::commands::scan::domains::{organization, Caller};
+    use crate::commands::scan::domains::{self, organization, Caller};
     use serde_json::json;
 
     const ACCOUNT: &str = "100000000001";
@@ -504,15 +529,17 @@ mod tests {
         aws
     }
 
-    fn collect_in(aws: &MemoryAws, regions: &[&str], accounts: &[&str]) -> (Inventory, Vec<Unread>) {
-        let ctx = Ctx::new(aws, regions.iter().map(|region| region.to_string()).collect());
-        let caller = Caller {
-            account: ACCOUNT.to_string(),
-            arn: String::new(),
-        };
-        // No accounts given: a lone account outside any organization.
-        let organization = organization::Inventory {
+    /// The organization these accounts are in. No accounts: no organization,
+    /// and the scan looks at the lone caller account.
+    fn organization_of(accounts: &[&str]) -> organization::Inventory {
+        organization::Inventory {
             present: !accounts.is_empty(),
+            id: "o-test".to_string(),
+            roots: vec![organization::Root {
+                id: "r-1".to_string(),
+                name: "Root".to_string(),
+                policy_types: vec!["SERVICE_CONTROL_POLICY".to_string()],
+            }],
             accounts: accounts
                 .iter()
                 .map(|id| organization::Account {
@@ -522,12 +549,36 @@ mod tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    /// Runs this domain alone, so everything unread is this domain's.
+    fn collect_in(aws: &dyn AwsReader, regions: &[&str], accounts: &[&str]) -> (Inventory, Vec<Unread>) {
+        let ctx = Ctx::new(aws, regions.iter().map(|region| region.to_string()).collect());
+        let caller = Caller {
+            account: ACCOUNT.to_string(),
+            arn: String::new(),
         };
+        let organization = organization_of(accounts);
         let scope = Scope {
             caller: &caller,
             organization: &organization,
         };
         (collect(&ctx, &scope), ctx.unread())
+    }
+
+    /// 2026-12-01T00:00:00Z, the scan time scores below are taken at.
+    const NOW: u64 = 1_796_083_200;
+
+    fn scored(aws: &dyn AwsReader, accounts: &[&str], organization: organization::Inventory) -> (Score, Vec<Unread>) {
+        let (mut security, unread) = collect_in(aws, REGIONS, accounts);
+        security.scanned_at = NOW;
+        let whole = domains::Inventory {
+            organization,
+            security,
+            ..Default::default()
+        };
+        (score(&whole), unread)
     }
 
     /// Facts of the lone account `ACCOUNT`, and what could not be read.
@@ -1044,5 +1095,173 @@ mod tests {
         assert!(!cannot_enter(&error("AccessDenied", "not authorized to perform: iam:GetAccountSummary")));
         // A recording with no answer is a gap in the recording, not a locked account.
         assert!(!cannot_enter(&error("NotRecorded", "no answer for iam get-account-summary")));
+    }
+
+    /// Answers `{}` to every call: "nothing there", as a made-up organization
+    /// does for calls it holds no data for.
+    struct Nothing;
+
+    impl AwsReader for Nothing {
+        fn call(&self, _: &AwsCall) -> Result<Value, AwsError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn empty_answers_to_everything_decide_nothing() {
+        let accounts = [ACCOUNT, MEMBER];
+        // As the organization domain would have it from `{}`: no root read.
+        let mut organization = organization_of(&accounts);
+        organization.roots.clear();
+        let (inventory, unread) = collect_in(&Nothing, REGIONS, &accounts);
+
+        for account in &inventory.accounts {
+            assert_eq!(account.root, unknown("UnexpectedAnswer"));
+            assert_eq!(account.password_policy, unknown("UnexpectedAnswer"));
+            assert_eq!(account.s3_public_access_block, unknown("UnexpectedAnswer"));
+            assert!(matches!(&account.users, Fact::Unknown(why) if why == "UnexpectedAnswer"));
+            assert_eq!(account.trails, unknown("UnexpectedAnswer"));
+            for region in regions(account) {
+                assert_eq!(region.guardduty_detectors, unknown("UnexpectedAnswer"));
+                assert_eq!(region.security_hub, unknown("UnexpectedAnswer"));
+                assert_eq!(region.config_recorders, unknown("UnexpectedAnswer"));
+                assert_eq!(region.analyzers, unknown("UnexpectedAnswer"));
+                assert_eq!(region.ebs_encryption_by_default, unknown("UnexpectedAnswer"));
+                assert_eq!(region.imds_http_tokens, unknown("UnexpectedAnswer"));
+                assert_eq!(region.default_vpcs, unknown("UnexpectedAnswer"));
+                assert_eq!(region.default_security_groups, unknown("UnexpectedAnswer"));
+            }
+        }
+        assert_eq!(inventory.service_control_policies, Some(unknown("UnexpectedAnswer")));
+        // Every read is reported, none is taken for "nothing there":
+        // 2 x (5 + 2 x 8) for the accounts and 1 for the policies.
+        assert_eq!(inventory.reads, 43);
+        assert_eq!(unread.len(), 43);
+        assert!(unread.iter().all(|unread| unread.code == "UnexpectedAnswer"));
+
+        let (score, _) = scored(&Nothing, &accounts, organization);
+        assert_eq!((score.passed, score.failed), (0, 0));
+        assert_eq!(score.unknown, 2 + 2 * 18);
+        assert_eq!(score.percent, None);
+    }
+
+    /// One account that passes all 20 checks and makes every kind of call
+    /// this domain can make, with the calls it makes.
+    fn everything() -> (MemoryAws, Vec<AwsCall>) {
+        let trail = trail(ACCOUNT, "main", false);
+        let arn = trail["TrailARN"].as_str().unwrap().to_string();
+        let mut aws = MemoryAws::default();
+        tidy_account(&mut aws, ACCOUNT, REGIONS, json!([trail]));
+        aws.answer(calls::trail_status(ACCOUNT, "us-east-1", &arn), json!({ "IsLogging": true }));
+        aws.answer(calls::users(ACCOUNT), users(ACCOUNT, &["ann"]));
+        aws.answer(calls::login_profile(ACCOUNT, "ann"), json!({ "LoginProfile": { "UserName": "ann" } }));
+        aws.answer(
+            calls::mfa_devices(ACCOUNT, "ann"),
+            json!({ "MFADevices": [{ "UserName": "ann", "SerialNumber": "arn:aws:iam::100000000001:mfa/ann" }] }),
+        );
+        aws.answer(
+            calls::access_keys(ACCOUNT, "ann"),
+            json!({ "AccessKeyMetadata": [
+                { "UserName": "ann", "AccessKeyId": "AKIA1", "Status": "Active", "CreateDate": "2026-11-01T00:00:00+00:00" },
+            ]}),
+        );
+        aws.answer(
+            calls::policies(),
+            json!({ "Policies": [{ "Id": "p-1", "Name": "guardrail", "AwsManaged": false }] }),
+        );
+        aws.answer(calls::policy_targets("p-1"), json!({ "Targets": [{ "TargetId": "r-1", "Type": "ROOT" }] }));
+
+        let mut made = vec![
+            calls::account_summary(ACCOUNT),
+            calls::password_policy(ACCOUNT),
+            calls::public_access_block(ACCOUNT, "us-east-1"),
+            calls::users(ACCOUNT),
+            calls::login_profile(ACCOUNT, "ann"),
+            calls::mfa_devices(ACCOUNT, "ann"),
+            calls::access_keys(ACCOUNT, "ann"),
+            calls::trails(ACCOUNT, "us-east-1"),
+            calls::trail_status(ACCOUNT, "us-east-1", &arn),
+            calls::policies(),
+            calls::policy_targets("p-1"),
+        ];
+        for region in REGIONS {
+            aws.answer(
+                calls::analyzers(ACCOUNT, region),
+                json!({ "analyzers": [{ "name": "account", "type": "ACCOUNT", "status": "ACTIVE" }] }),
+            );
+            aws.answer(
+                calls::default_security_groups(ACCOUNT, region),
+                json!({ "SecurityGroups": [default_security_group(ACCOUNT, "sg-shut", "vpc-app", false)] }),
+            );
+            aws.answer(calls::default_vpcs(ACCOUNT, region), json!({ "Vpcs": [] }));
+            made.extend([
+                calls::detectors(ACCOUNT, region),
+                calls::detector(ACCOUNT, region, "12abc34d567e8fa901bc2d34e56789f0"),
+                calls::hub(ACCOUNT, region),
+                calls::recorder_status(ACCOUNT, region),
+                calls::analyzers(ACCOUNT, region),
+                calls::ebs_encryption(ACCOUNT, region),
+                calls::metadata_defaults(ACCOUNT, region),
+                calls::default_security_groups(ACCOUNT, region),
+                calls::default_vpcs(ACCOUNT, region),
+            ]);
+        }
+        (aws, made)
+    }
+
+    #[test]
+    fn one_empty_answer_never_passes_or_fails_a_check() {
+        let (aws, made) = everything();
+        let (score, unread) = scored(&aws, &[ACCOUNT], organization_of(&[ACCOUNT]));
+        assert!(unread.is_empty(), "{unread:?}");
+        assert_eq!((score.passed, score.failed, score.unknown), (20, 0, 0));
+        // The list below is every call the scan made, no more and no fewer.
+        let (inventory, _) = collect_in(&aws, REGIONS, &[ACCOUNT]);
+        assert_eq!(inventory.reads, made.len());
+
+        for call in made {
+            let (mut aws, _) = everything();
+            aws.answer(call.clone(), json!({}));
+            let (score, unread) = scored(&aws, &[ACCOUNT], organization_of(&[ACCOUNT]));
+            // Had `{}` been taken for "enabled" or "none", nothing would be
+            // unknown; had it been taken for "off", something would fail.
+            assert_eq!(score.failed, 0, "{call}");
+            assert!(score.unknown >= 1, "{call}: an empty answer was taken for a fact");
+            assert_eq!(score.passed + score.unknown, 20, "{call}");
+            assert!(
+                unread
+                    .iter()
+                    .any(|unread| unread.call == call.to_string() && unread.code == "UnexpectedAnswer"),
+                "{call}: {unread:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_answer_is_not_an_enabled_hub_or_a_console_password() {
+        let (mut aws, _) = everything();
+        aws.answer(calls::hub(ACCOUNT, "eu-west-1"), json!({}));
+        aws.answer(calls::login_profile(ACCOUNT, "ann"), json!({}));
+        let (inventory, unread) = collect_in(&aws, REGIONS, &[ACCOUNT]);
+        let account = &inventory.accounts[0];
+        assert_eq!(regions(account)[0].security_hub, Fact::Known(true));
+        assert_eq!(regions(account)[1].security_hub, unknown("UnexpectedAnswer"));
+        let Fact::Known(users) = &account.users else {
+            panic!("users are unknown");
+        };
+        assert_eq!(users.examined[0].console_password, unknown("UnexpectedAnswer"));
+        // Whether she can sign in is unknown, so her MFA was not asked for.
+        assert_eq!(users.examined[0].mfa_devices, None);
+        assert_eq!(unread.len(), 2);
+
+        let (score, _) = scored(&aws, &[ACCOUNT], organization_of(&[ACCOUNT]));
+        let unknown_checks: Vec<&str> = score
+            .checks
+            .iter()
+            .filter(|check| check.results[0].outcome == Outcome::Unknown)
+            .map(|check| check.id)
+            .collect();
+        assert_eq!(unknown_checks, ["iam-user-mfa", "security-hub"]);
+        assert_eq!(score.failed, 0);
     }
 }

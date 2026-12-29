@@ -259,8 +259,33 @@ mod tests {
     use super::score::Outcome;
     use super::*;
     use crate::commands::scan::aws::ReplayAws;
+    use crate::commands::scan::core::Unread;
     use crate::commands::scan::synth::{self, DEMO_REGIONS};
-    use crate::commands::scan::{report, scan, ScanOptions, ScanResult};
+    use crate::commands::scan::{scan, ScanOptions, ScanResult};
+
+    // A whole scan runs every domain, so these tests look only at this
+    // domain's part of the result: its inventory, its score, and the unread
+    // calls that are its own.
+
+    /// The reads of a scan that got no answer and were made by this domain.
+    /// Two EC2 operations are shared with other domains; the filter this
+    /// domain passes tells its calls apart.
+    fn own_unread(result: &ScanResult) -> Vec<&Unread> {
+        result
+            .unread
+            .iter()
+            .filter(|unread| {
+                let shared = unread.call.starts_with("ec2 describe-vpcs")
+                    || unread.call.starts_with("ec2 describe-security-groups");
+                let filtered = unread.call.contains("Name=is-default,Values=true")
+                    || unread.call.contains("Name=group-name,Values=default");
+                OPERATIONS
+                    .iter()
+                    .any(|(service, operation)| unread.call.starts_with(&format!("{service} {operation}")))
+                    && (!shared || filtered)
+            })
+            .collect()
+    }
 
     fn options() -> ScanOptions<'static> {
         ScanOptions {
@@ -298,9 +323,11 @@ mod tests {
     fn the_demo_answers_every_call_and_only_legacy_app_is_denied() {
         let result = demo_scan();
         // Ten denied reads, all in Legacy App. In particular nothing is
-        // `NotRecorded`: the demo answers every call `collect` makes.
-        assert_eq!(result.unread.len(), 10, "{:?}", result.unread);
-        for unread in &result.unread {
+        // `NotRecorded` or `UnexpectedAnswer`: the demo answers every call
+        // `collect` makes, in full.
+        let unread = own_unread(&result);
+        assert_eq!(unread.len(), 10, "{unread:?}");
+        for unread in unread {
             assert!(unread.call.contains("[account 131313131313]"), "{unread:?}");
             assert!(unread.code.starts_with("AccessDenied"), "{unread:?}");
         }
@@ -311,17 +338,18 @@ mod tests {
     #[test]
     fn posture_adds_nothing_to_manifests_or_ledger() {
         let result = demo_scan();
-        let plain = scan(&synth::acme(), &options()).unwrap();
-        assert_eq!(result.ledger.entries.len(), plain.ledger.entries.len());
-        assert_eq!(result.ledger.counts(), (15, 4, 2));
-        assert!(result.ledger.errors.is_empty());
-        assert_eq!(result.manifests.len(), 1);
-        assert_eq!(result.manifests[0].document, plain.manifests[0].document);
-        assert!(result
-            .ledger
-            .entries
-            .iter()
-            .all(|entry| entry.resource.kind.starts_with("organizations:")));
+        let mut out = MapCtx::new("acme", "default", "default");
+        map(&result.inventory, &mut out);
+        assert!(out.ledger.entries.is_empty());
+        assert!(out.ledger.errors.is_empty());
+        assert!(out.manifests.is_empty());
+        assert!(out.foundation.is_empty());
+        // And nothing of this domain's services reached the scan's ledger.
+        assert!(!result.ledger.entries.iter().any(|entry| {
+            ["iam:user", "cloudtrail:", "guardduty:", "securityhub:", "config:", "access-analyzer:"]
+                .iter()
+                .any(|kind| entry.resource.kind.starts_with(kind))
+        }));
     }
 
     #[test]
@@ -405,7 +433,14 @@ mod tests {
         let replayed = scan(&ReplayAws::new(dir.clone()), &options()).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
 
-        assert_eq!(report::json(&live), report::json(&replayed));
+        let calls = |result: &ScanResult| -> Vec<(String, String)> {
+            own_unread(result)
+                .iter()
+                .map(|unread| (unread.call.clone(), unread.code.clone()))
+                .collect()
+        };
+        assert_eq!(calls(&live), calls(&replayed));
+        assert_eq!(calls(&live).len(), 10);
         assert_eq!(
             serde_json::to_value(score(&live.inventory)).unwrap(),
             serde_json::to_value(score(&replayed.inventory)).unwrap()
@@ -443,7 +478,7 @@ mod tests {
         );
         demo::tidy_account(&mut aws, "100000000001", DEMO_REGIONS, serde_json::json!([]));
         let result = scan(&aws, &options()).unwrap();
-        assert!(result.unread.is_empty(), "{:?}", result.unread);
+        assert!(own_unread(&result).is_empty(), "{:?}", own_unread(&result));
         assert!(result.inventory.security.service_control_policies.is_none());
 
         let score = score(&result.inventory);
