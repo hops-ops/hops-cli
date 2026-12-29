@@ -80,15 +80,15 @@
 //! has an entry for it: one function and one line. `live/mod.rs` says how,
 //! and `testing.rs` has the helpers to test it.
 
-mod compare;
-mod expand;
+pub(super) mod compare;
+pub(super) mod expand;
 pub(super) mod identity;
 pub(super) mod live;
-mod packages;
-mod plan;
+pub(super) mod packages;
+pub(super) mod plan;
 mod policy;
-mod references;
-mod render;
+pub(super) mod references;
+pub(super) mod render;
 #[cfg(test)]
 pub(crate) mod testing;
 

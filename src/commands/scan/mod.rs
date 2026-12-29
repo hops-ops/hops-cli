@@ -5,6 +5,7 @@
 //! The scan only reads. See `aws.rs` for how that is enforced.
 
 mod aws;
+mod cluster;
 mod core;
 mod domains;
 mod report;
@@ -18,12 +19,37 @@ mod tests;
 use self::aws::{AwsCall, AwsReader, LiveAws, LiveAwsConfig, ReplayAws};
 use self::core::{observe_only, Ctx, Manifest, MapCtx, Unread};
 use self::domains::{Caller, Inventory, Scope};
-use clap::Args;
+use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// `hops scan`: the scan itself, or one of its subcommands.
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ScanCli {
+    #[command(subcommand)]
+    command: Option<ScanCommand>,
+
+    #[command(flatten)]
+    scan: ScanArgs,
+}
+
+#[derive(Subcommand, Debug)]
+enum ScanCommand {
+    /// Check a scan's output in a disposable cluster: applied observe-only,
+    /// it must adopt what was scanned and change nothing
+    Check(cluster::CheckArgs),
+}
+
+pub fn run_cli(cli: &ScanCli) -> Result<(), Box<dyn Error>> {
+    match &cli.command {
+        Some(ScanCommand::Check(args)) => cluster::run(args),
+        None => run(&cli.scan),
+    }
+}
 
 #[derive(Args, Debug)]
 pub struct ScanArgs {

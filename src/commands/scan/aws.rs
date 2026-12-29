@@ -27,7 +27,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Operation prefixes that never mutate AWS state.
-const READ_PREFIXES: &[&str] = &["describe-", "list-", "get-", "batch-get-", "search-", "lookup-"];
+const READ_PREFIXES: &[&str] = &["describe-", "list-", "get-", "batch-get-", "search-"];
+
+/// Reads whose names have none of those prefixes, allowed one by one.
+/// CloudTrail's `lookup-events` returns events and changes nothing; no other
+/// `lookup-` operation is allowed by it.
+const NAMED_READS: &[(&str, &str)] = &[("cloudtrail", "lookup-events")];
 
 /// Reads that return secret material or mint credentials. Never allowed, even
 /// though their names look read-only.
@@ -163,7 +168,7 @@ pub fn ensure_read_only(service: &str, operation: &str) -> Result<(), AwsError> 
             format!("refused `aws {service} {operation}`: {why}"),
         ))
     };
-    if !READ_PREFIXES.iter().any(|prefix| operation.starts_with(prefix)) {
+    if !READ_PREFIXES.iter().any(|prefix| operation.starts_with(prefix)) && !NAMED_READS.contains(&(service, operation)) {
         return refuse("operation name is not read-only");
     }
     if DENIED_READS.contains(&(service, operation)) {

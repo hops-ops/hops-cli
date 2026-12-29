@@ -519,7 +519,7 @@ fn collect(expansion: &Expansion, owner: &str, context: &Context, plan: &mut XrP
 
 /// A ledger entry and an import name the same live resource. Account and
 /// region must agree only where both sides state them.
-fn same_resource(entry: &Resource, live: &Resource) -> bool {
+pub fn same_resource(entry: &Resource, live: &Resource) -> bool {
     let agree = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
     entry.kind == live.kind
         && entry.id == live.id

@@ -28,6 +28,7 @@ pub fn operations() -> impl Iterator<Item = (&'static str, &'static str)> {
         eks::OPERATIONS,
         ecr::OPERATIONS,
         security::OPERATIONS,
+        super::cluster::OPERATIONS,
     ]
     .into_iter()
     .flatten()

@@ -1,0 +1,1428 @@
+//! The cluster check: every managed resource the applied XRs composed in a
+//! real control plane, judged against what its provider really observed.
+//!
+//! For each one it establishes, from the cluster's own objects:
+//! - whether `spec.managementPolicies` is exactly `["Observe"]`;
+//! - `Synced` and `Ready`, with the provider's message when one is false;
+//! - whether the provider found the live resource: an external name and a
+//!   populated `status.atProvider`;
+//! - the differences between `spec.forProvider` (and `spec.initProvider`)
+//!   and that **observed** `status.atProvider`.
+//!
+//! The comparison is the plan check's own (`verify::compare`, with the
+//! rules each kind declares in `verify::live`): the same comparer, fed the
+//! provider's observation where the plan check feeds what the scan read. So
+//! the two can be laid side by side, and where they disagree the offline
+//! model is wrong about that resource ([`Disagreement`]).
+//!
+//! Which live resource a managed resource stands for is also the plan
+//! check's answer (`verify::plan::evaluate` on the object as it is in the
+//! cluster): its identifier by `verify::identity`, its references by
+//! `verify::references`, its ledger id by the registry, and the rule that an
+//! IAM role is not proven while an attachment of it cannot be found.
+//!
+//! # How "no diff" is established
+//! By the comparison above, because the provider says nothing itself. For an
+//! observe-only resource of a Terraform plugin SDK kind (most AWS kinds) the
+//! provider does not compute a diff at all: `Observe` skips it when the
+//! policies are exactly `["Observe"]` and reports the resource up to date
+//! (upjet v2.5.1 `pkg/controller/external_tfpluginsdk.go:546-557`, the same
+//! at 4f0ed97a93f0, which provider-upjet-aws v2.11.0 pins). For a Terraform
+//! plugin framework kind it does compute one
+//! (`external_tfpluginfw.go:757`), but the only trace is a debug log line of
+//! the managed reconciler, "Skipping update due to managementPolicies"
+//! (crossplane-runtime v2.5.0 `pkg/reconciler/managed/reconciler.go:1655-1657`).
+//! No condition, annotation or event carries it. What the cluster does say
+//! is whether the resource exists: an observe-only resource that is not
+//! found gets `Synced=False` with "external resource does not exist"
+//! (`reconciler.go:1314-1316`), which is reported here as not found.
+//!
+//! The provider binary can also be asked directly: `provider internal
+//! diff-server` serves `upjet.diff.v1alpha1.PlanService/Plan`, which plans
+//! a desired object against an observed one without calling AWS. It is not
+//! used here. Tried with made-up objects in a pod with no route out of the
+//! cluster (provider-aws-organizations v2.11.0): it answers no-op for an
+//! equal pair and names the field of an unequal one, but answers no-op for
+//! any pair whose desired policies are `["Observe"]`, so each object would
+//! have to be sent as fully managed; an equal `Account` still comes back
+//! as an update, with four changes of origin `ORIGIN_PROVIDER` (defaults
+//! and Crossplane's own tags) to tell from the one of origin
+//! `ORIGIN_DESIRED_STATE`; it resolves no references; and it is one 600 MB
+//! process for each provider and account. It would be a second opinion on
+//! the comparison above, at that cost.
+//!
+//! # Assumptions
+//! - The XRs were applied from the scan output this is given, into the
+//!   cluster this is pointed at. An XR of the scan that is not in the
+//!   cluster is a problem in the report, not an error.
+//! - Composed resources are found through `spec.crossplane.resourceRefs`
+//!   (Crossplane 2), and an object is an XR when the cluster has an XRD for
+//!   its kind. What an XR has not composed yet is not seen.
+//! - `status.atProvider` uses the same field names as `spec.forProvider`
+//!   (upjet generates both from one Terraform schema).
+//! - An observe-only resource is not late-initialized, so its
+//!   `spec.forProvider` holds what its composition set plus what Crossplane
+//!   resolved from references.
+//! - Nothing is counted for a resource no provider has reconciled: with no
+//!   provider running, every resource is "not observed" and the figure is 0.
+
+use super::install::provider_pods;
+use super::kube::Cluster;
+use super::ScanOutput;
+use crate::commands::scan::core::Resource;
+use crate::commands::scan::verify::compare::{differences_at, Difference, WriteOnly};
+use crate::commands::scan::verify::expand::label;
+use crate::commands::scan::verify::live::{ambiguous_provider_config, kind_of, Live};
+use crate::commands::scan::verify::packages::{group_of, Packages};
+use crate::commands::scan::verify::plan::{self, same_resource, Ambiguous, Context, ResourcePlan, Status};
+use crate::commands::scan::verify::references::{Rendered, Resolver};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+pub const RESOURCE_NAME_ANNOTATION: &str = "crossplane.io/composition-resource-name";
+/// What the managed reconciler says of an observe-only resource that does
+/// not exist (crossplane-runtime v2.5.0 `reconciler.go:75`).
+const NOT_EXIST: &str = "external resource does not exist";
+const XRD_API_VERSION: &str = "apiextensions.crossplane.io/v2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    /// Observe-only, found by its provider, and nothing it sets differs
+    /// from what the provider observed.
+    ObservedExact,
+    /// Observe-only and found, but a field it sets differs from the observation.
+    ObservedWithDifferences,
+    /// Observe-only and found, but of a kind the plan check has no rules
+    /// for: compared without them, and not counted.
+    UnknownKind,
+    /// Its provider looked and says the live resource does not exist.
+    NotFound,
+    /// Its provider tried to observe it and failed; the message says why.
+    ObserveFailed,
+    /// No provider has reconciled it: it has no `Synced` condition.
+    NotObserved,
+    /// Not a resource of an AWS provider, and observe-only.
+    OutsideAws,
+    /// `managementPolicies` is not exactly `["Observe"]`.
+    NotObserveOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Condition {
+    pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    /// The XRs that compose it, outermost first: `Foundation/acme > Organization/acme`.
+    pub owner: String,
+    pub api_version: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    pub resource_name: String,
+    pub management_policies: Vec<String>,
+    pub observe_only: bool,
+    /// Whether it is a resource of an AWS provider that changes AWS.
+    pub aws: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced: Option<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_name: Option<String>,
+    /// An external name and a populated `status.atProvider`.
+    pub found: bool,
+    pub outcome: Outcome,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The live resource it stands for, as the scan's ledger names it: the
+    /// one it imports, or the one that is not proven while this is not found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<Resource>,
+    /// `spec.forProvider` and `spec.initProvider` against the observed `status.atProvider`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<Difference>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write_only: Vec<WriteOnly>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XrFinding {
+    pub xr: String,
+    pub manifest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced: Option<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Condition>,
+    /// XRs it composes, itself included.
+    pub xrs: usize,
+    pub managed_resources: usize,
+    /// Composed objects that are neither XRs nor managed resources.
+    pub other_objects: usize,
+    pub problems: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Headline {
+    /// Live resources of kinds Hops models: adopted + did not fit, from the ledger.
+    pub modeled: usize,
+    /// Of `modeled`: the scan wrote an import for it.
+    pub adopted: usize,
+    /// Of `adopted`: every managed resource that stands for it is in the
+    /// cluster, observe-only, found, and has zero differences.
+    pub observed_exact: usize,
+    /// Of `adopted`: a managed resource stands for it, but not all of that.
+    pub not_exact: usize,
+    /// Of `adopted`: no managed resource in the cluster stands for it.
+    pub not_in_cluster: usize,
+    pub percent: Option<f64>,
+}
+
+/// One resource the offline plan check and the cluster do not agree on.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disagreement {
+    pub owner: String,
+    pub kind: String,
+    pub resource_name: String,
+    /// The plan's status, or `absent` when the plan rendered no such resource.
+    pub plan: String,
+    /// The cluster's outcome, or `absent` when the cluster composed none.
+    pub cluster: String,
+    pub what: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanComparison {
+    /// Managed resources both have, and the cluster has a verdict on.
+    pub compared: usize,
+    pub agree: usize,
+    /// Both have it, but no provider observed it, so there is nothing to compare.
+    pub not_observed: usize,
+    pub disagreements: Vec<Disagreement>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterReport {
+    pub context: String,
+    /// Provider controller pods that were running when the cluster was read.
+    pub provider_pods: Vec<String>,
+    pub headline: Headline,
+    pub outcomes: BTreeMap<String, usize>,
+    pub xrs: Vec<XrFinding>,
+    pub resources: Vec<Finding>,
+    /// Absent when the scan's report has no plan check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanComparison>,
+}
+
+impl ClusterReport {
+    pub fn not_observe_only(&self) -> impl Iterator<Item = &Finding> {
+        self.resources.iter().filter(|finding| !finding.observe_only)
+    }
+}
+
+/// One ledger entry, as `report.json` lists it under `resources`.
+pub struct LedgerEntry {
+    pub resource: Resource,
+    /// `adopted`, `misfit` or `outOfScope`.
+    pub state: String,
+}
+
+pub fn ledger(report: &Value) -> Vec<LedgerEntry> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    report["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| LedgerEntry {
+            resource: Resource {
+                kind: text(&entry["kind"]).unwrap_or_default(),
+                id: text(&entry["id"]).unwrap_or_default(),
+                name: text(&entry["name"]),
+                account: text(&entry["account"]),
+                region: text(&entry["region"]),
+            },
+            state: text(&entry["state"]).unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn condition(resource: &Value, kind: &str) -> Option<Condition> {
+    let found = resource["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|condition| condition["type"] == kind)?;
+    let text = |key: &str| found[key].as_str().unwrap_or_default().to_string();
+    Some(Condition { status: text("status"), reason: text("reason"), message: text("message") })
+}
+
+fn is_populated(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| !fields.is_empty())
+}
+
+/// A managed resource as the cluster holds it, and the XRs that compose it.
+struct Composed {
+    owner: String,
+    resource: Value,
+}
+
+/// Reads kinds from the cluster once each.
+struct Reader<'a> {
+    cluster: &'a dyn Cluster,
+    lists: BTreeMap<(String, String, String), Result<Vec<Value>, String>>,
+    xr_kinds: BTreeSet<(String, String)>,
+}
+
+impl Reader<'_> {
+    fn get(&mut self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<Option<Value>, String> {
+        let key = (api_version.to_string(), kind.to_string(), namespace.to_string());
+        let cluster = self.cluster;
+        let listed = self
+            .lists
+            .entry(key)
+            .or_insert_with(|| cluster.list(api_version, kind, Some(namespace).filter(|namespace| !namespace.is_empty())));
+        match listed {
+            Ok(objects) => Ok(objects.iter().find(|object| object["metadata"]["name"] == name).cloned()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    /// Everything `xr` composes, at any depth.
+    fn walk(&mut self, xr: &Value, owner: &str, depth: usize, into: &mut Vec<Composed>, finding: &mut XrFinding) {
+        finding.xrs += 1;
+        // Far deeper than any package nests; stops a composition composing itself.
+        if depth > 8 {
+            finding.problems.push(format!("{owner}: XRs are nested too deep to follow"));
+            return;
+        }
+        let namespace = xr["metadata"]["namespace"].as_str().unwrap_or_default();
+        for reference in xr["spec"]["crossplane"]["resourceRefs"].as_array().into_iter().flatten() {
+            let text = |key: &str| reference[key].as_str().unwrap_or_default();
+            let (api_version, kind, name) = (text("apiVersion"), text("kind"), text("name"));
+            let namespace = reference["namespace"].as_str().unwrap_or(namespace);
+            let object = match self.get(api_version, kind, namespace, name) {
+                Ok(Some(object)) => object,
+                Ok(None) => {
+                    finding.problems.push(format!("{owner}: composes {kind}/{name}, which is not in the cluster"));
+                    continue;
+                }
+                Err(error) => {
+                    finding.problems.push(format!("{owner}: cannot read {kind}/{name}: {error}"));
+                    continue;
+                }
+            };
+            if self.xr_kinds.contains(&(group_of(api_version).to_string(), kind.to_string())) {
+                let below = format!("{owner} > {}", label(&object));
+                for (which, status) in [("Synced", condition(&object, "Synced")), ("Ready", condition(&object, "Ready"))] {
+                    if let Some(status) = status.filter(|status| status.status == "False" && !status.message.is_empty()) {
+                        finding.problems.push(format!("{below}: {which} is False: {}", status.message));
+                    }
+                }
+                self.walk(&object, &below, depth + 1, into, finding);
+            } else if object["spec"]["forProvider"].is_object() {
+                finding.managed_resources += 1;
+                into.push(Composed { owner: owner.to_string(), resource: object });
+            } else {
+                finding.other_objects += 1;
+            }
+        }
+    }
+}
+
+fn is_set(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Drops every reference Crossplane has resolved: a `...Ref`, `...Refs` or
+/// `...Selector` beside the field it fills, when that field is set. In a
+/// cluster the field holds what the reference resolved to, and the field is
+/// what is compared. A reference whose field is not set is left for
+/// `verify::references`, which reports it.
+///
+/// The field a reference fills is named after it: `vpcIdRef` fills `vpcId`,
+/// `subnetIdRefs` fills `subnetIds`, `principalIdFromGroupRef` fills
+/// `principalId` (upjet generates the names so).
+fn drop_resolved(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(drop_resolved),
+        Value::Object(fields) => {
+            let resolved: Vec<String> = fields
+                .keys()
+                .filter(|key| {
+                    let Some(base) = ["Selector", "Refs", "Ref"].iter().find_map(|suffix| key.strip_suffix(suffix)) else { return false };
+                    let short = base.rfind("From").map(|at| &base[..at]).filter(|short| !short.is_empty());
+                    [Some(base), short]
+                        .into_iter()
+                        .flatten()
+                        .filter(|name| !name.is_empty())
+                        .any(|name| is_set(fields.get(name)) || is_set(fields.get(&format!("{name}s"))))
+                })
+                .cloned()
+                .collect();
+            for key in resolved {
+                fields.remove(&key);
+            }
+            fields.values_mut().for_each(drop_resolved);
+        }
+        _ => {}
+    }
+}
+
+fn policies_of(resource: &Value) -> Vec<String> {
+    // Crossplane's default when the field is absent is every action.
+    match resource["spec"]["managementPolicies"].as_array() {
+        Some(policies) => policies
+            .iter()
+            .map(|policy| policy.as_str().map_or_else(|| policy.to_string(), str::to_string))
+            .collect(),
+        None => vec!["*".to_string()],
+    }
+}
+
+/// Judges one managed resource as the cluster holds it. `offline` is the
+/// plan check's reading of the same object, for what it stands for.
+pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &ResourcePlan) -> Finding {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let metadata = &resource["metadata"];
+    let api_version = text(&resource["apiVersion"]);
+    let kind = text(&resource["kind"]);
+    let group = group_of(&api_version);
+    let management_policies = policies_of(resource);
+    let at_provider = &resource["status"]["atProvider"];
+    let external_name = metadata["annotations"]["crossplane.io/external-name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let mut finding = Finding {
+        owner: owner.to_string(),
+        name: text(&metadata["name"]),
+        namespace: text(&metadata["namespace"]),
+        resource_name: text(&metadata["annotations"][RESOURCE_NAME_ANNOTATION]),
+        observe_only: management_policies == ["Observe"],
+        aws: offline.status != Status::OutsideAws,
+        synced: condition(resource, "Synced"),
+        ready: condition(resource, "Ready"),
+        found: external_name.is_some() && is_populated(at_provider),
+        external_name,
+        outcome: Outcome::NotObserved,
+        detail: String::new(),
+        live: offline.stands_for().cloned(),
+        differences: Vec::new(),
+        write_only: Vec::new(),
+        management_policies,
+        api_version: api_version.clone(),
+        kind: kind.clone(),
+    };
+    let policies = format!("managementPolicies is [{}]", finding.management_policies.join(", "));
+    let failed = finding.synced.as_ref().filter(|synced| synced.status == "False").cloned();
+
+    if !finding.aws {
+        finding.outcome = Outcome::OutsideAws;
+        // "managementPolicies is [..]; <what it writes to>", as the plan check says it.
+        finding.detail = offline.detail.clone();
+    } else if finding.found {
+        let known = kind_of(group, &kind);
+        let observed = Live {
+            // Only the observation is used by the comparison.
+            resource: Resource::new("", ""),
+            at_provider: at_provider.clone(),
+            unread: &[],
+        };
+        for root in ["forProvider", "initProvider"] {
+            let parameters = &resolved["spec"][root];
+            if parameters.is_object() {
+                let compared = differences_at(&format!("spec.{root}"), parameters, &observed, known.map_or(&[], |known| known.sets));
+                finding.differences.extend(compared.differences);
+                finding.write_only.extend(compared.write_only);
+            }
+        }
+        finding.outcome = match (known, finding.differences.is_empty()) {
+            (None, _) => Outcome::UnknownKind,
+            (Some(_), true) => Outcome::ObservedExact,
+            (Some(_), false) => Outcome::ObservedWithDifferences,
+        };
+        finding.detail = match finding.outcome {
+            Outcome::UnknownKind => format!(
+                "no plan check is registered for {kind}.{group}: compared without its rules ({} differences), and not counted",
+                finding.differences.len()
+            ),
+            Outcome::ObservedWithDifferences => {
+                format!("{} of the fields it sets differ from what the provider observed", finding.differences.len())
+            }
+            _ => String::new(),
+        };
+        if finding.live.is_none() && known.is_some() {
+            let _ = write!(
+                finding.detail,
+                "{}the provider found it, but the scan's inventory has no such resource: {}",
+                if finding.detail.is_empty() { "" } else { "; " },
+                offline.detail
+            );
+        }
+    } else if let Some(synced) = failed {
+        finding.outcome = if synced.message.contains(NOT_EXIST) { Outcome::NotFound } else { Outcome::ObserveFailed };
+        finding.detail = format!("Synced is False ({}): {}", synced.reason, synced.message);
+    } else if finding.synced.is_some() {
+        // Reconciled without an error, and still nothing observed.
+        finding.outcome = Outcome::NotFound;
+        finding.detail = match &finding.external_name {
+            Some(_) => "its provider reconciled it but reports no status.atProvider".to_string(),
+            None => "its provider reconciled it, but it has no external name to be found by".to_string(),
+        };
+    } else {
+        finding.detail = "no provider has reconciled it: it has no Synced condition".to_string();
+    }
+    // The worst finding wins, and keeps what was learned on the way to it.
+    if !finding.observe_only {
+        finding.outcome = Outcome::NotObserveOnly;
+        finding.detail = match (finding.aws, finding.detail.is_empty()) {
+            // The plan check's sentence already starts with the policies.
+            (false, _) => finding.detail,
+            (true, true) => policies,
+            (true, false) => format!("{policies}; {}", finding.detail),
+        };
+    }
+    finding
+}
+
+fn outcome_name(outcome: Outcome) -> String {
+    serde_json::to_value(outcome)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The figure the owner asked for: of the live resources of kinds Hops
+/// models, how many are adopted and observed in the cluster with zero
+/// differences. A live resource counts only when every managed resource
+/// that stands for it is observed exact.
+fn headline(entries: &[LedgerEntry], findings: &[Finding]) -> Headline {
+    let mut headline = Headline::default();
+    for entry in entries {
+        match entry.state.as_str() {
+            "adopted" => {}
+            "misfit" => {
+                headline.modeled += 1;
+                continue;
+            }
+            _ => continue,
+        }
+        headline.modeled += 1;
+        headline.adopted += 1;
+        let mut outcomes = findings
+            .iter()
+            .filter(|finding| finding.live.as_ref().is_some_and(|live| same_resource(&entry.resource, live)))
+            .map(|finding| finding.outcome)
+            .peekable();
+        if outcomes.peek().is_none() {
+            headline.not_in_cluster += 1;
+        } else if outcomes.all(|outcome| outcome == Outcome::ObservedExact) {
+            headline.observed_exact += 1;
+        } else {
+            headline.not_exact += 1;
+        }
+    }
+    headline.percent = (headline.modeled > 0).then(|| headline.observed_exact as f64 * 100.0 / headline.modeled as f64);
+    headline
+}
+
+/// What the plan check's status and the cluster's outcome say about the
+/// same thing, or `None` when the cluster has no verdict to compare.
+fn verdicts(planned: &Value, outcome: Outcome) -> Option<(&'static str, &'static str)> {
+    // The plan check lists a resource outside AWS under one status, whatever
+    // its policies; its policies say the rest.
+    let observe_only = planned["managementPolicies"].as_array().is_some_and(|policies| policies.len() == 1 && policies[0] == "Observe");
+    let plan = match planned["status"].as_str().unwrap_or_default() {
+        "outside-aws" if !observe_only => "not observe-only",
+        "adopted-exact" => "exact",
+        "adopted-with-differences" => "differences",
+        "would-create" | "would-not-find" => "not found",
+        "not-observe-only" => "not observe-only",
+        "outside-aws" => "outside AWS",
+        _ => "unchecked",
+    };
+    let cluster = match outcome {
+        Outcome::ObservedExact => "exact",
+        Outcome::ObservedWithDifferences => "differences",
+        Outcome::NotFound => "not found",
+        Outcome::NotObserveOnly => "not observe-only",
+        Outcome::OutsideAws => "outside AWS",
+        Outcome::UnknownKind => "unchecked",
+        Outcome::NotObserved | Outcome::ObserveFailed => return None,
+    };
+    Some((plan, cluster))
+}
+
+/// Lays the cluster's findings beside the plan check's, resource by
+/// resource. They are matched by the XRs that compose them, their kind and
+/// their composition resource name, which both sides carry.
+fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
+    type Key = (String, String, String);
+    let mut comparison = PlanComparison::default();
+    let mut planned: BTreeMap<Key, &Value> = BTreeMap::new();
+    for resource in plan["xrs"].as_array().into_iter().flatten().flat_map(|xr| xr["resources"].as_array().into_iter().flatten()) {
+        let text = |key: &str| resource[key].as_str().unwrap_or_default().to_string();
+        planned.insert((text("owner"), text("kind"), text("resourceName")), resource);
+    }
+    let mut disagree = |key: &Key, plan: &str, cluster: &str, what: String| {
+        comparison.disagreements.push(Disagreement {
+            owner: key.0.clone(),
+            kind: key.1.clone(),
+            resource_name: key.2.clone(),
+            plan: plan.to_string(),
+            cluster: cluster.to_string(),
+            what,
+        });
+    };
+    let mut seen = BTreeSet::new();
+    let (mut compared, mut agree, mut not_observed) = (0, 0, 0);
+    for finding in findings {
+        let key = (finding.owner.clone(), finding.kind.clone(), finding.resource_name.clone());
+        seen.insert(key.clone());
+        let outcome = outcome_name(finding.outcome);
+        let Some(resource) = planned.get(&key) else {
+            disagree(&key, "absent", &outcome, "the cluster composed it; the plan check rendered no such resource".to_string());
+            continue;
+        };
+        let status = resource["status"].as_str().unwrap_or_default();
+        let Some((plan_says, cluster_says)) = verdicts(resource, finding.outcome) else {
+            not_observed += 1;
+            continue;
+        };
+        compared += 1;
+        let paths = |differences: Vec<&str>| differences.into_iter().map(str::to_string).collect::<BTreeSet<String>>();
+        let plan_paths = paths(resource["differences"].as_array().into_iter().flatten().filter_map(|d| d["path"].as_str()).collect());
+        let cluster_paths = paths(finding.differences.iter().map(|d| d.path.as_str()).collect());
+        if plan_says != cluster_says {
+            let fields = |paths: &BTreeSet<String>| paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ");
+            let what = match (plan_says, cluster_says) {
+                ("exact", "differences") => format!("the plan check proved it exact; the provider observed other values for {}", fields(&cluster_paths)),
+                ("differences", "exact") => format!("the plan check reported differences at {}; the provider observed none", fields(&plan_paths)),
+                _ => format!("the plan check says {plan_says}, the cluster says {cluster_says}: {}", finding.detail),
+            };
+            disagree(&key, status, &outcome, what);
+        } else if plan_paths != cluster_paths {
+            let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ");
+            disagree(&key, status, &outcome, format!(
+                "both report differences, at other fields: only the plan check at [{}], only the cluster at [{}]",
+                only(&plan_paths, &cluster_paths),
+                only(&cluster_paths, &plan_paths)
+            ));
+        } else {
+            agree += 1;
+        }
+    }
+    for (key, resource) in &planned {
+        if !seen.contains(key) {
+            let status = resource["status"].as_str().unwrap_or_default();
+            disagree(key, status, "absent", "the plan check rendered it; the cluster composed no such resource".to_string());
+        }
+    }
+    comparison.compared = compared;
+    comparison.agree = agree;
+    comparison.not_observed = not_observed;
+    comparison
+}
+
+pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, String> {
+    let mut reader = Reader { cluster, lists: BTreeMap::new(), xr_kinds: BTreeSet::new() };
+    for definition in cluster.list(XRD_API_VERSION, "CompositeResourceDefinition", None)? {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        reader.xr_kinds.insert((text(&definition["spec"]["group"]), text(&definition["spec"]["names"]["kind"])));
+    }
+
+    let mut report = ClusterReport {
+        context: cluster.context().to_string(),
+        provider_pods: provider_pods(cluster)?,
+        ..ClusterReport::default()
+    };
+    let mut composed = Vec::new();
+    for (path, manifest) in &scan.manifests {
+        let mut finding = XrFinding { xr: label(manifest), manifest: path.clone(), ..XrFinding::default() };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let (api_version, kind) = (text(&manifest["apiVersion"]), text(&manifest["kind"]));
+        let (namespace, name) = (text(&manifest["metadata"]["namespace"]), text(&manifest["metadata"]["name"]));
+        match reader.get(&api_version, &kind, &namespace, &name) {
+            Ok(Some(xr)) => {
+                finding.synced = condition(&xr, "Synced");
+                finding.ready = condition(&xr, "Ready");
+                if finding.synced.is_none() {
+                    finding.problems.push(format!("{}: Crossplane has not reconciled it: it has no Synced condition", finding.xr));
+                }
+                if let Some(synced) = finding.synced.as_ref().filter(|synced| synced.status == "False") {
+                    finding.problems.push(format!("{}: Synced is False: {}", finding.xr, synced.message));
+                }
+                let owner = finding.xr.clone();
+                reader.walk(&xr, &owner, 0, &mut composed, &mut finding);
+            }
+            Ok(None) => finding.problems.push(format!("{}: not in the cluster; apply {path} first", finding.xr)),
+            Err(error) => finding.problems.push(format!("{}: cannot read it: {error}", finding.xr)),
+        }
+        report.xrs.push(finding);
+    }
+
+    // Judged only once everything is read: a reference may point at a
+    // resource another XR composes.
+    let pool: Vec<Rendered> = composed
+        .iter()
+        .map(|composed| Rendered { owner: &composed.owner, resource: &composed.resource })
+        .collect();
+    let ambiguous = scan
+        .manifests
+        .iter()
+        .find(|(_, manifest)| manifest["kind"] == "Foundation")
+        .and_then(|(_, foundation)| foundation["spec"]["providerConfigRef"]["name"].as_str())
+        .and_then(|own| {
+            let member_account = ambiguous_provider_config(&scan.inventory, own)?;
+            Some(Ambiguous { provider_config: own.to_string(), member_account })
+        });
+    let packages = Packages::default();
+    let context = Context { inventory: &scan.inventory, pool: &pool, packages: &packages, ambiguous: ambiguous.as_ref() };
+    let resolver = Resolver { inventory: &scan.inventory, pool: &pool };
+    for composed in &composed {
+        let offline = plan::evaluate(&composed.resource, &composed.owner, Vec::new(), &context);
+        // Crossplane leaves a resolved reference beside the field it filled;
+        // the comparison wants the field alone.
+        let mut fields = composed.resource.clone();
+        for root in ["forProvider", "initProvider"] {
+            drop_resolved(&mut fields["spec"][root]);
+        }
+        let resolved = resolver.resolve(&fields, &composed.owner);
+        let mut finding = judge(&composed.owner, &composed.resource, &resolved.resource, &offline);
+        for difference in &mut finding.differences {
+            difference.note = resolved.unresolved.get(&difference.path).cloned();
+        }
+        *report.outcomes.entry(outcome_name(finding.outcome)).or_default() += 1;
+        report.resources.push(finding);
+    }
+    report.headline = headline(&ledger(&scan.report), &report.resources);
+    if scan.report["plan"].is_object() {
+        report.plan = Some(compare_with_plan(&scan.report["plan"], &report.resources));
+    }
+    Ok(report)
+}
+
+fn code(value: &Value) -> String {
+    format!("`{}`", value.to_string().replace('|', "\\|"))
+}
+
+impl Headline {
+    pub fn sentence(&self) -> String {
+        match self.percent {
+            Some(percent) => format!(
+                "Of {} live resources of kinds Hops models, {} are adopted and observed in the cluster with zero differences: {percent:.1}%.",
+                self.modeled, self.observed_exact
+            ),
+            None => "The scan found no live resources of kinds Hops models.".to_string(),
+        }
+    }
+}
+
+impl ClusterReport {
+    fn with(&self, outcome: Outcome) -> Vec<&Finding> {
+        self.resources.iter().filter(|finding| finding.outcome == outcome).collect()
+    }
+
+    /// One line per kind and reason; the JSON report lists every resource.
+    fn list(&self, md: &mut String, title: &str, intro: &str, findings: Vec<&Finding>) {
+        if findings.is_empty() {
+            return;
+        }
+        let _ = writeln!(md, "\n### {title}\n\n{intro}\n");
+        let mut groups: BTreeMap<(&str, &str), Vec<&Finding>> = BTreeMap::new();
+        for finding in findings {
+            groups.entry((finding.kind.as_str(), finding.detail.as_str())).or_default().push(finding);
+        }
+        for ((kind, detail), findings) in groups {
+            let names: Vec<String> = findings.iter().take(3).map(|finding| format!("`{}`", finding.name)).collect();
+            let more = match findings.len().saturating_sub(names.len()) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let _ = writeln!(md, "- {} `{kind}` ({}{more}, under {}): {detail}", findings.len(), names.join(", "), findings[0].owner);
+        }
+    }
+
+    pub fn markdown(&self) -> String {
+        let mut md = format!("## Cluster check\n\nRead from the cluster `{}`.\n\n", self.context);
+        let headline = &self.headline;
+        let _ = writeln!(md, "{}", headline.sentence());
+        if headline.modeled > 0 {
+            let _ = writeln!(md, "\n| Live resources | |\n|---|---:|");
+            for (what, count) in [
+                ("Of kinds Hops models (adopted + did not fit)", headline.modeled),
+                ("Adopted: the scan wrote an import", headline.adopted),
+                ("Observed in the cluster with zero differences", headline.observed_exact),
+                ("Adopted, in the cluster, but not observed exact", headline.not_exact),
+                ("Adopted, but no managed resource in the cluster stands for it", headline.not_in_cluster),
+            ] {
+                let _ = writeln!(md, "| {what} | {count} |");
+            }
+        }
+        let not_observe_only: Vec<&Finding> = self.not_observe_only().collect();
+        let _ = writeln!(
+            md,
+            "\n**Observe-only:** {}",
+            match not_observe_only.len() {
+                0 => format!("all {} managed resources have managementPolicies exactly [Observe].", self.resources.len()),
+                count => format!("{count} of {} managed resources are NOT observe-only; they are listed below, and this check fails.", self.resources.len()),
+            }
+        );
+        let _ = writeln!(
+            md,
+            "\n**Provider controllers running when this was read:** {}",
+            match self.provider_pods.len() {
+                0 => "none, so no managed resource can have been observed and nothing can have reached AWS.".to_string(),
+                _ => self.provider_pods.iter().map(|pod| format!("`{pod}`")).collect::<Vec<_>>().join(", "),
+            }
+        );
+
+        let _ = writeln!(md, "\nThe applied XRs compose {} managed resources:\n", self.resources.len());
+        let _ = writeln!(md, "| Outcome | Managed resources |\n|---|---:|");
+        for (name, outcome) in [
+            ("Observed, nothing differs", Outcome::ObservedExact),
+            ("Observed, with differences", Outcome::ObservedWithDifferences),
+            ("Observed, of a kind with no rules (not counted)", Outcome::UnknownKind),
+            ("Not found by its provider", Outcome::NotFound),
+            ("Its provider could not observe it", Outcome::ObserveFailed),
+            ("Not observed: no provider reconciled it", Outcome::NotObserved),
+            ("Outside AWS, observe-only", Outcome::OutsideAws),
+            ("Not observe-only", Outcome::NotObserveOnly),
+        ] {
+            let _ = writeln!(md, "| {name} | {} |", self.with(outcome).len());
+        }
+
+        let _ = writeln!(md, "\n| Applied XR | File | Synced | Ready | XRs | Managed resources | Problems |\n|---|---|---|---|---:|---:|---:|");
+        for xr in &self.xrs {
+            let status = |condition: &Option<Condition>| condition.as_ref().map_or("none", |condition| condition.status.as_str()).to_string();
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | {} | {} | {} | {} | {} |",
+                xr.xr, xr.manifest, status(&xr.synced), status(&xr.ready), xr.xrs, xr.managed_resources, xr.problems.len()
+            );
+        }
+
+        self.list(
+            &mut md,
+            "Not observe-only",
+            "`managementPolicies` is not exactly `[Observe]`. A resource of an AWS provider listed here could write to AWS; one outside AWS writes to a cluster.",
+            not_observe_only,
+        );
+        self.list(&mut md, "Not found by its provider", "The provider looked for the live resource and did not find it.", self.with(Outcome::NotFound));
+        self.list(&mut md, "Its provider could not observe it", "The provider's own message says why.", self.with(Outcome::ObserveFailed));
+
+        // One row per kind and field, as the plan check prints them.
+        let mut fields: BTreeMap<(&str, &str), (usize, &Finding, &Difference)> = BTreeMap::new();
+        for finding in &self.resources {
+            for difference in &finding.differences {
+                fields.entry((finding.kind.as_str(), difference.path.as_str())).or_insert((0, finding, difference)).0 += 1;
+            }
+        }
+        if !fields.is_empty() {
+            let _ = writeln!(
+                md,
+                "\n### Differences\n\nFields a managed resource sets that differ from what its provider observed, by kind and field, each with the first resource it was found on.\n"
+            );
+            let _ = writeln!(md, "| Kind | Field | Managed resources | For example | Set | Observed |\n|---|---|---:|---|---|---|");
+            for ((kind, path), (count, finding, difference)) in fields {
+                let observed = difference.live.as_ref().map_or_else(|| "nothing".to_string(), code);
+                let set = match &difference.rendered {
+                    Value::Null => "not set".to_string(),
+                    set => code(set),
+                };
+                let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {set} | {observed} |", finding.name);
+            }
+        }
+        self.list(
+            &mut md,
+            "Observed, of a kind with no rules",
+            "Compared without the kind's rules (which lists are sets, which fields AWS never returns), so its differences prove nothing either way.",
+            self.with(Outcome::UnknownKind),
+        );
+        self.list(&mut md, "Outside AWS", "Observe-only resources of other providers. They are not judged.", self.with(Outcome::OutsideAws));
+        self.list(&mut md, "Not observed", "No provider has reconciled these, so nothing is known about them.", self.with(Outcome::NotObserved));
+
+        if let Some(plan) = &self.plan {
+            let _ = writeln!(
+                md,
+                "\n### Against the offline plan check\n\nOf the managed resources both the plan check rendered and the cluster composed, the cluster has a verdict on {} and the two agree on {}. {} were not observed, so there is nothing to compare. They disagree on {}:\n",
+                plan.compared,
+                plan.agree,
+                plan.not_observed,
+                plan.disagreements.len()
+            );
+            let mut groups: BTreeMap<(&str, &str, &str), Vec<&Disagreement>> = BTreeMap::new();
+            for disagreement in &plan.disagreements {
+                groups
+                    .entry((disagreement.kind.as_str(), disagreement.plan.as_str(), disagreement.cluster.as_str()))
+                    .or_default()
+                    .push(disagreement);
+            }
+            if !groups.is_empty() {
+                let _ = writeln!(md, "| Kind | Plan check | Cluster | Managed resources | For example | What |\n|---|---|---|---:|---|---|");
+            }
+            for ((kind, plan, cluster), found) in groups {
+                let first = found[0];
+                let _ = writeln!(
+                    md,
+                    "| `{kind}` | {plan} | {cluster} | {} | `{}` under {} | {} |",
+                    found.len(),
+                    first.resource_name,
+                    first.owner,
+                    first.what.replace('|', "\\|")
+                );
+            }
+        }
+
+        let problems: Vec<&String> = self.xrs.iter().flat_map(|xr| &xr.problems).collect();
+        if !problems.is_empty() {
+            let _ = writeln!(md, "\n### Problems\n");
+            for problem in problems {
+                let _ = writeln!(md, "- {problem}");
+            }
+        }
+        md
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::kube::tests::MemoryCluster;
+    use super::*;
+    use crate::commands::scan::verify::testing::demo;
+    use crate::commands::scan::{report, ScanResult};
+    use serde_json::json;
+
+    const ORGANIZATIONS: &str = "organizations.aws.m.upbound.io/v1beta1";
+    const HOPS: &str = "aws.hops.ops.com.ai/v1alpha1";
+
+    fn output(result: &ScanResult) -> ScanOutput {
+        ScanOutput {
+            manifests: result.manifests.iter().map(|manifest| (manifest.path.clone(), manifest.document.clone())).collect(),
+            inventory: serde_json::from_value(serde_json::to_value(&result.inventory).unwrap()).unwrap(),
+            report: report::json(result),
+        }
+    }
+
+    fn synced() -> Value {
+        json!([
+            { "type": "Synced", "status": "True", "reason": "ReconcileSuccess" },
+            { "type": "Ready", "status": "True", "reason": "Available" },
+        ])
+    }
+
+    /// A managed resource as a provider leaves it after observing `observed`.
+    fn managed(api_version: &str, kind: &str, name: &str, external_name: Option<&str>, policies: Value, for_provider: Value, observed: Option<Value>) -> Value {
+        let mut resource = json!({
+            "apiVersion": api_version,
+            "kind": kind,
+            "metadata": { "name": name, "namespace": "default", "annotations": { RESOURCE_NAME_ANNOTATION: name } },
+            "spec": {
+                "managementPolicies": policies,
+                "forProvider": for_provider,
+                "providerConfigRef": { "name": "default", "kind": "ProviderConfig" },
+            },
+        });
+        if let Some(external_name) = external_name {
+            resource["metadata"]["annotations"]["crossplane.io/external-name"] = json!(external_name);
+        }
+        if let Some(observed) = observed {
+            resource["status"] = json!({ "atProvider": observed, "conditions": synced() });
+        }
+        resource
+    }
+
+    fn definition(group: &str, kind: &str) -> Value {
+        json!({
+            "apiVersion": XRD_API_VERSION,
+            "kind": "CompositeResourceDefinition",
+            "metadata": { "name": format!("{}s.{group}", kind.to_lowercase()) },
+            "spec": { "group": group, "names": { "kind": kind } },
+        })
+    }
+
+    fn reference(resource: &Value) -> Value {
+        json!({ "apiVersion": resource["apiVersion"], "kind": resource["kind"], "name": resource["metadata"]["name"] })
+    }
+
+    /// The demo's Foundation in a cluster, composing `resources` through an
+    /// Organization XR, as real Crossplane leaves them.
+    fn cluster_with(result: &ScanResult, resources: Vec<Value>) -> MemoryCluster {
+        let mut foundation = result.manifests[0].document.clone();
+        let organization = json!({
+            "apiVersion": HOPS,
+            "kind": "Organization",
+            "metadata": { "name": "acme", "namespace": "default", "annotations": { RESOURCE_NAME_ANNOTATION: "organization" } },
+            "spec": { "crossplane": { "resourceRefs": resources.iter().map(reference).collect::<Vec<_>>() } },
+            "status": { "conditions": synced() },
+        });
+        foundation["spec"]["crossplane"] = json!({ "resourceRefs": [reference(&organization)] });
+        foundation["status"] = json!({ "conditions": synced() });
+        let mut objects = vec![
+            definition("aws.hops.ops.com.ai", "Foundation"),
+            definition("aws.hops.ops.com.ai", "Organization"),
+            foundation,
+            organization,
+        ];
+        objects.extend(resources);
+        MemoryCluster { objects, ..MemoryCluster::default() }
+    }
+
+    fn named<'r>(report: &'r ClusterReport, name: &str) -> &'r Finding {
+        report.resources.iter().find(|finding| finding.name == name).unwrap_or_else(|| panic!("no managed resource {name}"))
+    }
+
+    /// One managed resource for every outcome, against the demo organization.
+    fn every_outcome() -> Vec<Value> {
+        let observe = json!(["Observe"]);
+        let unit = |name: &str, id: &str, set: &str, observed: Option<Value>| {
+            managed(ORGANIZATIONS, "OrganizationalUnit", name, Some(id), observe.clone(), json!({ "name": set, "parentId": "r-demo" }), observed)
+        };
+        vec![
+            // Found, and what it sets is what the provider observed.
+            unit("ou-security", "ou-demo-security", "Security", Some(json!({ "id": "ou-demo-security", "name": "Security", "parentId": "r-demo", "arn": "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security" }))),
+            // Found, with a difference the scan could not have known.
+            unit("ou-workloads", "ou-demo-workloads", "Workloads", Some(json!({ "id": "ou-demo-workloads", "name": "workloads", "parentId": "r-demo" }))),
+            // Its provider looked and found nothing.
+            {
+                let mut gone = unit("ou-gone", "ou-demo-gone", "Gone", None);
+                gone["status"] = json!({ "conditions": [{ "type": "Synced", "status": "False", "reason": "ReconcileError", "message": "observe failed: external resource does not exist" }] });
+                gone
+            },
+            // Its provider could not look.
+            {
+                let mut denied = unit("ou-infrastructure", "ou-demo-infra", "Infrastructure", None);
+                denied["status"] = json!({ "conditions": [{ "type": "Synced", "status": "False", "reason": "ReconcileError", "message": "observe failed: AccessDeniedException: not authorized to perform: organizations:DescribeOrganizationalUnit" }] });
+                denied
+            },
+            // No provider ran.
+            unit("ou-prod", "ou-demo-prod", "Prod", None),
+            // Could write to AWS, whatever the provider observed.
+            managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["Observe", "Update"]), json!({ "name": "Audit" }), Some(json!({ "id": "333333333333", "name": "Audit" }))),
+            // A kind the plan check has no rules for.
+            managed(ORGANIZATIONS, "Policy", "scp", Some("p-demo"), observe.clone(), json!({ "name": "scp" }), Some(json!({ "id": "p-demo", "name": "scp" }))),
+            // Other providers' resources.
+            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", None, json!(["*"]), json!({ "manifest": { "kind": "ProviderConfig" } }), None),
+            managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-watch", None, observe, json!({ "manifest": { "kind": "ConfigMap" } }), None),
+        ]
+    }
+
+    #[test]
+    fn every_managed_resource_gets_exactly_one_outcome() {
+        let result = demo();
+        let report = check(&cluster_with(&result, every_outcome()), &output(&result)).unwrap();
+        for (name, outcome) in [
+            ("ou-security", Outcome::ObservedExact),
+            ("ou-workloads", Outcome::ObservedWithDifferences),
+            ("ou-gone", Outcome::NotFound),
+            ("ou-infrastructure", Outcome::ObserveFailed),
+            ("ou-prod", Outcome::NotObserved),
+            ("audit", Outcome::NotObserveOnly),
+            ("scp", Outcome::UnknownKind),
+            ("acme-pc-audit", Outcome::NotObserveOnly),
+            ("acme-watch", Outcome::OutsideAws),
+        ] {
+            assert_eq!(named(&report, name).outcome, outcome, "{name}: {}", named(&report, name).detail);
+        }
+        assert_eq!(report.resources.len(), 9);
+        assert_eq!(report.outcomes.values().sum::<usize>(), 9);
+        assert_eq!(report.outcomes["not-observe-only"], 2);
+        let foundation = &report.xrs[0];
+        assert_eq!((foundation.xr.as_str(), foundation.xrs, foundation.managed_resources), ("Foundation/acme", 2, 9));
+        assert_eq!(foundation.problems, Vec::<String>::new());
+        // Each is composed by the Organization the Foundation composes.
+        assert!(report.resources.iter().all(|finding| finding.owner == "Foundation/acme > Organization/acme"));
+    }
+
+    #[test]
+    fn findings_say_what_the_cluster_said() {
+        let result = demo();
+        let report = check(&cluster_with(&result, every_outcome()), &output(&result)).unwrap();
+
+        let exact = named(&report, "ou-security");
+        assert!(exact.found && exact.observe_only && exact.aws);
+        assert_eq!(exact.external_name.as_deref(), Some("ou-demo-security"));
+        assert_eq!(exact.live.as_ref().unwrap().kind, "organizations:organizational-unit");
+        assert_eq!(exact.synced.as_ref().unwrap().status, "True");
+
+        // The live value is the provider's, not the scan's (which read `Workloads`).
+        let differs = named(&report, "ou-workloads");
+        assert_eq!(differs.differences.len(), 1);
+        assert_eq!(differs.differences[0].path, "spec.forProvider.name");
+        assert_eq!(differs.differences[0].live, Some(json!("workloads")));
+        assert_eq!(differs.detail, "1 of the fields it sets differ from what the provider observed");
+
+        let gone = named(&report, "ou-gone");
+        assert!(!gone.found);
+        assert_eq!(gone.detail, "Synced is False (ReconcileError): observe failed: external resource does not exist");
+        assert!(named(&report, "ou-infrastructure").detail.contains("AccessDeniedException"));
+        assert_eq!(named(&report, "ou-prod").detail, "no provider has reconciled it: it has no Synced condition");
+
+        // Not observe-only is the finding, whatever else is true of it.
+        let audit = named(&report, "audit");
+        assert_eq!(audit.detail, "managementPolicies is [Observe, Update]");
+        assert!(audit.found && !audit.observe_only);
+        assert_eq!(audit.live.as_ref().unwrap().id, "333333333333");
+        let object = named(&report, "acme-pc-audit");
+        assert_eq!(object.detail, "managementPolicies is [*]; it writes to a cluster, not to AWS");
+        assert!(!object.aws);
+        let names: Vec<&str> = report.not_observe_only().map(|finding| finding.name.as_str()).collect();
+        assert_eq!(names, ["audit", "acme-pc-audit"]);
+
+        let unknown = named(&report, "scp");
+        assert!(unknown.detail.starts_with("no plan check is registered for Policy.organizations.aws.m.upbound.io"), "{}", unknown.detail);
+        assert_eq!(unknown.live, None);
+    }
+
+    #[test]
+    fn absent_management_policies_are_not_observe_only() {
+        let result = demo();
+        let mut resources = every_outcome();
+        resources[0]["spec"].as_object_mut().unwrap().remove("managementPolicies");
+        let report = check(&cluster_with(&result, resources), &output(&result)).unwrap();
+        let unit = named(&report, "ou-security");
+        assert_eq!((unit.outcome, unit.detail.as_str()), (Outcome::NotObserveOnly, "managementPolicies is [*]"));
+    }
+
+    #[test]
+    fn the_headline_counts_live_resources_observed_with_zero_differences() {
+        let result = demo();
+        let (adopted, misfit, _) = result.ledger.counts();
+        let scan = output(&result);
+        let report = check(&cluster_with(&result, every_outcome()), &scan).unwrap();
+        let headline = &report.headline;
+        assert_eq!((headline.modeled, headline.adopted), (adopted + misfit, adopted));
+        // The Security OU alone. The Workloads OU differs, the audit account
+        // is not observe-only, Infrastructure could not be observed and Prod
+        // was not. (`ou-demo-gone` is no live resource at all.)
+        assert_eq!(headline.observed_exact, 1);
+        assert_eq!(headline.not_exact, 4);
+        assert_eq!(headline.adopted, headline.observed_exact + headline.not_exact + headline.not_in_cluster);
+        assert_eq!(headline.percent, Some(100.0 / (adopted + misfit) as f64));
+        assert_eq!(
+            headline.sentence(),
+            format!("Of {} live resources of kinds Hops models, 1 are adopted and observed in the cluster with zero differences: {:.1}%.", adopted + misfit, 100.0 / (adopted + misfit) as f64)
+        );
+
+        // A second managed resource for the same live resource must be exact too.
+        let mut resources = every_outcome();
+        let mut again = resources[0].clone();
+        again["metadata"]["name"] = json!("ou-security-again");
+        again["spec"]["forProvider"]["name"] = json!("security");
+        resources.push(again);
+        let report = check(&cluster_with(&result, resources), &scan).unwrap();
+        assert_eq!(report.headline.observed_exact, 0);
+    }
+
+    #[test]
+    fn a_resolved_reference_is_compared_by_the_field_it_filled() {
+        let result = demo();
+        let observe = json!(["Observe"]);
+        // As Crossplane leaves it: the reference, and the id it resolved to.
+        let account = managed(ORGANIZATIONS, "Account", "log-archive", Some("222222222222"), observe.clone(), json!({
+            "name": "Log Archive",
+            "parentId": "ou-demo-security",
+            "parentIdRef": { "name": "ou-security" },
+        }), Some(json!({ "id": "222222222222", "name": "Log Archive", "parentId": "ou-demo-security" })));
+        let report = check(&cluster_with(&result, vec![account]), &output(&result)).unwrap();
+        let account = named(&report, "log-archive");
+        assert_eq!((account.outcome, account.differences.len()), (Outcome::ObservedExact, 0), "{:?}", account.differences);
+    }
+
+    #[test]
+    fn only_a_reference_whose_field_is_set_is_dropped() {
+        let mut parameters = json!({
+            "vpcId": "vpc-1", "vpcIdRef": { "name": "a" }, "vpcIdSelector": { "matchLabels": {} },
+            "subnetIds": ["subnet-1"], "subnetIdRefs": [{ "name": "b" }],
+            "principalId": "p-1", "principalIdFromGroupRef": { "name": "c" },
+            "roleArnRef": { "name": "d" },
+            "kmsKeyId": "", "kmsKeyIdRef": { "name": "e" },
+            "rule": [{ "targetArn": "arn", "targetArnSelector": {} }],
+            "preference": "x", "Ref": 1,
+        });
+        drop_resolved(&mut parameters);
+        assert_eq!(parameters, json!({
+            "vpcId": "vpc-1",
+            "subnetIds": ["subnet-1"],
+            "principalId": "p-1",
+            "roleArnRef": { "name": "d" },
+            "kmsKeyId": "", "kmsKeyIdRef": { "name": "e" },
+            "rule": [{ "targetArn": "arn" }],
+            "preference": "x", "Ref": 1,
+        }));
+    }
+
+    #[test]
+    fn what_the_provider_tagger_and_aws_add_to_tags_is_not_a_difference() {
+        let result = demo();
+        let account = managed(ORGANIZATIONS, "Account", "log-archive", Some("222222222222"), json!(["Observe"]), json!({
+            "name": "Log Archive",
+            "tags": { "team": "platform" },
+        }), Some(json!({
+            "id": "222222222222",
+            "name": "Log Archive",
+            "tags": { "team": "platform", "crossplane-name": "log-archive", "aws:cloudformation:stack-name": "x" },
+            "tagsAll": { "team": "platform", "extra": "from provider config" },
+        })));
+        let mut extra = account.clone();
+        extra["metadata"]["name"] = json!("log-archive-2");
+        extra["status"]["atProvider"]["tags"]["owner"] = json!("someone");
+        let report = check(&cluster_with(&result, vec![account, extra]), &output(&result)).unwrap();
+        assert_eq!(named(&report, "log-archive").outcome, Outcome::ObservedExact);
+        // A tag the resource does not set would be removed: the plan check's rule.
+        let differs = named(&report, "log-archive-2");
+        assert_eq!(differs.outcome, Outcome::ObservedWithDifferences);
+        assert_eq!(differs.differences[0].path, "spec.forProvider.tags.owner");
+    }
+
+    #[test]
+    fn an_xr_that_is_not_in_the_cluster_or_composes_what_is_missing_is_a_problem() {
+        let result = demo();
+        let mut cluster = cluster_with(&result, every_outcome());
+        // The Organization names a resource that was never created.
+        let organization = cluster.objects.iter_mut().find(|object| object["kind"] == "Organization").unwrap();
+        organization["spec"]["crossplane"]["resourceRefs"].as_array_mut().unwrap().push(json!({
+            "apiVersion": ORGANIZATIONS, "kind": "OrganizationalUnit", "name": "ou-never",
+        }));
+        organization["status"]["conditions"][0] = json!({ "type": "Synced", "status": "False", "reason": "ReconcileError", "message": "cannot compose resources" });
+        let report = check(&cluster, &output(&result)).unwrap();
+        assert_eq!(report.xrs[0].problems, [
+            "Foundation/acme > Organization/acme: Synced is False: cannot compose resources",
+            "Foundation/acme > Organization/acme: composes OrganizationalUnit/ou-never, which is not in the cluster",
+        ]);
+        // Every other generated XR was never applied.
+        assert!(report.xrs.len() > 1);
+        for xr in &report.xrs[1..] {
+            assert_eq!(xr.problems, [format!("{}: not in the cluster; apply {} first", xr.xr, xr.manifest)]);
+        }
+        let markdown = report.markdown();
+        assert!(markdown.contains("### Problems\n\n- Foundation/acme > Organization/acme: Synced is False: cannot compose resources"), "{markdown}");
+    }
+
+    #[test]
+    fn running_provider_controllers_are_named() {
+        let result = demo();
+        let mut cluster = cluster_with(&result, Vec::new());
+        let pod = |name: &str, labels: Value, phase: &str| json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": name, "namespace": "crossplane-system", "labels": labels },
+            "status": { "phase": phase },
+        });
+        cluster.objects.push(pod("crossplane-abc", json!({ "app": "crossplane" }), "Running"));
+        cluster.objects.push(pod("function-go-templating-1", json!({ "pkg.crossplane.io/function": "function-go-templating" }), "Running"));
+        let report = check(&cluster, &output(&result)).unwrap();
+        assert_eq!(report.provider_pods, Vec::<String>::new());
+        assert!(report.markdown().contains("**Provider controllers running when this was read:** none, so no managed resource can have been observed"));
+
+        cluster.objects.push(pod("provider-aws-ec2-1", json!({ "pkg.crossplane.io/provider": "provider-aws-ec2" }), "Running"));
+        cluster.objects.push(pod("provider-aws-iam-0", json!({ "pkg.crossplane.io/provider": "provider-aws-iam" }), "Succeeded"));
+        let report = check(&cluster, &output(&result)).unwrap();
+        assert_eq!(report.provider_pods, ["provider-aws-ec2-1"]);
+    }
+
+    /// The plan check's findings for the resources of [`every_outcome`], as
+    /// `report.json` holds them.
+    fn plan(resources: Vec<(&str, &str, &str, Vec<&str>)>) -> Value {
+        let resources: Vec<Value> = resources
+            .into_iter()
+            .map(|(kind, name, status, paths)| json!({
+                "owner": "Foundation/acme > Organization/acme",
+                "kind": kind,
+                "name": name,
+                "resourceName": name,
+                // As the plan check writes the demo's: only the provider
+                // configs the Foundation composes may write.
+                "managementPolicies": if name == "acme-pc-audit" { json!(["*"]) } else { json!(["Observe"]) },
+                "status": status,
+                "differences": paths.into_iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+            }))
+            .collect();
+        json!({ "xrs": [{ "xr": "Foundation/acme", "resources": resources }] })
+    }
+
+    #[test]
+    fn every_resource_the_plan_check_and_the_cluster_disagree_on_is_listed() {
+        let result = demo();
+        let mut scan = output(&result);
+        assert!(check(&cluster_with(&result, every_outcome()), &scan).unwrap().plan.is_none(), "no plan, no comparison");
+
+        scan.report["plan"] = plan(vec![
+            ("OrganizationalUnit", "ou-security", "adopted-exact", vec![]),
+            // The scan read `Workloads`; the provider observed `workloads`.
+            ("OrganizationalUnit", "ou-workloads", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-gone", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-infrastructure", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-prod", "adopted-with-differences", vec!["spec.forProvider.name"]),
+            ("Account", "audit", "not-observe-only", vec![]),
+            // Outside AWS to the plan check, whatever its policies: `[*]`
+            // here and in the cluster, so the two agree.
+            ("Object", "acme-pc-audit", "outside-aws", vec![]),
+            ("Object", "acme-watch", "outside-aws", vec![]),
+            // Rendered offline, never composed.
+            ("Account", "network", "adopted-exact", vec![]),
+        ]);
+        let report = check(&cluster_with(&result, every_outcome()), &scan).unwrap();
+        let plan = report.plan.as_ref().unwrap();
+        // ou-prod and ou-infrastructure have no verdict in the cluster.
+        assert_eq!((plan.compared, plan.agree, plan.not_observed), (6, 4, 2));
+        let found: Vec<(&str, &str, &str)> = plan
+            .disagreements
+            .iter()
+            .map(|d| (d.resource_name.as_str(), d.plan.as_str(), d.cluster.as_str()))
+            .collect();
+        assert_eq!(found, [
+            ("ou-workloads", "adopted-exact", "observed-with-differences"),
+            ("ou-gone", "adopted-exact", "not-found"),
+            ("scp", "absent", "unknown-kind"),
+            ("network", "adopted-exact", "absent"),
+        ]);
+        assert_eq!(plan.disagreements[0].what, "the plan check proved it exact; the provider observed other values for `spec.forProvider.name`");
+        assert_eq!(plan.disagreements[3].what, "the plan check rendered it; the cluster composed no such resource");
+        let markdown = report.markdown();
+        assert!(markdown.contains("the cluster has a verdict on 6 and the two agree on 4. 2 were not observed, so there is nothing to compare. They disagree on 4:"), "{markdown}");
+        assert!(markdown.contains("| `OrganizationalUnit` | adopted-exact | observed-with-differences | 1 | `ou-workloads` under Foundation/acme > Organization/acme |"), "{markdown}");
+    }
+
+    #[test]
+    fn differences_at_other_fields_are_a_disagreement_and_the_same_fields_are_not() {
+        let result = demo();
+        let mut scan = output(&result);
+        scan.report["plan"] = plan(vec![("OrganizationalUnit", "ou-workloads", "adopted-with-differences", vec!["spec.forProvider.name"])]);
+        let resources = || vec![every_outcome().remove(1)];
+        let report = check(&cluster_with(&result, resources()), &scan).unwrap();
+        assert_eq!(report.plan.as_ref().unwrap().disagreements, Vec::new());
+
+        scan.report["plan"] = plan(vec![("OrganizationalUnit", "ou-workloads", "adopted-with-differences", vec!["spec.forProvider.tags.team"])]);
+        let report = check(&cluster_with(&result, resources()), &scan).unwrap();
+        assert_eq!(
+            report.plan.unwrap().disagreements[0].what,
+            "both report differences, at other fields: only the plan check at [`spec.forProvider.tags.team`], only the cluster at [`spec.forProvider.name`]"
+        );
+    }
+
+    /// Tier 1 of the final check, without AWS: what real Crossplane composes
+    /// from a scan's output while no provider observes anything, against
+    /// what the plan check's renderer composes from the same packages when
+    /// nothing is observed either. They must be the same managed resources,
+    /// with the same policies and external names.
+    ///
+    /// ```text
+    /// scripts/scan-check.sh up      --kubeconfig <file> --output <scan dir> --packages-dir <dir> --package <dir>...
+    /// scripts/scan-check.sh offline --kubeconfig <file> --output <scan dir>
+    /// HOPS_SCAN_CHECK_OUTPUT=<scan dir> HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
+    ///   cargo test --bin hops-cli scan::cluster::check::tests::crossplane_composes -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs Docker, crossplane, the packages, and HOPS_SCAN_CHECK_OUTPUT: a scan output `hops scan check cluster` reported on with no provider running"]
+    fn crossplane_composes_what_the_plan_check_renders_before_anything_is_observed() {
+        use crate::commands::scan::verify::expand::{Driver, MAX_PASSES};
+        use crate::commands::scan::verify::render::CrossplaneRender;
+        use crate::commands::scan::verify::testing::{package_overrides, packages_dir};
+
+        let root = std::path::PathBuf::from(std::env::var("HOPS_SCAN_CHECK_OUTPUT").expect("set HOPS_SCAN_CHECK_OUTPUT"));
+        let scan = ScanOutput::load(&root).unwrap();
+        let cluster: Value = serde_json::from_str(&std::fs::read_to_string(root.join("report/cluster.json")).unwrap()).unwrap();
+        assert_eq!(cluster["providerPods"], json!([]), "a provider was running: this compares what is composed before anything is observed");
+
+        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
+        let renderer = CrossplaneRender::new().unwrap();
+        // Nothing is observed: no provider runs, of AWS or of anything else.
+        let unobserved = |_: &Value, _: &[Value]| None;
+        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &unobserved, max_passes: MAX_PASSES };
+        let expansions: Vec<_> = scan.manifests.iter().map(|(_, manifest)| driver.expand(manifest)).collect();
+        let mut rendered = Vec::new();
+        for expansion in &expansions {
+            assert_eq!(expansion.problems, Vec::<String>::new());
+            plan::rendered(expansion, &label(&expansion.xr), &mut rendered);
+        }
+        // Owner, kind, composition resource name, name, policies, external name.
+        type Row = (String, String, String, String, String, String);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let from_render: BTreeSet<Row> = rendered
+            .iter()
+            .map(|(owner, resource)| {
+                let annotations = &resource["metadata"]["annotations"];
+                (
+                    owner.clone(),
+                    text(&resource["kind"]),
+                    text(&annotations[RESOURCE_NAME_ANNOTATION]),
+                    text(&resource["metadata"]["name"]),
+                    policies_of(resource).join(","),
+                    text(&annotations["crossplane.io/external-name"]),
+                )
+            })
+            .collect();
+        let from_cluster: BTreeSet<Row> = cluster["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                let policies: Vec<String> = finding["managementPolicies"].as_array().unwrap().iter().map(text).collect();
+                (
+                    text(&finding["owner"]),
+                    text(&finding["kind"]),
+                    text(&finding["resourceName"]),
+                    text(&finding["name"]),
+                    policies.join(","),
+                    text(&finding["externalName"]),
+                )
+            })
+            .collect();
+        println!("rendered with nothing observed: {} managed resources; composed in the cluster: {}", from_render.len(), from_cluster.len());
+        for row in from_render.difference(&from_cluster) {
+            println!("only rendered: {row:?}");
+        }
+        for row in from_cluster.difference(&from_render) {
+            println!("only in the cluster: {row:?}");
+        }
+        assert!(from_render == from_cluster, "the cluster and the renderer compose different managed resources; see above");
+    }
+
+    #[test]
+    fn the_report_reads_as_markdown_and_serializes() {
+        let result = demo();
+        let report = check(&cluster_with(&result, every_outcome()), &output(&result)).unwrap();
+        let markdown = report.markdown();
+        for expected in [
+            "Read from the cluster `kind-hops-scan-check-test`.",
+            "| Observed in the cluster with zero differences | 1 |",
+            "**Observe-only:** 2 of 9 managed resources are NOT observe-only; they are listed below, and this check fails.",
+            "| Observed, nothing differs | 1 |",
+            "| Not observe-only | 2 |",
+            "| `Foundation/acme` | `foundation/acme.yaml` | True | True | 2 | 9 | 0 |",
+            "### Not observe-only",
+            "- 1 `Account` (`audit`, under Foundation/acme > Organization/acme): managementPolicies is [Observe, Update]",
+            "- 1 `Object` (`acme-pc-audit`, under Foundation/acme > Organization/acme): managementPolicies is [*]; it writes to a cluster, not to AWS",
+            "### Not found by its provider",
+            "| `OrganizationalUnit` | `spec.forProvider.name` | 1 | `ou-workloads` | `\"Workloads\"` | `\"workloads\"` |",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["headline"]["observedExact"], 1);
+        assert_eq!(json["resources"][1]["outcome"], "observed-with-differences");
+        assert_eq!(json["resources"][1]["differences"][0]["live"], "workloads");
+        assert_eq!(json["resources"][0]["live"]["id"], "ou-demo-security");
+        assert_eq!(json["providerPods"], json!([]));
+    }
+}
