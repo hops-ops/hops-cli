@@ -28,6 +28,7 @@ pub struct Set {
     customer: Vec<Value>,
     inline: String,
     boundary: Option<Value>,
+    tags: Vec<Value>,
     /// (account id, USER or GROUP, principal id)
     assignments: Vec<(String, String, String)>,
 }
@@ -61,6 +62,18 @@ impl Set {
 
     pub fn boundary(&mut self, managed_policy_arn: &str) -> &mut Self {
         self.boundary = Some(json!({ "ManagedPolicyArn": managed_policy_arn }));
+        self
+    }
+
+    pub fn customer_boundary(&mut self, name: &str, path: &str) -> &mut Self {
+        self.boundary = Some(json!({
+            "CustomerManagedPolicyReference": { "Name": name, "Path": path },
+        }));
+        self
+    }
+
+    pub fn tag(&mut self, key: &str, value: &str) -> &mut Self {
+        self.tags.push(json!({ "Key": key, "Value": value }));
         self
     }
 
@@ -173,6 +186,7 @@ impl Store {
             customer: Vec::new(),
             inline: String::new(),
             boundary: None,
+            tags: Vec::new(),
             assignments: Vec::new(),
         });
         self.sets.last_mut().expect("just pushed")
@@ -243,6 +257,7 @@ impl Store {
                     "PermissionsBoundary not found",
                 ),
             }
+            aws.answer(instance.tags(&set.arn), json!({ "Tags": set.tags }));
             let accounts: BTreeSet<&str> = set
                 .assignments
                 .iter()
@@ -276,8 +291,8 @@ impl Store {
 }
 
 /// The `--demo` organization's Identity Center: local groups and users next
-/// to ones an identity provider provisions, tidy permission sets, and the
-/// untidy corners that do not fit the Foundation.
+/// to ones an identity provider provisions, permission sets in the shapes
+/// real ones have, and the corner that still does not fit the Foundation.
 pub fn demo(aws: &mut MemoryAws) {
     const MANAGEMENT: &str = "111111111111";
     const ADMINS: &str = "94a8f4c8-1001-7041-a3b2-6f0d1c2e3a01";
@@ -291,19 +306,10 @@ pub fn demo(aws: &mut MemoryAws) {
     const CAROL: &str = "c4d8a4e8-2003-70b3-8c1d-5e7f9a0b1c03";
     const DAVE: &str = "c4d8a4e8-2004-70b3-8c1d-5e7f9a0b1c04";
     const ERIN: &str = "c4d8a4e8-2005-70b3-8c1d-5e7f9a0b1c05";
+    const FRANK: &str = "c4d8a4e8-2006-70b3-8c1d-5e7f9a0b1c06";
+    const DEPLOYER: &str = "c4d8a4e8-2007-70b3-8c1d-5e7f9a0b1c07";
 
-    // The scan asks which regions the management account has when it is given
-    // none; the instance is in the first, the second has none.
-    aws.answer(
-        AwsCall::new("ec2", "describe-regions")
-            .account(MANAGEMENT)
-            .region("us-east-1"),
-        json!({ "Regions": DEMO_REGIONS.iter().map(|region| json!({
-            "Endpoint": format!("ec2.{region}.amazonaws.com"),
-            "RegionName": region,
-            "OptInStatus": "opt-in-not-required",
-        })).collect::<Vec<_>>() }),
-    );
+    // The instance is in the first region; the second has none.
     for region in &DEMO_REGIONS[1..] {
         aws.answer(
             list_instances(MANAGEMENT, region),
@@ -319,11 +325,11 @@ pub fn demo(aws: &mut MemoryAws) {
         false,
     );
     store.group(DEVELOPERS, "Developers", "", false);
-    // Provisioned by the identity provider. Auditors is assigned access,
-    // Marketing is not.
+    // Provisioned by the identity provider: out of scope, whether access is
+    // assigned to them (Auditors) or not (Marketing).
     store.group(AUDITORS, "Auditors", "Internal audit", true);
     store.group(MARKETING, "Marketing", "", true);
-    // A name the package templates would not write back as the same text.
+    // A name that is not plain text to YAML.
     store.group(ON_CALL, "Ops: On-Call", "", false);
 
     store.user(ALICE, "alice@acme.example", "Alice", "Nguyen", false);
@@ -340,6 +346,24 @@ pub fn demo(aws: &mut MemoryAws) {
     }));
     // Provisioned by the identity provider, but put into a local group in AWS.
     store.user(ERIN, "erin@acme.example", "Erin", "Castillo", true);
+    // Two email addresses: the one shape the provider's User cannot hold.
+    store.raw_user(json!({
+        "UserId": FRANK,
+        "UserName": "frank@acme.example",
+        "DisplayName": "Frank Moreau",
+        "Name": { "GivenName": "Frank", "FamilyName": "Moreau" },
+        "Emails": [
+            { "Value": "frank@acme.example", "Type": "work", "Primary": true },
+            { "Value": "frank@moreau.example", "Type": "home", "Primary": false },
+        ],
+        "IdentityStoreId": store.instance.identity_store_id,
+    }));
+    // Created through the API with a user name and nothing else.
+    store.raw_user(json!({
+        "UserId": DEPLOYER,
+        "UserName": "svc-deploy",
+        "IdentityStoreId": store.instance.identity_store_id,
+    }));
 
     store.member("e4f8b4a8-3001-70c4-9d2e-7a9b1c3d5e01", ADMINS, ALICE);
     store.member("e4f8b4a8-3002-70c4-9d2e-7a9b1c3d5e02", DEVELOPERS, ALICE);
@@ -348,14 +372,17 @@ pub fn demo(aws: &mut MemoryAws) {
     store.member("e4f8b4a8-3005-70c4-9d2e-7a9b1c3d5e05", DEVELOPERS, DAVE);
     store.member("e4f8b4a8-3006-70c4-9d2e-7a9b1c3d5e06", DEVELOPERS, ERIN);
     store.member("e4f8b4a8-3007-70c4-9d2e-7a9b1c3d5e07", ON_CALL, ALICE);
+    store.member("e4f8b4a8-3008-70c4-9d2e-7a9b1c3d5e08", DEVELOPERS, FRANK);
 
-    // Tidy: one group in four accounts, two of them outside the Foundation
-    // (the management account, and Legacy App under the root). Untidy: an
-    // assignment left behind by a deleted group.
+    // One group in four accounts, two of them outside the Foundation (the
+    // management account and Legacy App), tags, and an assignment left
+    // behind by a deleted group.
     store
         .set("AdministratorAccess", "Full administrator access")
         .session("PT4H")
         .managed("arn:aws:iam::aws:policy/AdministratorAccess")
+        .tag("Team", "Platform: SRE")
+        .tag("CostCenter", "1234")
         .assign(MANAGEMENT, "GROUP", ADMINS)
         .assign("222222222222", "GROUP", ADMINS)
         .assign("444444444444", "GROUP", ADMINS)
@@ -363,7 +390,7 @@ pub fn demo(aws: &mut MemoryAws) {
         .assign("555555555555", "GROUP", DELETED_GROUP);
 
     // An identity provider's group in four accounts, plus one user in a fifth:
-    // not a grid, so the user's assignment does not fit.
+    // not every principal in every account.
     store
         .set("ReadOnlyAccess", "Read-only access for audits")
         .session("PT8H")
@@ -387,18 +414,19 @@ pub fn demo(aws: &mut MemoryAws) {
         .assign("777777777777", "GROUP", AUDITORS)
         .assign("999999999999", "USER", BOB);
 
-    // A group and a user, both in the same two accounts: a grid.
+    // A group and a user, both in the same two accounts, under a boundary
+    // that is a customer managed policy.
     store
         .set("DeveloperAccess", "Day-to-day developer access")
         .managed("arn:aws:iam::aws:policy/PowerUserAccess")
         .customer("DeveloperGuardrails", "/acme/")
+        .customer_boundary("DeveloperBoundary", "/acme/")
         .assign("888888888888", "GROUP", DEVELOPERS)
         .assign("999999999999", "GROUP", DEVELOPERS)
         .assign("888888888888", "USER", BOB)
         .assign("999999999999", "USER", BOB);
 
-    // Shapes the package cannot write: no description, a permissions
-    // boundary, a relay state. Their assignments go with them.
+    // No description, a boundary that is an AWS managed policy, a relay state.
     store
         .set("Billing", "")
         .managed("arn:aws:iam::aws:policy/job-function/Billing")

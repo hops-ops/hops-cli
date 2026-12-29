@@ -11,43 +11,75 @@
 //!   management account; the delegated administrator for `sso.amazonaws.com`
 //!   is asked only when the management account could not be read.
 //! - Calls: one `list-instances` per region, two for groups and users, one per
-//!   group for its members, six per permission set, and one per (permission
+//!   group for its members, seven per permission set, and one per (permission
 //!   set, account it is provisioned in) for assignments. The last term is the
 //!   large one; it is the smallest that still sees assignments whose user or
 //!   group has been deleted, which a per-principal listing would miss.
-//! - Not read: tags, access control attributes, applications, trusted token
-//!   issuers. The package models none of them.
+//! - Not read: access control attributes, applications, trusted token
+//!   issuers, and what a user has beyond names and email addresses (title,
+//!   phone numbers, addresses, ...). The package writes none of them.
 //!
-//! ## What the Foundation can hold
+//! ## Which packages this is written for
 //!
-//! From `xrs/aws/foundation` (`200-identity-center`) and
-//! `xrs/aws/identity-center`:
-//! - A group is listed under a name the scan chooses (Kubernetes-safe and
-//!   unique); the live name goes in `displayName`. A user is keyed by its user
-//!   name, a permission set by its name, so those must make usable Kubernetes
-//!   names themselves.
-//! - A permission set always gets a description, never a relay state (the
-//!   Foundation does not pass one on) and never a permissions boundary (the
-//!   package has none).
-//! - A user always gets a display name, a given name and one primary work
-//!   email address.
-//! - Assignments of a permission set are a grid: every listed group and user
-//!   in every listed account. The Foundation does not pass on the package's
-//!   per-assignment list, so live assignments outside the largest grid do not
-//!   fit. An account outside the Foundation is listed by its id, which the
-//!   Foundation passes through unchanged.
-//! - A membership or assignment needs its user or group to be listed.
-//! - The templates write most strings unquoted, twice (Foundation, then
-//!   IdentityCenter). A value that YAML would read as anything but the same
-//!   string cannot be written; see [`renders_unquoted`].
+//! `xrs/aws/identity-center` at 48411ab and `xrs/aws/foundation` at 67a2868,
+//! both on the unreleased branch `feat/scan-import-identity-center`. A
+//! Foundation rendered by an older package ignores or misreads what is
+//! emitted here: `assignments`, `forProvider`, `permissionsBoundary`,
+//! `relayState`, and the empty `description`, `displayName` and `firstName`
+//! that mean "AWS has none".
+//!
+//! The Foundation passes groups, users and permission sets on as given, and
+//! the IdentityCenter templates write every value JSON-encoded, so any text
+//! AWS holds can be stated. What the templates write must equal what AWS
+//! holds; what they leave out is left alone. So every entry states:
+//! - Group: a key the scan chooses (it becomes a Kubernetes name), the live
+//!   name in `displayName`, the description when there is one.
+//! - User: `displayName` and `firstName` always, `""` for none (left out, the
+//!   package would make them up). `email` for one primary work address;
+//!   any other single address whole in `forProvider.emails`.
+//! - Permission set: `description` always, `""` for none. `forProvider.tags`
+//!   always, the live tags whole (left out, the package would add its own).
+//!   Relay state and permissions boundary when there is one.
+//! - User and permission set are keyed by their live name when that makes a
+//!   Kubernetes name no other entry gets. Otherwise by a key the scan
+//!   chooses, with the live name in `forProvider.userName` / `forProvider.name`.
+//!
+//! ## Account assignments
+//!
+//! Every assignment is written on its own, as `{accountId: <account id>,
+//! principal: {type, id}}`. The grid form (`assignToAccounts` with
+//! `assignToGroups` / `assignToUsers`) is not used, even when the live
+//! assignments are exactly a grid:
+//! - By id an assignment renders complete the first time. By name, a group is
+//!   resolved through its Group resource, a user only after the composition
+//!   has observed that user, and an account name only after the Organization
+//!   reports its id (until then the name itself is rendered as the target).
+//! - It needs nothing else to be in the Foundation: not the group an identity
+//!   provider owns, not a principal that has been deleted, not the account.
+//! - Its Kubernetes name is made of ids, which are unique. Names are not,
+//!   once the package has reduced them to letters and digits.
+//!
+//! The cost is size: one list entry per assignment (about 110 bytes as JSON),
+//! where a grid would name each account and principal once.
+//!
+//! ## What still does not fit
+//!
+//! - A user with more than one email address: the provider's User holds one.
+//! - A group without a display name: the package writes its key as the name.
+//! - A membership whose user and group keys join to the same name as another
+//!   membership's (`a-b` in `c`, `a` in `b-c`).
+//! - A permission set with two policies of one kind whose names reduce to the
+//!   same letters and digits: the package names each attachment after them.
+//! - A permission set, or anything in an instance, that could not be read.
 //!
 //! ## Users and groups an identity provider owns
 //!
 //! A user or group with `ExternalIds` was provisioned by an external identity
 //! provider (SCIM). The provider owns it and the members of its groups, so
-//! they are out of scope, with one exception: when an account assignment or a
-//! local group refers to such a user or group, the only way the package can
-//! refer to it is to list it, so it is listed as an observe-only import.
+//! they are out of scope; assignments to them are imported by id. One
+//! exception: such a user that is a member of a local group is listed, as an
+//! observe-only import, because the package writes a membership as a
+//! reference to its user.
 //! Assumption: a provider that sends no external id leaves no trace, and such
 //! principals look local.
 //!
@@ -57,6 +89,8 @@
 //!   read once, in its `PrimaryRegion` when AWS reports one.
 //! - Slugs are computed for ASCII the way the templates do. A non-ASCII letter
 //!   whose lowercase form is ASCII (the Kelvin sign) would slug differently.
+//! - `forProvider` relies on the last of two equal keys winning when the
+//!   rendered YAML is read (the package's own render tests assert it).
 
 mod demo;
 #[cfg(test)]
@@ -66,7 +100,7 @@ pub use demo::demo;
 
 use super::Scope;
 use crate::commands::scan::aws::AwsCall;
-use crate::commands::scan::core::{dns_label, observe_only, Ctx, MapCtx, Names, Resource};
+use crate::commands::scan::core::{observe_only, Ctx, MapCtx, Names, Resource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +118,7 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ),
     ("sso-admin", "get-inline-policy-for-permission-set"),
     ("sso-admin", "get-permissions-boundary-for-permission-set"),
+    ("sso-admin", "list-tags-for-resource"),
     ("sso-admin", "list-accounts-for-provisioned-permission-set"),
     ("sso-admin", "list-account-assignments"),
     ("identitystore", "list-groups"),
@@ -165,11 +200,18 @@ pub struct PermissionSet {
     pub managed_policies: Vec<String>,
     pub customer_managed_policies: Vec<PolicyRef>,
     pub inline_policy: String,
-    /// The boundary policy: an AWS managed policy ARN, or path and name of a
-    /// customer managed one.
-    pub permissions_boundary: Option<String>,
+    pub permissions_boundary: Option<Boundary>,
+    pub tags: BTreeMap<String, String>,
     /// False when one of the reads above got no answer.
     pub complete: bool,
+}
+
+/// A permissions boundary: an AWS managed policy, or a customer managed one
+/// by name and path.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Boundary {
+    pub managed_policy_arn: String,
+    pub customer_managed_policy: Option<PolicyRef>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -209,6 +251,13 @@ impl Instance {
         self.call("sso-admin", operation)
             .arg("--instance-arn", &self.arn)
             .arg("--permission-set-arn", permission_set_arn)
+    }
+
+    /// The tags of one permission set.
+    fn tags(&self, permission_set_arn: &str) -> AwsCall {
+        self.call("sso-admin", "list-tags-for-resource")
+            .arg("--instance-arn", &self.arn)
+            .arg("--resource-arn", permission_set_arn)
     }
 }
 
@@ -271,14 +320,21 @@ fn find_instances(ctx: &Ctx, account: &str, seen: &mut Vec<Instance>) -> bool {
     all_read
 }
 
-fn boundary_policy(boundary: &Value) -> Option<String> {
-    let managed = text(boundary, "ManagedPolicyArn");
-    if !managed.is_empty() {
-        return Some(managed);
+fn policy_ref(policy: &Value) -> PolicyRef {
+    PolicyRef {
+        name: text(policy, "Name"),
+        path: text(policy, "Path"),
     }
-    let reference = &boundary["CustomerManagedPolicyReference"];
-    let name = text(reference, "Name");
-    (!name.is_empty()).then(|| format!("{}{name}", text(reference, "Path")))
+}
+
+fn boundary(answer: &Value) -> Option<Boundary> {
+    let managed_policy_arn = text(answer, "ManagedPolicyArn");
+    let customer = policy_ref(&answer["CustomerManagedPolicyReference"]);
+    let customer_managed_policy = (!customer.name.is_empty()).then_some(customer);
+    (!managed_policy_arn.is_empty() || customer_managed_policy.is_some()).then_some(Boundary {
+        managed_policy_arn,
+        customer_managed_policy,
+    })
 }
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
@@ -396,7 +452,7 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         ));
         let inline = ctx.read(instance.set("get-inline-policy-for-permission-set", arn));
         let boundary_call = instance.set("get-permissions-boundary-for-permission-set", arn);
-        let boundary = match ctx.try_read(&boundary_call) {
+        let bound = match ctx.try_read(&boundary_call) {
             Ok(answer) => Some(answer["PermissionsBoundary"].clone()),
             // Having no boundary is an answer, not a failed read.
             Err(error) if error.code == "ResourceNotFoundException" => Some(Value::Null),
@@ -405,6 +461,7 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
                 None
             }
         };
+        let tags = ctx.read(instance.tags(arn));
         let details = described
             .as_ref()
             .map_or(&Value::Null, |answer| &answer["PermissionSet"]);
@@ -420,23 +477,25 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
                 .collect(),
             customer_managed_policies: items(&customer, "CustomerManagedPolicyReferences")
                 .iter()
-                .map(|policy| PolicyRef {
-                    name: text(policy, "Name"),
-                    path: text(policy, "Path"),
-                })
+                .map(policy_ref)
                 .collect(),
             inline_policy: inline
                 .as_ref()
                 .map(|answer| text(answer, "InlinePolicy"))
                 .unwrap_or_default(),
-            permissions_boundary: boundary.as_ref().and_then(boundary_policy),
+            permissions_boundary: bound.as_ref().and_then(boundary),
+            tags: items(&tags, "Tags")
+                .iter()
+                .map(|tag| (text(tag, "Key"), text(tag, "Value")))
+                .collect(),
             // A listed permission set always has a description to read; an
             // answer without one (an empty `{}`) is not a read of it.
             complete: details.is_object()
                 && managed.is_some()
                 && customer.is_some()
                 && inline.is_some()
-                && boundary.is_some(),
+                && bound.is_some()
+                && tags.is_some(),
         };
 
         let accounts = ctx.read(instance.set("list-accounts-for-provisioned-permission-set", arn));
@@ -490,53 +549,36 @@ fn slug(text: &str, replacement: &str) -> String {
     slug
 }
 
+/// The templates end Kubernetes names with slugs, and a name must end with a
+/// letter or digit.
 fn ends_clean(text: &str) -> bool {
     text.chars()
         .last()
         .is_some_and(|ch| ch.is_ascii_alphanumeric())
 }
 
-/// The templates put slugs into Kubernetes label values and object names.
-fn label(slug: &str) -> bool {
-    slug.len() <= 63 && slug.starts_with(|ch: char| ch.is_ascii_alphanumeric()) && ends_clean(slug)
-}
-
-/// Whether `key: {{ value }}`, written without quotes, is read back as the
-/// same string. Checked with a YAML 1.2 parser, plus the YAML 1.1 words and
-/// number-like forms (`yes`, `1_000`, `12:30`, `2024-01-01`) that the Go
-/// parser behind the templates also turns into something else. Errs on the
-/// side of "no".
-fn renders_unquoted(value: &str) -> bool {
-    let parsed = serde_yaml::from_str::<BTreeMap<String, Value>>(&format!("k: {value}\n"));
-    let same = matches!(
-        &parsed,
-        Ok(map) if map.len() == 1 && map.get("k").and_then(Value::as_str) == Some(value)
-    );
-    let word = ["y", "n", "yes", "no", "on", "off"].contains(&value.to_ascii_lowercase().as_str());
-    let number = value.starts_with(|ch: char| ch.is_ascii_digit() || "+-.".contains(ch))
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit() || "xXoO_.:+-".contains(ch));
-    same && !word && !number
-}
-
-fn plain(what: &str, value: &str) -> Result<(), String> {
-    if renders_unquoted(value) {
-        Ok(())
+/// The key a user or permission set is listed under: `live`, its name in AWS,
+/// when the package would make a Kubernetes name of it that no entry before
+/// it got. Otherwise a key of the scan's choosing, which the caller writes
+/// together with the live name in `forProvider`.
+///
+/// `names` hands out unique Kubernetes-safe names. Every key's slug is the
+/// name `names` gave it, so no two keys of one list slug the same.
+fn key(names: &mut Names, id: &str, live: &str, fallback_prefix: &str) -> String {
+    let name = names.assign(id, live, fallback_prefix);
+    if slug(live, "-") == name {
+        live.to_string()
     } else {
-        Err(format!(
-            "its {what} \"{value}\" would not survive the package templates, which write it without quotes"
-        ))
+        name
     }
 }
 
 fn group_fits(group: &Group) -> Result<(), String> {
     if group.display_name.is_empty() {
-        return Err("has no display name; the package always writes one".to_string());
-    }
-    plain("display name", &group.display_name)?;
-    if !group.description.is_empty() {
-        plain("description", &group.description)?;
+        return Err(
+            "has no display name; the package always writes one (the group's key in its place)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -545,36 +587,13 @@ fn user_fits(user: &User) -> Result<(), String> {
     if user.user_name.is_empty() {
         return Err("has no user name".to_string());
     }
-    plain("user name", &user.user_name)?;
-    if !label(&slug(&user.user_name, "-")) {
+    if user.emails.len() > 1 {
         return Err(format!(
-            "its user name \"{}\" does not make a Kubernetes name (at most 63 characters, starting and ending with a letter or digit)",
-            user.user_name
+            "has {} email addresses; the provider's User resource holds one",
+            user.emails.len()
         ));
     }
-    if user.display_name.is_empty() {
-        return Err("has no display name; the package always writes one".to_string());
-    }
-    plain("display name", &user.display_name)?;
-    if user.given_name.is_empty() {
-        return Err(
-            "has no given name; the package would write the display name in its place".to_string(),
-        );
-    }
-    plain("given name", &user.given_name)?;
-    if !user.family_name.is_empty() {
-        plain("family name", &user.family_name)?;
-    }
-    match user.emails.as_slice() {
-        [] => Err("has no email address; a Foundation user must have one".to_string()),
-        [email] if email.kind == "work" && email.primary => plain("email address", &email.value),
-        [email] => Err(format!(
-            "its email address is not marked as the primary work address (type {}, primary {}); the package always writes it that way",
-            if email.kind.is_empty() { "missing".to_string() } else { format!("\"{}\"", email.kind) },
-            email.primary
-        )),
-        _ => Err("has more than one email address; a Foundation user has one".to_string()),
-    }
+    Ok(())
 }
 
 fn set_fits(set: &PermissionSet) -> Result<(), String> {
@@ -583,49 +602,25 @@ fn set_fits(set: &PermissionSet) -> Result<(), String> {
             "some of its details could not be read, so it cannot be written exactly".to_string(),
         );
     }
-    plain("name", &set.name)?;
-    if !label(&slug(&set.name, "-")) {
-        return Err(format!(
-            "its name \"{}\" does not make a Kubernetes name (it must start and end with a letter or digit)",
-            set.name
-        ));
-    }
-    if set.description.is_empty() {
-        return Err("has no description; the package always writes one".to_string());
-    }
-    plain("description", &set.description)?;
-    plain("session duration", &set.session_duration)?;
-    if !set.relay_state.is_empty() {
-        return Err(
-            "has a relay state, which the Foundation does not pass on to the permission set"
-                .to_string(),
-        );
-    }
-    if let Some(boundary) = &set.permissions_boundary {
-        return Err(format!(
-            "has a permissions boundary ({boundary}); the package has no permissions boundary"
-        ));
+    if set.name.is_empty() {
+        return Err("has no name".to_string());
     }
     // The package names each attachment after its policy; two that get the
     // same name would be one resource.
     let mut attachments = BTreeSet::new();
     for arn in &set.managed_policies {
-        let key = slug(arn.rsplit('/').next().unwrap_or(arn), "").replace('-', "");
-        if key.is_empty() || !attachments.insert(format!("managed/{key}")) {
+        let name = slug(arn.rsplit('/').next().unwrap_or(arn), "").replace('-', "");
+        if name.is_empty() || !attachments.insert(format!("managed/{name}")) {
             return Err(format!(
-                "its managed policy {arn} gets no name of its own in the package"
+                "its managed policy {arn} gets no name of its own in the package, which names an attachment after the letters and digits of the policy's name"
             ));
         }
     }
     for policy in &set.customer_managed_policies {
-        plain("customer managed policy name", &policy.name)?;
-        if !policy.path.is_empty() {
-            plain("customer managed policy path", &policy.path)?;
-        }
-        let key = slug(&policy.name, "");
-        if !ends_clean(&key) || !attachments.insert(format!("customer/{key}")) {
+        let name = slug(&policy.name, "");
+        if !ends_clean(&name) || !attachments.insert(format!("customer/{name}")) {
             return Err(format!(
-                "its customer managed policy {} gets no name of its own in the package",
+                "its customer managed policy {} gets no name of its own in the package, which names an attachment after the letters, digits and hyphens of the policy's name",
                 policy.name
             ));
         }
@@ -633,30 +628,114 @@ fn set_fits(set: &PermissionSet) -> Result<(), String> {
     Ok(())
 }
 
-/// The largest grid of accounts and principals in which every principal is
-/// assigned in every account: the only shape the Foundation can write.
-///
-/// A heuristic, not the optimum (which is NP-hard): it tries the account set
-/// of each principal, together with every principal assigned in all of those
-/// accounts. Exact whenever the assignments already are one grid.
-fn largest_grid<'a, P: Ord + Clone>(
-    accounts_of: &BTreeMap<P, BTreeSet<&'a str>>,
-) -> (BTreeSet<&'a str>, BTreeSet<P>) {
-    let mut best = (BTreeSet::new(), BTreeSet::new());
-    for accounts in accounts_of.values() {
-        let principals: BTreeSet<P> = accounts_of
-            .iter()
-            .filter(|(_, theirs)| theirs.is_superset(accounts))
-            .map(|(principal, _)| principal.clone())
-            .collect();
-        if accounts.len() * principals.len() > best.0.len() * best.1.len() {
-            best = (accounts.clone(), principals);
-        }
+fn policy(policy: &PolicyRef) -> Value {
+    if policy.path.is_empty() {
+        json!({ "name": policy.name })
+    } else {
+        json!({ "name": policy.name, "path": policy.path })
     }
-    best
 }
 
-const IDP_OWNED: &str = "is provisioned by an external identity provider (SCIM), which owns it; no account assignment or local group refers to it";
+/// A user's entry, without its memberships.
+fn user_entry(user: &User, key: &str) -> Value {
+    let mut entry = json!({
+        "username": key,
+        // Always stated: left out, the package makes them up from the other
+        // names. Empty means AWS has none.
+        "displayName": user.display_name,
+        "firstName": user.given_name,
+        "externalName": user.id,
+        "managementPolicies": observe_only(),
+    });
+    if !user.family_name.is_empty() {
+        entry["lastName"] = json!(user.family_name);
+    }
+    let mut for_provider = Map::new();
+    if key != user.user_name {
+        for_provider.insert("userName".to_string(), json!(user.user_name));
+    }
+    match user.emails.first() {
+        None => {}
+        // What the package writes for `email`: the primary work address.
+        Some(email) if email.kind == "work" && email.primary && !email.value.is_empty() => {
+            entry["email"] = json!(email.value);
+        }
+        Some(email) => {
+            let mut emails = Map::new();
+            if !email.value.is_empty() {
+                emails.insert("value".to_string(), json!(email.value));
+            }
+            if !email.kind.is_empty() {
+                emails.insert("type".to_string(), json!(email.kind));
+            }
+            if email.primary {
+                emails.insert("primary".to_string(), json!(true));
+            }
+            for_provider.insert("emails".to_string(), Value::Object(emails));
+        }
+    }
+    if !for_provider.is_empty() {
+        entry["forProvider"] = Value::Object(for_provider);
+    }
+    entry
+}
+
+/// A permission set's entry, without its assignments.
+fn set_entry(set: &PermissionSet, key: &str, instance: &Instance) -> Value {
+    let mut for_provider = Map::new();
+    // Always stated, empty for none: left out, the package writes tags of its own.
+    for_provider.insert("tags".to_string(), json!(set.tags));
+    if key != set.name {
+        for_provider.insert("name".to_string(), json!(set.name));
+    }
+    let mut entry = json!({
+        "name": key,
+        // Always stated: left out, the package writes a description of its
+        // own. Empty means AWS has none.
+        "description": set.description,
+        // The provider imports a permission set by its ARN and its instance's.
+        "externalName": format!("{},{}", set.arn, instance.arn),
+        "managementPolicies": observe_only(),
+        "assignmentManagementPolicies": observe_only(),
+        "forProvider": for_provider,
+    });
+    if !set.session_duration.is_empty() {
+        entry["sessionDuration"] = json!(set.session_duration);
+    }
+    if !set.relay_state.is_empty() {
+        entry["relayState"] = json!(set.relay_state);
+    }
+    if !set.managed_policies.is_empty() {
+        entry["managedPolicies"] = json!(set.managed_policies);
+    }
+    if !set.customer_managed_policies.is_empty() {
+        entry["customerManagedPolicies"] =
+            set.customer_managed_policies.iter().map(policy).collect();
+    }
+    if !set.inline_policy.is_empty() {
+        entry["inlinePolicy"] = json!(set.inline_policy);
+    }
+    if let Some(boundary) = &set.permissions_boundary {
+        let mut written = Map::new();
+        if !boundary.managed_policy_arn.is_empty() {
+            written.insert(
+                "managedPolicyArn".to_string(),
+                json!(boundary.managed_policy_arn),
+            );
+        }
+        if let Some(reference) = &boundary.customer_managed_policy {
+            written.insert(
+                "customerManagedPolicyReference".to_string(),
+                policy(reference),
+            );
+        }
+        entry["permissionsBoundary"] = Value::Object(written);
+    }
+    entry
+}
+
+const IDP_OWNED_GROUP: &str = "is provisioned by an external identity provider (SCIM), which owns it and its members; account assignments to it are imported by its id";
+const IDP_OWNED_USER: &str = "is provisioned by an external identity provider (SCIM), which owns it; no local group has it as a member, and account assignments to it are imported by its id";
 
 pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let idc = &inventory.identity_center;
@@ -718,41 +797,29 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         .map(|user| (user.id.as_str(), user))
         .collect();
     let is_external_group = |id: &str| groups_by_id.get(id).is_some_and(|group| group.external);
-
-    // What AWS-side access refers to: the principals of account assignments
-    // and the members of local groups.
-    let referred: BTreeSet<&str> = idc
-        .assignments
+    // A membership is written as a reference to its user, so a member of a
+    // local group has to be listed whoever provisioned it.
+    let local_members: BTreeSet<&str> = idc
+        .memberships
         .iter()
-        .map(|assignment| assignment.principal_id.as_str())
-        .chain(
-            idc.memberships
-                .iter()
-                .filter(|membership| !is_external_group(&membership.group_id))
-                .map(|membership| membership.user_id.as_str()),
-        )
+        .filter(|membership| !is_external_group(&membership.group_id))
+        .map(|membership| membership.user_id.as_str())
         .collect();
 
-    // Groups. Group id -> the name it is listed under.
+    // Groups. Group id -> the key it is listed under.
     let mut names = Names::default();
-    let mut group_names: BTreeMap<&str, String> = BTreeMap::new();
+    let mut group_keys: BTreeMap<&str, String> = BTreeMap::new();
     let mut groups = Vec::new();
     for group in &idc.groups {
         let resource = at("identitystore:group", &group.id).named(&group.display_name);
-        if group.external && !referred.contains(group.id.as_str()) {
-            out.ledger.out_of_scope(resource, IDP_OWNED);
+        if group.external {
+            out.ledger.out_of_scope(resource, IDP_OWNED_GROUP);
         } else if let Err(reason) = group_fits(group) {
             out.ledger.misfit(resource, reason);
         } else {
-            // The Foundation writes this name without quotes too, and `on`
-            // or `2024` would not stay text.
-            let preferred = match dns_label(&group.display_name) {
-                Some(label) if !renders_unquoted(&label) => format!("group-{label}"),
-                _ => group.display_name.clone(),
-            };
-            let name = names.assign(&group.id, &preferred, "group");
+            let key = names.assign(&group.id, &group.display_name, "group");
             let mut entry = json!({
-                "name": name,
+                "name": key,
                 "displayName": group.display_name,
                 "externalName": group.id,
                 "managementPolicies": observe_only(),
@@ -761,42 +828,31 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 entry["description"] = json!(group.description);
             }
             groups.push(entry);
-            group_names.insert(&group.id, name);
+            group_keys.insert(&group.id, key);
             out.ledger
                 .adopted(resource, &foundation, "spec.identityCenter.groups");
         }
     }
 
-    // Users. The package derives Kubernetes names from the user name in two
-    // ways (other characters become `-`, or are dropped); both must be unique.
-    let mut listed_users: BTreeMap<&str, &User> = BTreeMap::new();
-    let mut user_slugs = BTreeSet::new();
+    // Users. User id -> the key it is listed under.
+    let mut names = Names::default();
+    let mut user_keys: BTreeMap<&str, String> = BTreeMap::new();
     for user in &idc.users {
         let resource = at("identitystore:user", &user.id).named(&user.user_name);
-        let slugs = [
-            slug(&user.user_name, "-"),
-            format!("/{}", slug(&user.user_name, "")),
-        ];
-        if user.external && !referred.contains(user.id.as_str()) {
-            out.ledger.out_of_scope(resource, IDP_OWNED);
+        if user.external && !local_members.contains(user.id.as_str()) {
+            out.ledger.out_of_scope(resource, IDP_OWNED_USER);
         } else if let Err(reason) = user_fits(user) {
             out.ledger.misfit(resource, reason);
-        } else if slugs.iter().any(|slug| user_slugs.contains(slug)) {
-            out.ledger.misfit(
-                resource,
-                "its user name becomes the same Kubernetes name as another user's",
-            );
         } else {
-            user_slugs.extend(slugs);
-            listed_users.insert(&user.id, user);
+            user_keys.insert(&user.id, key(&mut names, &user.id, &user.user_name, "user"));
             out.ledger
                 .adopted(resource, &foundation, "spec.identityCenter.users");
         }
     }
 
-    // Memberships are written on the user. User id -> (group name, membership id).
+    // Memberships are written on the user. User id -> (group key, membership id).
     let mut joined: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-    let mut membership_slugs = BTreeSet::new();
+    let mut membership_names = BTreeSet::new();
     for membership in &idc.memberships {
         let user = users_by_id.get(membership.user_id.as_str());
         let group = groups_by_id.get(membership.group_id.as_str());
@@ -813,18 +869,21 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             continue;
         }
         let listed = (
-            listed_users.get(membership.user_id.as_str()),
-            group_names.get(membership.group_id.as_str()),
+            user_keys.get(membership.user_id.as_str()),
+            group_keys.get(membership.group_id.as_str()),
         );
         match listed {
-            (None, _) => out
-                .ledger
-                .misfit(resource, "its member is not a user in the Foundation"),
-            (_, None) => out
-                .ledger
-                .misfit(resource, "its group is not in the Foundation"),
+            (None, _) => out.ledger.misfit(
+                resource,
+                "its member is not a user in the Foundation, and the package writes a membership as a reference to its user",
+            ),
+            (_, None) => out.ledger.misfit(
+                resource,
+                "its group is not in the Foundation, and the package writes a membership as a reference to its group",
+            ),
             (Some(user), Some(group)) => {
-                if membership_slugs.insert(slug(&format!("{}-{group}", user.user_name), "-")) {
+                // The package names a membership "<user key>-<group key>".
+                if membership_names.insert(slug(&format!("{user}-{group}"), "-")) {
                     joined
                         .entry(&membership.user_id)
                         .or_default()
@@ -834,7 +893,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 } else {
                     out.ledger.misfit(
                         resource,
-                        "its user and group names together become the same Kubernetes name as another membership's",
+                        "the package names a membership after its user's and group's keys joined by a hyphen, and that gives this one the same Kubernetes name as another membership",
                     );
                 }
             }
@@ -844,19 +903,9 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let users: Vec<Value> = idc
         .users
         .iter()
-        .filter(|user| listed_users.contains_key(user.id.as_str()))
-        .map(|user| {
-            let mut entry = json!({
-                "username": user.user_name,
-                "email": user.emails.first().map(|email| email.value.as_str()),
-                "displayName": user.display_name,
-                "firstName": user.given_name,
-                "externalName": user.id,
-                "managementPolicies": observe_only(),
-            });
-            if !user.family_name.is_empty() {
-                entry["lastName"] = json!(user.family_name);
-            }
+        .filter_map(|user| Some((user, user_keys.get(user.id.as_str())?)))
+        .map(|(user, key)| {
+            let mut entry = user_entry(user, key);
             if let Some(memberships) = joined.get(user.id.as_str()) {
                 entry["groups"] = memberships.iter().map(|(group, _)| *group).collect();
                 entry["groupMembershipExternalNames"] = memberships
@@ -877,7 +926,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             .or_default()
             .push(assignment);
     }
-    let mut set_slugs = BTreeSet::new();
+    let mut names = Names::default();
     let mut sets = Vec::new();
     for set in &idc.permission_sets {
         let assignments = assignments_of.remove(set.arn.as_str()).unwrap_or_default();
@@ -901,17 +950,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             .in_region(&instance.region)
         };
 
-        let fits = set_fits(set).and_then(|()| {
-            if set_slugs.insert(slug(&set.name, "-")) {
-                Ok(())
-            } else {
-                Err(
-                    "its name becomes the same Kubernetes name as another permission set's"
-                        .to_string(),
-                )
-            }
-        });
-        if let Err(reason) = fits {
+        if let Err(reason) = set_fits(set) {
             out.ledger
                 .misfit(at("sso:permission-set", &set.arn).named(&set.name), reason);
             for assignment in assignments {
@@ -927,112 +966,39 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             &foundation,
             "spec.identityCenter.permissionSets",
         );
-        let mut entry = json!({
-            "name": set.name,
-            "description": set.description,
-            "sessionDuration": set.session_duration,
-            // The provider imports a permission set by its ARN and its instance's.
-            "externalName": format!("{},{}", set.arn, instance.arn),
-            "managementPolicies": observe_only(),
-            "assignmentManagementPolicies": observe_only(),
-        });
-        if !set.managed_policies.is_empty() {
-            entry["managedPolicies"] = json!(set.managed_policies);
-        }
-        if !set.customer_managed_policies.is_empty() {
-            entry["customerManagedPolicies"] = set
-                .customer_managed_policies
-                .iter()
-                .map(|policy| {
-                    if policy.path.is_empty() {
-                        json!({ "name": policy.name })
-                    } else {
-                        json!({ "name": policy.name, "path": policy.path })
-                    }
-                })
-                .collect();
-        }
-        // Trimmed, because the templates indent the policy into a YAML block
-        // whose indentation is taken from its first line.
-        let inline_policy = set.inline_policy.trim();
-        if !inline_policy.is_empty() {
-            entry["inlinePolicy"] = json!(inline_policy);
-        }
+        // Named by the last part of its ARN (`ps-...`): a made-up key ends
+        // with the end of the id, and a whole ARN is cut off before its end.
+        let id = set.arn.rsplit('/').next().unwrap_or(&set.arn);
+        let mut entry = set_entry(set, &key(&mut names, id, &set.name, "set"), instance);
 
-        // (GROUP or USER, the name it is listed under) -> accounts.
-        let mut accounts_of: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-        let mut placed = Vec::new();
+        let mut written = Vec::new();
         for assignment in assignments {
-            let id = assignment.principal_id.as_str();
             let kind = assignment.principal_type.as_str();
-            let (listed, known) = match kind {
-                "GROUP" => (
-                    group_names.get(id).map(String::as_str),
-                    groups_by_id.contains_key(id),
-                ),
-                "USER" => (
-                    listed_users.get(id).map(|user| user.user_name.as_str()),
-                    users_by_id.contains_key(id),
-                ),
-                _ => (None, false),
-            };
-            match listed {
-                Some(name) => {
-                    accounts_of
-                        .entry((kind, name))
-                        .or_default()
-                        .insert(&assignment.account_id);
-                    placed.push((assignment, (kind, name)));
-                }
-                None => out.ledger.misfit(
-                    assignment_resource(assignment),
-                    if known {
-                        format!("its {} is not in the Foundation", kind.to_lowercase())
-                    } else {
-                        format!(
-                            "its {} was not found in the identity store (deleted, or not readable)",
-                            kind.to_lowercase()
-                        )
-                    },
-                ),
-            }
-        }
-        let (accounts, principals) = largest_grid(&accounts_of);
-        for (assignment, principal) in placed {
-            if accounts.contains(assignment.account_id.as_str()) && principals.contains(&principal)
-            {
-                out.ledger.adopted(
-                    assignment_resource(assignment),
-                    &foundation,
-                    "spec.identityCenter.permissionSets[].assignTo*",
-                );
-            } else {
+            // The package ends the assignment's Kubernetes name with the
+            // letters, digits and hyphens of the principal's id.
+            let nameable = ends_clean(&slug(&assignment.principal_id, ""));
+            if !matches!(kind, "GROUP" | "USER") || !nameable {
                 out.ledger.misfit(
                     assignment_resource(assignment),
-                    "the Foundation assigns a permission set to every listed group and user in every listed account, and this assignment is outside the largest such grid",
+                    format!(
+                        "its principal ({kind} \"{}\") is not a user or group id the package can name an assignment after",
+                        assignment.principal_id
+                    ),
                 );
+                continue;
             }
+            written.push(json!({
+                "accountId": assignment.account_id,
+                "principal": { "type": kind, "id": assignment.principal_id },
+            }));
+            out.ledger.adopted(
+                assignment_resource(assignment),
+                &foundation,
+                "spec.identityCenter.permissionSets[].assignments",
+            );
         }
-        if !accounts.is_empty() {
-            // By Foundation account name; any other account by its id, which
-            // the Foundation passes through as it is.
-            entry["assignToAccounts"] = accounts
-                .iter()
-                .map(|id| out.accounts.get(id).unwrap_or(*id))
-                .collect();
-            let listed = |kind: &str| -> Vec<&str> {
-                principals
-                    .iter()
-                    .filter(|(theirs, _)| *theirs == kind)
-                    .map(|(_, name)| *name)
-                    .collect()
-            };
-            if !listed("GROUP").is_empty() {
-                entry["assignToGroups"] = json!(listed("GROUP"));
-            }
-            if !listed("USER").is_empty() {
-                entry["assignToUsers"] = json!(listed("USER"));
-            }
+        if !written.is_empty() {
+            entry["assignments"] = Value::Array(written);
         }
         sets.push(entry);
     }

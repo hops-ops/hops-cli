@@ -167,22 +167,21 @@ fn demo_instance_maps_to_observe_only_imports() {
         "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6"
     );
 
-    // The identity provider's Auditors group is listed because access is
-    // assigned to it; Marketing and the unquotable name are not.
+    // Local groups only: the identity provider's are not listed, assigned
+    // access (Auditors) or not (Marketing).
     assert_eq!(
         spec["groups"],
         json!([
             {
-                "name": "auditors",
-                "displayName": "Auditors",
-                "description": "Internal audit",
-                "externalName": "94a8f4c8-1003-7041-a3b2-6f0d1c2e3a03",
-                "managementPolicies": ["Observe"],
-            },
-            {
                 "name": "developers",
                 "displayName": "Developers",
                 "externalName": "94a8f4c8-1002-7041-a3b2-6f0d1c2e3a02",
+                "managementPolicies": ["Observe"],
+            },
+            {
+                "name": "ops-on-call",
+                "displayName": "Ops: On-Call",
+                "externalName": "94a8f4c8-1005-7041-a3b2-6f0d1c2e3a05",
                 "managementPolicies": ["Observe"],
             },
             {
@@ -206,7 +205,9 @@ fn demo_instance_maps_to_observe_only_imports() {
         [
             "alice@acme.example",
             "bob@acme.example",
-            "erin@acme.example"
+            "dave@acme.example",
+            "erin@acme.example",
+            "svc-deploy",
         ]
     );
     assert_eq!(
@@ -219,11 +220,30 @@ fn demo_instance_maps_to_observe_only_imports() {
             "lastName": "Nguyen",
             "externalName": "c4d8a4e8-2001-70b3-8c1d-5e7f9a0b1c01",
             "managementPolicies": ["Observe"],
-            "groups": ["developers", "platform-admins"],
+            "groups": ["developers", "ops-on-call", "platform-admins"],
             "groupMembershipExternalNames": {
                 "platform-admins": "e4f8b4a8-3001-70c4-9d2e-7a9b1c3d5e01",
                 "developers": "e4f8b4a8-3002-70c4-9d2e-7a9b1c3d5e02",
+                "ops-on-call": "e4f8b4a8-3007-70c4-9d2e-7a9b1c3d5e07",
             },
+        })
+    );
+    // An email address without a type is not what `email` writes.
+    let dave = entry(&spec["users"], "username", "dave@acme.example");
+    assert!(dave.get("email").is_none());
+    assert_eq!(
+        dave["forProvider"],
+        json!({ "emails": { "value": "dave@acme.example" } })
+    );
+    // A user name and nothing else.
+    assert_eq!(
+        entry(&spec["users"], "username", "svc-deploy"),
+        &json!({
+            "username": "svc-deploy",
+            "displayName": "",
+            "firstName": "",
+            "externalName": "c4d8a4e8-2007-70b3-8c1d-5e7f9a0b1c07",
+            "managementPolicies": ["Observe"],
         })
     );
 
@@ -235,10 +255,19 @@ fn demo_instance_maps_to_observe_only_imports() {
         .collect();
     assert_eq!(
         names,
-        ["AdministratorAccess", "DeveloperAccess", "ReadOnlyAccess"]
+        [
+            "AdministratorAccess",
+            "Billing",
+            "CostExplorer",
+            "DeveloperAccess",
+            "ReadOnlyAccess",
+            "SandboxAdmin",
+        ]
     );
-    // Foundation accounts by name; the management account and the account
-    // under the root, which the Foundation does not hold, by id.
+    // Every assignment by account id and principal id: accounts in the
+    // Foundation, the management account, the account outside it, and the
+    // group that no longer exists alike.
+    let admins = json!({ "type": "GROUP", "id": "94a8f4c8-1001-7041-a3b2-6f0d1c2e3a01" });
     assert_eq!(
         entry(&spec["permissionSets"], "name", "AdministratorAccess"),
         &json!({
@@ -248,11 +277,32 @@ fn demo_instance_maps_to_observe_only_imports() {
             "externalName": "arn:aws:sso:::permissionSet/ssoins-7223a1b2c3d4e5f6/ps-0000000000000001,arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6",
             "managementPolicies": ["Observe"],
             "assignmentManagementPolicies": ["Observe"],
+            "forProvider": { "tags": { "Team": "Platform: SRE", "CostCenter": "1234" } },
             "managedPolicies": ["arn:aws:iam::aws:policy/AdministratorAccess"],
-            "assignToAccounts": ["111111111111", "131313131313", "log-archive", "network"],
-            "assignToGroups": ["platform-admins"],
+            "assignments": [
+                { "accountId": "111111111111", "principal": admins },
+                { "accountId": "131313131313", "principal": admins },
+                { "accountId": "222222222222", "principal": admins },
+                { "accountId": "444444444444", "principal": admins },
+                {
+                    "accountId": "555555555555",
+                    "principal": { "type": "GROUP", "id": "94a8f4c8-1099-7041-a3b2-6f0d1c2e3a99" },
+                },
+            ],
         })
     );
+
+    let billing = entry(&spec["permissionSets"], "name", "Billing");
+    assert_eq!(billing["description"], "");
+    assert_eq!(billing["forProvider"], json!({ "tags": {} }));
+
+    let cost = entry(&spec["permissionSets"], "name", "CostExplorer");
+    assert_eq!(
+        cost["relayState"],
+        "https://us-east-1.console.aws.amazon.com/costmanagement/home"
+    );
+    assert!(cost.get("assignments").is_none());
+
     let developer = entry(&spec["permissionSets"], "name", "DeveloperAccess");
     assert_eq!(developer["sessionDuration"], "PT1H");
     assert_eq!(
@@ -260,60 +310,82 @@ fn demo_instance_maps_to_observe_only_imports() {
         json!([{ "name": "DeveloperGuardrails", "path": "/acme/" }])
     );
     assert_eq!(
-        developer["assignToAccounts"],
-        json!(["storefront-staging", "dev"])
+        developer["permissionsBoundary"],
+        json!({ "customerManagedPolicyReference": { "name": "DeveloperBoundary", "path": "/acme/" } })
     );
-    assert_eq!(developer["assignToGroups"], json!(["developers"]));
-    assert_eq!(developer["assignToUsers"], json!(["bob@acme.example"]));
+    assert_eq!(developer["assignments"].as_array().unwrap().len(), 4);
 
-    let read_only = entry(&spec["permissionSets"], "name", "ReadOnlyAccess");
     assert_eq!(
-        read_only["assignToAccounts"],
-        json!(["log-archive", "audit", "storefront-prod", "data-prod"])
+        entry(&spec["permissionSets"], "name", "SandboxAdmin")["permissionsBoundary"],
+        json!({ "managedPolicyArn": "arn:aws:iam::aws:policy/PowerUserAccess" })
     );
-    assert_eq!(read_only["assignToGroups"], json!(["auditors"]));
-    assert!(read_only.get("assignToUsers").is_none());
+
+    // The identity provider's group and a local user, by id, in one list.
+    let read_only = entry(&spec["permissionSets"], "name", "ReadOnlyAccess");
+    let assigned: Vec<(&str, &str)> = read_only["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assignment| {
+            (
+                assignment["accountId"].as_str().unwrap(),
+                assignment["principal"]["type"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        assigned,
+        [
+            ("222222222222", "GROUP"),
+            ("333333333333", "GROUP"),
+            ("666666666666", "GROUP"),
+            ("777777777777", "GROUP"),
+            ("999999999999", "USER"),
+        ]
+    );
     let policy: Value = serde_json::from_str(read_only["inlinePolicy"].as_str().unwrap()).unwrap();
     assert_eq!(policy["Statement"][0]["Sid"], "NoSecrets");
+
+    // The grid form is never used.
+    for set in spec["permissionSets"].as_array().unwrap() {
+        for key in ["assignToAccounts", "assignToGroups", "assignToUsers"] {
+            assert!(set.get(key).is_none(), "{set}");
+        }
+    }
 }
 
 #[test]
 fn demo_instance_accounts_for_every_resource_once() {
     let result = acme(synth::DEMO_REGIONS);
     assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
-    assert_eq!(ours(&result).len(), 40);
+    assert_eq!(ours(&result).len(), 43);
     assert_eq!(counts(&result, "sso:instance"), (1, 0, 0));
-    assert_eq!(counts(&result, "identitystore:group"), (3, 1, 1));
-    assert_eq!(counts(&result, "identitystore:user"), (3, 1, 1));
-    assert_eq!(counts(&result, "identitystore:group-membership"), (4, 2, 1));
-    assert_eq!(counts(&result, "sso:permission-set"), (3, 3, 0));
-    assert_eq!(counts(&result, "sso:account-assignment"), (12, 4, 0));
+    assert_eq!(counts(&result, "identitystore:group"), (3, 0, 2));
+    assert_eq!(counts(&result, "identitystore:user"), (5, 1, 1));
+    assert_eq!(counts(&result, "identitystore:group-membership"), (6, 1, 1));
+    assert_eq!(counts(&result, "sso:permission-set"), (6, 0, 0));
+    assert_eq!(counts(&result, "sso:account-assignment"), (16, 0, 0));
 
-    assert_out_of_scope(
-        &result,
-        "identitystore:group",
-        "Marketing",
-        "external identity provider",
-    );
-    assert_misfit(
-        &result,
-        "identitystore:group",
-        "Ops: On-Call",
-        "without quotes",
-    );
+    for group in ["Auditors", "Marketing"] {
+        assert_out_of_scope(
+            &result,
+            "identitystore:group",
+            group,
+            "external identity provider",
+        );
+    }
+    assert_adopted(&result, "identitystore:group", "Ops: On-Call");
     assert_out_of_scope(
         &result,
         "identitystore:user",
         "carol",
         "external identity provider",
     );
-    assert_misfit(
-        &result,
-        "identitystore:user",
-        "dave",
-        "primary work address",
-    );
+    assert_adopted(&result, "identitystore:user", "dave");
     assert_adopted(&result, "identitystore:user", "erin");
+    assert_adopted(&result, "identitystore:user", "svc-deploy");
+    // What is left: the provider's User holds one email address.
+    assert_misfit(&result, "identitystore:user", "frank", "2 email addresses");
 
     assert_out_of_scope(
         &result,
@@ -324,49 +396,18 @@ fn demo_instance_accounts_for_every_resource_once() {
     assert_misfit(
         &result,
         "identitystore:group-membership",
-        "dave",
+        "frank",
         "not a user in the Foundation",
     );
-    assert_misfit(
-        &result,
-        "identitystore:group-membership",
-        "Ops: On-Call",
-        "group is not in the Foundation",
-    );
+    assert_adopted(&result, "identitystore:group-membership", "dave");
     assert_adopted(&result, "identitystore:group-membership", "erin");
+    assert_adopted(&result, "identitystore:group-membership", "Ops: On-Call");
 
-    assert_misfit(&result, "sso:permission-set", "Billing", "no description");
-    assert_misfit(
-        &result,
-        "sso:permission-set",
-        "SandboxAdmin",
-        "permissions boundary",
-    );
-    assert_misfit(&result, "sso:permission-set", "CostExplorer", "relay state");
-    assert_misfit(
-        &result,
-        "sso:account-assignment",
-        "Billing for",
-        "permission set does not fit",
-    );
-    assert_misfit(
-        &result,
-        "sso:account-assignment",
-        "SandboxAdmin for",
-        "permission set does not fit",
-    );
-    assert_misfit(
-        &result,
-        "sso:account-assignment",
-        "6f0d1c2e3a99",
-        "not found in the identity store",
-    );
-    assert_misfit(
-        &result,
-        "sso:account-assignment",
-        "ReadOnlyAccess for bob",
-        "outside the largest such grid",
-    );
+    // An assignment whose group was deleted, and one outside any grid.
+    assert_adopted(&result, "sso:account-assignment", "6f0d1c2e3a99");
+    assert_adopted(&result, "sso:account-assignment", "ReadOnlyAccess for bob");
+    assert_adopted(&result, "sso:account-assignment", "Billing for");
+    assert_adopted(&result, "sso:account-assignment", "SandboxAdmin for");
 }
 
 /// The existing `demo_organization_maps_to_an_observe_only_foundation` scans
@@ -376,7 +417,7 @@ fn demo_instance_accounts_for_every_resource_once() {
 fn demo_instance_is_found_without_a_region_list() {
     let result = acme(&[]);
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
-    assert_eq!(ours(&result).len(), 40);
+    assert_eq!(ours(&result).len(), 43);
     assert_eq!(
         identity_center(&result),
         identity_center(&acme(synth::DEMO_REGIONS))
@@ -476,6 +517,7 @@ fn empty_answers_read_as_nothing_there() {
     ] {
         aws.answer(store.instance.set(operation, &arn), json!({}));
     }
+    aws.answer(store.instance.tags(&arn), json!({}));
     let result = scan(&aws, &options(&[REGION])).unwrap();
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
     assert_eq!(counts(&result, "sso:permission-set"), (0, 1, 0));
@@ -627,7 +669,7 @@ fn a_replicated_instance_is_read_once_in_its_primary_region() {
 }
 
 #[test]
-fn an_identity_providers_principals_stay_out_unless_access_refers_to_them() {
+fn an_identity_providers_principals_stay_out_unless_a_local_group_has_them() {
     let mut store = Store::new(MANAGEMENT, REGION);
     store.group("g-local", "Local", "", false);
     store.group("g-assigned", "Assigned", "", true);
@@ -644,22 +686,26 @@ fn an_identity_providers_principals_stay_out_unless_access_refers_to_them() {
     let result = scan_store(&store);
     assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
 
-    assert_adopted(&result, "identitystore:group", "Assigned");
-    assert_out_of_scope(
-        &result,
-        "identitystore:group",
-        "Idle",
-        "external identity provider",
-    );
-    assert_adopted(&result, "identitystore:user", "assigned");
+    // Access assigned to them does not bring them in: it refers to them by id.
+    for group in ["Assigned", "Idle"] {
+        assert_out_of_scope(
+            &result,
+            "identitystore:group",
+            group,
+            "external identity provider",
+        );
+    }
+    for user in ["assigned", "idle"] {
+        assert_out_of_scope(
+            &result,
+            "identitystore:user",
+            user,
+            "external identity provider",
+        );
+    }
+    // A membership of a local group is AWS's own, and is written as a
+    // reference to its user; one of the provider's group is not AWS's.
     assert_adopted(&result, "identitystore:user", "member");
-    assert_out_of_scope(
-        &result,
-        "identitystore:user",
-        "idle",
-        "external identity provider",
-    );
-    // A membership of a local group is AWS's own; one of the provider's group is not.
     assert_adopted(&result, "identitystore:group-membership", "member in Local");
     assert_out_of_scope(
         &result,
@@ -670,33 +716,41 @@ fn an_identity_providers_principals_stay_out_unless_access_refers_to_them() {
     assert_eq!(counts(&result, "sso:account-assignment"), (2, 0, 0));
 
     let spec = identity_center(&result);
-    let set = entry(&spec["permissionSets"], "name", "Access");
-    assert_eq!(set["assignToAccounts"], json!(["app"]));
-    assert_eq!(set["assignToGroups"], json!(["assigned"]));
-    assert_eq!(set["assignToUsers"], json!(["assigned"]));
+    assert_eq!(
+        entry(&spec["permissionSets"], "name", "Access")["assignments"],
+        json!([
+            { "accountId": MEMBER, "principal": { "type": "GROUP", "id": "g-assigned" } },
+            { "accountId": MEMBER, "principal": { "type": "USER", "id": "u-assigned" } },
+        ])
+    );
+    assert_eq!(spec["groups"].as_array().unwrap().len(), 1);
     // Listed like every import: by id, observe-only.
-    let group = entry(&spec["groups"], "name", "assigned");
-    assert_eq!(group["externalName"], "g-assigned");
-    assert_eq!(group["managementPolicies"], json!(["Observe"]));
+    let member = entry(&spec["users"], "username", "member");
+    assert_eq!(member["externalName"], "u-member");
+    assert_eq!(member["managementPolicies"], json!(["Observe"]));
+    assert_eq!(member["groups"], json!(["local"]));
 }
 
 #[test]
-fn assignments_outside_the_largest_grid_do_not_fit() {
+fn every_assignment_is_written_on_its_own_by_id() {
     let mut store = Store::new(MANAGEMENT, REGION);
     store.group("g-wide", "Wide", "", false);
     store.group("g-narrow", "Narrow", "", false);
-    store.group("g-other", "Other", "", false);
+    store.user("u-1", "solo", "So", "Lo", false);
     store
         .set("Access", "Some access")
-        // Wide is everywhere; Narrow shares two of its three accounts.
+        // Not every principal in every account.
         .assign("200000000001", "GROUP", "g-wide")
         .assign("200000000002", "GROUP", "g-wide")
-        .assign("200000000003", "GROUP", "g-wide")
         .assign("200000000001", "GROUP", "g-narrow")
-        .assign("200000000002", "GROUP", "g-narrow")
-        .assign("200000000009", "GROUP", "g-other")
-        // AWS repeating itself must not count an assignment twice.
-        .assign("200000000001", "GROUP", "g-wide");
+        .assign(MEMBER, "USER", "u-1")
+        // A principal the identity store no longer has.
+        .assign("200000000009", "GROUP", "g-gone")
+        // AWS repeating itself must not write an assignment twice.
+        .assign("200000000001", "GROUP", "g-wide")
+        // Not something AWS returns; it must not be written as if it were.
+        .assign("200000000001", "ROLE", "r-1")
+        .assign("200000000001", "GROUP", "___");
     let result = scan_store(&store);
     assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
 
@@ -705,188 +759,186 @@ fn assignments_outside_the_largest_grid_do_not_fit() {
         "name",
         "Access",
     );
+    // The account in the Foundation is written by its id like the others:
+    // nothing has to be observed before the assignment renders whole.
     assert_eq!(
-        set["assignToAccounts"],
-        json!(["200000000001", "200000000002"])
+        set["assignments"],
+        json!([
+            { "accountId": MEMBER, "principal": { "type": "USER", "id": "u-1" } },
+            { "accountId": "200000000001", "principal": { "type": "GROUP", "id": "g-narrow" } },
+            { "accountId": "200000000001", "principal": { "type": "GROUP", "id": "g-wide" } },
+            { "accountId": "200000000002", "principal": { "type": "GROUP", "id": "g-wide" } },
+            { "accountId": "200000000009", "principal": { "type": "GROUP", "id": "g-gone" } },
+        ])
     );
-    assert_eq!(set["assignToGroups"], json!(["narrow", "wide"]));
-    assert_eq!(counts(&result, "sso:account-assignment"), (4, 2, 0));
-    let outside: Vec<&str> = ours(&result)
-        .into_iter()
-        .filter(|entry| matches!(entry.disposition, Disposition::Misfit { .. }))
-        .map(|entry| entry.resource.id.as_str())
-        .collect();
-    assert_eq!(outside.len(), 2);
-    assert!(
-        outside[0].ends_with("/200000000003/GROUP/g-wide"),
-        "{outside:?}"
+    for key in ["assignToAccounts", "assignToGroups", "assignToUsers"] {
+        assert!(set.get(key).is_none(), "{set}");
+    }
+    assert_eq!(counts(&result, "sso:account-assignment"), (5, 2, 0));
+    assert_adopted(&result, "sso:account-assignment", "Access for g-gone");
+    assert_misfit(
+        &result,
+        "sso:account-assignment",
+        "Access for r-1",
+        "not a user or group id",
     );
-    assert!(
-        outside[1].ends_with("/200000000009/GROUP/g-other"),
-        "{outside:?}"
+    assert_misfit(
+        &result,
+        "sso:account-assignment",
+        "Access for ___",
+        "not a user or group id",
     );
 }
 
 #[test]
-fn the_largest_grid_is_exact_for_a_grid_and_never_invents_an_assignment() {
-    let accounts = |ids: &[&'static str]| ids.iter().copied().collect::<BTreeSet<_>>();
-    assert_eq!(
-        largest_grid::<&str>(&BTreeMap::new()),
-        (BTreeSet::new(), BTreeSet::new())
-    );
-
-    let grid = BTreeMap::from([("a", accounts(&["1", "2"])), ("b", accounts(&["1", "2"]))]);
-    assert_eq!(
-        largest_grid(&grid),
-        (accounts(&["1", "2"]), BTreeSet::from(["a", "b"]))
-    );
-
-    // One wide principal beats two narrow ones that share one account.
-    let ragged = BTreeMap::from([
-        ("a", accounts(&["1", "2", "3"])),
-        ("b", accounts(&["1"])),
-        ("c", accounts(&["1", "4"])),
-    ]);
-    let (kept_accounts, kept_principals) = largest_grid(&ragged);
-    assert_eq!(kept_accounts.len() * kept_principals.len(), 3);
-    for principal in &kept_principals {
-        assert!(ragged[principal].is_superset(&kept_accounts));
-    }
-}
-
-#[test]
-fn values_the_templates_would_not_write_back_are_caught() {
-    for fine in [
-        "Platform Admins",
-        "alice@acme.example",
-        "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6",
-        "PT1H",
-        "/",
-        "/acme/",
-        "Développeurs",
-        "2fa-admins",
-        "Read-only access, for audits (no secrets)",
-        "d-9067a1b2c3",
-    ] {
-        assert!(renders_unquoted(fine), "{fine}");
-    }
-    for mangled in [
-        "",
-        "Ops: On-Call",
-        "ends with colon:",
-        "has # a comment",
-        "#hashtag",
-        " leading space",
-        "trailing space ",
-        "two\nlines",
-        "- dash item",
-        "[bracket]",
-        "{brace}",
-        "*alias",
-        "&anchor",
-        "!tag",
-        "'quoted'",
-        "\"quoted\"",
-        "@handle",
-        "| pipe",
-        "> fold",
-        "true",
-        "null",
-        "~",
-        "Yes",
-        "off",
-        "123",
-        "1.5",
-        "1_000",
-        "12:30",
-        "2024-01-01",
-        "0x1F",
-    ] {
-        assert!(!renders_unquoted(mangled), "{mangled:?}");
-    }
-
+fn slugs_follow_the_package_templates() {
     assert_eq!(slug("Admin_Access", "-"), "admin-access");
     assert_eq!(slug("a.b@x.com", ""), "abxcom");
-    assert!(label("alice-acme-example"));
-    assert!(!label("-svc"));
-    assert!(!label("svc-"));
-    assert!(!label(""));
-    assert!(!label(&"a".repeat(64)));
+    assert_eq!(slug("D\u{e9}v", "-"), "d-v");
+    assert!(ends_clean("abc-1"));
+    assert!(!ends_clean("abc-"));
+    assert!(!ends_clean(""));
+
+    // A live name is its own key when its slug is a Kubernetes name nobody
+    // has; the scan makes one up otherwise.
+    let mut names = Names::default();
+    assert_eq!(
+        key(&mut names, "id-1", "Admin.Access", "set"),
+        "Admin.Access"
+    );
+    assert_eq!(
+        key(&mut names, "id-2", "Admin_Access", "set"),
+        "admin-access-id-2"
+    );
+    assert_eq!(key(&mut names, "id-3", "_hidden", "set"), "hidden");
+    assert_eq!(key(&mut names, "id-4", "a..b", "set"), "a-b");
+    assert_eq!(
+        key(&mut names, "id-5", &"x".repeat(64), "set"),
+        "x".repeat(63)
+    );
+    assert_eq!(key(&mut names, "id-6", "!!!", "set"), "set-id-6");
 }
 
 #[test]
-fn names_that_become_the_same_kubernetes_name_do_not_fit_twice() {
+fn names_that_become_the_same_kubernetes_name_get_a_key_of_their_own() {
     let mut store = Store::new(MANAGEMENT, REGION);
     // Different user names, the same once other characters become dashes.
     store.user("u-1", "a.b@x.example", "A", "B", false);
     store.user("u-2", "a_b@x.example", "A", "B", false);
-    // The same once other characters are dropped (the assignment's name).
-    store.user("u-3", "ab@x.example", "A", "B", false);
-    store.user("u-4", "_svc", "S", "Vc", false);
-    // Two groups with one display name still get two names, and a name that
-    // would shorten to something YAML reads as a boolean or a number is kept
-    // text. (A display name that is itself `On` cannot be written at all.)
+    // Not a Kubernetes name as it is.
+    store.user("u-3", "_svc", "S", "Vc", false);
+    // Two groups with one display name, and names YAML would not read as text.
     store.group("g-1aaaaa", "Admins", "", false);
     store.group("g-2bbbbb", "admins", "", false);
     store.group("g-3ccccc", "On!", "", false);
     store.group("g-4ddddd", "(2024)", "", false);
     store.group("g-5eeeee", "On", "", false);
+    store.member("m-1", "g-1aaaaa", "u-2");
     store.set("Admin-Access", "First");
     store.set("Admin_Access", "Second");
     store.set("_hidden", "Starts with an underscore");
     let result = scan_store(&store);
+    assert!(our_errors(&result).is_empty(), "{:?}", result.ledger.errors);
+    let spec = identity_center(&result);
 
-    assert_eq!(counts(&result, "identitystore:user"), (1, 3, 0));
-    assert_adopted(&result, "identitystore:user", "a.b@x.example");
-    assert_misfit(
-        &result,
-        "identitystore:user",
-        "a_b@x.example",
-        "same Kubernetes name",
-    );
-    assert_misfit(
-        &result,
-        "identitystore:user",
-        "ab@x.example",
-        "same Kubernetes name",
-    );
-    assert_misfit(
-        &result,
-        "identitystore:user",
-        "_svc",
-        "does not make a Kubernetes name",
-    );
-
-    let groups: Vec<&str> = identity_center(&result)["groups"]
+    assert_eq!(counts(&result, "identitystore:user"), (3, 0, 0));
+    let users: Vec<(&str, &Value)> = spec["users"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|group| group["name"].as_str().unwrap())
+        .map(|user| (user["username"].as_str().unwrap(), &user["forProvider"]))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            ("svc", &json!({ "userName": "_svc" })),
+            ("a.b@x.example", &Value::Null),
+            ("a-b-x-example-u-2", &json!({ "userName": "a_b@x.example" })),
+        ]
+    );
+    // A membership is written under the user's key.
+    let rekeyed = entry(&spec["users"], "username", "a-b-x-example-u-2");
+    assert_eq!(rekeyed["groups"], json!(["admins"]));
+    assert_eq!(rekeyed["email"], "a_b@x.example");
+
+    let groups: Vec<(&str, &str)> = spec["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            (
+                group["name"].as_str().unwrap(),
+                group["displayName"].as_str().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         groups,
-        ["group-2024", "admins", "group-on", "admins-2bbbbb"]
+        [
+            ("2024", "(2024)"),
+            ("admins", "Admins"),
+            ("on", "On"),
+            ("on-3ccccc", "On!"),
+            ("admins-2bbbbb", "admins"),
+        ]
     );
-    assert_eq!(counts(&result, "identitystore:group"), (4, 1, 0));
+    assert_eq!(counts(&result, "identitystore:group"), (5, 0, 0));
 
-    assert_eq!(counts(&result, "sso:permission-set"), (1, 2, 0));
-    assert_adopted(&result, "sso:permission-set", "Admin-Access");
-    assert_misfit(
-        &result,
-        "sso:permission-set",
-        "Admin_Access",
-        "same Kubernetes name",
-    );
-    assert_misfit(
-        &result,
-        "sso:permission-set",
-        "_hidden",
-        "does not make a Kubernetes name",
+    assert_eq!(counts(&result, "sso:permission-set"), (3, 0, 0));
+    let sets: Vec<(&str, &Value)> = spec["permissionSets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|set| (set["name"].as_str().unwrap(), &set["forProvider"]))
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            ("Admin-Access", &json!({ "tags": {} })),
+            (
+                "admin-access-000002",
+                &json!({ "tags": {}, "name": "Admin_Access" })
+            ),
+            ("hidden", &json!({ "tags": {}, "name": "_hidden" })),
+        ]
     );
 }
 
 #[test]
-fn users_the_package_would_write_differently_do_not_fit() {
+fn memberships_that_get_the_same_name_do_not_fit_twice() {
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store.user("u-1", "a", "A", "A", false);
+    store.user("u-2", "a-b", "A", "B", false);
+    store.group("g-1", "b-c", "", false);
+    store.group("g-2", "c", "", false);
+    // "a" in "b-c" and "a-b" in "c" are both "a-b-c" to the package.
+    store.member("m-1", "g-1", "u-1");
+    store.member("m-2", "g-2", "u-2");
+    // Neither a user nor a group the Foundation holds.
+    store.member("m-3", "g-2", "u-gone");
+    let result = scan_store(&store);
+
+    assert_eq!(counts(&result, "identitystore:group-membership"), (1, 2, 0));
+    assert_adopted(&result, "identitystore:group-membership", "a in b-c");
+    assert_misfit(
+        &result,
+        "identitystore:group-membership",
+        "a-b in c",
+        "same Kubernetes name as another membership",
+    );
+    assert_misfit(
+        &result,
+        "identitystore:group-membership",
+        "u-gone in c",
+        "not a user in the Foundation",
+    );
+    let users = &identity_center(&result)["users"];
+    assert_eq!(entry(users, "username", "a")["groups"], json!(["b-c"]));
+    assert!(entry(users, "username", "a-b").get("groups").is_none());
+}
+
+#[test]
+fn users_are_stated_as_aws_holds_them() {
     let mut store = Store::new(MANAGEMENT, REGION);
     let id = store.instance.identity_store_id.clone();
     let user = |user_id: &str, name: &str, rest: Value| {
@@ -897,7 +949,6 @@ fn users_the_package_would_write_differently_do_not_fit() {
         user
     };
     let work = json!([{ "Value": "x@example.com", "Type": "work", "Primary": true }]);
-    // No family name is fine: the package leaves it out too.
     store.raw_user(user(
         "u-1",
         "mononym",
@@ -910,16 +961,11 @@ fn users_the_package_would_write_differently_do_not_fit() {
     ));
     store.raw_user(user(
         "u-3",
-        "no-name",
-        json!({ "DisplayName": "No Name", "Emails": work }),
+        "no-given-name",
+        json!({ "DisplayName": "Dr: Colon", "Name": { "FamilyName": "On" } }),
     ));
     store.raw_user(user(
         "u-4",
-        "no-email",
-        json!({ "DisplayName": "No Email", "Name": { "GivenName": "Nia" } }),
-    ));
-    store.raw_user(user(
-        "u-5",
         "home-email",
         json!({
             "DisplayName": "Home Email", "Name": { "GivenName": "H" },
@@ -927,45 +973,188 @@ fn users_the_package_would_write_differently_do_not_fit() {
         }),
     ));
     store.raw_user(user(
+        "u-5",
+        "second-email",
+        json!({
+            "DisplayName": "Second Email", "Name": { "GivenName": "S" },
+            "Emails": [{ "Value": "x@example.com", "Type": "work", "Primary": false }],
+        }),
+    ));
+    store.raw_user(user(
         "u-6",
-        "colon",
-        json!({ "DisplayName": "Dr: Colon", "Name": { "GivenName": "D" }, "Emails": work }),
+        "two-emails",
+        json!({
+            "DisplayName": "Two Emails", "Name": { "GivenName": "T" },
+            "Emails": [
+                { "Value": "x@example.com", "Type": "work", "Primary": true },
+                { "Value": "y@example.com", "Type": "home" },
+            ],
+        }),
     ));
     let result = scan_store(&store);
 
-    assert_eq!(counts(&result, "identitystore:user"), (1, 5, 0));
+    assert_eq!(counts(&result, "identitystore:user"), (5, 1, 0));
+    let observe = json!(["Observe"]);
     assert_eq!(
         identity_center(&result)["users"],
-        json!([{
-            "username": "mononym",
-            "email": "x@example.com",
-            "displayName": "Cher",
-            "firstName": "Cher",
-            "externalName": "u-1",
-            "managementPolicies": ["Observe"],
-        }])
+        json!([
+            {
+                "username": "home-email",
+                "displayName": "Home Email",
+                "firstName": "H",
+                "forProvider": { "emails": { "value": "x@example.com", "type": "home", "primary": true } },
+                "externalName": "u-4",
+                "managementPolicies": observe,
+            },
+            {
+                "username": "mononym",
+                "email": "x@example.com",
+                "displayName": "Cher",
+                "firstName": "Cher",
+                "externalName": "u-1",
+                "managementPolicies": observe,
+            },
+            {
+                "username": "no-display",
+                "email": "x@example.com",
+                "displayName": "",
+                "firstName": "Nia",
+                "lastName": "Diaz",
+                "externalName": "u-2",
+                "managementPolicies": observe,
+            },
+            {
+                "username": "no-given-name",
+                "displayName": "Dr: Colon",
+                "firstName": "",
+                "lastName": "On",
+                "externalName": "u-3",
+                "managementPolicies": observe,
+            },
+            {
+                "username": "second-email",
+                "displayName": "Second Email",
+                "firstName": "S",
+                "forProvider": { "emails": { "value": "x@example.com", "type": "work" } },
+                "externalName": "u-5",
+                "managementPolicies": observe,
+            },
+        ])
     );
     assert_misfit(
         &result,
         "identitystore:user",
-        "no-display",
-        "no display name",
+        "two-emails",
+        "2 email addresses",
     );
-    assert_misfit(&result, "identitystore:user", "no-name", "no given name");
-    assert_misfit(
-        &result,
-        "identitystore:user",
-        "no-email",
-        "no email address",
-    );
-    assert_misfit(&result, "identitystore:user", "home-email", "type \"home\"");
-    assert_misfit(&result, "identitystore:user", "colon", "without quotes");
 }
 
 #[test]
-fn permission_set_shapes_the_package_cannot_write_do_not_fit() {
+fn a_group_without_a_display_name_does_not_fit() {
     let mut store = Store::new(MANAGEMENT, REGION);
-    store.set("Colon", "Admin: everything");
+    store.group("g-1", "", "Nameless", false);
+    store.group("g-2", "Named", "Yes: it has one", false);
+    let result = scan_store(&store);
+
+    assert_eq!(counts(&result, "identitystore:group"), (1, 1, 0));
+    let nameless = ours(&result)
+        .into_iter()
+        .find(|entry| entry.resource.id == "g-1")
+        .unwrap();
+    assert!(
+        matches!(&nameless.disposition, Disposition::Misfit { reason } if reason.contains("no display name")),
+        "{nameless:?}"
+    );
+    assert_eq!(
+        identity_center(&result)["groups"],
+        json!([{
+            "name": "named",
+            "displayName": "Named",
+            "description": "Yes: it has one",
+            "externalName": "g-2",
+            "managementPolicies": ["Observe"],
+        }])
+    );
+}
+
+#[test]
+fn permission_sets_are_stated_as_aws_holds_them() {
+    let mut store = Store::new(MANAGEMENT, REGION);
+    // Nothing but a name: no description, no tags.
+    store.set("Bare", "");
+    let padded = "  \n  {\"Version\": \"2012-10-17\", \"Statement\": []}\n\n";
+    store
+        .set("Full", "Admin: everything")
+        .session("PT12H")
+        .relay("https://example.com/?a=b#c")
+        .managed("arn:aws:iam::aws:policy/job-function/ViewOnlyAccess")
+        .managed("arn:aws:iam::aws:policy/ReadOnlyAccess")
+        .customer("Guardrails", "/")
+        .inline(padded)
+        .boundary("arn:aws:iam::aws:policy/PowerUserAccess")
+        .tag("on", "yes")
+        .tag("Empty", "");
+    store
+        .set("Bounded", "Customer managed boundary")
+        .customer_boundary("TeamBoundary", "/teams/");
+    let result = scan_store(&store);
+    assert!(our_unread(&result).is_empty(), "{:?}", result.unread);
+    assert_eq!(counts(&result, "sso:permission-set"), (3, 0, 0));
+
+    let instance = "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6";
+    let set = |number: u8| {
+        format!("arn:aws:sso:::permissionSet/ssoins-7223a1b2c3d4e5f6/ps-{number:016x},{instance}")
+    };
+    let observe = json!(["Observe"]);
+    assert_eq!(
+        identity_center(&result)["permissionSets"],
+        json!([
+            {
+                "name": "Bare",
+                "description": "",
+                "sessionDuration": "PT1H",
+                "externalName": set(1),
+                "managementPolicies": observe,
+                "assignmentManagementPolicies": observe,
+                "forProvider": { "tags": {} },
+            },
+            {
+                "name": "Bounded",
+                "description": "Customer managed boundary",
+                "sessionDuration": "PT1H",
+                "externalName": set(3),
+                "managementPolicies": observe,
+                "assignmentManagementPolicies": observe,
+                "forProvider": { "tags": {} },
+                "permissionsBoundary": {
+                    "customerManagedPolicyReference": { "name": "TeamBoundary", "path": "/teams/" },
+                },
+            },
+            {
+                "name": "Full",
+                "description": "Admin: everything",
+                "sessionDuration": "PT12H",
+                "relayState": "https://example.com/?a=b#c",
+                "externalName": set(2),
+                "managementPolicies": observe,
+                "assignmentManagementPolicies": observe,
+                "forProvider": { "tags": { "on": "yes", "Empty": "" } },
+                "managedPolicies": [
+                    "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess",
+                    "arn:aws:iam::aws:policy/ReadOnlyAccess",
+                ],
+                "customerManagedPolicies": [{ "name": "Guardrails", "path": "/" }],
+                // As AWS holds it, padding and all.
+                "inlinePolicy": padded,
+                "permissionsBoundary": { "managedPolicyArn": "arn:aws:iam::aws:policy/PowerUserAccess" },
+            },
+        ])
+    );
+}
+
+#[test]
+fn policies_the_package_would_give_one_name_do_not_fit() {
+    let mut store = Store::new(MANAGEMENT, REGION);
     store
         .set("TwoPaths", "Same policy name under two paths")
         .customer("Guardrails", "/a/")
@@ -978,43 +1167,29 @@ fn permission_set_shapes_the_package_cannot_write_do_not_fit() {
         .customer("Guard_Rails", "/")
         .customer("GuardRails", "/");
     store
-        .set(
-            "Fine",
-            "Two policies, a customer managed one and a padded inline policy",
-        )
-        .managed("arn:aws:iam::aws:policy/job-function/ViewOnlyAccess")
+        .set("TwoFolders", "AWS managed policies with one last name")
+        .managed("arn:aws:iam::aws:policy/job-function/Billing")
+        .managed("arn:aws:iam::aws:policy/Billing")
+        .assign(MEMBER, "GROUP", "g-1");
+    // The same letters under different kinds of policy are two names.
+    store
+        .set("Fine", "One name, a managed and a customer managed policy")
         .managed("arn:aws:iam::aws:policy/ReadOnlyAccess")
-        .customer("Guardrails", "/")
-        .inline("  \n  {\"Version\": \"2012-10-17\", \"Statement\": []}\n\n");
+        .customer("ReadOnlyAccess", "/");
     let result = scan_store(&store);
 
     assert_eq!(counts(&result, "sso:permission-set"), (1, 3, 0));
-    assert_misfit(&result, "sso:permission-set", "Colon", "without quotes");
+    for name in ["TwoPaths", "TwoSpellings", "TwoFolders"] {
+        assert_misfit(&result, "sso:permission-set", name, "no name of its own");
+    }
+    assert_adopted(&result, "sso:permission-set", "Fine");
+    // Its assignments go with a permission set that does not fit.
     assert_misfit(
         &result,
-        "sso:permission-set",
-        "TwoPaths",
-        "no name of its own",
+        "sso:account-assignment",
+        "TwoFolders for",
+        "permission set does not fit",
     );
-    assert_misfit(
-        &result,
-        "sso:permission-set",
-        "TwoSpellings",
-        "no name of its own",
-    );
-    let fine = entry(&identity_center(&result)["permissionSets"], "name", "Fine");
-    assert_eq!(
-        fine["managedPolicies"],
-        json!([
-            "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess",
-            "arn:aws:iam::aws:policy/ReadOnlyAccess",
-        ])
-    );
-    assert_eq!(
-        fine["inlinePolicy"],
-        "{\"Version\": \"2012-10-17\", \"Statement\": []}"
-    );
-    assert!(fine.get("assignToAccounts").is_none());
 }
 
 #[test]
@@ -1027,6 +1202,10 @@ fn a_permission_set_that_could_not_be_read_is_reported_and_does_not_fit() {
         .arn
         .clone();
     store.set("Seen", "Readable").assign(MEMBER, "GROUP", "g-1");
+    let untagged = store
+        .set("Untagged", "Its tags cannot be listed")
+        .arn
+        .clone();
     let mut aws = org().build();
     store.install(&mut aws);
     aws.fail(
@@ -1044,13 +1223,43 @@ fn a_permission_set_that_could_not_be_read_is_reported_and_does_not_fit() {
         "ThrottlingException",
         "Rate exceeded",
     );
+    // Without its tags a permission set cannot be stated exactly either.
+    aws.fail(
+        store.instance.tags(&untagged),
+        "AccessDeniedException",
+        "User is not authorized to perform: sso:ListTagsForResource",
+    );
     let result = scan(&aws, &options(&[REGION])).unwrap();
 
-    let codes: Vec<&str> = our_unread(&result)
+    let failed: Vec<(&str, &str)> = our_unread(&result)
         .iter()
-        .map(|unread| unread.code.as_str())
+        .map(|unread| {
+            (
+                unread.call.split(' ').nth(1).unwrap_or_default(),
+                unread.code.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(codes, ["AccessDeniedException", "ThrottlingException"]);
+    assert_eq!(
+        failed,
+        [
+            (
+                "list-managed-policies-in-permission-set",
+                "AccessDeniedException"
+            ),
+            (
+                "get-permissions-boundary-for-permission-set",
+                "ThrottlingException"
+            ),
+            ("list-tags-for-resource", "AccessDeniedException"),
+        ]
+    );
+    assert_misfit(
+        &result,
+        "sso:permission-set",
+        "Untagged",
+        "could not be read",
+    );
     assert_misfit(&result, "sso:permission-set", "Hidden", "could not be read");
     assert_misfit(
         &result,
@@ -1063,7 +1272,7 @@ fn a_permission_set_that_could_not_be_read_is_reported_and_does_not_fit() {
 }
 
 #[test]
-fn unreadable_groups_leave_their_assignments_unplaced_not_lost() {
+fn assignments_do_not_depend_on_the_groups_being_readable() {
     let mut store = Store::new(MANAGEMENT, REGION);
     store.group("g-1", "Admins", "", false);
     store
@@ -1083,18 +1292,16 @@ fn unreadable_groups_leave_their_assignments_unplaced_not_lost() {
     assert!(unread[0].call.starts_with("identitystore list-groups"));
     assert_eq!(counts(&result, "identitystore:group"), (0, 0, 0));
     assert_adopted(&result, "sso:permission-set", "Access");
-    assert_misfit(
-        &result,
-        "sso:account-assignment",
-        "Access for g-1",
-        "not found in the identity store",
+    // Named by the id alone, since the group's name could not be read.
+    assert_adopted(&result, "sso:account-assignment", "Access for g-1");
+    assert_eq!(
+        entry(
+            &identity_center(&result)["permissionSets"],
+            "name",
+            "Access",
+        )["assignments"],
+        json!([{ "accountId": MEMBER, "principal": { "type": "GROUP", "id": "g-1" } }])
     );
-    let set = entry(
-        &identity_center(&result)["permissionSets"],
-        "name",
-        "Access",
-    );
-    assert!(set.get("assignToAccounts").is_none());
 }
 
 #[test]
