@@ -79,6 +79,23 @@ pub struct ScanArgs {
     /// Name of the AWS ProviderConfig the generated Foundation uses
     #[arg(long, default_value = "default")]
     pub provider_config: String,
+
+    /// After the scan, render the generated manifests with the Hops packages
+    /// and check that each import plans no change. Reads no AWS and no
+    /// cluster; needs the `crossplane` CLI, Docker, and --packages-dir or
+    /// --package.
+    #[arg(long)]
+    pub plan: bool,
+
+    /// Directory holding one checkout per Hops package, for --plan. Nothing
+    /// is fetched: without it, only the --package checkouts are used.
+    #[arg(long, value_name = "DIR", requires = "plan")]
+    pub packages_dir: Option<PathBuf>,
+
+    /// A package checkout that replaces, for exactly the kinds its XRDs
+    /// define, the one under --packages-dir (repeatable)
+    #[arg(long = "package", value_name = "DIR", requires = "plan")]
+    pub packages: Vec<PathBuf>,
 }
 
 /// Everything one scan produced, before it is written anywhere.
@@ -87,6 +104,8 @@ pub(crate) struct ScanResult {
     pub manifests: Vec<Manifest>,
     pub ledger: core::Ledger,
     pub unread: Vec<Unread>,
+    /// The plan check, when `--plan` asked for it.
+    pub plan: Option<verify::PlanReport>,
 }
 
 pub(crate) struct ScanOptions<'a> {
@@ -119,7 +138,16 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
 
     let concurrency = usize::from(args.concurrency);
 
-    let result = if args.demo {
+    // Before the scan: a missing tool or package should not cost a scan.
+    let checker = match args.plan {
+        true if args.packages_dir.is_none() && args.packages.is_empty() => {
+            return Err("--plan needs the Hops packages to render with: pass --packages-dir <dir> (one checkout per package), --package <dir> (repeatable), or both".into());
+        }
+        true => Some(verify::Checker::new(args.packages_dir.as_deref(), &args.packages)?),
+        false => None,
+    };
+
+    let mut result = if args.demo {
         // The made-up organization only has answers for these regions.
         let options = ScanOptions {
             regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
@@ -149,6 +177,11 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         scan_with(&live, &options, concurrency)?
     };
 
+    if let Some(checker) = &checker {
+        log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
+        result.plan = Some(checker.check(&result));
+    }
+
     write_output(&args.output, &result)?;
 
     let (adopted, misfit, out_of_scope) = result.ledger.counts();
@@ -161,6 +194,9 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
             "{} AWS reads got no answer; see the report for what the scan could not see",
             result.unread.len()
         );
+    }
+    if let Some(plan) = &result.plan {
+        log::info!("Plan check: {}", plan.headline.sentence());
     }
     log::info!("Wrote {}", args.output.display());
     log::info!("Read {}/report/report.md first", args.output.display());
@@ -278,6 +314,7 @@ pub(crate) fn scan_with(
         manifests,
         ledger: out.ledger,
         unread: ctx.unread(),
+        plan: None,
     })
 }
 
@@ -303,6 +340,9 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
         report_dir.join("report.json"),
         serde_json::to_string_pretty(&report::json(result))? + "\n",
     )?;
+    if let Some(plan) = &result.plan {
+        fs::write(report_dir.join("plan.md"), plan.markdown())?;
+    }
     fs::write(
         report_dir.join("inventory.json"),
         serde_json::to_string_pretty(&result.inventory)? + "\n",
