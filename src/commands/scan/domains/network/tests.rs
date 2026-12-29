@@ -12,6 +12,7 @@ const ZONES: &[&str] = &["a", "b", "c"];
 
 fn options(regions: &[&str]) -> ScanOptions<'static> {
     ScanOptions {
+        only: vec!["network".to_string()],
         name: "acme",
         namespace: "default",
         provider_config: "default",
