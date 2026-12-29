@@ -256,7 +256,7 @@ pub fn map(_inventory: &super::Inventory, _out: &mut MapCtx) {}
 
 #[cfg(test)]
 mod tests {
-    use super::score::Outcome;
+    use super::score::{Outcome, Score};
     use super::*;
     use crate::commands::scan::aws::ReplayAws;
     use crate::commands::scan::core::Unread;
