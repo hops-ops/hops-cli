@@ -2,8 +2,9 @@
 //!
 //! [`Site`] holds the EC2 answers of one account in one region, in the shape
 //! the `aws` CLI prints them. [`Site::layout`] adds a VPC exactly as the
-//! Network package would build it; the untidy cases start from one of those
-//! and bend it.
+//! Network package would build it from its layout, [`Site::listed`] one as it
+//! would build it from an explicit list of subnets; the untidy cases start
+//! from one of those and bend it.
 //!
 //! Answer shapes follow the AWS CLI reference for `ec2 describe-*` and
 //! `ec2 get-ipam-pool-allocations`. The IPv6 association of a VPC is written
@@ -271,6 +272,89 @@ impl Site {
         vpc
     }
 
+    /// A VPC exactly as the Network package builds it from an explicit
+    /// `subnets` list, each subnet given as (public, zone, range): one public
+    /// route table and an internet gateway when there is a public subnet, a
+    /// private route table per zone that has a private subnet, and with `nat`
+    /// one NAT gateway in the first public subnet that every private route
+    /// table uses. Ids and names are made as in [`Site::layout`].
+    pub fn listed(&mut self, tag: &str, name: &str, cidr: &str, subnets: &[(bool, &str, &str)], nat: bool) -> String {
+        let vpc = self.vpc(tag, name, cidr);
+        let mut gateway = None;
+        if subnets.iter().any(|(public, ..)| *public) {
+            let igw = format!("igw-{tag}");
+            self.internet_gateways.push(json!({
+                "InternetGatewayId": igw,
+                "OwnerId": self.account,
+                "Attachments": [{ "State": "available", "VpcId": vpc }],
+                "Tags": name_tag(name),
+            }));
+            let table = self.route_table(&vpc, &format!("rtb-{tag}pub"), &format!("{name}-public"), cidr);
+            self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+            for (_, zone, range) in subnets.iter().filter(|(public, ..)| *public) {
+                let subnet = format!("subnet-{tag}pub{zone}");
+                self.subnet(&vpc, &subnet, &format!("{name}-public-{zone}"), zone, range, true, &table);
+                if nat && gateway.is_none() {
+                    gateway = Some(self.nat_gateway(&vpc, &format!("{tag}{zone}"), &format!("{name}-nat-{zone}"), &subnet));
+                }
+            }
+        }
+        for (_, zone, range) in subnets.iter().filter(|(public, ..)| !*public) {
+            let table = self.route_table(
+                &vpc,
+                &format!("rtb-{tag}pri{zone}"),
+                &format!("{name}-private-rt-{zone}"),
+                cidr,
+            );
+            if let Some(gateway) = &gateway {
+                self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+            }
+            let subnet = format!("subnet-{tag}pri{zone}");
+            self.subnet(&vpc, &subnet, &format!("{name}-private-{zone}"), zone, range, false, &table);
+        }
+        vpc
+    }
+
+    /// Gives a [`Site::listed`] VPC an Amazon-provided IPv6 /56 (`prefix` as
+    /// in [`Site::ipv6`]) the way the package does for listed subnets: the
+    /// range on the VPC, the IPv6 default routes, an egress-only gateway
+    /// `eigw-<tag>` when there is a private route table, and no range on any
+    /// subnet.
+    pub fn listed_ipv6(&mut self, tag: &str, prefix: &str) {
+        let vpc = format!("vpc-{tag}");
+        item(&mut self.vpcs, "VpcId", &vpc)["Ipv6CidrBlockAssociationSet"] = json!([{
+            "AssociationId": format!("vpc-cidr-assoc-{tag}v6"),
+            "Ipv6CidrBlock": format!("{prefix}00::/56"),
+            "Ipv6CidrBlockState": { "State": "associated" },
+            "NetworkBorderGroup": self.region,
+            "Ipv6Pool": "Amazon",
+            "IpSource": "amazon",
+            "Ipv6AddressAttribute": "public",
+        }]);
+        let tables: Vec<String> = self
+            .route_tables
+            .iter()
+            .filter(|table| table["VpcId"] == vpc.as_str())
+            .filter_map(|table| table["RouteTableId"].as_str().map(str::to_string))
+            .collect();
+        let eigw = format!("eigw-{tag}");
+        let private = format!("rtb-{tag}pri");
+        if tables.iter().any(|table| table.starts_with(&private)) {
+            self.egress_only_gateways.push(json!({
+                "EgressOnlyInternetGatewayId": eigw,
+                "Attachments": [{ "State": "attached", "VpcId": vpc }],
+                "Tags": [],
+            }));
+        }
+        for table in tables {
+            if table == format!("rtb-{tag}pub") {
+                self.add_route(&table, "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{tag}"));
+            } else if table.starts_with(&private) {
+                self.add_route(&table, "DestinationIpv6CidrBlock", "::/0", "EgressOnlyInternetGatewayId", &eigw);
+            }
+        }
+    }
+
     /// Gives a [`Site::layout`] VPC an Amazon-provided IPv6 range.
     pub fn dual_stack(&mut self, tag: &str, prefix: &str, zones: &[&str]) {
         self.ipv6(tag, prefix, zones, Ipv6Range::Amazon);
@@ -485,9 +569,11 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
 /// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway (once not in
 /// the first zone), with none, one of them dual-stack, one with both ranges
 /// from IPAM pools, one in the management account, two with the same name,
-/// one whose name is not Kubernetes-safe. Untidy: seven VPCs that do not fit,
-/// each for a different reason, and adopted VPCs carrying pieces the package
-/// has no place for.
+/// one whose name is not Kubernetes-safe. Outside the layout but written as
+/// Networks of their own: one with a public subnet in a single zone, one with
+/// private subnets only, one with ranges of its own choosing. Untidy: five
+/// VPCs that do not fit, each for a different reason, and adopted VPCs
+/// carrying pieces the package has no place for.
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -540,8 +626,9 @@ pub fn demo(aws: &mut MemoryAws) {
     network.layout(PLATFORM, "platform", "10.4.0.0/16", ZONES, NatGateways::Single);
     network.ipv6(PLATFORM, "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
     network.tag_everything("ipam", "acme");
-    // "edge" has a public IPv6 range from an IPAM pool, which a Network could
-    // hold but a Foundation network cannot ask for.
+    // "edge" has a public IPv6 range from an IPAM pool. A Foundation network
+    // cannot ask for one, and a Network of its own cannot list subnets that
+    // have a part of the VPC's IPv6 range, as these do.
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
 
@@ -623,6 +710,19 @@ pub fn demo(aws: &mut MemoryAws) {
         "FlowLogStatus": "ACTIVE",
         "Tags": [],
     }));
+    done.push(site);
+    // In Europe, a VPC a Network built from an explicit subnets list: a
+    // public subnet in zone a only, private ones in a and b, one NAT gateway,
+    // and an IPv6 range that no subnet has a part of.
+    let mut site = at("777777777777", "eu-west-1");
+    site.listed(
+        "0e770001",
+        "analytics",
+        "10.21.0.0/16",
+        &[(true, "a", "10.21.0.0/24"), (false, "a", "10.21.16.0/20"), (false, "b", "10.21.32.0/20")],
+        true,
+    );
+    site.listed_ipv6("0e770001", "2a05:d018:abc:de");
     done.push(site);
 
     // Storefront Staging: two zones, a name that is not Kubernetes-safe, its
