@@ -12,7 +12,10 @@ pub mod security;
 
 use serde::{Deserialize, Serialize};
 
-const CORE_OPERATIONS: &[(&str, &str)] = &[("sts", "get-caller-identity")];
+const CORE_OPERATIONS: &[(&str, &str)] = &[
+    ("sts", "get-caller-identity"),
+    ("ec2", "describe-regions"),
+];
 
 /// Every AWS operation a scan is able to make. Anything else is refused.
 pub fn operations() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -36,6 +39,27 @@ pub fn operations() -> impl Iterator<Item = (&'static str, &'static str)> {
 pub struct Caller {
     pub account: String,
     pub arn: String,
+}
+
+/// What a domain is asked to look at.
+pub struct Scope<'a> {
+    pub caller: &'a Caller,
+    pub organization: &'a organization::Inventory,
+}
+
+impl Scope<'_> {
+    /// Ids of the accounts to look inside: every active account of the
+    /// organization, or just the caller's account when there is none.
+    pub fn accounts(&self) -> Vec<String> {
+        if self.organization.present {
+            self.organization
+                .active_accounts()
+                .map(|account| account.id.clone())
+                .collect()
+        } else {
+            vec![self.caller.account.clone()]
+        }
+    }
 }
 
 /// Everything the scan read, in a shape independent of AWS CLI output.

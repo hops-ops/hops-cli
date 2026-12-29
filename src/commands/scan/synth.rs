@@ -7,6 +7,9 @@ use super::aws::{AwsCall, MemoryAws};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// Regions the made-up organizations have resources in.
+pub const DEMO_REGIONS: &[&str] = &["us-east-1", "eu-west-1"];
+
 pub struct OrgBuilder {
     org_id: String,
     management_account: String,

@@ -15,7 +15,7 @@ mod tests;
 
 use self::aws::{AwsCall, AwsReader, LiveAws, LiveAwsConfig, ReplayAws};
 use self::core::{observe_only, Ctx, Manifest, MapCtx, Unread};
-use self::domains::{Caller, Inventory};
+use self::domains::{Caller, Inventory, Scope};
 use clap::Args;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -95,6 +95,11 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
     };
 
     let result = if args.demo {
+        // The made-up organization only has answers for these regions.
+        let options = ScanOptions {
+            regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            ..options
+        };
         scan(&synth::acme(), &options)?
     } else if let Some(root) = &args.replay {
         if !root.is_dir() {
@@ -149,18 +154,28 @@ pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanRes
 
     let ctx = Ctx::new(aws, options.regions.clone());
     let organization = domains::organization::collect(&ctx);
+    let scope = Scope {
+        caller: &caller,
+        organization: &organization,
+    };
+    let identity_center = domains::identity_center::collect(&ctx, &scope);
+    let ipam = domains::ipam::collect(&ctx, &scope);
+    let network = domains::network::collect(&ctx, &scope);
+    let eks = domains::eks::collect(&ctx, &scope);
+    let ecr = domains::ecr::collect(&ctx, &scope);
+    let security = domains::security::collect(&ctx, &scope);
     let inventory = Inventory {
         caller,
-        identity_center: domains::identity_center::collect(&ctx, &organization),
-        ipam: domains::ipam::collect(&ctx, &organization),
-        network: domains::network::collect(&ctx, &organization),
-        eks: domains::eks::collect(&ctx, &organization),
-        ecr: domains::ecr::collect(&ctx, &organization),
-        security: domains::security::collect(&ctx, &organization),
         organization,
+        identity_center,
+        ipam,
+        network,
+        eks,
+        ecr,
+        security,
     };
 
-    let mut out = MapCtx::new(options.name, options.namespace);
+    let mut out = MapCtx::new(options.name, options.namespace, options.provider_config);
     out.foundation
         .insert("managementPolicies".to_string(), observe_only());
     out.foundation.insert(

@@ -7,6 +7,10 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// Region asked which regions an account has enabled. Correct for the
+/// commercial partition; GovCloud and China need a different one.
+const DISCOVERY_REGION: &str = "us-east-1";
+
 /// A read that got no usable answer. Reported, never silently dropped: a scan
 /// that could not see something must not claim the thing is absent.
 #[derive(Clone, Debug, Serialize)]
@@ -18,8 +22,10 @@ pub struct Unread {
 
 pub struct Ctx<'a> {
     pub aws: &'a dyn AwsReader,
-    /// Regions to look in for regional resources. Empty means "not chosen yet".
-    pub regions: Vec<String>,
+    /// Regions the user asked for. Empty means "every region enabled in the
+    /// account"; use [`Ctx::regions`] rather than reading this directly.
+    chosen_regions: Vec<String>,
+    enabled_regions: Mutex<BTreeMap<String, Vec<String>>>,
     unread: Mutex<Vec<Unread>>,
 }
 
@@ -27,9 +33,41 @@ impl<'a> Ctx<'a> {
     pub fn new(aws: &'a dyn AwsReader, regions: Vec<String>) -> Self {
         Self {
             aws,
-            regions,
+            chosen_regions: regions,
+            enabled_regions: Mutex::new(BTreeMap::new()),
             unread: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Regions to look in for regional resources of `account`: the ones the
+    /// user chose, or else every region enabled in that account. Empty when
+    /// the account's regions could not be read (already noted as unread).
+    pub fn regions(&self, account: &str) -> Vec<String> {
+        if !self.chosen_regions.is_empty() {
+            return self.chosen_regions.clone();
+        }
+        if let Some(regions) = self.enabled_regions.lock().unwrap().get(account) {
+            return regions.clone();
+        }
+        // Without --all-regions this lists exactly the regions enabled for the account.
+        let answer = self.read(
+            AwsCall::new("ec2", "describe-regions")
+                .account(account)
+                .region(DISCOVERY_REGION),
+        );
+        let mut regions: Vec<String> = answer
+            .as_ref()
+            .and_then(|answer| answer["Regions"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|region| region["RegionName"].as_str().map(str::to_string))
+            .collect();
+        regions.sort();
+        self.enabled_regions
+            .lock()
+            .unwrap()
+            .insert(account.to_string(), regions.clone());
+        regions
     }
 
     /// Reads and returns the answer, or records the failure and returns `None`.
@@ -275,10 +313,12 @@ pub struct MapCtx {
     /// The organization's management account id, when there is one. Resources
     /// in it are reached without naming an account.
     pub management_account: Option<String>,
+    /// Name of the AWS ProviderConfig the Foundation itself uses.
+    pub provider_config: String,
 }
 
 impl MapCtx {
-    pub fn new(name: &str, namespace: &str) -> Self {
+    pub fn new(name: &str, namespace: &str, provider_config: &str) -> Self {
         Self {
             name: name.to_string(),
             namespace: namespace.to_string(),
@@ -287,11 +327,27 @@ impl MapCtx {
             ledger: Ledger::default(),
             accounts: Names::default(),
             management_account: None,
+            provider_config: provider_config.to_string(),
         }
     }
 
     pub fn foundation_ref(&self) -> String {
         format!("Foundation/{}", self.name)
+    }
+
+    /// Name of the AWS ProviderConfig that reaches `account`, for XRs that
+    /// live outside the Foundation (clusters, registry caches).
+    ///
+    /// The Foundation creates one ProviderConfig per member account, named
+    /// after the account. The management account, and a lone account with no
+    /// organization, use the Foundation's own. `None` means the account is not
+    /// in the Foundation, so nothing generated can reach it.
+    pub fn provider_config_for(&self, account: &str) -> Option<String> {
+        match &self.management_account {
+            None => Some(self.provider_config.clone()),
+            Some(management) if management == account => Some(self.provider_config.clone()),
+            Some(_) => self.accounts.get(account).map(str::to_string),
+        }
     }
 }
 
