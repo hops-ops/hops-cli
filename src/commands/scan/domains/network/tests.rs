@@ -1,5 +1,5 @@
 use super::demo::{item, Ipv6Range, NatGateways, Site};
-use super::OPERATIONS;
+use super::{left_behind, Tags, OPERATIONS};
 use crate::commands::scan::aws::{AwsCall, MemoryAws, ReplayAws};
 use crate::commands::scan::core::{Disposition, Entry, Manifest, Unread};
 use crate::commands::scan::domains::ipam;
@@ -1987,6 +1987,93 @@ fn unused_route_tables_are_reported_and_do_not_stop_the_vpc() {
     }
     assert!(out_of_scope(&result, "rtb-1main").contains("main route table"));
     assert_eq!(counts(&result), (20, 8, 1));
+}
+
+/// The two tags the provider writes on what it manages.
+fn provider_tags(items: &mut [Value], id_key: &str, id: &str, kind: Option<&str>, name: &str) {
+    let tags = item(items, id_key, id)["Tags"].as_array_mut().unwrap();
+    tags.push(json!({ "Key": "crossplane-name", "Value": name }));
+    if let Some(kind) = kind {
+        tags.push(json!({ "Key": "crossplane-kind", "Value": kind }));
+    }
+}
+
+#[test]
+fn an_unused_piece_with_the_provider_tags_of_an_adopted_one_is_called_its_likely_duplicate() {
+    const TABLE: Option<&str> = Some("routetable.ec2.aws.m.upbound.io");
+    const GATEWAY: Option<&str> = Some("internetgateway.ec2.aws.m.upbound.io");
+    let mut site = tidy(NatGateways::Single);
+    // What a control plane left on the tables and the gateway it built.
+    provider_tags(&mut site.route_tables, "RouteTableId", "rtb-1pria", TABLE, "main-private-rt-a");
+    provider_tags(&mut site.route_tables, "RouteTableId", "rtb-1prib", TABLE, "main-private-rt-b");
+    provider_tags(&mut site.internet_gateways, "InternetGatewayId", "igw-1", GATEWAY, "main");
+    // A second table made under the name of the first: no name, no association.
+    site.route_table("vpc-1", "rtb-twin", "", "10.9.0.0/16");
+    provider_tags(&mut site.route_tables, "RouteTableId", "rtb-twin", TABLE, "main-private-rt-a");
+    // The same, but a gateway is routed through it: nothing says it is idle.
+    site.route_table("vpc-1", "rtb-edge", "", "10.9.0.0/16");
+    provider_tags(&mut site.route_tables, "RouteTableId", "rtb-edge", TABLE, "main-private-rt-b");
+    item(&mut site.route_tables, "RouteTableId", "rtb-edge")["Associations"] = json!([{
+        "RouteTableAssociationId": "rtbassoc-edge", "RouteTableId": "rtb-edge", "GatewayId": "igw-1", "Main": false,
+    }]);
+    // Tags that say less: another name, the name under another kind, no kind
+    // where the adopted table has one, no provider tag at all.
+    for (id, kind, name) in [
+        ("rtb-other", TABLE, Some("main-private-rt-z")),
+        ("rtb-kind", Some("routetable.ec2.aws.upbound.io"), Some("main-private-rt-a")),
+        ("rtb-nokind", None, Some("main-private-rt-a")),
+        ("rtb-plain", None, None),
+    ] {
+        site.route_table("vpc-1", id, "", "10.9.0.0/16");
+        if let Some(name) = name {
+            provider_tags(&mut site.route_tables, "RouteTableId", id, kind, name);
+        }
+    }
+    // A second internet gateway under the name of the first; no route points at it.
+    site.internet_gateways.push(json!({
+        "InternetGatewayId": "igw-twin", "OwnerId": ACCOUNT,
+        "Attachments": [{ "State": "available", "VpcId": "vpc-1" }], "Tags": [],
+    }));
+    provider_tags(&mut site.internet_gateways, "InternetGatewayId", "igw-twin", GATEWAY, "main");
+
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(adopted_at(&result, "rtb-1pria"), "spec.networks[main].routeTables.externalNames.private-a");
+    assert_eq!(
+        misfit(&result, "rtb-twin"),
+        "no subnet uses this route table, and a Network has no place for an extra one. It carries the same `crossplane-name` and `crossplane-kind` tags (`main-private-rt-a`) as rtb-1pria (main-private-rt-a), which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one. Nothing is associated with it, so it is not in use. VPC vpc-1 is adopted without it."
+    );
+    let edge = misfit(&result, "rtb-edge");
+    assert!(edge.contains("as rtb-1prib (main-private-rt-b), which is adopted: it looks like a duplicate"), "{edge}");
+    assert!(!edge.contains("not in use"), "{edge}");
+    // Without the evidence the reason is what it was.
+    for id in ["rtb-other", "rtb-kind", "rtb-nokind", "rtb-plain"] {
+        assert_eq!(
+            misfit(&result, id),
+            "no subnet uses this route table, and a Network has no place for an extra one. VPC vpc-1 is adopted without it.",
+            "{id}"
+        );
+    }
+    assert_eq!(
+        misfit(&result, "igw-twin"),
+        "a second internet gateway on the VPC; a Network has one. It carries the same `crossplane-name` and `crossplane-kind` tags (`main`) as igw-1 (main), which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one. No route of the VPC points at it, so it is not in use. VPC vpc-1 is adopted without it."
+    );
+}
+
+#[test]
+fn the_duplicate_hint_says_only_what_the_tags_say() {
+    let tags = |pairs: &[(&str, &str)]| -> Tags { pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect() };
+    let adopted = tags(&[("crossplane-name", "a")]);
+    let named = tags(&[("crossplane-name", "a"), ("Name", "")]);
+    // Neither has a kind tag: the name alone is what is the same.
+    assert_eq!(
+        left_behind(&tags(&[("crossplane-name", "a")]), [("rtb-1", &adopted)]),
+        " It carries the same `crossplane-name` tag (`a`) as rtb-1, which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one."
+    );
+    // An empty name is no name, on either side; nothing adopted, nothing to say.
+    assert!(left_behind(&tags(&[("crossplane-name", "a")]), [("rtb-1", &named)]).contains("as rtb-1, which"));
+    assert_eq!(left_behind(&tags(&[("crossplane-name", "")]), [("rtb-1", &tags(&[("crossplane-name", "")]))]), "");
+    assert_eq!(left_behind(&tags(&[("crossplane-name", "a")]), None::<(&str, &Tags)>), "");
 }
 
 // ---------------------------------------------------------------------------

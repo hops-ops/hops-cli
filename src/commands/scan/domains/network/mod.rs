@@ -1538,13 +1538,28 @@ fn adopt<'a>(
                 "the VPC's main route table, which AWS creates with the VPC; no subnet uses it and the Network leaves it alone",
             );
         } else {
+            let adopted = plan.tables();
+            let twin = left_behind(&table.tags, adopted.iter().map(|(_, table)| (table.id.as_str(), &table.tags)));
+            // Only said of a likely duplicate, and only when it shows.
+            let idle = match twin.is_empty() || !table.associations.is_empty() {
+                true => "",
+                false => " Nothing is associated with it, so it is not in use.",
+            };
             books.misfit(
                 piece,
-                format!("no subnet uses this route table, and a Network has no place for an extra one. {without}"),
+                format!("no subnet uses this route table, and a Network has no place for an extra one.{twin}{idle} {without}"),
             );
         }
         edge_associations(books, scan, table, &without);
     }
+    // A gateway no route of the VPC points at carries no traffic.
+    let idle = |gateway: &Gateway, twin: &str| {
+        let routed = bundle.route_tables.iter().flat_map(|table| &table.routes).any(|route| route.target == gateway.id);
+        match twin.is_empty() || routed {
+            true => "",
+            false => " No route of the VPC points at it, so it is not in use.",
+        }
+    };
     for gateway in &bundle.igws {
         if plan.igw.is_none_or(|igw| igw.id != gateway.id) {
             let why = if plan.igw.is_some() {
@@ -1552,9 +1567,10 @@ fn adopt<'a>(
             } else {
                 "the VPC has no public subnet, and a Network only has an internet gateway when it has one"
             };
+            let twin = left_behind(&gateway.tags, plan.igw.map(|igw| (igw.id.as_str(), &igw.tags)));
             books.misfit(
                 Piece::new(scan, "ec2:internet-gateway", &gateway.id).tagged(&gateway.tags),
-                format!("{why}. {without}"),
+                format!("{why}.{twin}{} {without}", idle(gateway, &twin)),
             );
         }
     }
@@ -1567,9 +1583,10 @@ fn adopt<'a>(
             } else {
                 "the VPC has no private subnet, and a Network only has an egress-only internet gateway for private subnets"
             };
+            let twin = left_behind(&gateway.tags, plan.eigw.map(|eigw| (eigw.id.as_str(), &eigw.tags)));
             books.misfit(
                 Piece::new(scan, "ec2:egress-only-internet-gateway", &gateway.id).tagged(&gateway.tags),
-                format!("{why}. {without}"),
+                format!("{why}.{twin}{} {without}", idle(gateway, &twin)),
             );
         }
     }
@@ -1595,6 +1612,38 @@ fn adopt<'a>(
         }),
     });
     None
+}
+
+/// What the tags say of a resource of a VPC that a Network has no place
+/// for, when one of the `adopted` resources (id and tags; the same kind, in
+/// the same VPC) carries the same `crossplane-name` and `crossplane-kind`.
+///
+/// The provider writes those two on what it manages, from the managed
+/// resource's name and kind. Two live resources with one such pair were
+/// made for one managed resource, which can have kept track of one only:
+/// the adopted one is in use by the VPC, so this is the one left behind.
+/// That is as far as the tags go; nothing here says who made it or when.
+/// Empty when the tags do not say it: no `crossplane-name`, or no adopted
+/// resource with the same one and the same `crossplane-kind` (or none).
+fn left_behind<'t>(tags: &Tags, adopted: impl IntoIterator<Item = (&'t str, &'t Tags)>) -> String {
+    let Some(name) = tags.get("crossplane-name").filter(|name| !name.is_empty()) else {
+        return String::new();
+    };
+    let kind = tags.get("crossplane-kind");
+    let twin = adopted
+        .into_iter()
+        .find(|(_, other)| other.get("crossplane-name") == Some(name) && other.get("crossplane-kind") == kind);
+    let Some((id, twin_tags)) = twin else {
+        return String::new();
+    };
+    let called = match twin_tags.get("Name") {
+        Some(called) if !called.is_empty() => format!(" ({called})"),
+        _ => String::new(),
+    };
+    let same = if kind.is_some() { "`crossplane-name` and `crossplane-kind` tags" } else { "`crossplane-name` tag" };
+    format!(
+        " It carries the same {same} (`{name}`) as {id}{called}, which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one."
+    )
 }
 
 fn nat_gateway(books: &mut Books, scan: &RegionScan, gateway: &NatGateway, reason: &str) {
