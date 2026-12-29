@@ -899,9 +899,9 @@ fn small_org() -> MemoryAws {
     let unit = org.unit(&root, "ou-work", "Workloads");
     org.account(&unit, "200000000002", "Owner", "owner@example.com", "ACTIVE");
     org.account(&unit, "300000000003", "Guest", "guest@example.com", "ACTIVE");
-    // A unit whose name does not fit keeps Stray outside the Foundation.
-    let odd = org.unit(&root, "ou-odd", "Odd Name");
-    org.account(&odd, "400000000004", "Stray", "stray@example.com", "ACTIVE");
+    // A unit nested too deep to name keeps Stray outside the Foundation.
+    let deep = org.unit_too_deep_to_name();
+    org.account(&deep, "400000000004", "Stray", "stray@example.com", "ACTIVE");
     org.build()
 }
 

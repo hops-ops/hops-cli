@@ -255,8 +255,8 @@ mod tests {
         let report = plan_of(&demo_organization(), &["Foundation"]);
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
         let resources = under(&report, "Organization");
-        // What the scan adopted: the organization, 5 units, 8 accounts, 2 delegations.
-        for (kind, adopted) in [("Organization", 1), ("OrganizationalUnit", 5), ("Account", 8), ("DelegatedAdministrator", 2)] {
+        // What the scan adopted: the organization, 10 units, 9 accounts, 3 delegations.
+        for (kind, adopted) in [("Organization", 1), ("OrganizationalUnit", 10), ("Account", 9), ("DelegatedAdministrator", 3)] {
             let of_kind: Vec<_> = resources.iter().filter(|resource| resource.kind == kind).collect();
             assert_eq!(of_kind.len(), adopted, "{kind}");
             for resource in of_kind {
