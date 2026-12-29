@@ -4,8 +4,8 @@
 //! A Foundation network renders one `Network` XR (`xrs/aws/network`), and the
 //! Foundation only passes the *layout* form of that package down (`vpc`,
 //! `subnetLayout`, `nat`, `internetGateway`, `egressOnlyInternetGateway`,
-//! `routeTables`, and of `ipam` only `ipv4` and `ipv6Ula`), never an explicit
-//! `subnets` list. So a live VPC becomes a Foundation network when the layout
+//! `routeTables`, `transitGateway`, `flowLogs`, and of `ipam` only `ipv4` and
+//! `ipv6Ula`), never an explicit `subnets` list. So a live VPC becomes a Foundation network when the layout
 //! explains it and the Foundation can say it. When not, but a Network can
 //! state it exactly (with an explicit `subnets` list, or with the layout and
 //! an IPv6 range from a public IPAM pool), it is written as a `Network` of its
@@ -14,13 +14,17 @@
 //! both. `layout.rs` holds the rules of both forms.
 //!
 //! Package versions. What is written is exact for the Network package on its
-//! branch `feat/scan-import-network` (head b9ef817; not released when this
+//! branch `feat/scan-import-network` (head 9f0997b; not released when this
 //! was written) and the Foundation package on `feat/scan-import`. The
 //! released Network package (`origin/main` 83f4e72) renders these differently,
 //! so under it they plan changes or import nothing:
+//! - Every `forProvider` and `eipForProvider` written next to an external
+//!   name (see "What each resource states for itself"), and the external
+//!   names of the transit gateway attachment and the flow log: not read, so
+//!   the package's own tags and settings are rendered and the attachment and
+//!   flow log would be created anew.
 //! - `subnets[].ipv6` (a listed subnet's /64 and whether it assigns): ignored.
-//! - `vpc.forProvider.enableDnsSupport` / `enableDnsHostnames: false` and
-//!   `subnetLayout.public.enabled` / `private.enabled: false`: turned back
+//! - `subnetLayout.public.enabled` / `private.enabled: false`: turned back
 //!   into `true`.
 //! - An association keyed by subnet name (written only for a second subnet of
 //!   a tier in one zone): not looked up. `<tier>-<zone>` keys, which is what
@@ -28,9 +32,34 @@
 //! - The first layout /64 of an IPv6 range whose fourth group is zero is
 //!   spelled `...:0::/64`, which is not how EC2 reports it.
 //!
-//! A manifest with none of these (a layout with both tiers and DNS on, or
-//! listed subnets without IPv6 ranges, one per tier and zone) is the same for
-//! both versions.
+//! What each resource states for itself. The package decides a number of
+//! things for every resource it renders: its tags (`Name`,
+//! `hops.ops.com.ai/*`, `kubernetes.io/role/*`, plus the network's `tags`)
+//! and a few settings it fixes or derives. An imported resource has whatever
+//! it has. So next to each external name the scan writes, under
+//! `forProvider`, what the live resource says for every such field it read;
+//! the package puts that after its own fields, where it wins:
+//! - `tags`, on the VPC, every subnet, route table, internet and egress-only
+//!   gateway, NAT gateway, elastic IP, the transit gateway attachment and the
+//!   flow log: the resource's whole tag map, `{}` when it has none. Left out
+//!   are the tags nobody can state: AWS's own (`aws:` keys) and the five the
+//!   provider adds to what it manages (`crossplane-kind`, `crossplane-name`,
+//!   `crossplane-providerconfig`, `crossplane-namespace`,
+//!   `crossplane-providerconfig-kind`). No `tags` is written for the network
+//!   as a whole: no resource is left that would take it.
+//! - `vpc.forProvider`: `enableDnsSupport`, `enableDnsHostnames` and
+//!   `instanceTenancy`.
+//! - A subnet: `mapPublicIpOnLaunch`, always, since the package derives it
+//!   from the tier and a live subnet need not follow its tier; and in the
+//!   layout form, where the package turns it on by itself,
+//!   `assignIpv6AddressOnCreation` for a subnet with an IPv6 range.
+//! - `nat.forProvider.<zone>`: `connectivityType`. `nat.eipForProvider.<zone>`:
+//!   `domain`.
+//!
+//! A resource the scan could not read states nothing: an elastic IP when
+//! `describe-addresses` failed or does not list it gets no `eipForProvider`
+//! entry, never an empty `tags`. The package then renders its own tags for
+//! it, and the plan check reports the field as unread.
 //!
 //! What is read, per account and region: VPCs first. The rest (subnets, route
 //! tables, gateways, NAT gateways, endpoints, transit gateway attachments,
@@ -89,8 +118,6 @@
 //!   layout form `ipam.ipv4`): a Network has no reference to a pool by name.
 //!
 //! In either kind of network:
-//! - DNS support and DNS hostnames are written under `vpc.forProvider` when
-//!   they are off; on is what a Network does unasked.
 //! - A VPC with subnets of one tier only, where the layout puts them, is a
 //!   layout with the other tier turned off; a VPC with no subnets at all is
 //!   one with both off.
@@ -100,14 +127,28 @@
 //!   internet gateway, egress-only gateway, NAT gateway and its elastic IP are
 //!   adopted, each with its external name, under `Foundation/<name>` or
 //!   `Network/<name>`.
+//! - Its attachment to a transit gateway is adopted as `transitGateway`, with
+//!   the subnets it is in named as the Subnet resources the package renders
+//!   (`forProvider.subnetIdRefs`; left alone the package would name every
+//!   private subnet). A Network renders one attachment: the one with the
+//!   lowest id that is available and whose subnets are all subnets of this
+//!   network is taken, and any other is a misfit that says so.
+//! - Its flow log is adopted as `flowLogs`, with where it delivers and what
+//!   it records. A Network renders one flow log, for the whole VPC, to
+//!   CloudWatch Logs or S3: the one with the lowest id that is such a flow
+//!   log is taken. Others are misfits, each for its own reason: another
+//!   destination (Firehose), a second one, or one of a single subnet. A flow
+//!   log made by log group name, for which AWS lists no destination ARN, is
+//!   written with the ARN of that log group, which is what the provider
+//!   reports for it (`flow_log_destination`).
 //! - A VPC that does not fit: the VPC says why; its pieces are misfits that
 //!   point at the VPC.
 //! - Pieces the package has no place for are misfits one by one, and the VPC
-//!   is still adopted without them: VPC endpoints, existing transit gateway
-//!   attachments and flow logs (the package can create but not import them),
-//!   secondary IPv4 ranges, unused extra route tables, NAT gateways in an
-//!   arrangement a Network does not have, gateways of a tier the VPC has no
-//!   subnet of, and extra routes.
+//!   is still adopted without them: VPC endpoints, further attachments and
+//!   flow logs (above), secondary IPv4 ranges, unused extra route tables, NAT
+//!   gateways in an arrangement a Network does not have (among them private
+//!   NAT gateways: the package renders an elastic IP for every NAT gateway),
+//!   gateways of a tier the VPC has no subnet of, and extra routes.
 //! - Routes are part of their route table, not resources of their own. The
 //!   default routes the package renders must be there for a VPC to fit. Any
 //!   other route becomes an `ec2:route` misfit so it is not dropped silently;
@@ -151,16 +192,27 @@
 //! - Nothing but this domain writes `Network` XRs into the namespace, and the
 //!   Foundation names its networks' XRs `<foundation>-<network>` (read from
 //!   the Foundation package).
-//! - `describe-vpcs` gives `InstanceTenancy`; a VPC without it is taken to
-//!   have the default tenancy. Other settings of a VPC or subnet that a
-//!   Network cannot state are not read and so not checked: a VPC's network
-//!   address usage metrics, a subnet's DNS64, resource-name DNS records and
-//!   private DNS hostname type.
+//! - `describe-vpcs` gives `InstanceTenancy`; for a VPC without it no
+//!   tenancy is stated. Other settings of a VPC or subnet that the package's
+//!   templates do not set are not read and so not stated or checked: a VPC's
+//!   network address usage metrics, a subnet's DNS64, resource-name DNS
+//!   records and private DNS hostname type, a flow log's aggregation interval
+//!   and log format.
+//! - `describe-transit-gateway-vpc-attachments` gives `SubnetIds` and
+//!   `State`, and
+//!   `describe-flow-logs` gives `TrafficType`, `LogDestinationType`,
+//!   `LogDestination`, `LogGroupName` and `DeliverLogsPermissionArn` (CLI
+//!   reference). An attachment without `SubnetIds` or `State`, or a flow log
+//!   without a destination type, is a misfit: nothing is guessed for it.
+//! - The partition of a log group ARN built from a log group name is taken
+//!   from the region's prefix (`cn-`, `us-gov-`, else `aws`); other
+//!   partitions are not known here.
 //!
-//! Known difference from live that this cannot remove: the package always adds
-//! its own tags (`Name`, `hops.ops.com.ai/*`, `kubernetes.io/role/*`). `tags`
-//! is set to the tags every adopted piece carries, which is exact for a VPC
-//! Hops built and never adds a tag a piece does not have.
+//! Not written, though the package can now say it: the external names of the
+//! CIDRs of resource planning pools (`ipam.resourcePlanning.*.cidrExternalName`).
+//! The scan writes no `ipam.resourcePlanning` at all: the IPAM domain owns
+//! pools, its inventory does not hold a pool's source resource, and the
+//! Foundation does not pass the block on.
 
 mod demo;
 mod layout;
@@ -360,6 +412,12 @@ pub struct TransitGatewayAttachment {
     pub transit_gateway_id: String,
     pub vpc_id: String,
     pub vpc_owner_id: String,
+    /// The subnets it is in, sorted. Empty when the answer named none.
+    #[serde(default)]
+    pub subnet_ids: Vec<String>,
+    /// `available`, `pendingAcceptance`, `failed`, and so on.
+    #[serde(default)]
+    pub state: String,
     pub tags: Tags,
 }
 
@@ -368,6 +426,23 @@ pub struct FlowLog {
     pub id: String,
     /// The VPC, subnet or network interface it records.
     pub resource_id: String,
+    /// `ALL`, `ACCEPT` or `REJECT`.
+    #[serde(default)]
+    pub traffic_type: String,
+    /// `cloud-watch-logs`, `s3` or `kinesis-data-firehose`.
+    #[serde(default)]
+    pub destination_type: String,
+    /// The ARN of the log group, bucket or delivery stream. Empty when the
+    /// answer gave none: the CLI reference shows a flow log to CloudWatch
+    /// Logs with a `LogGroupName` and no `LogDestination`.
+    #[serde(default)]
+    pub destination: String,
+    /// The log group's name, where the answer gave one.
+    #[serde(default)]
+    pub log_group: String,
+    /// The role that writes to CloudWatch Logs (`DeliverLogsPermissionArn`).
+    #[serde(default)]
+    pub role_arn: String,
     pub tags: Tags,
 }
 
@@ -384,6 +459,29 @@ impl RegionScan {
             .iter()
             .flatten()
             .find(|address| address.allocation_id == allocation)
+    }
+
+    /// Where a flow log delivers, as the provider reports it: the ARN AWS
+    /// gives. For a flow log to CloudWatch Logs that AWS lists with a log
+    /// group name and no ARN (one made by name), the ARN of that group, put
+    /// together as the provider does when it reads such a flow log
+    /// (`internal/service/ec2/vpc_flow_log.go:302-307` of
+    /// upbound/terraform-provider-aws at 70894c6370d2). `None` when the
+    /// answer gave neither.
+    pub fn flow_log_destination(&self, flow_log: &FlowLog) -> Option<String> {
+        if !flow_log.destination.is_empty() {
+            return Some(flow_log.destination.clone());
+        }
+        // The partition is the region's, told from its name as the SDKs do;
+        // the secret-cloud partitions are not known here.
+        let partition = match &self.region {
+            region if region.starts_with("cn-") => "aws-cn",
+            region if region.starts_with("us-gov-") => "aws-us-gov",
+            _ => "aws",
+        };
+        (flow_log.destination_type == "cloud-watch-logs" && !flow_log.log_group.is_empty()).then(|| {
+            format!("arn:{partition}:logs:{}:{}:log-group:{}", self.region, self.account, flow_log.log_group)
+        })
     }
 
     /// How the ledger names one live resource read here: by kind and id, in
@@ -685,12 +783,21 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
         "TransitGatewayAttachmentId",
     )
     .iter()
-    .map(|attachment| TransitGatewayAttachment {
-        id: text(attachment, "TransitGatewayAttachmentId"),
-        transit_gateway_id: text(attachment, "TransitGatewayId"),
-        vpc_id: text(attachment, "VpcId"),
-        vpc_owner_id: text(attachment, "VpcOwnerId"),
-        tags: tags(attachment),
+    .map(|attachment| {
+        let mut subnet_ids: Vec<String> = list(attachment, "SubnetIds")
+            .iter()
+            .filter_map(|subnet| subnet.as_str().map(str::to_string))
+            .collect();
+        subnet_ids.sort();
+        TransitGatewayAttachment {
+            id: text(attachment, "TransitGatewayAttachmentId"),
+            transit_gateway_id: text(attachment, "TransitGatewayId"),
+            vpc_id: text(attachment, "VpcId"),
+            vpc_owner_id: text(attachment, "VpcOwnerId"),
+            subnet_ids,
+            state: text(attachment, "State"),
+            tags: tags(attachment),
+        }
     })
     .collect();
     scan.flow_logs = pieces("describe-flow-logs", "FlowLogs", "FlowLogId")
@@ -698,6 +805,11 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
         .map(|flow_log| FlowLog {
             id: text(flow_log, "FlowLogId"),
             resource_id: text(flow_log, "ResourceId"),
+            traffic_type: text(flow_log, "TrafficType"),
+            destination_type: text(flow_log, "LogDestinationType"),
+            destination: text(flow_log, "LogDestination"),
+            log_group: text(flow_log, "LogGroupName"),
+            role_arn: text(flow_log, "DeliverLogsPermissionArn"),
             tags: tags(flow_log),
         })
         .collect();
@@ -955,25 +1067,28 @@ fn standalone_name(xrs: &mut Names, scan: &RegionScan, vpc: &Vpc) -> String {
     xrs.assign(&format!("{}/{}", scan.region, vpc.id), &wanted, "vpc")
 }
 
-/// Tag keys the Network package sets itself; never passed in as `tags`.
-/// `aws:` tags are set by AWS and cannot be written at all.
-fn package_owns_tag(key: &str) -> bool {
-    key == "Name"
-        || key.starts_with("hops.ops.com.ai/")
-        || key.starts_with("kubernetes.io/role/")
-        || key.starts_with("aws:")
-}
+/// Tags the provider writes on every resource it manages, from the managed
+/// resource's own kind, name, namespace and provider config. No spec can
+/// state them, and the plan check ignores them on both sides.
+const PROVIDER_TAGS: [&str; 5] = [
+    "crossplane-kind",
+    "crossplane-name",
+    "crossplane-namespace",
+    "crossplane-providerconfig",
+    "crossplane-providerconfig-kind",
+];
 
-/// The tags every one of these resources carries with the same value.
-fn common_tags(sets: &[&Tags]) -> Map<String, Value> {
-    let Some((first, rest)) = sets.split_first() else {
-        return Map::new();
-    };
-    first
+/// The complete tag map an import states for one resource
+/// (`forProvider.tags`): its live tags, all but the ones nobody can state.
+/// `aws:` tags belong to AWS, [`PROVIDER_TAGS`] to the provider. A resource
+/// without tags states `{}`, which is how the package is told "none".
+fn stated_tags(tags: &Tags) -> Value {
+    let stated: Map<String, Value> = tags
         .iter()
-        .filter(|(key, value)| !package_owns_tag(key) && rest.iter().all(|tags| tags.get(*key) == Some(*value)))
+        .filter(|(key, _)| !key.starts_with("aws:") && !PROVIDER_TAGS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), json!(value)))
-        .collect()
+        .collect();
+    Value::Object(stated)
 }
 
 /// Writes a VPC that fits and enters each of its pieces. Gives back the
@@ -1002,11 +1117,12 @@ fn adopt<'a>(
         (name, books.out.foundation_ref(), root)
     };
     let at = |path: &str| format!("{root}.{path}");
-    let mut tagged: Vec<&Tags> = vec![&vpc.tags];
+    // What the package calls the resources it renders starts with the name of
+    // the Network XR, which the Foundation makes from its own and the network's.
+    let rendered_as = if own { name.clone() } else { format!("{}-{name}", books.out.name) };
 
     books.adopted(Piece::new(scan, "ec2:vpc", &vpc.id).tagged(&vpc.tags), &xr, at("vpc.externalName"));
     if let Some(igw) = plan.igw {
-        tagged.push(&igw.tags);
         books.adopted(
             Piece::new(scan, "ec2:internet-gateway", &igw.id).tagged(&igw.tags),
             &xr,
@@ -1016,12 +1132,22 @@ fn adopt<'a>(
 
     // The layout form imports subnets by key, the listed form on each item.
     let mut subnet_names = Map::new();
+    let mut subnet_settings = Map::new();
     let mut subnets = Vec::new();
+    // Subnet id -> the name of the managed resource the package renders for it.
+    let mut subnet_resources: BTreeMap<&str, String> = BTreeMap::new();
     let mut table_names = Map::new();
+    let mut table_settings = Map::new();
     let mut association_names = Map::new();
     for (tier, zone, key, slot) in plan.slots() {
         let subnet = slot.subnet;
-        tagged.push(&subnet.tags);
+        subnet_resources.insert(&subnet.id, format!("{rendered_as}-{key}"));
+        // Whether instances get a public IP is the subnet's own setting, said
+        // whatever its tier (rule 5).
+        let mut settings = json!({
+            "mapPublicIpOnLaunch": subnet.map_public_ip,
+            "tags": stated_tags(&subnet.tags),
+        });
         // Associations are imported under `<tier>-<zone>`; a further subnet of
         // a tier in a zone under its own name (`layout.rs`, L7).
         let mut association_key = key.clone();
@@ -1043,10 +1169,17 @@ fn adopt<'a>(
                 let field = plan.ipv6.listed_field();
                 listing["ipv6"] = json!({ field: cidr, "assignAddressOnCreation": subnet.assign_ipv6 });
             }
+            listing["forProvider"] = settings;
             subnets.push(listing);
             format!("subnets[{item}].externalName")
         } else {
+            // The layout turns assigning on for a subnet with an IPv6 range
+            // and has no field of its own to say otherwise (rule 6).
+            if !subnet.ipv6_cidrs.is_empty() {
+                settings["assignIpv6AddressOnCreation"] = json!(subnet.assign_ipv6);
+            }
             subnet_names.insert(key.clone(), json!(subnet.id));
+            subnet_settings.insert(key.clone(), settings);
             format!("subnetLayout.externalNames.{key}")
         };
         association_names.insert(association_key.clone(), json!(slot.association));
@@ -1058,8 +1191,8 @@ fn adopt<'a>(
         );
     }
     for (key, table) in plan.tables() {
-        tagged.push(&table.tags);
         table_names.insert(key.clone(), json!(table.id));
+        table_settings.insert(key.clone(), json!({ "tags": stated_tags(&table.tags) }));
         books.adopted(
             Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags),
             &xr,
@@ -1105,17 +1238,17 @@ fn adopt<'a>(
     let mut vpc_spec = json!({
         "externalName": vpc.id,
         "managementPolicies": observe_only(),
+        "forProvider": { "tags": stated_tags(&vpc.tags) },
     });
-    // Both are on unless said otherwise; `classify` lets only a VPC whose
-    // settings are known through.
-    let mut for_provider = Map::new();
+    // Said as they are, on or off; `classify` lets only a VPC whose settings
+    // are known through.
     for (key, setting) in [("enableDnsSupport", vpc.dns_support), ("enableDnsHostnames", vpc.dns_hostnames)] {
-        if setting == Some(false) {
-            for_provider.insert(key.to_string(), json!(false));
+        if let Some(setting) = setting {
+            vpc_spec["forProvider"][key] = json!(setting);
         }
     }
-    if !for_provider.is_empty() {
-        vpc_spec["forProvider"] = Value::Object(for_provider);
+    if !vpc.tenancy.is_empty() {
+        vpc_spec["forProvider"]["instanceTenancy"] = json!(vpc.tenancy);
     }
     // A range from a pool is stated as the pool and its length, never as the
     // range. A Foundation network may name one of the Foundation's own pools;
@@ -1149,10 +1282,13 @@ fn adopt<'a>(
         network.insert("ipam".to_string(), Value::Object(ipam_spec));
     }
     if let Some(eigw) = plan.eigw {
-        tagged.push(&eigw.tags);
         network.insert(
             "egressOnlyInternetGateway".to_string(),
-            json!({ "externalName": eigw.id, "managementPolicies": observe_only() }),
+            json!({
+                "externalName": eigw.id,
+                "managementPolicies": observe_only(),
+                "forProvider": { "tags": stated_tags(&eigw.tags) },
+            }),
         );
         books.adopted(
             Piece::new(scan, "ec2:egress-only-internet-gateway", &eigw.id).tagged(&eigw.tags),
@@ -1185,6 +1321,7 @@ fn adopt<'a>(
             if !plan.zones.is_empty() {
                 subnet_layout["availabilityZones"] = json!(plan.zones);
                 subnet_layout["externalNames"] = Value::Object(subnet_names);
+                subnet_layout["forProvider"] = Value::Object(subnet_settings);
                 subnet_layout["managementPolicies"] = observe_only();
             }
             if let Some(pool) = subnet_ipv4_pool {
@@ -1200,7 +1337,11 @@ fn adopt<'a>(
     if let Some(igw) = plan.igw {
         network.insert(
             "internetGateway".to_string(),
-            json!({ "externalName": igw.id, "managementPolicies": observe_only() }),
+            json!({
+                "externalName": igw.id,
+                "managementPolicies": observe_only(),
+                "forProvider": { "tags": stated_tags(&igw.tags) },
+            }),
         );
     }
     // A VPC without subnets has no route tables a Network renders.
@@ -1210,6 +1351,7 @@ fn adopt<'a>(
             json!({
                 "externalNames": table_names,
                 "associationExternalNames": association_names,
+                "forProvider": table_settings,
                 "managementPolicies": observe_only(),
             }),
         );
@@ -1218,10 +1360,15 @@ fn adopt<'a>(
     let nat = match &plan.nat {
         Nat::Placed { strategy, single, by_zone } => {
             let mut nat_names = Map::new();
+            let mut nat_settings = Map::new();
             let mut eip_names = Map::new();
+            let mut eip_settings = Map::new();
             for (zone, gateway) in by_zone {
-                tagged.push(&gateway.tags);
                 nat_names.insert(zone.clone(), json!(gateway.id));
+                nat_settings.insert(
+                    zone.clone(),
+                    json!({ "connectivityType": gateway.connectivity, "tags": stated_tags(&gateway.tags) }),
+                );
                 books.adopted(
                     Piece::new(scan, "ec2:nat-gateway", &gateway.id).tagged(&gateway.tags),
                     &xr,
@@ -1230,9 +1377,15 @@ fn adopt<'a>(
                 // `classify` places a NAT gateway only when it has exactly one address.
                 for allocation in &gateway.allocation_ids {
                     eip_names.insert(zone.clone(), json!(allocation));
-                    // The package puts the network's tags on the address too.
+                    // An address the scan could not read states nothing: the
+                    // package then renders its own tags for it, and the plan
+                    // check reports them as not read. Never `{}` for unknown.
                     if let Some(address) = scan.address(allocation) {
-                        tagged.push(&address.tags);
+                        let mut settings = json!({ "tags": stated_tags(&address.tags) });
+                        if !address.domain.is_empty() {
+                            settings["domain"] = json!(address.domain);
+                        }
+                        eip_settings.insert(zone.clone(), settings);
                     }
                     books.adopted(
                         address_piece(scan, allocation),
@@ -1246,8 +1399,12 @@ fn adopt<'a>(
                 "strategy": strategy,
                 "externalNames": nat_names,
                 "eipExternalNames": eip_names,
+                "forProvider": nat_settings,
                 "managementPolicies": observe_only(),
             });
+            if !eip_settings.is_empty() {
+                nat["eipForProvider"] = Value::Object(eip_settings);
+            }
             if let Some(single) = single {
                 // The first zone is where the one gateway goes unless told otherwise.
                 if plan.zones.first() != Some(single) {
@@ -1276,13 +1433,99 @@ fn adopt<'a>(
     };
     network.insert("nat".to_string(), nat);
 
-    let tags = common_tags(&tagged);
-    if !tags.is_empty() {
-        network.insert("tags".to_string(), Value::Object(tags));
+    let without = format!("VPC {} is adopted without it.", vpc.id);
+
+    // Rule 13: the one transit gateway attachment, in the subnets it is in.
+    let mut attached = false;
+    for attachment in &bundle.attachments {
+        let piece = Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags);
+        if attached {
+            books.misfit(
+                piece,
+                format!(
+                    "a second transit gateway attachment of VPC {} (to {}); a Network renders one attachment (90-transit-gateway). {without}",
+                    vpc.id, attachment.transit_gateway_id
+                ),
+            );
+            continue;
+        }
+        // One that failed, was rejected or is on its way out is still listed.
+        if attachment.state != "available" {
+            books.misfit(
+                piece,
+                format!(
+                    "attaches VPC {} to transit gateway {} and is in state \"{}\", not available. {without}",
+                    vpc.id, attachment.transit_gateway_id, attachment.state
+                ),
+            );
+            continue;
+        }
+        let mut subnet_refs: Vec<&String> = attachment
+            .subnet_ids
+            .iter()
+            .filter_map(|subnet| subnet_resources.get(subnet.as_str()))
+            .collect();
+        subnet_refs.sort();
+        if subnet_refs.is_empty() || subnet_refs.len() != attachment.subnet_ids.len() {
+            books.misfit(
+                piece,
+                format!(
+                    "attaches VPC {} to transit gateway {}, but the scan cannot tell which of the VPC's subnets it is in ({} named), and a Network's attachment names its subnets; left alone it would name every private subnet (90-transit-gateway). {without}",
+                    vpc.id,
+                    attachment.transit_gateway_id,
+                    if attachment.subnet_ids.is_empty() { "none".to_string() } else { attachment.subnet_ids.join(", ") }
+                ),
+            );
+            continue;
+        }
+        attached = true;
+        let subnet_refs: Vec<Value> = subnet_refs.into_iter().map(|name| json!({ "name": name })).collect();
+        network.insert(
+            "transitGateway".to_string(),
+            json!({
+                "enabled": true,
+                "externalName": attachment.id,
+                "managementPolicies": observe_only(),
+                "config": { "tgwId": attachment.transit_gateway_id },
+                "forProvider": { "subnetIdRefs": subnet_refs, "tags": stated_tags(&attachment.tags) },
+            }),
+        );
+        books.adopted(piece, &xr, at("transitGateway.externalName"));
+    }
+
+    // Rule 14: the one flow log of the VPC itself.
+    let mut logged = false;
+    for flow_log in &bundle.flow_logs {
+        let piece = Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags);
+        // What the flow log itself cannot be comes first: that reason holds
+        // whether or not the VPC has another one.
+        let config = layout::flow_log_config(scan, flow_log).and_then(|config| match logged {
+            false => Ok(config),
+            true => Err(format!(
+                "a second flow log of VPC {}; a Network renders one flow log (91-flow-logs)",
+                vpc.id
+            )),
+        });
+        match config {
+            Ok(config) => {
+                logged = true;
+                network.insert(
+                    "flowLogs".to_string(),
+                    json!({
+                        "enabled": true,
+                        "externalName": flow_log.id,
+                        "managementPolicies": observe_only(),
+                        "config": config,
+                        "forProvider": { "tags": stated_tags(&flow_log.tags) },
+                    }),
+                );
+                books.adopted(piece, &xr, at("flowLogs.externalName"));
+            }
+            Err(why) => books.misfit(piece, format!("{why}. {without}")),
+        }
     }
 
     // Pieces of the VPC a Network has no slot for.
-    let without = format!("VPC {} is adopted without it.", vpc.id);
     for table in &bundle.route_tables {
         if plan.table_key(&table.id).is_some() {
             edge_associations(books, scan, table, &without);
@@ -1426,6 +1669,15 @@ fn reject(books: &mut Books, scan: &RegionScan, bundle: &Bundle, reason: &str) {
     for gateway in &bundle.nats {
         nat_gateway(books, scan, gateway, &because);
     }
+    for attachment in &bundle.attachments {
+        books.misfit(
+            Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags),
+            &because,
+        );
+    }
+    for flow_log in &bundle.flow_logs {
+        books.misfit(Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags), &because);
+    }
 }
 
 /// The default VPC and everything in it is left alone.
@@ -1466,6 +1718,15 @@ fn default_vpc(books: &mut Books, scan: &RegionScan, bundle: &Bundle) {
             books.out_of_scope(address_piece(scan, allocation), &because);
         }
     }
+    for attachment in &bundle.attachments {
+        books.out_of_scope(
+            Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags),
+            &because,
+        );
+    }
+    for flow_log in &bundle.flow_logs {
+        books.out_of_scope(Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags), &because);
+    }
 }
 
 /// Pieces no Network can hold, whatever the VPC looks like.
@@ -1496,34 +1757,13 @@ fn unplaceable(books: &mut Books, scan: &RegionScan, bundle: &Bundle, fate: &Fat
             format!("VPC endpoint for {}; the Network package has no VPC endpoints.", endpoint.service),
         );
     }
-    for attachment in scan
-        .transit_gateway_attachments
-        .iter()
-        .filter(|attachment| attachment.vpc_id == vpc.id)
-    {
-        enter(
-            Piece::new(scan, "ec2:transit-gateway-vpc-attachment", &attachment.id).tagged(&attachment.tags),
-            format!(
-                "attaches VPC {} to transit gateway {}; the Network package can create such an attachment but has no way to import an existing one.",
-                vpc.id, attachment.transit_gateway_id
-            ),
-        );
-    }
+    // The flow logs of the VPC itself went with the VPC (rule 14).
     for flow_log in &scan.flow_logs {
-        let piece = Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags);
-        if flow_log.resource_id == vpc.id {
+        if bundle.subnets.iter().any(|subnet| subnet.id == flow_log.resource_id) {
             enter(
-                piece,
+                Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags),
                 format!(
-                    "flow log of VPC {}; the Network package can create a flow log but has no way to import an existing one.",
-                    vpc.id
-                ),
-            );
-        } else if bundle.subnets.iter().any(|subnet| subnet.id == flow_log.resource_id) {
-            enter(
-                piece,
-                format!(
-                    "flow log of subnet {}; a Network only has a flow log for the whole VPC.",
+                    "flow log of subnet {}; a Network renders a flow log for the whole VPC only (91-flow-logs).",
                     flow_log.resource_id
                 ),
             );

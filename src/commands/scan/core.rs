@@ -535,6 +535,12 @@ impl Names {
         name
     }
 
+    /// Keeps `name` for something that is not one of the things named
+    /// here: no id is ever given it.
+    pub fn reserve(&mut self, name: &str) {
+        self.taken.insert(name.to_string());
+    }
+
     pub fn get(&self, id: &str) -> Option<&str> {
         self.by_id.get(id).map(String::as_str)
     }

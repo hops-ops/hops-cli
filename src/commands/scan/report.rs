@@ -9,7 +9,7 @@ use super::domains;
 use super::tfstate;
 use super::ScanResult;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Share of resources Hops models that the scan wrote an import for.
@@ -109,7 +109,8 @@ pub fn markdown(result: &ScanResult) -> String {
     let _ = writeln!(
         md,
         "\nThe scan only reads. It is able to make {} AWS operations, all of them reads; any other operation is refused before it runs.",
-        domains::operations().count()
+        // Distinct: two domains may both read with the same operation.
+        domains::operations().collect::<BTreeSet<_>>().len()
     );
 
     if domains::security::SCANNED {
@@ -118,6 +119,14 @@ pub fn markdown(result: &ScanResult) -> String {
 
     if let Some(terraform) = &result.terraform {
         let _ = writeln!(md, "\n{}", terraform.summary_markdown().trim_end());
+    }
+
+    if !result.notes.is_empty() {
+        let _ = writeln!(md, "\n## Notes\n");
+        let _ = writeln!(md, "What to know before applying the generated manifests that is not the fate of one resource.\n");
+        for note in &result.notes {
+            let _ = writeln!(md, "- {note}");
+        }
     }
 
     let misfits: Vec<&Entry> = result
@@ -198,6 +207,7 @@ pub fn json(result: &ScanResult) -> Value {
             .iter()
             .map(|(what, scanned)| json!({ "what": what, "scanned": scanned }))
             .collect::<Vec<_>>(),
+        "notes": result.notes,
         "resources": result.ledger.entries,
         "unread": result.unread,
         "errors": result.ledger.errors,

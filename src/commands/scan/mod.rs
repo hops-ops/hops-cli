@@ -140,6 +140,9 @@ pub(crate) struct ScanResult {
     pub manifests: Vec<Manifest>,
     pub ledger: core::Ledger,
     pub unread: Vec<Unread>,
+    /// What the owner should know before applying that is not the fate of
+    /// one resource, for the report's Notes. Any domain may add its own.
+    pub notes: Vec<String>,
     /// The plan check, when `--plan` asked for it.
     pub plan: Option<verify::PlanReport>,
     /// What becomes of the resources Terraform manages, when
@@ -222,6 +225,11 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         });
         scan_with(&live, &options, concurrency)?
     };
+
+    // Only a live scan has a role it read the member accounts through.
+    if let Some(note) = domains::organization::member_role_note(args.member_role.as_deref(), &result.inventory.organization) {
+        result.notes.insert(0, note);
+    }
 
     if let Some(checker) = &checker {
         log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
@@ -369,11 +377,13 @@ pub(crate) fn scan_with(
     }
     manifests.extend(out.manifests);
 
+    let notes = domains::organization::access_role_note(&inventory.organization).into_iter().collect();
     Ok(ScanResult {
         inventory,
         manifests,
         ledger: out.ledger,
         unread: ctx.unread(),
+        notes,
         plan: None,
         terraform: None,
     })
