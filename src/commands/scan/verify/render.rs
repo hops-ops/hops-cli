@@ -12,10 +12,13 @@
 //! (see the fixture test in `mod.rs`).
 //!
 //! Assumptions, and what breaks them:
-//! - `crossplane` (v2, with `render --include-full-xr --xrd`) is on PATH and a
-//!   Docker daemon is reachable. [`CrossplaneRender::new`] fails with a
-//!   message naming whichever is missing.
-//! - The function images below can be pulled (or are already local).
+//! - `crossplane` is on PATH with a `render` that has the flags in
+//!   `RENDER_FLAGS` (v2.5.1 does), and a Docker daemon is reachable.
+//!   [`CrossplaneRender::new`] fails with a message naming whichever is
+//!   missing.
+//! - The function images below can be pulled (or are already local), and so
+//!   can the Crossplane image `crossplane render` runs its engine in (the
+//!   CLI's own default; this module does not choose it).
 //! - Nothing is written into the package directory: generated files go to a
 //!   temporary directory that is removed when the renderer is dropped.
 //! - The Docker daemon is shared with other renders on the same machine, so
@@ -48,6 +51,8 @@ const AUTO_READY_NAME: &str = "function-auto-ready";
 /// (the Crossplane render engine); the function containers are shared.
 const PARALLEL_RENDERS: usize = 8;
 const RENDER_TIMEOUT: &str = "3m";
+/// What `crossplane render` must support; older CLIs lack some of these.
+const RENDER_FLAGS: &[&str] = &["--include-full-xr", "--xrd", "--observed-resources", "--crossplane-docker-network"];
 
 pub const RESOURCE_NAME_ANNOTATION: &str = "crossplane.io/composition-resource-name";
 
@@ -232,11 +237,13 @@ impl CrossplaneRender {
     /// Fails, naming what is missing, unless `crossplane` and a Docker daemon
     /// are both usable.
     pub fn new() -> Result<Self, String> {
-        tool(
-            "crossplane",
-            &["version", "--client"],
-            "the Crossplane CLI (v2) to render compositions",
-        )?;
+        let crossplane = "the Crossplane CLI (v2) to render compositions";
+        let help = tool("crossplane", &["render", "--help"], crossplane)?;
+        if let Some(flag) = RENDER_FLAGS.iter().find(|flag| !help.contains(*flag)) {
+            return Err(format!(
+                "the plan check needs {crossplane}, but the `crossplane` on PATH is too old: its `render` has no {flag}"
+            ));
+        }
         let docker = "a running Docker daemon (crossplane render runs composition functions in containers)";
         tool("docker", &["version", "--format", "{{.Server.Version}}"], docker)?;
 
@@ -374,10 +381,22 @@ impl Drop for CrossplaneRender {
             .flatten()
             .flat_map(|prepared| prepared.functions.iter().cloned())
             .collect();
-        for function in functions {
-            let _ = Command::new("docker").args(["rm", "--force", &self.container(&function)]).output();
+        let mut removals: Vec<Vec<String>> = functions
+            .iter()
+            .map(|function| vec!["rm".to_string(), "--force".to_string(), self.container(function)])
+            .collect();
+        removals.push(vec!["network".to_string(), "rm".to_string(), self.network.clone()]);
+        for removal in removals {
+            // A busy daemon can refuse; say what is left rather than leave it
+            // silently. A container that was never created is not left.
+            let removed = Command::new("docker").args(&removal).output();
+            let gone = removed.is_ok_and(|output| {
+                output.status.success() || String::from_utf8_lossy(&output.stderr).contains("No such container")
+            });
+            if !gone {
+                log::warn!("The plan check could not clean up after itself; run `docker {}`", removal.join(" "));
+            }
         }
-        let _ = Command::new("docker").args(["network", "rm", &self.network]).output();
         let _ = fs::remove_dir_all(&self.work);
     }
 }

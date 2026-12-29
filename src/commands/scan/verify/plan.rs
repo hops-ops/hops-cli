@@ -386,7 +386,7 @@ impl PlanReport {
         if totals.problems > 0 || totals.could_not_check > 0 {
             let _ = writeln!(
                 md,
-                "\nThis plan is incomplete ({} problems, {} resources of kinds that cannot be checked yet): the number above counts only what was proven.",
+                "\nThis plan is incomplete (problems: {}; resources of kinds that cannot be checked yet: {}). The number above counts only what was proven.",
                 totals.problems, totals.could_not_check
             );
         }
@@ -405,6 +405,26 @@ impl PlanReport {
             ("Outside AWS", totals.outside_aws),
         ] {
             let _ = writeln!(md, "| {outcome} | {count} |");
+        }
+
+        let _ = writeln!(
+            md,
+            "\n| Generated XR | File | Managed resources | Nothing would change | Problems |\n|---|---|---|---|---|"
+        );
+        for xr in &self.xrs {
+            let exact = xr
+                .resources
+                .iter()
+                .filter(|resource| resource.status == Status::AdoptedExact)
+                .count();
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | {} | {exact} | {} |",
+                xr.xr,
+                xr.manifest,
+                xr.resources.len(),
+                xr.problems.len()
+            );
         }
 
         self.list(

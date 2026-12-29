@@ -35,6 +35,18 @@
 //!   It is listed, not judged: this check cannot see a cluster.
 //! - `spec.initProvider` is not compared: it only takes part in a create,
 //!   which an observe-only import never does.
+//! - A live resource that a managed resource imports is observed `Ready`
+//!   and `Synced`, whatever its management policies: the steady state after
+//!   a successful import.
+//!
+//! # Limits
+//! - References (`...Ref`, `...Selector`) are not resolved. A resource that
+//!   sets a field through one is never counted as exact.
+//! - A render is given no required (extra) resources and no environment
+//!   configs. No package under `xrs/aws` asks for any today; one that did
+//!   would render as if they were absent.
+//! - The answer is for the packages in the working tree, not for whatever
+//!   package versions a cluster has installed.
 //!
 //! # Adding a kind (for domain builders)
 //! A managed resource kind is checked once it has an entry in
@@ -284,6 +296,14 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_external_name_imports_nothing() {
+        let mut resources = every_outcome();
+        resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = json!("");
+        let report = check_fixed(&demo_scan(), resources);
+        assert_eq!(status_of(&report, "ou-security"), Status::WouldCreate);
+    }
+
+    #[test]
     fn two_imports_of_one_live_resource_must_both_be_exact() {
         let mut resources = every_outcome();
         resources.push(managed("OrganizationalUnit", "ou-security-again", Some("ou-demo-security"), json!(["Observe"]), json!({
@@ -307,7 +327,7 @@ mod tests {
         assert_eq!(report.totals.problems, 1);
         assert_eq!(report.xrs[0].problems, vec!["Foundation/acme: pass 1: template: line 3: boom"]);
         let markdown = report.markdown();
-        assert!(markdown.contains("This plan is incomplete (1 problems"), "{markdown}");
+        assert!(markdown.contains("This plan is incomplete (problems: 1;"), "{markdown}");
         assert!(markdown.contains("template: line 3: boom"), "{markdown}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -338,6 +358,7 @@ mod tests {
         for expected in [
             "2 of 19 live resources of kinds Hops models would be adopted with zero planned change (10.5%).",
             "| Adopted, with differences | 1 |",
+            "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
             "### Not observe-only",
             "- `Account/audit` in Foundation/acme: managementPolicies is [*]",
             "### Would create a new resource",
