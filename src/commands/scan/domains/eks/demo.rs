@@ -3,7 +3,8 @@
 //!
 //! The policy documents are written the way AWS returns them, not the way the
 //! packages write them (a single action as a string, a single service in a
-//! list), so that the comparison in `map.rs` is exercised.
+//! list): an import states what AWS holds, and the plan check reads both as
+//! documents.
 
 use super::collect::call;
 use crate::commands::scan::aws::MemoryAws;
@@ -192,9 +193,11 @@ impl<'a> Fake<'a> {
         }
     }
 
-    /// A customer managed policy with one version, `document`.
+    /// A customer managed policy with one version, `document`. `name` may
+    /// start with the policy's path (`platform/name`).
     pub(super) fn policy(&mut self, account: &str, name: &str, document: Value, tags: &[(String, String)]) {
         let arn = format!("arn:aws:iam::{account}:policy/{name}");
+        let (path, name) = name.rsplit_once('/').unwrap_or(("", name));
         let iam = |operation: &str| call("iam", operation, account, None).arg("--policy-arn", &arn);
         self.aws.answer(
             iam("get-policy"),
@@ -202,7 +205,7 @@ impl<'a> Fake<'a> {
                 "PolicyName": name,
                 "PolicyId": "ANPADEMOPOLICY000EXAMPLE",
                 "Arn": arn,
-                "Path": "/",
+                "Path": if path.is_empty() { "/".to_string() } else { format!("/{path}/") },
                 "DefaultVersionId": "v1",
                 "AttachmentCount": 1,
                 "IsAttachable": true,
@@ -563,7 +566,7 @@ pub(super) fn auto_cluster_policies() -> Vec<String> {
 
 /// The policy AutoEKSCluster writes for tagging what Auto Mode creates, as
 /// IAM returns it.
-fn resource_tagging(cluster: &str) -> Value {
+pub(super) fn resource_tagging(cluster: &str) -> Value {
     let of_cluster = || json!({ "aws:RequestTag/eks:eks-cluster-name": cluster });
     let statement = |sid: &str, action: Value, resource: Value, like: Option<Value>| {
         let mut condition = json!({ "StringEquals": of_cluster() });
@@ -615,7 +618,7 @@ fn resource_tagging(cluster: &str) -> Value {
 }
 
 /// The policy EKSCluster gives the EBS CSI driver's role, as IAM returns it.
-fn ebs_csi() -> Value {
+pub(super) fn ebs_csi() -> Value {
     json!({
         "Version": "2012-10-17",
         "Statement": [{
@@ -644,12 +647,191 @@ fn ebs_csi() -> Value {
 
 pub fn demo(aws: &mut MemoryAws) {
     let mut fake = Fake::new(aws);
-    storefront(&mut fake);
-    data(&mut fake);
-    shop(&mut fake);
-    dev(&mut fake);
-    legacy(&mut fake);
+    clusters(&mut fake);
     fake.finish(&DEMO_ACCOUNTS, DEMO_REGIONS);
+}
+
+fn clusters(fake: &mut Fake) {
+    storefront(fake);
+    data(fake);
+    shop(fake);
+    dev(fake);
+    legacy(fake);
+}
+
+/// The demo, and next to it two clusters that have what the demo's do not:
+/// each value an import states because a package would fix or derive it
+/// otherwise. Only the plan check's own test scans them
+/// (`verify/live/eks.rs`), so that `--demo` stays a small organization.
+#[cfg(test)]
+pub(crate) fn demo_with_edge_cases(aws: &mut MemoryAws) {
+    let mut fake = Fake::new(aws);
+    clusters(&mut fake);
+    edge_auto(&mut fake);
+    edge_standard(&mut fake);
+    fake.finish(&DEMO_ACCOUNTS, DEMO_REGIONS);
+}
+
+#[cfg(test)]
+fn boundary(account: &str) -> Value {
+    json!({
+        "PermissionsBoundaryType": "Policy",
+        "PermissionsBoundaryArn": format!("arn:aws:iam::{account}:policy/boundaries/workloads"),
+    })
+}
+
+/// Storefront Prod, eu-west-1: an Auto Mode cluster nobody made with Hops.
+/// Its private endpoint is off and it has two node pools, which the template
+/// fixes; its key has an alias of its own; its roles and tagging policy sit
+/// under IAM paths with a permissions boundary; one pod identity role has an
+/// inline policy whose name YAML reads as a number.
+#[cfg(test)]
+fn edge_auto(fake: &mut Fake) {
+    let (account, region, name) = ("666666666666", "eu-west-1", "checkout");
+    let owner = [("owner".to_string(), "payments".to_string())];
+    let node_role = role_arn(account, "checkout-auto-nodes");
+    let key = fake.key(
+        (account, region, "5e6f1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b"),
+        "checkout secrets",
+        &["alias/payments/checkout"],
+        &owner,
+    );
+
+    let mut cluster = cluster(account, region, name, "eks/checkout-cluster");
+    auto_mode(&mut cluster, &node_role, &["general-purpose", "system"]);
+    encrypt(&mut cluster, &key);
+    cluster["resourcesVpcConfig"]["endpointPrivateAccess"] = json!(false);
+    cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
+    cluster["tags"] = json!({ "owner": "payments", "aws:cloudformation:stack-name": "checkout" });
+
+    let mut cluster_policies = auto_cluster_policies();
+    cluster_policies.push(format!("arn:aws:iam::{account}:policy/eks/checkout-tagging"));
+    let mut cluster_role = role_at(account, "/eks/", "checkout-cluster");
+    cluster_role["Tags"] = tag_list(&owner);
+    cluster_role["PermissionsBoundary"] = boundary(account);
+    fake.role(account, "checkout-cluster", cluster_trust(), &cluster_policies, cluster_role);
+    fake.policy(account, "eks/checkout-tagging", resource_tagging(name), &owner);
+    fake.role(
+        account,
+        "checkout-auto-nodes",
+        node_trust(),
+        &[
+            aws_policy("AmazonEC2ContainerRegistryPullOnly"),
+            aws_policy("AmazonEKSWorkerNodeMinimalPolicy"),
+        ],
+        json!({}),
+    );
+    let mut pod_role = role_at(account, "/apps/", "ledger-pods");
+    pod_role["PermissionsBoundary"] = boundary(account);
+    fake.role(account, "ledger-pods", pod_identity_trust(), &[aws_policy("AmazonSQSReadOnlyAccess")], pod_role);
+    fake.inline_policy(
+        account,
+        "ledger-pods",
+        "2024",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::ledger/*" }],
+        }),
+    );
+
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            entries: vec![entry(&node_role, "EC2", &[], &[("AmazonEKSAutoNodePolicy", "cluster", &[])])],
+            associations: vec![association(
+                "a-0checkout1ledger",
+                "payments",
+                "ledger",
+                &format!("arn:aws:iam::{account}:role/apps/ledger-pods"),
+            )],
+            ..Parts::default()
+        },
+    );
+}
+
+/// Data Prod, us-east-1: an IPv6 cluster nobody made with Hops, whose node
+/// role has a CNI policy of the account's own; a node group whose capacity
+/// type, taint and release version the `EKSNodeGroup` spec cannot carry, and
+/// one with remote access on a role of its own.
+#[cfg(test)]
+fn edge_standard(fake: &mut Fake) {
+    let (account, region, name) = ("777777777777", "us-east-1", "edge");
+    let node_role = role_arn(account, "edge-nodes");
+    let remote_role = format!("arn:aws:iam::{account}:role/nodes/edge-remote-nodes");
+    let mut cluster = cluster(account, region, name, "edge-cluster");
+    cluster["kubernetesNetworkConfig"] = json!({
+        "serviceIpv6Cidr": "fd3c:7a1b:22c4::/108",
+        "ipFamily": "ipv6",
+        "elasticLoadBalancing": { "enabled": false },
+    });
+
+    fake.role(account, "edge-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
+    let mut edge_nodes = json!({ "PermissionsBoundary": boundary(account) });
+    edge_nodes["Tags"] = tag_list(&[("owner".to_string(), "edge".to_string())]);
+    fake.role(
+        account,
+        "edge-nodes",
+        node_trust(),
+        &[
+            aws_policy("AmazonEKSWorkerNodePolicy"),
+            aws_policy("AmazonEC2ContainerRegistryPullOnly"),
+            format!("arn:aws:iam::{account}:policy/edge-cni-v6"),
+        ],
+        edge_nodes,
+    );
+    fake.policy(
+        account,
+        "edge-cni-v6",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["ec2:AssignIpv6Addresses", "ec2:DescribeInstances", "ec2:DescribeNetworkInterfaces"],
+                    "Resource": "*",
+                },
+                { "Effect": "Allow", "Action": "ec2:CreateTags", "Resource": "arn:aws:ec2:*:*:network-interface/*" },
+            ],
+        }),
+        &[],
+    );
+    let mut remote_nodes = role_at(account, "/nodes/", "edge-remote-nodes");
+    remote_nodes["PermissionsBoundary"] = boundary(account);
+    fake.role(
+        account,
+        "edge-remote-nodes",
+        node_trust(),
+        &[aws_policy("AmazonEKSWorkerNodePolicy")],
+        remote_nodes,
+    );
+
+    let mut gpu = nodegroup("GPU_Block", &node_role, "CAPACITY_BLOCK");
+    gpu["instanceTypes"] = json!(["p5.48xlarge"]);
+    gpu["amiType"] = json!("AL2023_x86_64_NVIDIA");
+    gpu["releaseVersion"] = json!("20250519");
+    gpu["scalingConfig"] = json!({ "minSize": 0, "maxSize": 2, "desiredSize": 0 });
+    gpu["taints"] = json!([{ "key": "nvidia.com/gpu", "value": "true", "effect": "NO_SCHEDULE" }]);
+    gpu["tags"] = json!({ "owner": "edge" });
+    let mut remote = nodegroup("remote", &remote_role, "SPOT");
+    remote["remoteAccess"] = json!({ "ec2SshKey": "ops", "sourceSecurityGroups": ["sg-0123456789abcdef0"] });
+    remote["taints"] = json!([{ "key": "spot", "effect": "PREFER_NO_SCHEDULE" }]);
+
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            nodegroups: vec![gpu, remote],
+            addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2")],
+            entries: vec![
+                entry(&node_role, "EC2_LINUX", &[], &[]),
+                entry(&remote_role, "EC2_LINUX", &[], &[]),
+            ],
+            ..Parts::default()
+        },
+    );
 }
 
 /// Storefront Prod, us-east-1: an Auto Mode cluster Hops created, so that
@@ -745,8 +927,8 @@ fn storefront(fake: &mut Fake) {
 }
 
 /// Data Prod, eu-west-1: a standard private cluster Hops created, with two
-/// managed node groups and six add-ons. Fits, apart from two of the add-ons
-/// and the node group someone added in the console.
+/// managed node groups and six add-ons. Fits, apart from the one add-on
+/// EKSCluster does not model.
 fn data(fake: &mut Fake) {
     let (account, region, name) = ("777777777777", "eu-west-1", "data");
     let custom = [("cost-center", "data-platform"), ("environment", "prod")];
@@ -861,7 +1043,7 @@ fn data(fake: &mut Fake) {
                 tagged("kube-proxy", "v1.32.3-eksbuild.7", "kube-proxy"),
                 tagged("eks-pod-identity-agent", "v1.3.7-eksbuild.2", "pod-identity-agent"),
                 // Someone cleared its configuration values; EKSCluster
-                // would put the Fargate ones back.
+                // writes the Fargate ones unless the import states none.
                 tagged("coredns", "v1.11.4-eksbuild.10", "coredns"),
                 ebs_csi,
                 // Not one of the five add-ons EKSCluster models.
@@ -883,7 +1065,8 @@ fn data(fake: &mut Fake) {
 }
 
 /// Storefront Staging, us-east-1: an Auto Mode cluster made in the console.
-/// Its node pools and role names are not the ones AutoEKSCluster writes.
+/// It has no KMS key of its own and no customer managed policy on its
+/// cluster role, and AutoEKSCluster renders both whatever the spec says.
 fn shop(fake: &mut Fake) {
     let (account, region, name) = ("888888888888", "us-east-1", "shop");
     let node_role = role_arn(account, "AmazonEKSAutoNodeRole");
@@ -920,33 +1103,95 @@ fn shop(fake: &mut Fake) {
     );
 }
 
+/// A role under `path` (`/platform/`), to merge into what `get-role` returns.
+pub(super) fn role_at(account: &str, path: &str, name: &str) -> Value {
+    json!({ "Path": path, "Arn": format!("arn:aws:iam::{account}:role{path}{name}") })
+}
+
 /// Dev, eu-west-1: a standard cluster made with eksctl that still uses the
-/// aws-auth ConfigMap next to access entries. The cluster does not fit. One
-/// of its node groups was added later through an EKSNodeGroup and fits, as
-/// a node group of a cluster Hops does not manage.
+/// aws-auth ConfigMap next to access entries. Nothing in it carries a Hops
+/// tag or a name Hops would give; CloudFormation left its `aws:` tags on the
+/// cluster and the node role, and the platform team made the cluster role
+/// and the EBS CSI driver's role and policy under the IAM path `/platform/`.
+/// It fits: every resource EKSCluster renders exists. One of its node groups
+/// was added later through an EKSNodeGroup; the other uses a launch template,
+/// which its import refers to by id.
 fn dev(fake: &mut Fake) {
     let (account, region, name) = ("999999999999", "eu-west-1", "dev");
+    let stack = |stack: &str| ("aws:cloudformation:stack-name".to_string(), stack.to_string());
     let old_role = role_arn(account, "dev-eks-nodes");
     let hops_role = role_arn(account, "dev-general-node");
-    let mut cluster = cluster(account, region, name, "dev-eks-cluster");
+    let csi_role = format!("arn:aws:iam::{account}:role/platform/dev-ebs-csi-driver");
+    let issuer = issuer(region, name);
+    let mut cluster = cluster(account, region, name, "platform/dev-eks-cluster");
     cluster["version"] = json!("1.31");
     cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
     cluster["upgradePolicy"] = json!({ "supportType": "EXTENDED" });
-    cluster["tags"] = json!({ "alpha.eksctl.io/cluster-name": "dev" });
+    cluster["tags"] = tag_map(&[
+        ("alpha.eksctl.io/cluster-name".to_string(), name.to_string()),
+        stack("eksctl-dev-cluster"),
+    ]);
 
-    fake.role(account, "dev-eks-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
+    fake.role(
+        account,
+        "dev-eks-cluster",
+        cluster_trust(),
+        &[aws_policy("AmazonEKSClusterPolicy")],
+        role_at(account, "/platform/", "dev-eks-cluster"),
+    );
     let node_policies = [
         aws_policy("AmazonEKSWorkerNodePolicy"),
-        aws_policy("AmazonEC2ContainerRegistryReadOnly"),
+        aws_policy("AmazonEC2ContainerRegistryPullOnly"),
         aws_policy("AmazonEKS_CNI_Policy"),
     ];
-    fake.role(account, "dev-eks-nodes", node_trust(), &node_policies, json!({}));
+    let mut eksctl_policies = node_policies.to_vec();
+    eksctl_policies.push(aws_policy("AmazonSSMManagedInstanceCore"));
+    fake.role(
+        account,
+        "dev-eks-nodes",
+        node_trust(),
+        &eksctl_policies,
+        role_tags(&[stack("eksctl-dev-nodegroup-gpu")]),
+    );
     fake.role(
         account,
         "dev-general-node",
         node_trust(),
         &node_policies,
         role_tags(&hops_tags("dev-general-node", "EKSNodeGroup", "dev-general", &[])),
+    );
+    // The driver's role, with a policy of the account's own next to AWS's.
+    let mut csi = role_at(account, "/platform/", "dev-ebs-csi-driver");
+    csi["Tags"] = tag_list(&[("team".to_string(), "platform".to_string())]);
+    fake.role(
+        account,
+        "dev-ebs-csi-driver",
+        irsa_trust(account, &issuer, "kube-system", "ebs-csi-controller-sa"),
+        &[
+            aws_policy("service-role/AmazonEBSCSIDriverPolicy"),
+            format!("arn:aws:iam::{account}:policy/platform/dev-ebs-kms"),
+        ],
+        csi,
+    );
+    fake.policy(
+        account,
+        "platform/dev-ebs-kms",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["kms:CreateGrant", "kms:Decrypt", "kms:GenerateDataKeyWithoutPlaintext"],
+                "Resource": "arn:aws:kms:eu-west-1:999999999999:key/*",
+            }],
+        }),
+        &[("team".to_string(), "platform".to_string())],
+    );
+    // eksctl's `utils associate-iam-oidc-provider` tags nothing.
+    fake.oidc_provider(
+        account,
+        &issuer,
+        (&["sts.amazonaws.com"], &["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"]),
+        &[("alpha.eksctl.io/cluster-name".to_string(), name.to_string())],
     );
 
     let mut general = nodegroup("general", &hops_role, "ON_DEMAND");
@@ -963,6 +1208,8 @@ fn dev(fake: &mut Fake) {
             group.remove(key);
         }
     }
+    let mut ebs_csi = addon("aws-ebs-csi-driver", "v1.41.0-eksbuild.1");
+    ebs_csi["serviceAccountRoleArn"] = json!(csi_role);
 
     fake.cluster(
         account,
@@ -970,7 +1217,12 @@ fn dev(fake: &mut Fake) {
         cluster,
         Parts {
             nodegroups: vec![general, custom],
-            addons: vec![addon("vpc-cni", "v1.18.3-eksbuild.2"), addon("coredns", "v1.11.3-eksbuild.1")],
+            addons: vec![
+                addon("vpc-cni", "v1.18.3-eksbuild.2"),
+                // No configuration values: the import states that there are none.
+                addon("coredns", "v1.11.3-eksbuild.1"),
+                ebs_csi,
+            ],
             entries: vec![
                 entry(&old_role, "EC2_LINUX", &[], &[]),
                 entry(&hops_role, "EC2_LINUX", &[], &[]),

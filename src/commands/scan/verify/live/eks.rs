@@ -35,8 +35,9 @@
 //! it are.
 //!
 //! # Not registered
-//! - `ClusterAuth.eks`: not an AWS resource, and rendered without
-//!   `managementPolicies`.
+//! - `ClusterAuth.eks`: not an AWS resource. A generated spec states
+//!   `clusterAuth.enabled: false`, so neither it nor the provider configs
+//!   and Kubernetes objects that hang off it are rendered.
 //! - `FargateProfile.eks`, `ServiceLinkedRole.iam`, `Queue.sqs`,
 //!   `QueuePolicy.sqs`, `Rule.cloudwatchevents`, `Target.cloudwatchevents`,
 //!   `SecurityGroupIngressRule.ec2`, `LaunchTemplate.ec2`: rendered only for
@@ -88,13 +89,20 @@
 //!   other scheme, so the URL is synthesized with it.
 //! - A cluster has at most one encryption configuration (EKS allows no
 //!   more); the first is reported.
-//! - Tags are reported whole, the provider's own `crossplane-*` tags
-//!   included; the comparison leaves those out on both sides.
+//! - Tags are reported whole, the provider's own `crossplane-*` tags and
+//!   AWS's `aws:` ones included; the comparison leaves both out, as the
+//!   provider's read does with the second
+//!   (`internal/provider/sdkv2/tags_interceptor.go:102` of
+//!   upbound/terraform-provider-aws at 70894c6370d2).
+//! - A role's `path` is the one in its ARN. The provider reads a role by
+//!   name alone, so a spec that states no path finds the role and plans to
+//!   replace it under `/`: the path is reported so that this is a difference.
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
-    policy_resource, provider_resource, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation, Role,
+    policy_resource, provider_resource, role_path, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation,
+    Role,
 };
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
@@ -249,6 +257,7 @@ fn role(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<
         at_provider: known(json!({
             "id": role.name,
             "arn": role.arn,
+            "path": role_path(&role.arn),
             "assumeRolePolicy": (!role.trust_policy.is_null()).then(|| role.trust_policy.to_string()),
             "permissionsBoundary": role.permissions_boundary,
             "managedPolicyArns": role.attached_policies,
@@ -690,7 +699,9 @@ mod tests {
         }
         for policy in &inventory.eks.policies {
             let Some(config) = provider_config(inventory, &policy.account) else { continue };
-            find(super::policy(inventory, &policy.name, &rendered("", &config)), format!("policy {}", policy.name));
+            // The provider reads the ARN it builds from the path the resource sets.
+            let here = rendered_with("", &config, json!({ "path": policy.path }));
+            find(super::policy(inventory, &policy.name, &here), format!("policy {}", policy.name));
         }
         for role in &inventory.eks.roles {
             let Some(config) = provider_config(inventory, &role.account) else { continue };
@@ -725,7 +736,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 27);
+        assert_eq!(adopted, 42);
     }
 
     #[test]
@@ -964,6 +975,24 @@ mod tests {
         // Under another path the provider would read another ARN.
         let elsewhere = rendered_with("eu-west-1", "data-prod", json!({ "path": "/team/" }));
         assert!(policy(inventory, "data-ebs-csi", &elsewhere).is_none());
+        // A policy under a path is found only by a resource that sets it.
+        let dev = |parameters: Value| rendered_with("eu-west-1", "dev", parameters);
+        assert!(policy(inventory, "dev-ebs-kms", &dev(json!({}))).is_none());
+        let kms = policy(inventory, "dev-ebs-kms", &dev(json!({ "path": "/platform/" }))).expect("a policy under a path");
+        assert_eq!(kms.at_provider["arn"], "arn:aws:iam::999999999999:policy/platform/dev-ebs-kms");
+        assert_eq!(kms.at_provider["path"], "/platform/");
+        // A role is found by name whatever its path, and reports the path.
+        let under_path = role(inventory, "dev-eks-cluster", &dev(json!({}))).expect("a role under a path");
+        assert_eq!(under_path.at_provider["arn"], "arn:aws:iam::999999999999:role/platform/dev-eks-cluster");
+        assert_eq!(under_path.at_provider["path"], "/platform/");
+        assert_eq!(node.at_provider["path"], "/");
+        let stated = json!({ "path": "/platform/", "tags": {} });
+        assert_eq!(differing("Role", &under_path, stated), Vec::<(String, Why)>::new());
+        assert_eq!(differing("Role", &under_path, json!({ "path": "/" })), [at("path", Why::Differs)]);
+        // CloudFormation's tag on a role eksctl made is not a spec's to state.
+        let eksctl = role(inventory, "dev-eks-nodes", &dev(json!({}))).expect("a role eksctl made");
+        assert_eq!(eksctl.at_provider["tags"]["aws:cloudformation:stack-name"], "eksctl-dev-nodegroup-gpu");
+        assert_eq!(differing("Role", &eksctl, json!({ "tags": {} })), Vec::<(String, Why)>::new());
 
         let absent = "data-controlplane/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore";
         assert!(role_policy_attachment(inventory, absent, &data).is_none());
@@ -995,7 +1024,7 @@ mod tests {
         assert_eq!(named.at_provider["arn"], "arn:aws:kms:eu-west-1:777777777777:alias/data-secrets");
         assert!(alias(inventory, "storefront-secrets", &data).is_none());
 
-        let arn = &inventory.eks.oidc_providers[0].arn;
+        let arn = &inventory.eks.oidc_providers.iter().find(|provider| provider.account == DATA).unwrap().arn;
         let provider = oidc_provider(inventory, arn, &data).expect("the OIDC provider");
         assert_eq!(provider.resource.kind, "iam:oidc-provider");
         assert_eq!(provider.at_provider["id"], *arn);
@@ -1219,7 +1248,7 @@ mod tests {
         assert_eq!(differing("RolePolicyAttachment", &live, for_provider), none);
 
         // eks-cluster 70-oidc-irsa.
-        let provider = &inventory.eks.oidc_providers[0];
+        let provider = inventory.eks.oidc_providers.iter().find(|provider| provider.account == DATA).unwrap();
         let live = oidc_provider(inventory, &provider.arn, &data).unwrap();
         let for_provider = json!({
             "clientIdList": ["sts.amazonaws.com"],
@@ -1282,8 +1311,8 @@ mod tests {
             "tags": { "Name": "general", "hops.ops.com.ai/eksnodegroup": "dev-general", "hops.ops.com.ai/managed": "true" },
         });
         assert_eq!(differing("NodeGroup", &live, for_provider.clone()), none);
-        // The same package on a node group Hops did not create: its tags are
-        // stamped whatever the spec says, and the live one has none of them.
+        // A node group Hops did not create has none of those tags: the tags
+        // a package would write differ, the empty map an import states does not.
         let live = node_group(inventory, "gpu", &of_dev).unwrap();
         let stamped: Vec<String> = differing("NodeGroup", &live, json!({ "tags": for_provider["tags"] }))
             .into_iter()
@@ -1291,6 +1320,7 @@ mod tests {
             .collect();
         assert_eq!(stamped.len(), 3, "{stamped:?}");
         assert!(stamped.iter().all(|path| path.starts_with("spec.forProvider.tags")), "{stamped:?}");
+        assert_eq!(differing("NodeGroup", &live, json!({ "tags": {} })), none);
 
         // pod-identity 200-pod-identity-association, once its selector is the role's ARN.
         let live = pod_identity_association(inventory, "a-0storefront1checkout", &virginia).unwrap();
@@ -1306,49 +1336,22 @@ mod tests {
 
     // Run with the packages the generated specs target (see `testing.rs`):
     //
-    //   HOPS_PACKAGES_DIR=<dir> cargo test --bin hops-cli scan::verify::live::eks -- --ignored --nocapture
+    //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
+    //     cargo test --bin hops-cli scan::verify::live::eks -- --ignored --nocapture
     //
-    // What is listed as known here is the package gaps and check limits the
-    // module documentation names; a difference outside it is a regression,
-    // one that disappeared is progress and fails nothing.
-    #[test]
-    #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn every_rendered_cluster_resource_imports_what_the_scan_adopted_and_differs_only_as_known() {
-        const XRS: [&str; 4] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity"];
-        let result = demo();
-        let report = plan_of(&result, &XRS);
+    // Every managed resource the EKS packages render for a generated spec
+    // imports a resource the scan adopted and plans no change.
+    const XRS: [&str; 4] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity"];
+
+    /// The resources rendered under the EKS XRs, each proven exact.
+    fn all_exact(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
         for xr in &report.xrs {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
-        let resources: Vec<_> = XRS.iter().flat_map(|xr| under(&report, xr)).collect();
+        let resources: Vec<_> = XRS.iter().flat_map(|xr| under(report, xr)).collect();
         for resource in &resources {
             println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
         }
-        let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
-        // Two clusters with everything they own, a pod identity and two node groups.
-        let rendered = [
-            ("Cluster", 2),
-            ("ClusterAuth", 2),
-            ("Role", 7),
-            ("Policy", 2),
-            ("RolePolicyAttachment", 13),
-            ("Key", 2),
-            ("Alias", 2),
-            ("OpenIDConnectProvider", 1),
-            ("Addon", 4),
-            ("AccessEntry", 6),
-            ("AccessPolicyAssociation", 4),
-            ("NodeGroup", 2),
-            ("PodIdentityAssociation", 1),
-            // The provider configs for the cluster itself, which the cluster
-            // packages render once their ClusterAuth is ready.
-            ("Object", 6),
-        ];
-        for (kind, expected) in rendered {
-            assert_eq!(count(kind), expected, "{kind}");
-        }
-        assert_eq!(resources.len(), rendered.iter().map(|(_, expected)| expected).sum::<usize>());
-
         // Parameters no API returns are listed, not compared.
         let set_only = |kind: &str| -> &[&str] {
             match kind {
@@ -1360,43 +1363,20 @@ mod tests {
         };
         for resource in &resources {
             let name = format!("{}/{}", resource.kind, resource.name);
-            match resource.kind.as_str() {
-                // eks-cluster, auto-eks-cluster and irsa render no external
-                // name, and the provider cannot derive `<role>/<policy ARN>`.
-                // Each names the role that cannot count as proven meanwhile.
-                "RolePolicyAttachment" => {
-                    assert_eq!(resource.status, Status::WouldNotFind, "{name}");
-                    let role = resource.blocks.as_ref().unwrap_or_else(|| panic!("{name} blocks no role"));
-                    assert_eq!(role.kind, "iam:role", "{name}");
-                }
-                // Not an AWS resource: it writes a kubeconfig secret, and the
-                // packages give it no management policies.
-                "ClusterAuth" => {
-                    assert_eq!(resource.status, Status::OutsideAws, "{name}");
-                    assert_eq!(resource.management_policies, ["*"], "{name}");
-                    assert!(resource.detail.contains("kubeconfig"), "{name}: {}", resource.detail);
-                }
-                "Object" => assert_eq!(resource.status, Status::OutsideAws, "{name}"),
-                kind => {
-                    assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
-                    let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
-                    assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
-                    let listed: Vec<&str> = resource
-                        .write_only
-                        .iter()
-                        .map(|parameter| parameter.path.trim_start_matches("spec.forProvider."))
-                        .collect();
-                    assert_eq!(listed, set_only(kind), "{name}");
-                }
-            }
+            assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
+            assert_eq!(resource.management_policies, ["Observe"], "{name}");
+            let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
+            assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
+            let listed: Vec<&str> = resource
+                .write_only
+                .iter()
+                .map(|parameter| parameter.path.trim_start_matches("spec.forProvider."))
+                .collect();
+            assert_eq!(listed, set_only(&resource.kind), "{name}");
+            // No attachment, alias or policy association holds its role, key
+            // or access entry back from counting as proven.
+            assert!(resource.blocks.is_none(), "{name}");
         }
-        // A role with an attachment that cannot be found is not proven.
-        let blocked: std::collections::BTreeSet<&str> = resources
-            .iter()
-            .filter_map(|resource| resource.blocks.as_ref())
-            .map(|role| role.id.as_str())
-            .collect();
-        assert!(!blocked.is_empty());
         // The demo's `data` cluster carries the provider's tags with the values
         // the tagger would write for this managed resource: nothing to rewrite.
         assert!(resources.iter().all(|resource| resource.provider_tags.is_empty()));
@@ -1408,5 +1388,90 @@ mod tests {
         // And everything the scan adopted for these XRs is imported.
         let not_imported: Vec<_> = report.adopted_but_not_imported.iter().filter(|missing| mine(&missing.live.kind)).collect();
         assert!(not_imported.is_empty(), "{not_imported:?}");
+        resources
+    }
+
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn every_rendered_cluster_resource_imports_what_the_scan_adopted_and_plans_no_change() {
+        let result = demo();
+        let report = plan_of(&result, &XRS);
+        let resources = all_exact(&report);
+        let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
+        // Three clusters with everything they own, a pod identity and four
+        // node groups. No ClusterAuth, and so no provider config for the
+        // cluster itself: the specs switch it off.
+        let rendered = [
+            ("Cluster", 3),
+            ("Role", 11),
+            ("Policy", 3),
+            ("RolePolicyAttachment", 18),
+            ("Key", 2),
+            ("Alias", 2),
+            ("OpenIDConnectProvider", 2),
+            ("Addon", 8),
+            ("AccessEntry", 8),
+            ("AccessPolicyAssociation", 4),
+            ("NodeGroup", 4),
+            ("PodIdentityAssociation", 1),
+        ];
+        for (kind, expected) in rendered {
+            assert_eq!(count(kind), expected, "{kind}");
+        }
+        assert_eq!(resources.len(), rendered.iter().map(|(_, expected)| expected).sum::<usize>());
+    }
+
+    // The same for two clusters that have what the demo's do not: an Auto
+    // Mode cluster without a private endpoint, an IPv6 cluster, roles and
+    // policies under paths and with permissions boundaries, a node group whose
+    // capacity type and taint the spec cannot carry, an inline policy whose
+    // name YAML reads as a number (`domains::eks::demo_with_edge_cases`).
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn what_the_packages_would_fix_or_derive_is_stated_and_plans_no_change() {
+        use crate::commands::scan::{scan, synth, ScanOptions};
+        let mut aws = synth::acme();
+        crate::commands::scan::domains::eks::demo_with_edge_cases(&mut aws);
+        let options = ScanOptions {
+            name: "acme",
+            namespace: "default",
+            provider_config: "default",
+            regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            only: vec!["eks".to_string()],
+        };
+        let result = scan(&aws, &options).expect("the demo organization scans");
+        // Both clusters, their node groups and the pod identity are adopted.
+        let adopted: BTreeSet<&str> = result
+            .ledger
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.disposition {
+                Disposition::Adopted { xr, .. } => Some(xr.as_str()),
+                _ => None,
+            })
+            .collect();
+        for xr in [
+            "AutoEKSCluster/checkout",
+            "EKSCluster/edge",
+            "EKSNodeGroup/edge-gpu-block",
+            "EKSNodeGroup/edge-remote",
+            "PodIdentity/checkout-payments-ledger",
+        ] {
+            assert!(adopted.contains(xr), "{xr} is not adopted: {adopted:?}");
+        }
+        let report = plan_of(&result, &XRS);
+        let resources = all_exact(&report);
+        let under_edge = |xr: &str| resources.iter().filter(|resource| resource.owner.contains(xr)).count();
+        // Cluster, key and alias, two roles with eight attachments, the
+        // tagging policy, the node access entry and its policy.
+        assert_eq!(under_edge("AutoEKSCluster/checkout"), 16);
+        // Cluster, two roles with four attachments, the CNI policy, two
+        // access entries and one add-on.
+        assert_eq!(under_edge("EKSCluster/edge"), 11);
+        assert_eq!(under_edge("EKSNodeGroup/edge-gpu-block"), 1);
+        // The node group and the role it imports.
+        assert_eq!(under_edge("EKSNodeGroup/edge-remote"), 2);
+        // The association and its role, which holds its policies itself.
+        assert_eq!(under_edge("PodIdentity/checkout-payments-ledger"), 2);
     }
 }

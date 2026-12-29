@@ -1,5 +1,4 @@
 use super::demo::*;
-use super::map::canonical;
 use super::*;
 use crate::commands::scan::aws::{AwsCall, AwsError, AwsReader, MemoryAws, ReplayAws};
 use crate::commands::scan::core::{Ctx, Disposition, MapCtx, Unread};
@@ -133,6 +132,12 @@ fn adopted(disposition: &Disposition) -> (&str, &str) {
     }
 }
 
+/// What an import states for a role that has no path and no boundary: its
+/// trust policy and its tags, as they are.
+fn stated_role(trust: Value, tags: Value) -> Value {
+    json!({ "assumeRolePolicy": trust.to_string(), "tags": tags })
+}
+
 #[test]
 fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     let run = demo_run();
@@ -144,8 +149,11 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
         paths,
         [
             "clusters/data-prod/eu-west-1/data.yaml",
+            "clusters/data-prod/eu-west-1/data/node-groups/Spot_Batch.yaml",
             "clusters/data-prod/eu-west-1/data/node-groups/workers.yaml",
+            "clusters/dev/eu-west-1/dev.yaml",
             "clusters/dev/eu-west-1/dev/node-groups/general.yaml",
+            "clusters/dev/eu-west-1/dev/node-groups/gpu.yaml",
             "clusters/storefront-prod/us-east-1/storefront.yaml",
             "clusters/storefront-prod/us-east-1/storefront/pod-identities/storefront.checkout.yaml",
         ]
@@ -153,24 +161,25 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
 
     assert_eq!(run.count("eks:cluster"), 5);
     assert_eq!(run.count("eks:nodegroup"), 5);
-    assert_eq!(run.count("eks:addon"), 9);
+    assert_eq!(run.count("eks:addon"), 10);
     assert_eq!(run.count("eks:access-entry"), 10);
     assert_eq!(run.count("eks:pod-identity-association"), 2);
-    assert_eq!(run.count("iam:role"), 15);
-    assert_eq!(run.count("iam:policy"), 2);
+    assert_eq!(run.count("iam:role"), 16);
+    assert_eq!(run.count("iam:policy"), 3);
     assert_eq!(run.count("kms:key"), 2);
-    assert_eq!(run.count("iam:oidc-provider"), 1);
+    assert_eq!(run.count("iam:oidc-provider"), 2);
     // Everything read is in the ledger: nothing dropped, nothing twice.
     assert_eq!(run.inventory.clusters.len(), 5);
-    assert_eq!(run.inventory.roles.len(), 15);
-    assert_eq!(run.inventory.policies.len(), 2);
-    // 27 adopted, 22 that do not fit, 2 out of scope: what Hops made is
-    // imported, what was made by hand or changed since is not.
+    assert_eq!(run.inventory.roles.len(), 16);
+    assert_eq!(run.inventory.policies.len(), 3);
+    // 42 adopted, 11 that do not fit, 2 out of scope: what exists is
+    // imported as it is, whoever made it, unless importing would create
+    // something.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 51);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 27);
+    assert_eq!(entries.iter().filter(own).count(), 55);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 42);
     for entry in &run.out.ledger.entries {
         if let Disposition::Misfit { reason } | Disposition::OutOfScope { reason } = &entry.disposition {
             assert!(!reason.is_empty(), "{} has no reason", entry.resource.id);
@@ -181,6 +190,16 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
 #[test]
 fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
     let run = demo_run();
+    // What AutoEKSCluster wrote on everything it created.
+    let tags = |name: &str| {
+        json!({
+            "Name": name,
+            "hops.ops.com.ai/autoekscluster": "storefront",
+            "hops.ops.com.ai/managed": "true",
+            "team": "storefront",
+        })
+    };
+    let key = "arn:aws:kms:us-east-1:666666666666:key/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
     assert_eq!(
         run.document("clusters/storefront-prod/us-east-1/storefront.yaml"),
         &json!({
@@ -199,12 +218,46 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                 "privateAccess": true,
                 "publicAccess": true,
                 "encryptionEnabled": true,
-                "kms": { "externalName": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d" },
-                "iam": {
-                    "controlPlaneRole": { "externalName": "storefront-controlplane" },
-                    "nodeRole": { "externalName": "storefront-node" },
+                // What the composition writes on the cluster, as it is in AWS.
+                "forProvider": {
+                    "accessConfig": { "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true },
+                    "computeConfig": {
+                        "enabled": true,
+                        "nodePools": ["general-purpose"],
+                        "nodeRoleArn": "arn:aws:iam::666666666666:role/storefront-node",
+                    },
+                    "kubernetesNetworkConfig": { "elasticLoadBalancing": { "enabled": true } },
+                    "storageConfig": { "blockStorage": { "enabled": true } },
+                    "encryptionConfig": { "provider": { "keyArn": key }, "resources": ["secrets"] },
+                    "tags": tags("storefront"),
                 },
-                // The node role's own entry is rendered by the composition.
+                "kms": {
+                    "externalName": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                    "forProvider": {
+                        "description": "Encryption key for EKS secrets in cluster storefront",
+                        "tags": tags("storefront-secrets"),
+                    },
+                    "alias": { "externalName": "alias/storefront-secrets" },
+                },
+                "iam": {
+                    "controlPlaneRole": {
+                        "externalName": "storefront-controlplane",
+                        "forProvider": stated_role(cluster_trust(), tags("storefront-controlplane")),
+                    },
+                    "nodeRole": {
+                        "externalName": "storefront-node",
+                        "forProvider": stated_role(node_trust(), tags("storefront-node")),
+                        // The node role's own entry is rendered by the composition.
+                        "accessEntry": { "forProvider": { "type": "EC2" } },
+                    },
+                    "resourceTaggingPolicy": {
+                        "externalName": "storefront-resource-tagging",
+                        "forProvider": {
+                            "policy": resource_tagging("storefront").to_string(),
+                            "tags": tags("storefront-resource-tagging"),
+                        },
+                    },
+                },
                 "accessEntries": [
                     {
                         "principalArn": "arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_1f2e3d4c5b6a7980",
@@ -224,9 +277,8 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                         }],
                     },
                 ],
-                // Name and the hops.ops.com.ai tags are the composition's own.
-                "tags": { "team": "storefront" },
-                // Inside the cluster, so not visible to a scan.
+                // Inside the cluster, so not visible to a scan and not asked for.
+                "clusterAuth": { "enabled": false },
                 "nodeConfig": { "enabled": false },
                 "storage": { "defaultClass": { "enabled": false } },
             },
@@ -236,15 +288,16 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
     let entries = &run.out.ledger.entries;
     let xr = "AutoEKSCluster/storefront";
     assert_eq!(adopted(entry_of(entries, "eks:cluster", "storefront")), (xr, "spec"));
-    assert_eq!(adopted(entry_of(entries, "iam:role", "storefront-controlplane")).0, xr);
-    assert_eq!(adopted(entry_of(entries, "iam:role", "storefront-node")).0, xr);
+    assert_eq!(adopted(entry_of(entries, "iam:role", "storefront-controlplane")), (xr, "spec.iam.controlPlaneRole"));
+    assert_eq!(adopted(entry_of(entries, "iam:role", "storefront-node")), (xr, "spec.iam.nodeRole"));
     assert_eq!(
-        adopted(entry_of(entries, "kms:key", "arn:aws:kms:us-east-1:666666666666:key/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d")),
-        (xr, "spec.kms")
+        adopted(entry_of(entries, "iam:policy", "storefront-resource-tagging")),
+        (xr, "spec.iam.resourceTaggingPolicy")
     );
+    assert_eq!(adopted(entry_of(entries, "kms:key", key)), (xr, "spec.kms"));
     assert_eq!(
         adopted(entry_of(entries, "eks:access-entry", "arn:aws:iam::666666666666:role/storefront-node")),
-        (xr, "spec.iam.nodeRole (its access entry)")
+        (xr, "spec.iam.nodeRole.accessEntry")
     );
 }
 
@@ -252,6 +305,43 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
 fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
     let run = demo_run();
     let provider = "arn:aws:iam::777777777777:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/0DBA13B4B2720E6073BEEEE5F7F1C367";
+    let key = "arn:aws:kms:eu-west-1:777777777777:key/9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f";
+    // What EKSCluster wrote on everything it created. The live cluster also
+    // carries the provider's own crossplane-* tags, which no spec can state.
+    let tags = |name: &str| {
+        json!({
+            "Name": name,
+            "cost-center": "data-platform",
+            "environment": "prod",
+            "hops.ops.com.ai/ekscluster": "data",
+            "hops.ops.com.ai/managed": "true",
+        })
+    };
+    // The IRSA the cluster XR renders adds its own tag.
+    let mut irsa_tags = tags("data-ebs-csi");
+    irsa_tags["hops.ops.com.ai/irsa"] = json!("data-ebs-csi");
+    let addon = |version: &str, name: &str| json!({ "enabled": true, "version": version, "forProvider": { "tags": tags(name) } });
+    let mut vpc_cni = addon("v1.19.5-eksbuild.1", "data-vpc-cni");
+    vpc_cni["configurationValues"] = json!("{\"env\":{\"ENABLE_PREFIX_DELEGATION\":\"true\"}}");
+    // Live CoreDNS has no configuration values; the empty value replaces the
+    // Fargate ones the package would write.
+    let mut coredns = addon("v1.11.4-eksbuild.10", "data-coredns");
+    coredns["forProvider"]["configurationValues"] = json!("");
+    let mut ebs = addon("v1.44.0-eksbuild.1", "data-ebs-csi");
+    let issuer = "https://oidc.eks.eu-west-1.amazonaws.com/id/0DBA13B4B2720E6073BEEEE5F7F1C367";
+    ebs["irsa"] = json!({
+        "role": {
+            "externalName": "data-ebs-csi",
+            "forProvider": stated_role(
+                irsa_trust("777777777777", issuer, "kube-system", "ebs-csi-controller-sa"),
+                irsa_tags.clone()
+            ),
+        },
+        "policy": {
+            "externalName": "data-ebs-csi",
+            "forProvider": { "policy": ebs_csi().to_string(), "tags": irsa_tags },
+        },
+    });
     assert_eq!(
         run.document("clusters/data-prod/eu-west-1/data.yaml"),
         &json!({
@@ -271,12 +361,40 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                 "privateAccess": true,
                 "publicAccess": false,
                 "encryptionEnabled": true,
-                "kms": { "externalName": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f" },
-                "iam": {
-                    "controlPlaneRole": { "externalName": "data-controlplane" },
-                    "nodeRole": { "externalName": "data-node" },
+                "forProvider": {
+                    "accessConfig": { "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true },
+                    "encryptionConfig": { "provider": { "keyArn": key }, "resources": ["secrets"] },
+                    "tags": tags("data"),
                 },
-                "oidc": { "enabled": true, "externalName": provider },
+                "kms": {
+                    "externalName": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f",
+                    "forProvider": {
+                        "description": "Encryption key for EKS secrets in cluster data",
+                        "tags": tags("data-secrets"),
+                    },
+                    // The one Hops made, of the key's two.
+                    "alias": { "externalName": "alias/data-secrets" },
+                },
+                "iam": {
+                    "controlPlaneRole": {
+                        "externalName": "data-controlplane",
+                        "forProvider": stated_role(cluster_trust(), tags("data-controlplane")),
+                    },
+                    "nodeRole": {
+                        "externalName": "data-node",
+                        "forProvider": stated_role(node_trust(), tags("data-node")),
+                        "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+                    },
+                },
+                "oidc": {
+                    "enabled": true,
+                    "externalName": provider,
+                    "forProvider": {
+                        "clientIdList": ["sts.amazonaws.com"],
+                        "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
+                        "tags": tags("data"),
+                    },
+                },
                 "accessEntries": [
                     { "principalArn": "arn:aws:iam::777777777777:role/data-batch-node", "type": "EC2_LINUX" },
                     {
@@ -289,19 +407,14 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                     },
                 ],
                 "addons": {
-                    "vpcCni": {
-                        "enabled": true,
-                        "version": "v1.19.5-eksbuild.1",
-                        "configurationValues": "{\"env\":{\"ENABLE_PREFIX_DELEGATION\":\"true\"}}",
-                    },
-                    "kubeProxy": { "enabled": true, "version": "v1.32.3-eksbuild.7" },
-                    "podIdentityAgent": { "enabled": true, "version": "v1.3.7-eksbuild.2" },
-                    "ebsCsi": { "enabled": true, "version": "v1.44.0-eksbuild.1" },
-                    // Live CoreDNS has no configuration values; the package would add some.
-                    "coredns": { "enabled": false },
+                    "vpcCni": vpc_cni,
+                    "kubeProxy": addon("v1.32.3-eksbuild.7", "data-kube-proxy"),
+                    "podIdentityAgent": addon("v1.3.7-eksbuild.2", "data-pod-identity-agent"),
+                    "ebsCsi": ebs,
+                    "coredns": coredns,
                 },
-                "tags": { "cost-center": "data-platform", "environment": "prod" },
                 // Not read, or inside the cluster.
+                "clusterAuth": { "enabled": false },
                 "fargate": { "enabled": false },
                 "karpenter": { "enabled": false },
                 "storage": { "defaultClass": { "enabled": false } },
@@ -313,14 +426,78 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
     let xr = "EKSCluster/data";
     assert_eq!(adopted(entry_of(entries, "iam:oidc-provider", provider)), (xr, "spec.oidc"));
     assert_eq!(adopted(entry_of(entries, "eks:addon", "data/vpc-cni")), (xr, "spec.addons.vpcCni"));
+    assert_eq!(adopted(entry_of(entries, "eks:addon", "data/coredns")), (xr, "spec.addons.coredns"));
     assert_eq!(adopted(entry_of(entries, "eks:addon", "data/aws-ebs-csi-driver")), (xr, "spec.addons.ebsCsi"));
-    assert_eq!(adopted(entry_of(entries, "iam:role", "data-ebs-csi")).0, xr);
+    assert_eq!(adopted(entry_of(entries, "iam:role", "data-ebs-csi")), (xr, "spec.addons.ebsCsi.irsa.role"));
+    assert_eq!(adopted(entry_of(entries, "iam:policy", "data-ebs-csi")), (xr, "spec.addons.ebsCsi.irsa.policy"));
+    let unknown = reason(entry_of(entries, "eks:addon", "data/amazon-cloudwatch-observability"));
+    assert!(unknown.contains("only models"), "{unknown}");
+    assert!(unknown.contains("eks-cluster functions/render/85-addons.yaml.gotmpl:10-16"), "{unknown}");
+}
+
+/// Made with eksctl: no Hops tag, no name Hops would give, and roles under
+/// an IAM path. Every resource EKSCluster renders exists, so it is imported.
+#[test]
+fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
+    let run = demo_run();
+    let document = run.document("clusters/dev/eu-west-1/dev.yaml");
+    assert_eq!(document["kind"], "EKSCluster");
+    assert_eq!(document["metadata"]["name"], "dev");
+    let spec = &document["spec"];
+    // CloudFormation's `aws:` tags are AWS's own: the provider neither sends
+    // nor reports them.
+    assert_eq!(spec["forProvider"]["tags"], json!({ "alpha.eksctl.io/cluster-name": "dev" }));
+    assert_eq!(spec["forProvider"]["accessConfig"]["authenticationMode"], "API_AND_CONFIG_MAP");
+    assert!(spec.get("tags").is_none());
+    assert_eq!(spec["encryptionEnabled"], false);
+    assert!(spec.get("kms").is_none());
     assert_eq!(
-        adopted(entry_of(entries, "iam:policy", "data-ebs-csi")),
-        (xr, "spec.addons.ebsCsi (its IAM policy)")
+        spec["iam"]["controlPlaneRole"],
+        json!({
+            "externalName": "dev-eks-cluster",
+            "forProvider": { "assumeRolePolicy": cluster_trust().to_string(), "tags": {}, "path": "/platform/" },
+        })
     );
-    assert!(reason(entry_of(entries, "eks:addon", "data/coredns")).contains("no configuration values"));
-    assert!(reason(entry_of(entries, "eks:addon", "data/amazon-cloudwatch-observability")).contains("only models"));
+    // The first role with a node access entry that has what the package attaches.
+    assert_eq!(
+        spec["iam"]["nodeRole"],
+        json!({
+            "externalName": "dev-eks-nodes",
+            "forProvider": stated_role(node_trust(), json!({})),
+            "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+        })
+    );
+    // The other node role's entry is one the spec lists.
+    assert_eq!(
+        spec["accessEntries"],
+        json!([{ "principalArn": "arn:aws:iam::999999999999:role/dev-general-node", "type": "EC2_LINUX" }])
+    );
+    assert_eq!(spec["oidc"]["forProvider"]["tags"], json!({ "alpha.eksctl.io/cluster-name": "dev" }));
+    assert_eq!(
+        spec["addons"]["coredns"],
+        json!({
+            "enabled": true,
+            "version": "v1.11.3-eksbuild.1",
+            "forProvider": { "configurationValues": "", "tags": {} },
+        })
+    );
+    // The driver's role has AWS's policy and one of the account's own; the
+    // IRSA that EKSCluster renders imports the second as its policy.
+    let irsa = &spec["addons"]["ebsCsi"]["irsa"];
+    assert_eq!(irsa["role"]["externalName"], "dev-ebs-csi-driver");
+    assert_eq!(irsa["role"]["forProvider"]["path"], "/platform/");
+    assert_eq!(irsa["policy"]["externalName"], "dev-ebs-kms");
+    assert_eq!(irsa["policy"]["forProvider"]["path"], "/platform/");
+    assert_eq!(irsa["policy"]["forProvider"]["tags"], json!({ "team": "platform" }));
+
+    let entries = &run.out.ledger.entries;
+    let xr = "EKSCluster/dev";
+    assert_eq!(adopted(entry_of(entries, "eks:cluster", "dev")), (xr, "spec"));
+    assert_eq!(adopted(entry_of(entries, "iam:role", "dev-eks-cluster")), (xr, "spec.iam.controlPlaneRole"));
+    assert_eq!(adopted(entry_of(entries, "iam:role", "dev-eks-nodes")), (xr, "spec.iam.nodeRole"));
+    assert_eq!(adopted(entry_of(entries, "iam:role", "dev-ebs-csi-driver")), (xr, "spec.addons.ebsCsi.irsa.role"));
+    assert_eq!(adopted(entry_of(entries, "iam:policy", "dev-ebs-kms")), (xr, "spec.addons.ebsCsi.irsa.policy"));
+    assert_eq!(adopted(entry_of(entries, "eks:addon", "dev/vpc-cni")), (xr, "spec.addons.vpcCni"));
 }
 
 #[test]
@@ -343,7 +520,8 @@ fn managed_node_groups_become_their_own_xrs() {
                 // The cluster XR owns this role; the node group only refers to it.
                 "nodeRole": { "create": false, "arn": "arn:aws:iam::777777777777:role/data-node" },
                 "nodeGroup": {
-                    "name": "workers",
+                    // The managed resource is named after the manifest.
+                    "name": "data-workers",
                     "externalName": "workers",
                     "capacityType": "ON_DEMAND",
                     "instanceTypes": ["m7g.large"],
@@ -353,8 +531,17 @@ fn managed_node_groups_become_their_own_xrs() {
                     "amiType": "AL2023_ARM_64_STANDARD",
                     "releaseVersion": "1.32.3-20250519",
                     "diskSize": 20,
+                    "forProvider": {
+                        "tags": {
+                            "Name": "workers",
+                            "cost-center": "data-platform",
+                            "hops.ops.com.ai/eksnodegroup": "data-workers",
+                            "hops.ops.com.ai/managed": "true",
+                        },
+                        // The template writes nodeGroup.version unquoted.
+                        "version": "1.32",
+                    },
                 },
-                "tags": { "cost-center": "data-platform" },
             },
         })
     );
@@ -364,34 +551,61 @@ fn managed_node_groups_become_their_own_xrs() {
         ("EKSNodeGroup/data-workers", "spec.nodeGroup")
     );
 
-    // The node group added in the console has none of the tags EKSNodeGroup
-    // writes, and the package cannot leave them out.
-    let batch = reason(entry_of(entries, "eks:nodegroup", "data/Spot_Batch"));
+    // The node group added in the console has no tags and a name Kubernetes
+    // does not allow: it is named after its cluster, states that it has no
+    // tags, and brings the role nothing else owns.
+    let batch = run.document("clusters/data-prod/eu-west-1/data/node-groups/Spot_Batch.yaml");
+    assert_eq!(batch["metadata"]["name"], "data-spot-batch");
+    let group = &batch["spec"]["nodeGroup"];
+    assert_eq!((&group["name"], &group["externalName"]), (&json!("data-spot-batch"), &json!("Spot_Batch")));
+    assert_eq!(group["forProvider"], json!({ "tags": {}, "version": "1.32" }));
+    assert_eq!(group["taints"], json!([{ "key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE" }]));
     assert_eq!(
-        batch,
-        "it does not carry exactly the tags EKSNodeGroup writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/eksnodegroup, hops.ops.com.ai/managed"
-    );
-    assert_eq!(
-        reason(entry_of(entries, "iam:role", "data-batch-node")),
-        "the node group data/Spot_Batch that uses it does not fit"
-    );
-
-    // A node group Hops made for a cluster it does not manage brings its
-    // role along.
-    let general = run.spec("clusters/dev/eu-west-1/dev/node-groups/general.yaml");
-    assert_eq!(general["cluster"], json!({ "name": "dev", "type": "external" }));
-    assert_eq!(
-        general["nodeRole"],
+        batch["spec"]["nodeRole"],
         json!({
             "create": false,
-            "arn": "arn:aws:iam::999999999999:role/dev-general-node",
-            "externalName": "dev-general-node",
-            "name": "dev-general-node",
+            "arn": "arn:aws:iam::777777777777:role/data-batch-node",
+            "externalName": "data-batch-node",
+            "forProvider": stated_role(node_trust(), json!({})),
         })
     );
     assert_eq!(
+        adopted(entry_of(entries, "iam:role", "data-batch-node")),
+        ("EKSNodeGroup/data-spot-batch", "spec.nodeRole")
+    );
+
+    // A node group Hops made for a cluster it did not make.
+    let general = run.spec("clusters/dev/eu-west-1/dev/node-groups/general.yaml");
+    assert_eq!(general["cluster"], json!({ "name": "dev", "type": "eksCluster" }));
+    assert_eq!(general["nodeRole"]["externalName"], "dev-general-node");
+    assert_eq!(
         adopted(entry_of(entries, "iam:role", "dev-general-node")),
         ("EKSNodeGroup/dev-general", "spec.nodeRole")
+    );
+
+    // A node group with a launch template refers to it as EKS reports it;
+    // the template is not rendered, and what it holds is not in the spec.
+    let gpu = &run.spec("clusters/dev/eu-west-1/dev/node-groups/gpu.yaml")["nodeGroup"];
+    assert_eq!(
+        gpu,
+        &json!({
+            "name": "dev-gpu",
+            "externalName": "gpu",
+            "capacityType": "ON_DEMAND",
+            "scaling": { "minSize": 2, "desiredSize": 3, "maxSize": 6 },
+            "updateConfig": { "maxUnavailable": 1 },
+            "releaseVersion": "1.33.0-20250519",
+            "forProvider": {
+                "tags": {},
+                "version": "1.31",
+                "launchTemplate": { "id": "lt-0d3v9pu0000000001", "version": "4" },
+            },
+        })
+    );
+    assert!(run.spec("clusters/dev/eu-west-1/dev/node-groups/gpu.yaml").get("launchTemplate").is_none());
+    assert_eq!(
+        adopted(entry_of(entries, "eks:nodegroup", "dev/gpu")),
+        ("EKSNodeGroup/dev-gpu", "spec.nodeGroup")
     );
 }
 
@@ -413,15 +627,24 @@ fn a_pod_identity_association_becomes_a_podidentity() {
                 "region": "us-east-1",
                 "clusterName": "storefront",
                 "serviceAccount": { "name": "checkout", "namespace": "storefront" },
-                "role": { "externalName": "storefront-checkout" },
-                "roleNameOverride": "storefront-checkout",
+                "role": {
+                    "externalName": "storefront-checkout",
+                    "forProvider": stated_role(
+                        pod_identity_trust(),
+                        json!({
+                            "Name": "storefront-checkout",
+                            "hops.ops.com.ai/managed": "true",
+                            "hops.ops.com.ai/podidentity": "checkout",
+                            "team": "storefront",
+                        })
+                    ),
+                },
                 "association": { "externalName": "a-0storefront1checkout" },
                 "managedPolicyArns": ["arn:aws:iam::aws:policy/AmazonSQSFullAccess"],
                 "inlinePolicy": [{
                     "name": "orders-table",
                     "policy": "{\"Statement\":[{\"Action\":[\"dynamodb:GetItem\",\"dynamodb:PutItem\",\"dynamodb:Query\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:dynamodb:us-east-1:666666666666:table/orders\"}],\"Version\":\"2012-10-17\"}",
                 }],
-                "tags": { "team": "storefront" },
             },
         })
     );
@@ -444,7 +667,7 @@ fn a_pod_identity_association_becomes_a_podidentity() {
 }
 
 #[test]
-fn demo_misfits_say_what_would_change() {
+fn demo_misfits_say_what_importing_would_create() {
     let run = demo_run();
     let entries = &run.out.ledger.entries;
     let misfit = |kind: &str, name: &str| match entry_of(entries, kind, name) {
@@ -463,14 +686,17 @@ fn demo_misfits_say_what_would_change() {
         assert!(misfit(kind, name).contains("not one of the Foundation's accounts"), "{kind} {name}");
     }
 
-    // An Auto Mode cluster made in the console.
+    // An Auto Mode cluster made in the console: AutoEKSCluster renders a KMS
+    // key and a customer managed policy whatever the spec says, and it has
+    // neither. Its tags, names and node pools are no longer in the way.
     let shop = misfit("eks:cluster", "shop");
     for fragment in [
-        "it does not carry exactly the tags AutoEKSCluster writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/autoekscluster, hops.ops.com.ai/managed",
-        "node pools are [general-purpose, system]",
-        "always uses a role named shop-node",
-        "not encrypted with a KMS key",
-        "does not have the policy shop-resource-tagging attached",
+        "its secrets are not encrypted with a KMS key of its own",
+        "auto-eks-cluster functions/render/000-state-init.yaml.gotmpl:79",
+        "its role AmazonEKSAutoClusterRole has no customer managed policy attached",
+        "always renders the Policy shop-resource-tagging",
+        "auto-eks-cluster functions/render/005-state-automode.yaml.gotmpl:31",
+        "The cluster fits once such a policy is attached to that role",
     ] {
         assert!(shop.contains(fragment), "{fragment:?} missing from {shop:?}");
     }
@@ -482,19 +708,7 @@ fn demo_misfits_say_what_would_change() {
         "its cluster shop does not fit AutoEKSCluster"
     );
 
-    // A standard cluster that still uses the aws-auth ConfigMap.
-    let dev = misfit("eks:cluster", "dev");
-    assert!(dev.contains("authentication mode is API_AND_CONFIG_MAP"), "{dev}");
-    assert!(dev.contains("does not have the policy AmazonEC2ContainerRegistryPullOnly attached"), "{dev}");
-    // Its own tag would be kept through spec.tags; the package's are missing.
-    assert!(dev.contains("importing it would add the tags Name, hops.ops.com.ai/ekscluster, hops.ops.com.ai/managed;"), "{dev}");
-    assert_eq!(misfit("eks:addon", "dev/coredns"), "its cluster dev does not fit EKSCluster");
-    assert!(misfit("eks:nodegroup", "dev/gpu").contains("launch template lt-0d3v9pu0000000001"));
-    assert_eq!(misfit("iam:role", "dev-eks-nodes"), "the node group dev/gpu that uses it does not fit");
-
-    assert!(run.out.manifests.iter().all(|manifest| !manifest.path.contains("/shop")
-        && !manifest.path.contains("/legacy")
-        && manifest.path != "clusters/dev/eu-west-1/dev.yaml"));
+    assert!(run.out.manifests.iter().all(|manifest| !manifest.path.contains("/shop") && !manifest.path.contains("/legacy")));
 }
 
 #[test]
@@ -537,7 +751,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 5);
+    assert_eq!(documents(&live).len(), 8);
 }
 
 // ---- one account without an organization, through collect and map ----
@@ -708,6 +922,8 @@ fn the_test_baselines_fit() {
         assert_eq!(spec["iam"]["nodeRole"]["externalName"], format!("{name}-node"));
         assert!(spec.get("tags").is_none());
         assert!(spec.get("accessEntries").is_none());
+        // Nothing inside the cluster is asked for.
+        assert_eq!(spec["clusterAuth"], json!({ "enabled": false }));
     }
     let app = run.spec(&cluster_path("app"));
     // No encryption, no OIDC provider, no add-ons: all said out loud,
@@ -756,7 +972,7 @@ fn customer_managed_policies_of_the_roles_are_read_and_accounted_for() {
     // The policy AutoEKSCluster renders is imported with the cluster.
     assert_eq!(
         adopted(run.state("iam:policy", "auto-resource-tagging")),
-        ("AutoEKSCluster/auto", "spec.iam.controlPlaneRole (its tagging policy)")
+        ("AutoEKSCluster/auto", "spec.iam.resourceTaggingPolicy")
     );
     // One a PodIdentity attaches by ARN is not rendered by anything.
     let pod = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/auto/pod-identities/team.app.yaml"));
@@ -766,20 +982,26 @@ fn customer_managed_policies_of_the_roles_are_read_and_accounted_for() {
         other => panic!("expected out of scope, found {other:?}"),
     }
 
-    // A policy that cannot be read is noted and is nowhere; the cluster,
-    // whose fit is that the policy is attached, is still imported.
+    // A policy that cannot be read is noted and is nowhere. The composition
+    // renders a Policy all the same, and an import of what was not read
+    // would be a guess: the cluster does not fit.
+    let unreadable = "the customer managed policies attached to its role auto-controlplane (auto-resource-tagging) could not be read with their documents";
     let denied = run_with(with_pod, |aws| aws.fail(policy_call("get-policy", "auto-resource-tagging"), "AccessDenied", "no"));
     assert_eq!(denied.unread.len(), 1);
     assert_eq!(denied.inventory.policies.len(), 1);
     assert_eq!(denied.count("iam:policy"), 1);
-    assert_eq!(adopted(denied.state("eks:cluster", "auto")).0, "AutoEKSCluster/auto");
+    assert!(denied.misfit("eks:cluster", "auto").contains(unreadable));
 
     // A document that cannot be read is unknown, not empty.
     let version = policy_call("get-policy-version", "auto-resource-tagging").arg("--version-id", "v1");
     let undocumented = run_with(with_pod, |aws| aws.fail(version, "AccessDenied", "no"));
     assert_eq!(undocumented.unread.len(), 1);
     assert_eq!(undocumented.inventory.policies[0].document, None);
-    assert_eq!(adopted(undocumented.state("iam:policy", "auto-resource-tagging")).0, "AutoEKSCluster/auto");
+    assert!(undocumented.misfit("eks:cluster", "auto").contains(unreadable));
+    assert!(matches!(
+        undocumented.state("iam:policy", "auto-resource-tagging"),
+        Disposition::OutOfScope { .. }
+    ));
 }
 
 #[test]
@@ -997,13 +1219,13 @@ fn answers_with_missing_or_odd_keys_do_not_panic() {
     for fragment in [
         "Kubernetes version could not be read",
         "subnets could not be read",
-        "authentication mode is not set",
+        "authentication mode could not be read",
         "API endpoint access could not be read",
         "its cluster role not set could not be read",
     ] {
         assert!(odd.contains(fragment), "{fragment:?} missing from {odd:?}");
     }
-    assert!(run.misfit("eks:nodegroup", "odd/ng").contains("capacity type is not set"));
+    assert!(run.misfit("eks:nodegroup", "odd/ng").contains("capacity type could not be read"));
     assert!(run.misfit("eks:pod-identity-association", "odd//").contains("could not be read"));
     assert!(run.out.manifests.is_empty());
     // 2 clusters, and odd's node group, add-on, access entry and association.
@@ -1076,20 +1298,22 @@ fn clusters_with_one_name_do_not_clash() {
     let second = run.misfit("eks:cluster", &arn(OTHER_REGION));
     assert!(second.contains("another imported cluster is also named app"), "{second}");
 
-    // The same goes for the node groups: the first is imported with the
-    // role, the second would need the same resource name.
+    // Node groups name what they render after their own manifest: the
+    // first keeps the Hops name and imports the role, the second is named
+    // apart and refers to the role.
     let first = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/app/node-groups/workers.yaml"));
     assert_eq!(first["cluster"]["type"], "eksCluster");
+    assert_eq!(first["nodeGroup"]["name"], "app-workers");
     assert_eq!(first["nodeRole"]["externalName"], "app-workers-node");
-    let other = run
-        .out
-        .ledger
-        .entries
-        .iter()
-        .find(|entry| entry.resource.kind == "eks:nodegroup" && entry.resource.region.as_deref() == Some(OTHER_REGION))
-        .expect("the second node group");
-    assert!(reason(&other.disposition).contains("already has the resource name workers"));
-    assert_eq!(run.out.manifests.len(), 2);
+    let second = run.document(&format!("clusters/{ACCOUNT}/{OTHER_REGION}/app/node-groups/workers.yaml"));
+    assert_ne!(second["metadata"]["name"], "app-workers");
+    assert_eq!(second["spec"]["nodeGroup"]["name"], second["metadata"]["name"]);
+    assert_eq!(second["spec"]["cluster"], json!({ "name": "app", "type": "external" }));
+    assert_eq!(
+        second["spec"]["nodeRole"],
+        json!({ "create": false, "arn": role_arn(ACCOUNT, "app-workers-node") })
+    );
+    assert_eq!(run.out.manifests.len(), 3);
     assert_eq!(run.count("iam:role"), 3);
 }
 
@@ -1103,7 +1327,7 @@ fn a_role_two_clusters_share_is_owned_once() {
     assert_eq!(adopted(run.state("iam:role", "one-controlplane")).0, "EKSCluster/one");
     assert!(run
         .misfit("eks:cluster", "two")
-        .contains("its cluster role one-controlplane is also used by another cluster or manifest"));
+        .contains("its cluster role one-controlplane is already imported by another cluster or manifest"));
     assert_eq!(run.paths(), [cluster_path("one")]);
 }
 
@@ -1124,16 +1348,17 @@ fn a_cluster_name_kubernetes_or_yaml_rejects_is_a_misfit() {
         assert!(run.misfit("eks:cluster", name).contains("is not a lowercase Kubernetes name"), "{name}");
     }
     // The node group does not derive names from the cluster's, so it is
-    // imported; the role is the cluster's, and only referred to.
+    // imported, and with it the role that no cluster manifest owns now.
     let path = format!("clusters/{ACCOUNT}/{REGION}/Team_A/node-groups/workers.yaml");
     assert_eq!(run.paths(), [path.as_str()]);
     assert_eq!(run.out.manifests[0].document["metadata"]["name"], "team-a-workers");
     assert_eq!(run.spec(&path)["cluster"], json!({ "name": "Team_A", "type": "external" }));
+    assert_eq!(run.spec(&path)["nodeRole"]["arn"], "arn:aws:iam::123456789012:role/Team_A-node");
+    assert_eq!(run.spec(&path)["nodeRole"]["externalName"], "Team_A-node");
     assert_eq!(
-        run.spec(&path)["nodeRole"],
-        json!({ "create": false, "arn": "arn:aws:iam::123456789012:role/Team_A-node" })
+        adopted(run.state("iam:role", "Team_A-node")),
+        ("EKSNodeGroup/team-a-workers", "spec.nodeRole")
     );
-    assert!(run.misfit("iam:role", "Team_A-node").contains("node groups refer to it by ARN instead"));
     assert!(run
         .misfit("eks:pod-identity-association", "Team_A/default/app")
         .contains("not a lowercase Kubernetes name"));
@@ -1141,89 +1366,111 @@ fn a_cluster_name_kubernetes_or_yaml_rejects_is_a_misfit() {
 }
 
 #[test]
-fn the_xr_is_named_after_the_hops_tag_and_spec_tags_hold_the_rest() {
+fn the_xr_is_named_after_the_hops_tag_and_tags_are_stated_whole() {
     let run = run(|fake| {
         standard_as(fake, REGION, ("app", "platform", &[("owner", "platform-team")]), |cluster, _| {
-            // What the provider and AWS add is neither the package's nor the owner's.
-            cluster["tags"]["crossplane-kind"] = json!("cluster.eks.aws.m.upbound.io");
-            cluster["tags"]["crossplane-name"] = json!("app");
-            cluster["tags"]["crossplane-providerconfig"] = json!("default");
-            cluster["tags"]["aws:cloudformation:stack-name"] = json!("x");
+            // What the provider and AWS add, no spec can state.
+            for (key, value) in [
+                ("crossplane-kind", "cluster.eks.aws.m.upbound.io"),
+                ("crossplane-name", "app"),
+                ("crossplane-namespace", "default"),
+                ("crossplane-providerconfig", "default"),
+                ("crossplane-providerconfig-kind", "ProviderConfig"),
+                ("aws:cloudformation:stack-name", "x"),
+            ] {
+                cluster["tags"][key] = json!(value);
+            }
         });
     });
     run.clean();
     let manifest = &run.out.manifests[0].document;
     assert_eq!(manifest["metadata"]["name"], "platform");
     assert_eq!(manifest["spec"]["clusterName"], "app");
-    assert_eq!(manifest["spec"]["tags"], json!({ "owner": "platform-team" }));
+    assert_eq!(
+        manifest["spec"]["forProvider"]["tags"],
+        json!({
+            "Name": "app",
+            "hops.ops.com.ai/ekscluster": "platform",
+            "hops.ops.com.ai/managed": "true",
+            "owner": "platform-team",
+        })
+    );
+    // Never the shared map: it would be written onto every resource.
+    assert!(manifest["spec"].get("tags").is_none());
     assert_eq!(adopted(run.state("eks:cluster", "app")).0, "EKSCluster/platform");
 }
 
-/// The packages write `Name` and two Hops tags on everything, next to
-/// `spec.tags`, and nothing in a spec can stop them.
+/// Nothing has to carry the tags, trust policy or names a package would
+/// write: each resource states its own.
 #[test]
-fn a_resource_whose_tags_an_import_would_change_is_a_misfit() {
-    let role = |fake: &mut Fake, name: &str, tags: Vec<(String, String)>| {
-        let (trust, policies) = if name.ends_with("-node") {
-            (node_trust(), standard_node_policies())
-        } else {
-            (cluster_trust(), vec![aws_policy("AmazonEKSClusterPolicy")])
-        };
-        fake.role(ACCOUNT, name, trust, &policies, role_tags(&tags));
-    };
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut Fake)>)> = vec![
-        // Made by hand: no tags at all.
-        (
-            "it does not carry exactly the tags EKSCluster writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/ekscluster, hops.ops.com.ai/managed",
-            Box::new(|fake| standard(fake, REGION, "app", |cluster, _| cluster["tags"] = json!({}))),
-        ),
-        // A Hops tag that cannot be an XR's name.
-        (
-            "importing it would change the tags hops.ops.com.ai/ekscluster",
-            Box::new(|fake| {
-                standard(fake, REGION, "app", |cluster, _| {
-                    cluster["tags"]["hops.ops.com.ai/ekscluster"] = json!("Not A Name")
-                })
-            }),
-        ),
-        (
-            "importing it would change the tags Name",
-            Box::new(|fake| standard(fake, REGION, "app", |cluster, _| cluster["tags"]["Name"] = json!("App"))),
-        ),
-        // A tag on the cluster goes into spec.tags, and from there onto
-        // everything else the XR renders.
-        (
-            "its cluster role app-controlplane does not carry exactly the tags the package writes on what it manages; importing it would add the tags team",
-            Box::new(|fake| standard(fake, REGION, "app", |cluster, _| cluster["tags"]["team"] = json!("a"))),
-        ),
-        // A tag only a role has would be taken off it.
-        (
-            "its node role app-node does not carry exactly the tags the package writes on what it manages; importing it would remove the tags owner",
-            Box::new(move |fake| {
-                standard(fake, REGION, "app", |_, _| {});
-                role(fake, "app-node", hops_tags("app-node", "EKSCluster", "app", &[("owner", "me")]));
-            }),
-        ),
-        (
-            "its cluster role app-controlplane does not carry exactly the tags the package writes on what it manages; importing it would change the tags Name",
-            Box::new(move |fake| {
-                standard(fake, REGION, "app", |_, _| {});
-                role(fake, "app-controlplane", hops_tags("app-cp", "EKSCluster", "app", &[]));
-            }),
-        ),
-    ];
-    for (fragment, build) in cases {
-        let run = run(build);
-        run.clean();
-        let reason = run.misfit("eks:cluster", "app");
-        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-        assert!(run.out.manifests.is_empty(), "{fragment}");
-    }
+fn what_hops_did_not_make_is_stated_as_it_is() {
+    let boundary = "arn:aws:iam::123456789012:policy/boundary";
+    let node_role = "arn:aws:iam::123456789012:role/nodes/app-node";
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |cluster, parts| {
+            // A Hops tag that cannot name a manifest, and a Name that is not the package's.
+            cluster["tags"] = json!({ "Name": "App", "hops.ops.com.ai/ekscluster": "Not A Name" });
+            parts.entries = vec![entry(node_role, "EC2_LINUX", &[], &[])];
+        });
+        // Made by hand: no tags, and a trust policy without sts:TagSession.
+        fake.role(
+            ACCOUNT,
+            "app-controlplane",
+            trust("eks.amazonaws.com", json!("sts:AssumeRole")),
+            &[aws_policy("AmazonEKSClusterPolicy")],
+            json!({}),
+        );
+        // Tags of its own, a path, a permissions boundary and one policy
+        // more than the package attaches.
+        let mut policies = standard_node_policies();
+        policies.push(aws_policy("AmazonSSMManagedInstanceCore"));
+        let mut extra = role_at(ACCOUNT, "/nodes/", "app-node");
+        extra["Tags"] = tag_list(&[
+            ("owner".to_string(), "me".to_string()),
+            ("aws:cloudformation:stack-name".to_string(), "x".to_string()),
+        ]);
+        extra["PermissionsBoundary"] = json!({ "PermissionsBoundaryType": "Policy", "PermissionsBoundaryArn": boundary });
+        fake.role(ACCOUNT, "app-node", node_trust(), &policies, extra);
+    });
+    run.clean();
+    let document = run.document(&cluster_path("app"));
+    assert_eq!(document["metadata"]["name"], "app");
+    let spec = &document["spec"];
+    assert_eq!(
+        spec["forProvider"]["tags"],
+        json!({ "Name": "App", "hops.ops.com.ai/ekscluster": "Not A Name" })
+    );
+    assert_eq!(
+        spec["iam"]["controlPlaneRole"],
+        json!({
+            "externalName": "app-controlplane",
+            "forProvider": stated_role(trust("eks.amazonaws.com", json!("sts:AssumeRole")), json!({})),
+        })
+    );
+    assert_eq!(
+        spec["iam"]["nodeRole"],
+        json!({
+            "externalName": "app-node",
+            "forProvider": {
+                "assumeRolePolicy": node_trust().to_string(),
+                "tags": { "owner": "me" },
+                "path": "/nodes/",
+                "permissionsBoundary": boundary,
+            },
+            "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+        })
+    );
+    // Nothing is said once for every resource.
+    assert!(spec.get("tags").is_none() && spec.get("permissionsBoundary").is_none());
+    assert_eq!(run.out.ledger.counts(), (4, 0, 0));
 }
 
+type Change = Box<dyn FnOnce(&mut Fake)>;
+
+/// Each case is one thing the package renders whatever the spec says and
+/// that the cluster lacks, with the template line that renders it.
 #[test]
-fn what_an_ekscluster_cannot_express_is_a_reason() {
-    type Change = Box<dyn FnOnce(&mut Fake)>;
+fn what_an_ekscluster_would_create_is_a_reason() {
     let with = |change: fn(&mut Value, &mut Parts)| -> Change {
         Box::new(move |fake| standard(fake, REGION, "app", change))
     };
@@ -1233,171 +1480,329 @@ fn what_an_ekscluster_cannot_express_is_a_reason() {
             after(fake);
         })
     };
-    let cases: Vec<(&str, Change)> = vec![
+    let cases: Vec<(&[&str], Change)> = vec![
         (
-            "authentication mode is CONFIG_MAP",
+            &[
+                "its authentication mode is CONFIG_MAP, so it has no access entries",
+                "eks-cluster functions/render/60-access.yaml.gotmpl:10",
+                "The cluster fits once its authentication mode is API_AND_CONFIG_MAP or API",
+            ],
             with(|cluster, _| cluster["accessConfig"]["authenticationMode"] = json!("CONFIG_MAP")),
         ),
         (
-            "no node role to import",
+            &[
+                "it has no access entry for a node role",
+                "eks-cluster functions/render/10-iam-roles.yaml.gotmpl:48",
+                "eks-cluster functions/render/60-access.yaml.gotmpl:10",
+            ],
             with(|_, parts| parts.entries.clear()),
         ),
         (
-            "its node role app-node does not have the policy app-node-cni-ipv6 attached",
+            &[
+                "its role app-node has no customer managed policy attached",
+                "EKSCluster always renders the Policy app-node-cni-ipv6 and attaches it to that role",
+                "eks-cluster functions/render/20-iam-policies.yaml.gotmpl:10",
+                "eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:14",
+            ],
             with(|cluster, _| cluster["kubernetesNetworkConfig"]["ipFamily"] = json!("ipv6")),
         ),
         (
-            "key of another account or region",
+            &["key of another account or region", "eks-cluster functions/render/40-kms.yaml.gotmpl:11"],
             with(|cluster, _| encrypt(cluster, "arn:aws:kms:us-east-1:999999999999:key/abc")),
         ),
         (
-            "not the single secrets entry",
+            &["its encryption configuration is not one entry with one KMS key"],
             with(|cluster, _| {
-                cluster["encryptionConfig"] = json!([{ "resources": ["secrets", "other"], "provider": { "keyArn": "k" } }])
+                let entry = json!({ "resources": ["secrets"], "provider": { "keyArn": "k" } });
+                cluster["encryptionConfig"] = json!([entry, entry]);
             }),
         ),
         (
-            "trust policy of its cluster role app-controlplane is not the one the package writes",
-            then(|fake| {
-                fake.role(
-                    ACCOUNT,
-                    "app-controlplane",
-                    trust("eks.amazonaws.com", json!("sts:AssumeRole")),
-                    &[aws_policy("AmazonEKSClusterPolicy")],
-                    json!({}),
-                )
-            }),
-        ),
-        (
-            "its cluster role app-controlplane does not have the policy AmazonEKSClusterPolicy attached",
+            &[
+                "its cluster role app-controlplane does not have the policy AmazonEKSClusterPolicy attached",
+                "eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:9-16",
+                "The cluster fits once the policy is attached to the role",
+            ],
             then(|fake| fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &[], json!({}))),
         ),
         (
-            "different permissions boundaries",
+            // What eksctl and Terraform attached before the pull-only policy existed.
+            &["its node role app-node does not have the policy AmazonEC2ContainerRegistryPullOnly attached"],
             then(|fake| {
-                fake.role(
-                    ACCOUNT,
-                    "app-node",
-                    node_trust(),
-                    &standard_node_policies(),
-                    json!({
-                        "Tags": tag_list(&hops_tags("app-node", "EKSCluster", "app", &[])),
-                        "PermissionsBoundary": {
-                            "PermissionsBoundaryType": "Policy",
-                            "PermissionsBoundaryArn": "arn:aws:iam::123456789012:policy/boundary",
-                        },
-                    }),
-                )
+                let policies = ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryReadOnly", "AmazonEKS_CNI_Policy"];
+                fake.role(ACCOUNT, "app-node", node_trust(), &policies.map(aws_policy), json!({}))
+            }),
+        ),
+        (
+            &[
+                "its cluster role and node role are the same role, app-controlplane",
+                "eks-cluster functions/render/10-iam-roles.yaml.gotmpl:9 and :48",
+            ],
+            Box::new(|fake| {
+                standard(fake, REGION, "app", |_, parts| {
+                    parts.entries = vec![entry(&role_arn(ACCOUNT, "app-controlplane"), "EC2_LINUX", &[], &[])]
+                });
+                let mut policies = standard_node_policies();
+                policies.push(aws_policy("AmazonEKSClusterPolicy"));
+                fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &policies, json!({}));
             }),
         ),
     ];
-    for (fragment, change) in cases {
+    for (fragments, change) in cases {
         let run = run(change);
         run.clean();
         let reason = run.misfit("eks:cluster", "app");
+        for fragment in fragments {
+            assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+        }
+        assert!(run.out.manifests.is_empty(), "{fragments:?}");
+        assert_eq!(run.misfit("iam:role", "app-controlplane"), "its cluster app does not fit EKSCluster");
+    }
+}
+
+/// What is left of a cluster after its roles were deleted is not adopted,
+/// and says which resource is gone.
+#[test]
+fn a_cluster_whose_role_is_gone_says_which() {
+    let run = run_with(
+        |fake| standard(fake, REGION, "app", |_, _| {}),
+        |aws| aws.fail(iam_call("get-role", "app-node"), "NoSuchEntity", "The role with name app-node cannot be found."),
+    );
+    assert_eq!(run.unread.len(), 1);
+    let reason = run.misfit("eks:cluster", "app");
+    for fragment in [
+        "its node role arn:aws:iam::123456789012:role/app-node could not be read (it no longer exists",
+        "EKSCluster always renders that Role (eks-cluster functions/render/10-iam-roles.yaml.gotmpl:48) and would create one",
+    ] {
         assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-        assert!(run.out.manifests.is_empty(), "{fragment}");
+    }
+    assert!(run.out.manifests.is_empty());
+}
+
+#[test]
+fn a_cluster_outside_the_aws_partition_is_a_misfit() {
+    let run = run_with(
+        |fake| standard(fake, REGION, "app", |_, _| {}),
+        |aws| {
+            let mut live = cluster(ACCOUNT, REGION, "app", "app-controlplane");
+            live["arn"] = json!(format!("arn:aws-us-gov:eks:{REGION}:{ACCOUNT}:cluster/app"));
+            aws.answer(eks_call("describe-cluster", REGION).arg("--name", "app"), json!({ "cluster": live }));
+        },
+    );
+    run.clean();
+    let reason = run.misfit("eks:cluster", "arn:aws-us-gov:eks:us-west-2:123456789012:cluster/app");
+    for fragment in [
+        "it is not in the aws partition",
+        "eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:68-72",
+    ] {
+        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
     }
 }
 
 #[test]
-fn what_an_autoekscluster_cannot_express_is_a_reason() {
-    let cases: Vec<(&str, fn(&mut Value, &mut Parts))> = vec![
-        ("node pools are []", |cluster, _| cluster["computeConfig"]["nodePools"] = json!([])),
-        ("private API endpoint is off", |cluster, _| {
-            cluster["resourcesVpcConfig"]["endpointPrivateAccess"] = json!(false)
-        }),
-        ("block storage or load balancing is off", |cluster, _| {
-            cluster["storageConfig"]["blockStorage"]["enabled"] = json!(false)
-        }),
-        ("not encrypted with a KMS key", |cluster, _| {
-            cluster.as_object_mut().unwrap().remove("encryptionConfig");
-        }),
-        ("no access entry for its node role", |_, parts| parts.entries.clear()),
-        ("lacks AmazonEKSAutoNodePolicy", |_, parts| parts.entries[0].1.clear()),
-        ("the access entry of its node role has type EC2_LINUX", |_, parts| {
-            parts.entries[0].0["type"] = json!("EC2_LINUX")
-        }),
-        ("authentication mode is API_AND_CONFIG_MAP", |cluster, _| {
-            cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP")
-        }),
-    ];
-    for (fragment, change) in cases {
-        let run = run(|fake| auto(fake, REGION, "auto", change));
-        run.clean();
-        let reason = run.misfit("eks:cluster", "auto");
-        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-        // Its key and roles are misfits with it, each counted once.
-        assert_eq!(run.misfit("iam:role", "auto-node"), "its cluster auto does not fit AutoEKSCluster");
-        assert_eq!(run.out.ledger.counts().0, 0, "{fragment}");
-    }
+fn an_ipv6_cluster_imports_the_policy_attached_to_its_node_role() {
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |cluster, _| cluster["kubernetesNetworkConfig"]["ipFamily"] = json!("ipv6"));
+        // No AmazonEKS_CNI_Policy: a policy of the account's own stands in
+        // for it, under a name and path Hops would not have chosen.
+        let policies = [
+            aws_policy("AmazonEKSWorkerNodePolicy"),
+            aws_policy("AmazonEC2ContainerRegistryPullOnly"),
+            format!("arn:aws:iam::{ACCOUNT}:policy/net/cni-v6"),
+        ];
+        fake.role(ACCOUNT, "app-node", node_trust(), &policies, json!({}));
+    });
+    run.clean();
+    let spec = run.spec(&cluster_path("app"));
+    assert_eq!(spec["ipFamily"], "ipv6");
+    let policy = &spec["iam"]["nodeCniIpv6Policy"];
+    assert_eq!(policy["externalName"], "cni-v6");
+    assert_eq!(policy["forProvider"]["path"], "/net/");
+    assert_eq!(policy["forProvider"]["tags"], json!({}));
+    let document: Value = serde_json::from_str(policy["forProvider"]["policy"].as_str().unwrap()).unwrap();
+    assert_eq!(document["Statement"][0]["Action"], "sts:GetCallerIdentity");
+    assert_eq!(
+        adopted(run.state("iam:policy", "cni-v6")),
+        ("EKSCluster/app", "spec.iam.nodeCniIpv6Policy")
+    );
 }
 
 #[test]
-fn the_secrets_key_must_be_the_one_the_package_would_write() {
-    let key = format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/{KEY_ID}");
-    let description = "Encryption key for EKS secrets in cluster auto";
-    let tags = || hops_tags("auto-secrets", "AutoEKSCluster", "auto", &[]);
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut Fake)>)> = vec![
-        (
-            "has no alias alias/auto-secrets",
-            Box::new(move |fake| {
-                fake.key((ACCOUNT, REGION, KEY_ID), description, &["alias/other"], &tags());
-            }),
-        ),
-        (
-            "the description of its KMS key",
-            Box::new(move |fake| {
-                fake.key((ACCOUNT, REGION, KEY_ID), "eks", &["alias/auto-secrets"], &tags());
-            }),
-        ),
-        (
-            "its KMS key 11111111-2222-4333-8444-555555555555 does not carry exactly the tags the package writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/autoekscluster, hops.ops.com.ai/managed",
-            Box::new(move |fake| {
-                fake.key((ACCOUNT, REGION, KEY_ID), description, &["alias/auto-secrets"], &[]);
-            }),
-        ),
-    ];
-    for (fragment, change) in cases {
-        let run = run(|fake| {
+fn what_an_autoekscluster_would_create_is_a_reason() {
+    let with = |change: fn(&mut Value, &mut Parts)| -> Change {
+        Box::new(move |fake| auto(fake, REGION, "auto", change))
+    };
+    let then = |after: fn(&mut Fake)| -> Change {
+        Box::new(move |fake| {
             auto(fake, REGION, "auto", |_, _| {});
-            change(fake);
-        });
+            after(fake);
+        })
+    };
+    let cases: Vec<(&[&str], Change)> = vec![
+        (
+            &[
+                "its secrets are not encrypted with a KMS key of its own",
+                "auto-eks-cluster functions/render/000-state-init.yaml.gotmpl:79",
+                "Importing it would create a key",
+            ],
+            with(|cluster, _| {
+                cluster.as_object_mut().unwrap().remove("encryptionConfig");
+            }),
+        ),
+        (
+            &[
+                "it has no access entry for its node role auto-node",
+                "auto-eks-cluster functions/render/60-access.yaml.gotmpl:12",
+            ],
+            with(|_, parts| parts.entries.clear()),
+        ),
+        (
+            &[
+                "the access entry of its node role lacks AmazonEKSAutoNodePolicy",
+                "auto-eks-cluster functions/render/60-access.yaml.gotmpl:36",
+            ],
+            with(|_, parts| parts.entries[0].1.clear()),
+        ),
+        (
+            // As the console makes it: the five AWS managed policies and no other.
+            &[
+                "its role auto-controlplane has no customer managed policy attached",
+                "AutoEKSCluster always renders the Policy auto-resource-tagging and attaches it to that role",
+                "auto-eks-cluster functions/render/005-state-automode.yaml.gotmpl:31",
+                "auto-eks-cluster functions/render/20-iam-policies.yaml.gotmpl:9",
+                "auto-eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:113",
+            ],
+            then(|fake| fake.role(ACCOUNT, "auto-controlplane", cluster_trust(), &auto_cluster_policies(), json!({}))),
+        ),
+        (
+            &[
+                "its node role auto-node does not have the policy AmazonEKSWorkerNodeMinimalPolicy attached",
+                "auto-eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:17-156",
+            ],
+            then(|fake| fake.role(ACCOUNT, "auto-node", node_trust(), &[aws_policy("AmazonEC2ContainerRegistryPullOnly")], json!({}))),
+        ),
+    ];
+    for (fragments, change) in cases {
+        let run = run(change);
         run.clean();
         let reason = run.misfit("eks:cluster", "auto");
-        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-        assert_eq!(run.misfit("kms:key", &key), "its cluster auto does not fit AutoEKSCluster");
+        for fragment in fragments {
+            assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+        }
+        // Its roles are misfits with it, each counted once.
+        assert_eq!(run.misfit("iam:role", "auto-node"), "its cluster auto does not fit AutoEKSCluster");
+        assert_eq!(run.out.ledger.counts().0, 0, "{fragments:?}");
     }
+}
 
+/// What AutoEKSCluster fixes in its template is stated from the cluster.
+#[test]
+fn an_auto_mode_cluster_states_what_the_package_would_fix() {
+    let run = run(|fake| {
+        auto(fake, REGION, "auto", |cluster, parts| {
+            cluster["computeConfig"]["nodePools"] = json!(["general-purpose", "system"]);
+            cluster["resourcesVpcConfig"]["endpointPrivateAccess"] = json!(false);
+            cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
+            parts.entries[0].0["type"] = json!("EC2_LINUX");
+        })
+    });
+    run.clean();
+    let spec = run.spec(&cluster_path("auto"));
+    let stated = &spec["forProvider"];
+    assert_eq!(stated["computeConfig"]["nodePools"], json!(["general-purpose", "system"]));
+    assert_eq!(stated["accessConfig"]["authenticationMode"], "API_AND_CONFIG_MAP");
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "forProvider": { "type": "EC2_LINUX" } }));
+    // The template reads privateAccess with `| default true`, which turns a
+    // stated false back on: the whole block is stated instead.
+    assert_eq!(spec["privateAccess"], false);
+    assert_eq!(
+        stated["vpcConfig"],
+        json!({ "endpointPrivateAccess": false, "endpointPublicAccess": true, "subnetIds": spec["subnetIds"] })
+    );
+
+    // With private access on, the spec's own field carries it.
+    let private = run_plain_auto();
+    assert!(private.spec(&cluster_path("auto"))["forProvider"].get("vpcConfig").is_none());
+}
+
+fn run_plain_auto() -> Run {
+    let run = run(|fake| auto(fake, REGION, "auto", |_, _| {}));
+    run.clean();
+    run
+}
+
+#[test]
+fn the_secrets_key_is_imported_with_one_of_its_aliases() {
+    let key = format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/{KEY_ID}");
+    // Not the description, alias or tags a package would write: all stated.
+    let own = run(|fake| {
+        auto(fake, REGION, "auto", |_, _| {});
+        fake.key((ACCOUNT, REGION, KEY_ID), "eks", &["alias/zeta", "alias/other"], &[("team".to_string(), "a".to_string())]);
+    });
+    own.clean();
+    assert_eq!(
+        own.spec(&cluster_path("auto"))["kms"],
+        json!({
+            "externalName": KEY_ID,
+            "forProvider": { "description": "eks", "tags": { "team": "a" } },
+            // The first by name, when none is the one Hops would have made.
+            "alias": { "externalName": "alias/other" },
+        })
+    );
+    assert_eq!(adopted(own.state("kms:key", &key)), ("AutoEKSCluster/auto", "spec.kms"));
+
+    // Without an alias the package would create one.
+    let bare = run(|fake| {
+        auto(fake, REGION, "auto", |_, _| {});
+        fake.key((ACCOUNT, REGION, KEY_ID), "eks", &[], &[]);
+    });
+    bare.clean();
+    let reason = bare.misfit("eks:cluster", "auto");
+    for fragment in [
+        "its KMS key 11111111-2222-4333-8444-555555555555 has no alias",
+        "auto-eks-cluster functions/render/40-kms.yaml.gotmpl:37",
+        "would create alias/auto-secrets",
+        "The cluster fits once the key has an alias",
+    ] {
+        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+    }
+    assert_eq!(bare.misfit("kms:key", &key), "its cluster auto does not fit AutoEKSCluster");
+
+    let kms = |operation: &str| AwsCall::new("kms", operation).account(ACCOUNT).region(REGION).arg("--key-id", &key);
     for (operation, fragment) in [("list-aliases", "aliases of its KMS key"), ("list-resource-tags", "tags of its KMS key")] {
         let unread = run_with(
             |fake| auto(fake, REGION, "auto", |_, _| {}),
-            |aws| {
-                aws.fail(
-                    AwsCall::new("kms", operation).account(ACCOUNT).region(REGION).arg("--key-id", &key),
-                    "AccessDeniedException",
-                    "no",
-                )
-            },
+            |aws| aws.fail(kms(operation), "AccessDeniedException", "no"),
         );
         assert_eq!(unread.unread.len(), 1);
         assert!(unread.misfit("eks:cluster", "auto").contains(fragment), "{fragment}");
     }
+    // A key that was deleted under the cluster.
+    let gone = run_with(
+        |fake| auto(fake, REGION, "auto", |_, _| {}),
+        |aws| aws.fail(kms("describe-key"), "NotFoundException", "gone"),
+    );
+    let reason = gone.misfit("eks:cluster", "auto");
+    assert!(reason.contains("could not be read (it no longer exists, or the read was denied)"), "{reason}");
+    assert!(reason.contains("auto-eks-cluster functions/render/40-kms.yaml.gotmpl:11"), "{reason}");
 
-    // A standard cluster may have the key, and then it is imported.
-    let standard_key = run(|fake| {
-        let key = fake.key(
-            (ACCOUNT, REGION, "abc"),
-            "Encryption key for EKS secrets in cluster app",
-            &["alias/app-secrets"],
-            &hops_tags("app-secrets", "EKSCluster", "app", &[]),
-        );
-        standard(fake, REGION, "app", |cluster, _| encrypt(cluster, &key));
+    // A standard cluster may have a key, and two clusters cannot both own one.
+    let shared = run(|fake| {
+        let key = fake.key((ACCOUNT, REGION, "abc"), "shared", &["alias/shared"], &[]);
+        standard(fake, REGION, "one", |cluster, _| encrypt(cluster, &key));
+        standard(fake, REGION, "two", |cluster, _| encrypt(cluster, &key));
     });
-    standard_key.clean();
-    let spec = standard_key.spec(&cluster_path("app"));
+    shared.clean();
+    let spec = shared.spec(&cluster_path("one"));
     assert_eq!(spec["encryptionEnabled"], true);
-    assert_eq!(spec["kms"], json!({ "externalName": "abc" }));
+    assert_eq!(spec["kms"]["alias"], json!({ "externalName": "alias/shared" }));
+    assert_eq!(
+        spec["forProvider"]["encryptionConfig"],
+        json!({ "provider": { "keyArn": format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/abc") }, "resources": ["secrets"] })
+    );
+    assert!(shared
+        .misfit("eks:cluster", "two")
+        .contains("its KMS key abc is already imported by another cluster"));
 }
 
 #[test]
@@ -1443,7 +1848,7 @@ fn access_entries_the_package_cannot_write_are_left_out_alone() {
     let auto_run = run_auto_entry();
     assert!(auto_run
         .misfit("eks:access-entry", &role_arn(ACCOUNT, "linux"))
-        .contains("not one AutoEKSCluster accepts (STANDARD, EC2)"));
+        .contains("not one AutoEKSCluster accepts in spec.accessEntries (STANDARD, EC2)"));
     assert!(auto_run.spec(&cluster_path("auto")).get("accessEntries").is_none());
 }
 
@@ -1461,7 +1866,7 @@ fn run_auto_entry() -> Run {
 }
 
 #[test]
-fn an_oidc_provider_is_imported_only_when_it_is_the_one_the_package_writes() {
+fn an_oidc_provider_is_imported_as_it_is() {
     let sts: &[&str] = &["sts.amazonaws.com"];
     let arn = |name: &str| {
         format!(
@@ -1473,7 +1878,7 @@ fn an_oidc_provider_is_imported_only_when_it_is_the_one_the_package_writes() {
         fake.oidc_provider(
             ACCOUNT,
             &issuer(REGION, "auto"),
-            (sts, &[&THUMBPRINT.to_uppercase()]),
+            (sts, &[THUMBPRINT]),
             &hops_tags("auto", "AutoEKSCluster", "auto", &[]),
         );
         auto(fake, REGION, "auto", |_, _| {});
@@ -1484,7 +1889,19 @@ fn an_oidc_provider_is_imported_only_when_it_is_the_one_the_package_writes() {
     fitting.clean();
     assert_eq!(
         fitting.spec(&cluster_path("auto"))["oidc"],
-        json!({ "enabled": true, "externalName": arn("auto") })
+        json!({
+            "enabled": true,
+            "externalName": arn("auto"),
+            "forProvider": {
+                "clientIdList": ["sts.amazonaws.com"],
+                "thumbprintList": [THUMBPRINT],
+                "tags": {
+                    "Name": "auto",
+                    "hops.ops.com.ai/autoekscluster": "auto",
+                    "hops.ops.com.ai/managed": "true",
+                },
+            },
+        })
     );
     assert!(matches!(
         fitting.state("iam:oidc-provider", &arn("gone")),
@@ -1493,127 +1910,149 @@ fn an_oidc_provider_is_imported_only_when_it_is_the_one_the_package_writes() {
     // The GitHub provider is not an EKS one: not read, not counted.
     assert_eq!(fitting.inventory.oidc_providers.len(), 2);
 
-    let tags = hops_tags("app", "EKSCluster", "app", &[]);
-    let cases: Vec<(&str, &[&str], &[(String, String)])> = vec![
-        ("thumbprints", &["06b25927c42a721631c1efd9431e648fa62e1e39"], &tags),
-        ("does not carry exactly the tags EKSCluster writes", &[THUMBPRINT], &[]),
-    ];
-    for (fragment, thumbprints, tags) in cases {
-        let run = run(|fake| {
-            fake.oidc_provider(ACCOUNT, &issuer(REGION, "app"), (sts, thumbprints), tags);
-            standard(fake, REGION, "app", |_, _| {});
-        });
-        run.clean();
-        assert!(run.misfit("iam:oidc-provider", &arn("app")).contains(fragment), "{fragment}");
-        // The cluster still fits, and says it wants no provider created.
-        assert_eq!(run.spec(&cluster_path("app"))["oidc"], json!({ "enabled": false }));
-    }
+    // One nobody tagged, with a second client and another thumbprint: stated.
+    let own = run(|fake| {
+        fake.oidc_provider(
+            ACCOUNT,
+            &issuer(REGION, "app"),
+            (&["sts.amazonaws.com", "kubernetes"], &["06b25927c42a721631c1efd9431e648fa62e1e39"]),
+            &[],
+        );
+        standard(fake, REGION, "app", |_, _| {});
+    });
+    own.clean();
+    assert_eq!(
+        own.spec(&cluster_path("app"))["oidc"]["forProvider"],
+        json!({
+            "clientIdList": ["sts.amazonaws.com", "kubernetes"],
+            "thumbprintList": ["06b25927c42a721631c1efd9431e648fa62e1e39"],
+            "tags": {},
+        })
+    );
+    assert_eq!(adopted(own.state("iam:oidc-provider", &arn("app"))), ("EKSCluster/app", "spec.oidc"));
 }
 
 #[test]
 fn addons_are_imported_one_by_one() {
-    let tags = |resource: &str| hops_tags(resource, "EKSCluster", "app", &[]);
-    // The cluster with a tagged EBS CSI add-on that uses `role`, and CoreDNS.
-    let with_ebs = move |fake: &mut Fake, role: &str, provider: bool| {
+    // The cluster with an EBS CSI add-on that uses `role`, CoreDNS with
+    // values, kube-proxy with nothing, and one add-on the package does not model.
+    let with_ebs = |fake: &mut Fake, role: Option<&str>, provider: bool| {
         if provider {
-            fake.oidc_provider(ACCOUNT, &issuer(REGION, "app"), (&["sts.amazonaws.com"], &[THUMBPRINT]), &tags("app"));
+            fake.oidc_provider(ACCOUNT, &issuer(REGION, "app"), (&["sts.amazonaws.com"], &[THUMBPRINT]), &[]);
         }
-        let role = role_arn(ACCOUNT, role);
+        let role = role.map(|role| role_arn(ACCOUNT, role));
         standard(fake, REGION, "app", move |_, parts| {
             let mut ebs = addon("aws-ebs-csi-driver", "v1.44.0-eksbuild.1");
-            ebs["serviceAccountRoleArn"] = json!(role);
-            ebs["tags"] = tag_map(&tags("app-ebs-csi"));
+            if let Some(role) = role {
+                ebs["serviceAccountRoleArn"] = json!(role);
+            }
+            ebs["tags"] = json!({ "team": "storage" });
             let mut coredns = addon("coredns", "v1.11.4-eksbuild.10");
             coredns["configurationValues"] = json!("{\"computeType\":\"Fargate\"}");
-            coredns["tags"] = tag_map(&tags("app-coredns"));
-            // Installed by hand: none of the package's tags.
-            parts.addons = vec![ebs, coredns, addon("kube-proxy", "v1.33.0-eksbuild.2")];
+            parts.addons = vec![ebs, coredns, addon("kube-proxy", "v1.33.0-eksbuild.2"), addon("adot", "v0.117.0-eksbuild.1")];
         });
     };
-    // The role of the IRSA the cluster XR renders for the driver.
-    let irsa_role = move |fake: &mut Fake, name: &str, policy: &str, tagged: bool| {
-        let mut role_tag_list = tags("app-ebs-csi");
-        role_tag_list.push(("hops.ops.com.ai/irsa".to_string(), "app-ebs-csi".to_string()));
+    // The driver's role, with one policy attached.
+    let driver_role = |fake: &mut Fake, policy: String| {
         fake.role(
             ACCOUNT,
-            name,
+            "ebs-driver-role",
             irsa_trust(ACCOUNT, &issuer(REGION, "app"), "kube-system", "ebs-csi-controller-sa"),
-            &[format!("arn:aws:iam::{ACCOUNT}:policy/{policy}")],
-            if tagged { role_tags(&role_tag_list) } else { json!({}) },
+            &[policy],
+            json!({}),
         );
     };
+    let own_policy = || format!("arn:aws:iam::{ACCOUNT}:policy/ebs-driver");
 
-    let fitting = run(move |fake| {
-        with_ebs(fake, "app-ebs-csi", true);
-        irsa_role(fake, "app-ebs-csi", "app-ebs-csi", true);
+    let fitting = run(|fake| {
+        with_ebs(fake, Some("ebs-driver-role"), true);
+        driver_role(fake, own_policy());
     });
     fitting.clean();
     let addons = &fitting.spec(&cluster_path("app"))["addons"];
-    assert_eq!(addons["ebsCsi"], json!({ "enabled": true, "version": "v1.44.0-eksbuild.1" }));
+    assert_eq!(addons["ebsCsi"]["version"], "v1.44.0-eksbuild.1");
+    assert_eq!(addons["ebsCsi"]["forProvider"], json!({ "tags": { "team": "storage" } }));
+    // Not the names Hops would have given: both are stated.
+    assert_eq!(addons["ebsCsi"]["irsa"]["role"]["externalName"], "ebs-driver-role");
+    assert_eq!(addons["ebsCsi"]["irsa"]["policy"]["externalName"], "ebs-driver");
     assert_eq!(
         addons["coredns"],
-        json!({ "enabled": true, "version": "v1.11.4-eksbuild.10", "configurationValues": "{\"computeType\":\"Fargate\"}" })
+        json!({
+            "enabled": true,
+            "version": "v1.11.4-eksbuild.10",
+            "configurationValues": "{\"computeType\":\"Fargate\"}",
+            "forProvider": { "tags": {} },
+        })
+    );
+    // Installed by hand, without tags or values: nothing to state but that.
+    assert_eq!(
+        addons["kubeProxy"],
+        json!({ "enabled": true, "version": "v1.33.0-eksbuild.2", "forProvider": { "tags": {} } })
     );
     assert_eq!(addons["vpcCni"], json!({ "enabled": false }));
-    assert_eq!(adopted(fitting.state("iam:role", "app-ebs-csi")).0, "EKSCluster/app");
-    // The untagged add-on is left out on its own.
-    assert_eq!(addons["kubeProxy"], json!({ "enabled": false }));
-    assert!(fitting
-        .misfit("eks:addon", "app/kube-proxy")
-        .contains("importing it would add the tags Name, hops.ops.com.ai/ekscluster, hops.ops.com.ai/managed"));
+    assert_eq!(
+        adopted(fitting.state("iam:role", "ebs-driver-role")),
+        ("EKSCluster/app", "spec.addons.ebsCsi.irsa.role")
+    );
+    assert_eq!(
+        adopted(fitting.state("iam:policy", "ebs-driver")),
+        ("EKSCluster/app", "spec.addons.ebsCsi.irsa.policy")
+    );
+    let unknown = fitting.misfit("eks:addon", "app/adot");
+    assert!(unknown.contains("EKSCluster only models the add-ons vpc-cni, coredns, kube-proxy"), "{unknown}");
 
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut Fake)>)> = vec![
+    // CoreDNS without values: the empty value replaces the package's Fargate ones.
+    let plain_dns = run(|fake| standard(fake, REGION, "app", |_, parts| parts.addons.push(addon("coredns", "v1.11.4-eksbuild.10"))));
+    plain_dns.clean();
+    assert_eq!(
+        plain_dns.spec(&cluster_path("app"))["addons"]["coredns"]["forProvider"],
+        json!({ "configurationValues": "", "tags": {} })
+    );
+
+    let cases: Vec<(&[&str], Change)> = vec![
         (
-            "always gives it a role named app-ebs-csi",
+            &[
+                "through the cluster's IAM OIDC provider",
+                "eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:30",
+                "the cluster has none",
+            ],
             Box::new(move |fake| {
-                with_ebs(fake, "ebs-driver", true);
-                irsa_role(fake, "ebs-driver", "app-ebs-csi", true);
+                with_ebs(fake, Some("ebs-driver-role"), false);
+                driver_role(fake, own_policy());
             }),
         ),
         (
-            "IAM OIDC provider, which was not imported",
+            &[
+                "it has no IAM role for its service account",
+                "eks-cluster functions/render/85-addons.yaml.gotmpl:19",
+            ],
+            Box::new(move |fake| with_ebs(fake, None, true)),
+        ),
+        (
+            // The usual setup: AWS's policy and no other.
+            &[
+                "its role ebs-driver-role has no customer managed policy attached (an AWS managed policy such as AmazonEBSCSIDriverPolicy is not one)",
+                "irsa functions/render/200-policy.yaml.gotmpl:3",
+            ],
             Box::new(move |fake| {
-                with_ebs(fake, "app-ebs-csi", false);
-                irsa_role(fake, "app-ebs-csi", "app-ebs-csi", true);
+                with_ebs(fake, Some("ebs-driver-role"), true);
+                driver_role(fake, aws_policy("service-role/AmazonEBSCSIDriverPolicy"));
             }),
         ),
         (
-            "does not have the policy app-ebs-csi attached",
-            Box::new(move |fake| {
-                with_ebs(fake, "app-ebs-csi", true);
-                irsa_role(fake, "app-ebs-csi", "AmazonEBSCSIDriverPolicy", true);
-            }),
-        ),
-        (
-            "its IAM role app-ebs-csi does not carry exactly the tags EKSCluster writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/ekscluster, hops.ops.com.ai/irsa, hops.ops.com.ai/managed",
-            Box::new(move |fake| {
-                with_ebs(fake, "app-ebs-csi", true);
-                irsa_role(fake, "app-ebs-csi", "app-ebs-csi", false);
-            }),
-        ),
-        (
-            "trust policy of its IAM role app-ebs-csi",
-            Box::new(move |fake| {
-                with_ebs(fake, "app-ebs-csi", true);
-                fake.role(
-                    ACCOUNT,
-                    "app-ebs-csi",
-                    pod_identity_trust(),
-                    &[format!("arn:aws:iam::{ACCOUNT}:policy/app-ebs-csi")],
-                    json!({}),
-                );
-            }),
+            &["its IAM role app-node is already imported by another cluster or manifest"],
+            Box::new(move |fake| with_ebs(fake, Some("app-node"), true)),
         ),
     ];
-    for (fragment, build) in cases {
+    for (fragments, build) in cases {
         let run = run(build);
         run.clean();
         let reason = run.misfit("eks:addon", "app/aws-ebs-csi-driver");
-        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+        for fragment in fragments {
+            assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+        }
         // The cluster still fits, with the add-on switched off.
         assert_eq!(run.spec(&cluster_path("app"))["addons"]["ebsCsi"], json!({ "enabled": false }));
-        // Its role was read and is accounted for, though no manifest owns it.
-        assert_eq!(run.count("iam:role"), 3);
     }
 
     // AutoEKSCluster has no add-ons at all.
@@ -1626,10 +2065,10 @@ fn addons_are_imported_one_by_one() {
 #[test]
 fn node_groups_the_package_cannot_express_are_misfits() {
     let cases: Vec<(&str, fn(&mut Value))> = vec![
-        ("uses the launch template my-template", |group| {
-            group["launchTemplate"] = json!({ "name": "my-template", "version": "1" })
+        ("launch template whose id and name could not be read", |group| group["launchTemplate"] = json!({})),
+        ("capacity type could not be read", |group| {
+            group.as_object_mut().unwrap().remove("capacityType");
         }),
-        ("capacity type is CAPACITY_BLOCK", |group| group["capacityType"] = json!("CAPACITY_BLOCK")),
         ("scaling configuration could not be read", |group| {
             group.as_object_mut().unwrap().remove("scalingConfig");
         }),
@@ -1637,16 +2076,6 @@ fn node_groups_the_package_cannot_express_are_misfits() {
             group["scalingConfig"] = json!({ "minSize": 0, "maxSize": 0, "desiredSize": 0 })
         }),
         ("subnets or node role could not be read", |group| group["subnets"] = json!([])),
-        ("has the effect NO_EXECUTE_ALWAYS", |group| {
-            group["taints"] = json!([{ "key": "k", "effect": "NO_EXECUTE_ALWAYS" }])
-        }),
-        ("\"true\" reads as a number or keyword in YAML", |group| {
-            group["taints"] = json!([{ "key": "gpu", "value": "true", "effect": "NO_SCHEDULE" }])
-        }),
-        ("importing it would add the tags Name, hops.ops.com.ai/eksnodegroup, hops.ops.com.ai/managed", |group| {
-            group["tags"] = json!({})
-        }),
-        ("importing it would change the tags Name", |group| group["tags"]["Name"] = json!("Not_A_Name")),
     ];
     for (fragment, change) in cases {
         let run = run(|fake| {
@@ -1662,6 +2091,29 @@ fn node_groups_the_package_cannot_express_are_misfits() {
         assert_eq!(run.paths(), [cluster_path("app")]);
     }
 
+    // Known by name alone, a launch template is referred to by name.
+    let by_name = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            let mut group = hops_nodegroup("ng", "app-ng", "app-node");
+            group["launchTemplate"] = json!({ "name": "my-template", "version": "1" });
+            parts.nodegroups.push(group);
+        })
+    });
+    by_name.clean();
+    let path = format!("clusters/{ACCOUNT}/{REGION}/app/node-groups/ng.yaml");
+    assert_eq!(
+        by_name.spec(&path)["nodeGroup"]["forProvider"]["launchTemplate"],
+        json!({ "name": "my-template", "version": "1" })
+    );
+
+    // A name the template would write as a number.
+    let numbered = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| parts.nodegroups.push(hops_nodegroup("2024", "app-ng", "app-node")))
+    });
+    numbered.clean();
+    let reason = numbered.misfit("eks:nodegroup", "app/2024");
+    assert!(reason.contains("eks-node-group functions/render/300-node-group.yaml.gotmpl:18"), "{reason}");
+
     let creating = run(|fake| {
         standard(fake, REGION, "app", |_, parts| {
             let mut group = hops_nodegroup("ng", "app-ng", "app-node");
@@ -1673,15 +2125,13 @@ fn node_groups_the_package_cannot_express_are_misfits() {
 }
 
 #[test]
-fn a_node_group_spec_carries_only_what_is_live() {
-    let boundary = json!({
-        "PermissionsBoundaryType": "Policy",
-        "PermissionsBoundaryArn": "arn:aws:iam::123456789012:policy/boundary",
-    });
+fn a_node_group_spec_carries_what_is_live() {
+    let boundary = "arn:aws:iam::123456789012:policy/boundary";
+    let odd_trust = || trust("ec2.amazonaws.com", json!(["sts:AssumeRole", "sts:TagSession"]));
     let run = run(|fake| {
         standard(fake, REGION, "app", |_, parts| {
-            // The least EKS returns.
-            let mut bare = hops_nodegroup("bare", "app-bare", "odd-trust");
+            // The least EKS returns, made by hand on a role of its own.
+            let mut bare = nodegroup("bare", &role_arn(ACCOUNT, "bare-nodes"), "ON_DEMAND");
             for key in ["instanceTypes", "amiType", "releaseVersion", "version", "diskSize", "labels", "updateConfig"] {
                 bare.as_object_mut().unwrap().remove(key);
             }
@@ -1692,109 +2142,140 @@ fn a_node_group_spec_carries_only_what_is_live() {
             full["taints"] = json!([{ "key": "spot", "effect": "PREFER_NO_SCHEDULE" }]);
             full["tags"]["team"] = json!("a");
             let again = hops_nodegroup("again", "app-again", "Shared.Nodes");
-            // A name EKS allows and Kubernetes does not. The package wrote
-            // the Name tag from the name it gave the managed resource.
-            let mut odd_name = hops_nodegroup("Spot_Batch", "app-spot", "app-node");
-            odd_name["tags"]["Name"] = json!("spot-batch");
-            parts.nodegroups = vec![bare, full, again, odd_name];
+            // What the XRD's enums and the template's unquoted values cannot
+            // carry, under a name EKS allows and Kubernetes does not.
+            let mut odd = nodegroup("Spot_Batch", &role_arn(ACCOUNT, "app-node"), "CAPACITY_BLOCK");
+            odd["taints"] = json!([{ "key": "gpu", "value": "true", "effect": "NO_SCHEDULE" }]);
+            odd["releaseVersion"] = json!("20250519");
+            parts.nodegroups = vec![bare, full, again, odd];
         });
-        // Made by the EKSNodeGroup "app-again", under a name that is not a
-        // Kubernetes name.
+        // A name that is not a Kubernetes name, with a permissions boundary.
         fake.role(
             ACCOUNT,
             "Shared.Nodes",
             node_trust(),
             &[],
             json!({
-                "Tags": tag_list(&hops_tags("shared-nodes", "EKSNodeGroup", "app-again", &[])),
-                "PermissionsBoundary": boundary,
+                "Tags": tag_list(&[("team".to_string(), "a".to_string())]),
+                "PermissionsBoundary": { "PermissionsBoundaryType": "Policy", "PermissionsBoundaryArn": boundary },
             }),
         );
-        // A role EC2 cannot assume alone: referred to, not imported.
-        fake.role(
-            ACCOUNT,
-            "odd-trust",
-            trust("ec2.amazonaws.com", json!(["sts:AssumeRole", "sts:TagSession"])),
-            &[],
-            json!({}),
-        );
+        // Not the trust policy the package writes: stated all the same.
+        fake.role(ACCOUNT, "bare-nodes", odd_trust(), &[], json!({}));
     });
     run.clean();
     let path = |name: &str| format!("clusters/{ACCOUNT}/{REGION}/app/node-groups/{name}.yaml");
 
+    // Named after its cluster, since it carries no Hops tag.
+    assert_eq!(run.document(&path("bare"))["metadata"]["name"], "app-bare");
     assert_eq!(
         run.spec(&path("bare"))["nodeGroup"],
         json!({
-            "name": "bare",
+            "name": "app-bare",
             "externalName": "bare",
             "capacityType": "ON_DEMAND",
             "scaling": { "minSize": 2, "desiredSize": 3, "maxSize": 6 },
+            "forProvider": { "tags": {} },
         })
     );
     assert_eq!(
         run.spec(&path("bare"))["nodeRole"],
-        json!({ "create": false, "arn": "arn:aws:iam::123456789012:role/odd-trust" })
+        json!({
+            "create": false,
+            "arn": "arn:aws:iam::123456789012:role/bare-nodes",
+            "externalName": "bare-nodes",
+            "forProvider": stated_role(odd_trust(), json!({})),
+        })
     );
     assert!(run.spec(&path("bare")).get("tags").is_none());
-    assert_eq!(
-        run.misfit("iam:role", "odd-trust"),
-        "its trust policy is not the one EKSNodeGroup writes for a node role; node groups refer to it by ARN instead"
-    );
+    assert_eq!(adopted(run.state("iam:role", "bare-nodes")), ("EKSNodeGroup/app-bare", "spec.nodeRole"));
 
     let full = run.spec(&path("full"));
     assert_eq!(adopted(run.state("eks:nodegroup", "app/full")).0, "EKSNodeGroup/edge");
-    assert_eq!(full["tags"], json!({ "team": "a" }));
+    assert_eq!(full["nodeGroup"]["name"], "edge");
+    assert_eq!(
+        full["nodeGroup"]["forProvider"],
+        json!({
+            "tags": {
+                "Name": "full",
+                "hops.ops.com.ai/eksnodegroup": "edge",
+                "hops.ops.com.ai/managed": "true",
+                "team": "a",
+            },
+            "version": "1.33",
+        })
+    );
     assert_eq!(full["nodeGroup"]["capacityType"], "SPOT");
     assert_eq!(
         full["nodeGroup"]["remoteAccess"],
         json!({ "ec2SshKey": "ops", "sourceSecurityGroupIds": ["sg-0123456789abcdef0"] })
     );
     assert_eq!(full["nodeGroup"]["taints"], json!([{ "key": "spot", "effect": "PREFER_NO_SCHEDULE" }]));
-    // Never `version`: the template would write it as a number.
+    // Never `nodeGroup.version`: the template would write it as a number.
     assert!(full["nodeGroup"].get("version").is_none());
 
-    // The shared role is imported by the node group whose XR made it; its
-    // managed resource is named after its Name tag.
+    // The first node group that uses a role nothing else owns imports it;
+    // the next refers to it.
     assert_eq!(
         run.spec(&path("again"))["nodeRole"],
         json!({
             "create": false,
             "arn": "arn:aws:iam::123456789012:role/Shared.Nodes",
             "externalName": "Shared.Nodes",
-            "name": "shared-nodes",
-            "permissionsBoundary": "arn:aws:iam::123456789012:policy/boundary",
+            "forProvider": {
+                "assumeRolePolicy": node_trust().to_string(),
+                "tags": { "team": "a" },
+                "permissionsBoundary": boundary,
+            },
         })
     );
     assert_eq!(
         full["nodeRole"],
         json!({ "create": false, "arn": "arn:aws:iam::123456789012:role/Shared.Nodes" })
     );
-    assert_eq!(adopted(run.state("iam:role", "Shared.Nodes")).0, "EKSNodeGroup/app-again");
+    assert_eq!(adopted(run.state("iam:role", "Shared.Nodes")), ("EKSNodeGroup/app-again", "spec.nodeRole"));
 
-    // The import keeps the real name; the managed resource has a safe one.
-    let odd_name = run.spec(&path("Spot_Batch"));
-    assert_eq!(odd_name["nodeGroup"]["name"], "spot-batch");
-    assert_eq!(odd_name["nodeGroup"]["externalName"], "Spot_Batch");
+    // The import keeps the real name; the manifest and the managed resource
+    // get one Kubernetes accepts.
+    let odd = run.spec(&path("Spot_Batch"));
+    assert_eq!(odd["nodeGroup"]["name"], "app-spot-batch");
+    assert_eq!(odd["nodeGroup"]["externalName"], "Spot_Batch");
+    assert_eq!(
+        odd["nodeGroup"]["forProvider"],
+        json!({
+            "tags": {},
+            "version": "1.33",
+            "capacityType": "CAPACITY_BLOCK",
+            "taint": [{ "key": "gpu", "value": "true", "effect": "NO_SCHEDULE" }],
+            "releaseVersion": "20250519",
+        })
+    );
+    for key in ["capacityType", "taints", "releaseVersion"] {
+        assert!(odd["nodeGroup"].get(key).is_none(), "{key}");
+    }
+    // The cluster owns its node role.
+    assert_eq!(odd["nodeRole"], json!({ "create": false, "arn": "arn:aws:iam::123456789012:role/app-node" }));
 }
 
 #[test]
 fn pod_identities_the_package_cannot_express_are_misfits() {
+    let boundary = "arn:aws:iam::123456789012:policy/boundary";
     let run = run(|fake| {
         standard(fake, REGION, "app", |_, parts| {
             parts.associations = vec![
                 association("a-1", "team", "one", &role_arn(ACCOUNT, "shared")),
                 association("a-2", "team", "two", &role_arn(ACCOUNT, "shared")),
-                association("a-3", "team", "irsa-style", &role_arn(ACCOUNT, "old-trust")),
-                association("a-4", "team", "elsewhere", "arn:aws:iam::999999999999:role/remote"),
-                association("a-5", "team", "node", &role_arn(ACCOUNT, "app-node")),
+                association("a-3", "team", "elsewhere", "arn:aws:iam::999999999999:role/remote"),
+                association("a-4", "team", "node", &role_arn(ACCOUNT, "app-node")),
+                association("a-5", "123", "numeric-namespace", &role_arn(ACCOUNT, "numeric")),
                 association("a-6", "team", "fine", &role_arn(ACCOUNT, "Fine_Role")),
-                association("a-7", "123", "numeric-namespace", &role_arn(ACCOUNT, "numeric")),
-                association("a-8", "team", "by-hand", &role_arn(ACCOUNT, "by-hand")),
-                association("a-9", "team", "same-name", &role_arn(ACCOUNT, "same-name")),
+                association("a-7", "team", "by-hand", &role_arn(ACCOUNT, "by-hand")),
+                association("a-8", "team", "same-name", &role_arn(ACCOUNT, "same-name")),
+                association("a-9", "team", "taken", &role_arn(ACCOUNT, "taken")),
             ];
         });
         pod_role(fake, "shared", "shared", &[]);
-        fake.role(ACCOUNT, "old-trust", trust("pods.eks.amazonaws.com", json!("sts:AssumeRole")), &[], json!({}));
+        pod_role(fake, "numeric", "numeric", &[]);
         // Made by the PodIdentity "fine", under a name that is not a
         // Kubernetes name, with a permissions boundary.
         fake.role(
@@ -1804,37 +2285,41 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
             &[],
             json!({
                 "Tags": tag_list(&hops_tags("fine-role", "PodIdentity", "fine", &[])),
-                "PermissionsBoundary": { "PermissionsBoundaryArn": "arn:aws:iam::123456789012:policy/boundary" },
+                "PermissionsBoundary": { "PermissionsBoundaryArn": boundary },
             }),
         );
-        pod_role(fake, "numeric", "numeric", &[]);
-        fake.role(ACCOUNT, "by-hand", pod_identity_trust(), &[], json!({}));
-        // Claims the name of the PodIdentity before it.
+        // Made by hand: no tags, and a trust policy without sts:TagSession.
+        fake.role(ACCOUNT, "by-hand", trust("pods.eks.amazonaws.com", json!("sts:AssumeRole")), &[], json!({}));
+        // Carries the name of the PodIdentity before it.
         pod_role(fake, "same-name", "fine", &[]);
+        // Its Role would be named app-node, as the cluster's node role is.
+        pod_role(fake, "taken", "node", &[]);
     });
     run.clean();
     let misfit = |service_account: &str| run.misfit("eks:pod-identity-association", &format!("app/team/{service_account}"));
-    assert!(misfit("one").contains("its role shared serves 2 pod identity associations"));
-    assert!(misfit("two").contains("its role shared serves 2 pod identity associations"));
-    assert!(misfit("irsa-style").contains("trust policy of its role old-trust"));
+    for service_account in ["one", "two"] {
+        let reason = misfit(service_account);
+        assert!(reason.contains("its role shared serves 2 pod identity associations"), "{reason}");
+        assert!(reason.contains("pod-identity functions/render/100-iam-role.yaml.gotmpl:8"), "{reason}");
+    }
     assert!(misfit("elsewhere").contains("belongs to another account"));
     assert!(misfit("node").contains("also used by a cluster or node group"));
     assert_eq!(
-        misfit("by-hand"),
-        "its role by-hand does not carry exactly the tags PodIdentity writes on what it manages; importing it would add the tags Name, hops.ops.com.ai/managed, hops.ops.com.ai/podidentity"
+        misfit("taken"),
+        "PodIdentity would name its Role resource app-node, and another object in the namespace is already named app-node"
     );
-    assert_eq!(misfit("same-name"), "another imported pod identity already has the manifest name fine");
-    assert!(run
-        .misfit("eks:pod-identity-association", "app/123/numeric-namespace")
-        .contains("reads as a number or keyword in YAML"));
+    let numeric = run.misfit("eks:pod-identity-association", "app/123/numeric-namespace");
+    assert!(numeric.contains("reads as a number or keyword in YAML"), "{numeric}");
+    assert!(numeric.contains("pod-identity functions/render/200-pod-identity-association.yaml.gotmpl:33 and :39"), "{numeric}");
     // Each role is accounted for once, with the reason of its association.
     assert!(run.misfit("iam:role", "shared").contains("serves 2 pod identity associations"));
-    assert!(run.misfit("iam:role", "old-trust").contains("does not fit"));
+    assert!(run.misfit("iam:role", "taken").contains("does not fit"));
     assert_eq!(adopted(run.state("iam:role", "app-node")).0, "EKSCluster/app");
 
-    // The one that fits: no policies, so none are written.
+    // The one Hops made: no policies, so none are written.
+    let path = |service_account: &str| format!("clusters/{ACCOUNT}/{REGION}/app/pod-identities/team.{service_account}.yaml");
     assert_eq!(
-        run.document(&format!("clusters/{ACCOUNT}/{REGION}/app/pod-identities/team.fine.yaml")),
+        run.document(&path("fine")),
         &json!({
             "apiVersion": "aws.hops.ops.com.ai/v1alpha1",
             "kind": "PodIdentity",
@@ -1845,15 +2330,39 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
                 "region": REGION,
                 "clusterName": "app",
                 "serviceAccount": { "name": "fine", "namespace": "team" },
-                "role": { "externalName": "Fine_Role" },
-                // The name of the managed resource, which the Name tag is written from.
-                "roleNameOverride": "fine-role",
+                "role": {
+                    "externalName": "Fine_Role",
+                    "forProvider": {
+                        "assumeRolePolicy": pod_identity_trust().to_string(),
+                        "tags": {
+                            "Name": "fine-role",
+                            "hops.ops.com.ai/managed": "true",
+                            "hops.ops.com.ai/podidentity": "fine",
+                        },
+                        "permissionsBoundary": boundary,
+                    },
+                },
                 "association": { "externalName": "a-6" },
-                "permissionsBoundaryArn": "arn:aws:iam::123456789012:policy/boundary",
             },
         })
     );
-    assert_eq!(run.out.manifests.len(), 2);
+    // The one made by hand is named after its cluster, namespace and
+    // service account, and states the role as it is.
+    let by_hand = run.document(&path("by-hand"));
+    assert_eq!(by_hand["metadata"]["name"], "app-team-by-hand");
+    assert_eq!(
+        by_hand["spec"]["role"],
+        json!({
+            "externalName": "by-hand",
+            "forProvider": stated_role(trust("pods.eks.amazonaws.com", json!("sts:AssumeRole")), json!({})),
+        })
+    );
+    // A second role with one Hops name gets a manifest name of its own.
+    let same_name = run.document(&path("same-name"));
+    assert_ne!(same_name["metadata"]["name"], "fine");
+    assert!(same_name["metadata"]["name"].as_str().unwrap().starts_with("fine-"));
+    assert_eq!(adopted(run.state("iam:role", "same-name")).1, "spec.role");
+    assert_eq!(run.out.manifests.len(), 4);
 }
 
 #[test]
@@ -1870,36 +2379,42 @@ fn unreadable_inline_policies_are_not_written_as_none() {
     assert_eq!(run.unread.len(), 1);
     let spec = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/app/pod-identities/team.app.yaml"));
     assert!(spec.get("inlinePolicy").is_none());
+    assert!(spec["role"]["forProvider"].get("inlinePolicy").is_none());
     assert_eq!(spec["managedPolicyArns"], json!(["arn:aws:iam::aws:policy/ReadOnlyAccess"]));
 }
 
 #[test]
-fn policy_documents_compare_by_meaning() {
-    // What IAM returns for the trust policy the packages write.
-    let live = json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Action": ["sts:TagSession", "sts:AssumeRole"],
-            "Effect": "Allow",
-            "Principal": { "Service": "eks.amazonaws.com" },
-        }],
+fn an_inline_policy_name_yaml_would_misread_is_stated_whole() {
+    let document = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": "s3:Get*", "Resource": "*" }] });
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            parts.associations.push(association("a-1", "team", "app", &role_arn(ACCOUNT, "pod")))
+        });
+        pod_role(fake, "pod", "app-pod", &[]);
+        fake.inline_policy(ACCOUNT, "pod", "2024", document.clone());
     });
-    let written = json!({
-        "Version": "2012-10-17",
-        "Statement": { "Effect": "Allow", "Principal": { "Service": ["eks.amazonaws.com"] }, "Action": ["sts:AssumeRole", "sts:TagSession"] },
-    });
-    assert_eq!(canonical(&live), canonical(&written));
+    run.clean();
+    let spec = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/app/pod-identities/team.app.yaml"));
+    // The template writes each name unquoted.
+    assert!(spec.get("inlinePolicy").is_none());
+    assert_eq!(
+        spec["role"]["forProvider"]["inlinePolicy"],
+        json!([{ "name": "2024", "policy": document.to_string() }])
+    );
+}
 
-    let mut wider = live.clone();
-    wider["Statement"][0]["Principal"]["Service"] = json!(["eks.amazonaws.com", "ec2.amazonaws.com"]);
-    assert_ne!(canonical(&wider), canonical(&written));
-    let mut conditional = live.clone();
-    conditional["Statement"][0]["Condition"] = json!({ "StringEquals": { "aws:SourceAccount": "1" } });
-    assert_ne!(canonical(&conditional), canonical(&written));
-    let mut second = live.clone();
-    second["Statement"].as_array_mut().unwrap().push(json!({ "Effect": "Deny", "Action": "*" }));
-    assert_ne!(canonical(&second), canonical(&written));
-    assert_ne!(canonical(&json!(null)), canonical(&written));
+#[test]
+fn a_role_path_is_what_its_arn_holds_between_role_and_name() {
+    assert_eq!(role_path("arn:aws:iam::123456789012:role/app-node"), "/");
+    assert_eq!(role_path("arn:aws:iam::123456789012:role/platform/app-node"), "/platform/");
+    assert_eq!(
+        role_path("arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/eu-west-1/AWSReservedSSO_Admin_0a1b"),
+        "/aws-reserved/sso.amazonaws.com/eu-west-1/"
+    );
+    // Not a role ARN: no path to state.
+    for arn in ["", "app-node", "arn:aws:iam::123456789012:user/platform/alice", "arn:aws:iam::123456789012:role"] {
+        assert_eq!(role_path(arn), "/", "{arn}");
+    }
 }
 
 /// Passes calls through and keeps them.
