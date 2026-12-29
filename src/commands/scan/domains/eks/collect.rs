@@ -105,25 +105,48 @@ fn tag_list(value: &Value) -> Tags {
 }
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
-    let mut inventory = Inventory::default();
-    for account in scope.accounts() {
-        let mut clusters = Vec::new();
-        for region in ctx.regions(&account) {
+    // Accounts side by side, and in each its regions, and in each its clusters.
+    let accounts = ctx.for_each_parallel(scope.accounts(), |ctx, account| {
+        let regions = ctx.for_each_parallel(ctx.regions(&account), |ctx, region| {
             let listed = names(ctx, call("eks", "list-clusters", &account, Some(&region)), "clusters");
-            for name in listed.unwrap_or_default() {
-                clusters.extend(cluster(ctx, &account, &region, &name));
-            }
-        }
+            ctx.for_each_parallel(listed.unwrap_or_default(), |ctx, name| cluster(ctx, &account, &region, &name))
+        });
+        let clusters: Vec<Cluster> = regions.into_iter().flatten().flatten().collect();
         // IAM and KMS are read only for what clusters refer to, so an account
         // without clusters costs one call per region.
-        if !clusters.is_empty() {
-            inventory.roles.extend(roles(ctx, &account, &clusters));
-            inventory.keys.extend(keys(ctx, &account, &clusters));
-            inventory.oidc_providers.extend(oidc_providers(ctx, &account));
+        if clusters.is_empty() {
+            return (clusters, Vec::new(), Vec::new(), Vec::new());
         }
+        let roles = roles(ctx, &account, &clusters);
+        let keys = keys(ctx, &account, &clusters);
+        let oidc_providers = oidc_providers(ctx, &account);
+        (clusters, roles, keys, oidc_providers)
+    });
+    let mut inventory = Inventory::default();
+    for (clusters, roles, keys, oidc_providers) in accounts {
+        inventory.roles.extend(roles);
+        inventory.keys.extend(keys);
+        inventory.oidc_providers.extend(oidc_providers);
         inventory.clusters.extend(clusters);
     }
     inventory
+}
+
+/// Reads every listed child of a cluster, side by side, into `into`. False
+/// when the list or one of the children could not be read (noted as unread).
+fn children<T: Send>(
+    ctx: &Ctx,
+    listed: Option<Vec<String>>,
+    into: &mut Vec<T>,
+    read: impl Fn(&Ctx, String) -> Option<T> + Sync,
+) -> bool {
+    let Some(listed) = listed else {
+        return false;
+    };
+    let read = ctx.for_each_parallel(listed, read);
+    let all_read = read.iter().all(Option::is_some);
+    into.extend(read.into_iter().flatten());
+    all_read
 }
 
 fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster> {
@@ -187,106 +210,89 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
 
     let mut unread: BTreeSet<&str> = BTreeSet::new();
 
-    match names(ctx, of_cluster("list-nodegroups"), "nodegroups") {
-        None => drop(unread.insert("node groups")),
-        Some(listed) => {
-            for nodegroup in listed {
-                let describe = of_cluster("describe-nodegroup").arg("--nodegroup-name", &nodegroup);
-                match object(ctx, describe, "nodegroup") {
-                    Some(live) => cluster.nodegroups.push(node_group(&live, &arn, &nodegroup)),
-                    None => drop(unread.insert("node groups")),
-                }
-            }
-        }
+    let listed = names(ctx, of_cluster("list-nodegroups"), "nodegroups");
+    if !children(ctx, listed, &mut cluster.nodegroups, |ctx, nodegroup| {
+        let describe = of_cluster("describe-nodegroup").arg("--nodegroup-name", &nodegroup);
+        let live = object(ctx, describe, "nodegroup")?;
+        Some(node_group(&live, &arn, &nodegroup))
+    }) {
+        unread.insert("node groups");
     }
 
-    match names(ctx, of_cluster("list-addons"), "addons") {
-        None => drop(unread.insert("add-ons")),
-        Some(listed) => {
-            for addon in listed {
-                match object(ctx, of_cluster("describe-addon").arg("--addon-name", &addon), "addon") {
-                    Some(live) => cluster.addons.push(Addon {
-                        arn: some_text(&live, "addonArn").unwrap_or_else(|| format!("{arn}/addon/{addon}")),
-                        name: addon,
-                        status: text(&live, "status"),
-                        version: text(&live, "addonVersion"),
-                        configuration_values: some_text(&live, "configurationValues"),
-                        service_account_role_arn: some_text(&live, "serviceAccountRoleArn"),
-                        tags: string_map(&live["tags"]),
-                    }),
-                    None => drop(unread.insert("add-ons")),
-                }
-            }
-        }
+    let listed = names(ctx, of_cluster("list-addons"), "addons");
+    if !children(ctx, listed, &mut cluster.addons, |ctx, addon| {
+        let live = object(ctx, of_cluster("describe-addon").arg("--addon-name", &addon), "addon")?;
+        Some(Addon {
+            arn: some_text(&live, "addonArn").unwrap_or_else(|| format!("{arn}/addon/{addon}")),
+            name: addon,
+            status: text(&live, "status"),
+            version: text(&live, "addonVersion"),
+            configuration_values: some_text(&live, "configurationValues"),
+            service_account_role_arn: some_text(&live, "serviceAccountRoleArn"),
+            tags: string_map(&live["tags"]),
+        })
+    }) {
+        unread.insert("add-ons");
     }
 
     // EKS refuses to list access entries of a cluster that only uses the
     // aws-auth ConfigMap; that cluster has none.
     if cluster.authentication_mode != "CONFIG_MAP" {
-        match names(ctx, of_cluster("list-access-entries"), "accessEntries") {
-            None => drop(unread.insert("access entries")),
-            Some(principals) => {
-                for principal in principals {
-                    let of_principal = |operation: &str| of_cluster(operation).arg("--principal-arn", &principal);
-                    let Some(live) = object(ctx, of_principal("describe-access-entry"), "accessEntry") else {
-                        unread.insert("access entries");
-                        continue;
-                    };
-                    // Shape to verify: `associatedAccessPolicies[]` with
-                    // `policyArn` and `accessScope{type, namespaces}`.
-                    let policies = list(
-                        ctx,
-                        of_principal("list-associated-access-policies"),
-                        "associatedAccessPolicies",
-                    )
-                    .map(|policies| {
-                        policies
-                            .iter()
-                            .map(|policy| AccessPolicy {
-                                policy_arn: text(policy, "policyArn"),
-                                scope: text(&policy["accessScope"], "type"),
-                                namespaces: texts(&policy["accessScope"]["namespaces"]),
-                            })
-                            .collect()
-                    });
-                    cluster.access_entries.push(AccessEntry {
-                        arn: some_text(&live, "accessEntryArn")
-                            .unwrap_or_else(|| format!("{arn}/access-entry/{principal}")),
-                        principal_arn: principal,
-                        // Values to verify: STANDARD, EC2, EC2_LINUX,
-                        // EC2_WINDOWS, FARGATE_LINUX, HYBRID_LINUX.
-                        entry_type: text(&live, "type"),
-                        kubernetes_groups: texts(&live["kubernetesGroups"]),
-                        username: text(&live, "username"),
-                        policies,
-                    });
-                }
-            }
+        let listed = names(ctx, of_cluster("list-access-entries"), "accessEntries");
+        if !children(ctx, listed, &mut cluster.access_entries, |ctx, principal| {
+            let of_principal = |operation: &str| of_cluster(operation).arg("--principal-arn", &principal);
+            let live = object(ctx, of_principal("describe-access-entry"), "accessEntry")?;
+            // Shape to verify: `associatedAccessPolicies[]` with
+            // `policyArn` and `accessScope{type, namespaces}`.
+            let policies = list(
+                ctx,
+                of_principal("list-associated-access-policies"),
+                "associatedAccessPolicies",
+            )
+            .map(|policies| {
+                policies
+                    .iter()
+                    .map(|policy| AccessPolicy {
+                        policy_arn: text(policy, "policyArn"),
+                        scope: text(&policy["accessScope"], "type"),
+                        namespaces: texts(&policy["accessScope"]["namespaces"]),
+                    })
+                    .collect()
+            });
+            Some(AccessEntry {
+                arn: some_text(&live, "accessEntryArn").unwrap_or_else(|| format!("{arn}/access-entry/{principal}")),
+                principal_arn: principal,
+                // Values to verify: STANDARD, EC2, EC2_LINUX,
+                // EC2_WINDOWS, FARGATE_LINUX, HYBRID_LINUX.
+                entry_type: text(&live, "type"),
+                kubernetes_groups: texts(&live["kubernetesGroups"]),
+                username: text(&live, "username"),
+                policies,
+            })
+        }) {
+            unread.insert("access entries");
         }
     }
 
     // Shape to verify: the list holds summaries (`associationId`, `namespace`,
     // `serviceAccount`, `ownerArn`); the role is only in the description.
-    match list(ctx, of_cluster("list-pod-identity-associations"), "associations") {
-        None => drop(unread.insert("pod identity associations")),
-        Some(listed) => {
-            let ids: BTreeSet<String> = listed.iter().filter_map(|item| some_text(item, "associationId")).collect();
-            for id in ids {
-                let describe = of_cluster("describe-pod-identity-association").arg("--association-id", &id);
-                match object(ctx, describe, "association") {
-                    Some(live) => cluster.pod_identities.push(PodIdentityAssociation {
-                        arn: some_text(&live, "associationArn")
-                            .unwrap_or_else(|| format!("{arn}/pod-identity-association/{id}")),
-                        id,
-                        namespace: text(&live, "namespace"),
-                        service_account: text(&live, "serviceAccount"),
-                        role_arn: text(&live, "roleArn"),
-                        owner_arn: some_text(&live, "ownerArn"),
-                    }),
-                    None => drop(unread.insert("pod identity associations")),
-                }
-            }
-        }
+    let listed = list(ctx, of_cluster("list-pod-identity-associations"), "associations").map(|listed| {
+        let ids: BTreeSet<String> = listed.iter().filter_map(|item| some_text(item, "associationId")).collect();
+        ids.into_iter().collect()
+    });
+    if !children(ctx, listed, &mut cluster.pod_identities, |ctx, id| {
+        let describe = of_cluster("describe-pod-identity-association").arg("--association-id", &id);
+        let live = object(ctx, describe, "association")?;
+        Some(PodIdentityAssociation {
+            arn: some_text(&live, "associationArn").unwrap_or_else(|| format!("{arn}/pod-identity-association/{id}")),
+            id,
+            namespace: text(&live, "namespace"),
+            service_account: text(&live, "serviceAccount"),
+            role_arn: text(&live, "roleArn"),
+            owner_arn: some_text(&live, "ownerArn"),
+        })
+    }) {
+        unread.insert("pod identity associations");
     }
 
     cluster.arn = arn;
@@ -379,15 +385,12 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
     }
 
     let iam = |operation: &str, name: &str| call("iam", operation, account, None).arg("--role-name", name);
-    let mut roles = Vec::new();
-    for (name, inline) in wanted {
-        let Some(live) = object(ctx, iam("get-role", name), "Role") else {
-            continue;
-        };
+    let roles = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (name, inline)| {
+        let live = object(ctx, iam("get-role", name), "Role")?;
         let attached_policies = list(ctx, iam("list-attached-role-policies", name), "AttachedPolicies")
             .map(|policies| policies.iter().map(|policy| text(policy, "PolicyArn")).collect());
         let inline_policies = if inline { inline_policies(ctx, account, name) } else { None };
-        roles.push(Role {
+        Some(Role {
             account: account.to_string(),
             name: name.to_string(),
             arn: some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:iam::{account}:role/{name}")),
@@ -396,9 +399,9 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
             tags: tag_list(&live["Tags"]),
             attached_policies,
             inline_policies,
-        });
-    }
-    roles
+        })
+    });
+    roles.into_iter().flatten().collect()
 }
 
 /// All inline policies of a role, or `None` when any of them is unreadable.
@@ -442,13 +445,10 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
             }
         }
     }
-    let mut keys = Vec::new();
-    for (region, arn, id) in wanted {
+    let keys = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (region, arn, id)| {
         let kms = |operation: &str| call("kms", operation, account, Some(region)).arg("--key-id", arn);
-        let Some(live) = object(ctx, kms("describe-key"), "KeyMetadata") else {
-            continue;
-        };
-        keys.push(Key {
+        let live = object(ctx, kms("describe-key"), "KeyMetadata")?;
+        Some(Key {
             account: account.to_string(),
             region: region.to_string(),
             id: id.to_string(),
@@ -462,9 +462,9 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
                     .filter_map(|tag| Some((tag["TagKey"].as_str()?.to_string(), text(tag, "TagValue"))))
                     .collect()
             }),
-        });
-    }
-    keys
+        })
+    });
+    keys.into_iter().flatten().collect()
 }
 
 /// IAM OIDC providers of the account whose URL is an EKS issuer. Providers

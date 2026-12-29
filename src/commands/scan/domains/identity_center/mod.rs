@@ -241,10 +241,13 @@ fn external(principal: &Value) -> bool {
 fn find_instances(ctx: &Ctx, account: &str, seen: &mut Vec<Instance>) -> bool {
     let regions = ctx.regions(account);
     let mut all_read = !regions.is_empty();
-    for region in &regions {
-        let answer = ctx.read(list_instances(account, region));
+    let answers = ctx.for_each_parallel(regions, |ctx, region| {
+        let answer = ctx.read(list_instances(account, &region));
+        (region, answer)
+    });
+    for (region, answer) in &answers {
         all_read &= answer.is_some();
-        for found in items(&answer, "Instances") {
+        for found in items(answer, "Instances") {
             let arn = text(found, "InstanceArn");
             if arn.is_empty() || seen.iter().any(|known| known.arn == arn) {
                 continue;
@@ -357,30 +360,34 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         .users
         .sort_by(|a, b| (&a.user_name, &a.id).cmp(&(&b.user_name, &b.id)));
 
-    for group in &inventory.groups {
+    let memberships = ctx.for_each_parallel(inventory.groups.iter().collect(), |ctx, group| {
         let members = ctx.read(
             instance
                 .store("list-group-memberships")
                 .arg("--group-id", &group.id),
         );
-        for membership in items(&members, "GroupMemberships") {
-            inventory.memberships.push(Membership {
+        items(&members, "GroupMemberships")
+            .iter()
+            .map(|membership| Membership {
                 id: text(membership, "MembershipId"),
                 group_id: group.id.clone(),
                 user_id: text(&membership["MemberId"], "UserId"),
-            });
-        }
-    }
+            })
+            .collect::<Vec<_>>()
+    });
+    inventory.memberships = memberships.into_iter().flatten().collect();
 
     let sets = ctx.read(
         instance
             .call("sso-admin", "list-permission-sets")
             .arg("--instance-arn", &instance.arn),
     );
-    for arn in items(&sets, "PermissionSets")
+    let arns: Vec<&str> = items(&sets, "PermissionSets")
         .iter()
         .filter_map(Value::as_str)
-    {
+        .collect();
+    // Permission sets side by side, and for each the accounts it is in.
+    let read = ctx.for_each_parallel(arns, |ctx, arn| {
         let described = ctx.read(instance.set("describe-permission-set", arn));
         let managed = ctx.read(instance.set("list-managed-policies-in-permission-set", arn));
         let customer = ctx.read(instance.set(
@@ -401,7 +408,7 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         let details = described
             .as_ref()
             .map_or(&Value::Null, |answer| &answer["PermissionSet"]);
-        inventory.permission_sets.push(PermissionSet {
+        let set = PermissionSet {
             arn: arn.to_string(),
             name: text(details, "Name"),
             description: text(details, "Description"),
@@ -430,27 +437,34 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
                 && customer.is_some()
                 && inline.is_some()
                 && boundary.is_some(),
-        });
+        };
 
         let accounts = ctx.read(instance.set("list-accounts-for-provisioned-permission-set", arn));
-        for account in items(&accounts, "AccountIds")
+        let accounts: Vec<&str> = items(&accounts, "AccountIds")
             .iter()
             .filter_map(Value::as_str)
-        {
+            .collect();
+        let assignments = ctx.for_each_parallel(accounts, |ctx, account| {
             let assigned = ctx.read(
                 instance
                     .set("list-account-assignments", arn)
                     .arg("--account-id", account),
             );
-            for assignment in items(&assigned, "AccountAssignments") {
-                inventory.assignments.push(Assignment {
+            items(&assigned, "AccountAssignments")
+                .iter()
+                .map(|assignment| Assignment {
                     permission_set_arn: arn.to_string(),
                     account_id: account.to_string(),
                     principal_type: text(assignment, "PrincipalType"),
                     principal_id: text(assignment, "PrincipalId"),
-                });
-            }
-        }
+                })
+                .collect::<Vec<_>>()
+        });
+        (set, assignments.into_iter().flatten().collect::<Vec<_>>())
+    });
+    for (set, assignments) in read {
+        inventory.permission_sets.push(set);
+        inventory.assignments.extend(assignments);
     }
     inventory
         .permission_sets

@@ -447,11 +447,8 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         ipam_scanned: scope.ipam.is_some(),
         ..Inventory::default()
     };
-    for account in scope.accounts() {
-        for region in ctx.regions(&account) {
-            inventory.regions.extend(collect_region(ctx, &account, &region));
-        }
-    }
+    let regions = ctx.for_each_region(scope.accounts(), collect_region);
+    inventory.regions = regions.into_iter().flatten().collect();
     if let Some(ipam) = scope.ipam {
         // Only where a VPC could be mapped does it matter which pool gave what.
         let regions: BTreeSet<&str> = inventory
@@ -565,14 +562,15 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
 
     // `describe-vpcs` does not say whether DNS support and hostnames are on,
     // and the Network package always turns both on.
-    for vpc in scan.vpcs.iter_mut().filter(|vpc| buildable(vpc)) {
+    let buildable_vpcs: Vec<&mut Vpc> = scan.vpcs.iter_mut().filter(|vpc| buildable(vpc)).collect();
+    ctx.for_each_parallel(buildable_vpcs, |ctx, vpc| {
         let attribute = |name: &str, key: &str| {
             ctx.read(call("describe-vpc-attribute").arg("--vpc-id", &vpc.id).arg("--attribute", name))
                 .and_then(|answer| answer[key]["Value"].as_bool())
         };
         vpc.dns_support = attribute("enableDnsSupport", "EnableDnsSupport");
         vpc.dns_hostnames = attribute("enableDnsHostnames", "EnableDnsHostnames");
-    }
+    });
 
     unread.sort();
     unread.dedup();
