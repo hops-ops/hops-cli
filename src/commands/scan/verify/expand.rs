@@ -13,8 +13,12 @@
 //!    - a Hops XR is expanded the same way through its own package, and is
 //!      observed with the status and conditions that expansion ends with;
 //!    - anything else (a `Usage`) is observed ready;
-//! 3. feed those back, together with the status the XR itself was given, and
-//!    render again, until a pass changes neither.
+//! 3. feed those back and render again, until a pass leaves them unchanged
+//!    (the next pass would then get the same input and give the same
+//!    output, so it is not run). A package whose templates may read the XR's
+//!    own status (`Package::reads_own_status`) is also given the status the
+//!    last pass wrote, as the cluster would, and must leave that unchanged
+//!    too.
 //!
 //! Assumptions, and what breaks them:
 //! - A render is a pure function of the XR and the observed resources. A
@@ -180,8 +184,11 @@ impl Driver<'_> {
             }
             next_observed.sort_by(|a, b| resource_name(a).cmp(resource_name(b)));
 
+            // The cluster would hand the XR back with the status this pass
+            // wrote. Only a composition that reads it needs another pass to
+            // see it; for the others that pass would change nothing.
             let mut next_input = xr.clone();
-            if rendered_xr["status"].is_object() {
+            if package.reads_own_status && rendered_xr["status"].is_object() {
                 next_input["status"] = without_times(rendered_xr["status"].clone());
             }
             let settled = next_observed == observed && next_input == input;
@@ -418,9 +425,10 @@ pub(super) mod tests {
             expansion.xr["status"]["accounts"],
             json!([{ "name": "a", "id": "a", "ready": true }, { "name": "b", "id": "b", "ready": true }])
         );
-        // Pass 1: organization. 2: children appear. 3: their status is seen.
-        // 4: the parent's own status has stopped changing.
-        assert_eq!(expansion.passes, 4);
+        // Pass 1: organization. 2: children appear. 3: their status is seen,
+        // and nothing observed changes any more.
+        assert_eq!(expansion.passes, 3);
+        assert_eq!(child_expansion.passes, 2);
         // A child is expanded once, not once per parent pass.
         let calls = renderer.calls.lock().unwrap();
         assert_eq!(calls.iter().filter(|call| *call == "Child/a").count(), child_expansion.passes);
@@ -442,16 +450,51 @@ pub(super) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn a_composition_that_never_settles_is_reported_not_looped_on() {
-        let (dir, packages) = model_packages();
-        let renderer = FakeRenderer::new(|xr: &Value, _: &BTreeMap<String, Value>| {
-            // Counts its own passes in its status: no fixed point exists.
-            let pass = xr["status"]["pass"].as_u64().unwrap_or(0) + 1;
+    /// A package whose template reads the XR's own status, and a renderer
+    /// that counts passes in that status up to `limit`.
+    fn status_reader(limit: u64) -> (std::path::PathBuf, Packages, FakeRenderer<impl Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync>) {
+        let dir = temp_dir();
+        write_package(&dir, "parent", "Parent", "{{ $xr := getCompositeResource . }}{{ $xr.status.pass }}");
+        let packages = Packages::discover(&dir).unwrap();
+        let renderer = FakeRenderer::new(move |xr: &Value, _: &BTreeMap<String, Value>| {
+            let pass = (xr["status"]["pass"].as_u64().unwrap_or(0) + 1).min(limit);
             let mut xr = xr.clone();
             xr["status"] = json!({ "pass": pass });
             Ok(Rendered { xr, resources: Vec::new() })
         });
+        (dir, packages, renderer)
+    }
+
+    #[test]
+    fn a_package_that_reads_its_own_status_is_given_it_back() {
+        let (dir, packages, renderer) = status_reader(3);
+        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+
+        let expansion = driver.expand(&xr("Parent", "p", json!({})));
+
+        assert_eq!(expansion.problems, Vec::<String>::new());
+        assert_eq!(expansion.xr["status"]["pass"], 3);
+        // Three passes to reach 3, one more that changes nothing.
+        assert_eq!(expansion.passes, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_that_does_not_read_its_status_is_not_rendered_again_for_it() {
+        let (dir, _, renderer) = status_reader(3);
+        write_package(&dir, "parent", "Parent", "{{ $xr := getCompositeResource . }}{{ $xr.spec.name }}");
+        let packages = Packages::discover(&dir).unwrap();
+        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+
+        let expansion = driver.expand(&xr("Parent", "p", json!({})));
+
+        assert_eq!(expansion.passes, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_composition_that_never_settles_is_reported_not_looped_on() {
+        let (dir, packages, renderer) = status_reader(u64::MAX);
         let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: 5 };
 
         let expansion = driver.expand(&xr("Parent", "p", json!({})));

@@ -341,10 +341,10 @@ mod tests {
             "### Not observe-only",
             "- `Account/audit` in Foundation/acme: managementPolicies is [*]",
             "### Would create a new resource",
-            "| `Account/log-archive` in Foundation/acme | `spec.forProvider.name` | `\"log-archive\"` | `\"Log Archive\"` |",
-            "| `spec.forProvider.tags[hops.ops.com.ai/managed]` | `\"true\"` | not read by the scan |",
+            "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
+            "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | not read by the scan |",
             "- `Policy.organizations.aws.m.upbound.io`: 1",
-            "### Outside AWS",
+            "- 1 `Object` (`acme-pc-audit`): managementPolicies is [*]; it writes to a cluster, not to AWS",
             "### Adopted by the scan, imported by nothing",
             "- organizations:account `111111111111` (Management) (out of scope), by Foundation/acme > Account/management",
         ] {
@@ -432,6 +432,20 @@ mod tests {
         assert_eq!(rendered.resources, expected.resources);
     }
 
+    /// The driver feeds an XR's own status back only to packages whose
+    /// templates may read it. None of these do; if one starts to, this says
+    /// so (the plan stays right, each of its XRs just costs a pass more).
+    #[test]
+    #[ignore = "needs the Hops packages"]
+    fn the_organization_packages_do_not_read_their_own_status() {
+        let packages = Packages::discover(&packages_dir()).unwrap();
+        for kind in ["Foundation", "Organization", "Account"] {
+            let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
+            let package = packages.find(&xr).unwrap().unwrap_or_else(|| panic!("no package for {kind}"));
+            assert!(!package.reads_own_status, "{kind}");
+        }
+    }
+
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn the_demo_organization_plan() {
@@ -465,5 +479,32 @@ mod tests {
             .iter()
             .all(|resource| resource.kind == "organizations:delegated-administrator"));
         assert_eq!(report.headline.modeled, 19);
+
+        // What the plan check finds on the demo organization today. Each is
+        // a gap in a package or in the mapping, not in the check; when one
+        // is closed this assertion is the one to update.
+        let found: std::collections::BTreeSet<(&str, &str)> = report.xrs[0]
+            .resources
+            .iter()
+            .flat_map(|resource| {
+                resource.differences.iter().map(|difference| {
+                    let field = difference.path.split('[').next().unwrap_or_default();
+                    (resource.kind.as_str(), field)
+                })
+            })
+            .collect();
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("Account", "spec.forProvider.name"),
+                ("Account", "spec.forProvider.tags"),
+                ("Organization", "spec.forProvider.enabledPolicyTypes"),
+                ("OrganizationalUnit", "spec.forProvider.tags"),
+            ]
+        );
+        assert_eq!(report.headline.exact, 0);
+        assert_eq!(report.totals.would_create, 1, "the delegated administrator has no external name");
+        // Each member account gets a ProviderConfig, written to the cluster.
+        assert_eq!(report.totals.outside_aws, 8);
     }
 }

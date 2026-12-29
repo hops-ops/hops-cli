@@ -27,6 +27,10 @@ pub struct Package {
     pub root: PathBuf,
     pub xrd: PathBuf,
     pub composition: PathBuf,
+    /// Whether the templates may read the XR's own status (see
+    /// [`reads_own_status`]). Decides whether the fixed-point driver has to
+    /// feed the status back in.
+    pub reads_own_status: bool,
 }
 
 #[derive(Debug, Default)]
@@ -68,17 +72,20 @@ impl Packages {
             };
             let Some(api_dir) = xrd.parent() else { continue };
             let Some(root) = api_dir.parent().and_then(Path::parent) else { continue };
+            let package = Package {
+                group: group.to_string(),
+                kind: kind.to_string(),
+                root: root.to_path_buf(),
+                composition: api_dir.join("composition.yaml"),
+                // Unreadable or absent templates: assume the worst.
+                reads_own_status: templates(&root.join("functions")).map_or(true, |text| reads_own_status(&text)),
+                xrd: xrd.clone(),
+            };
             packages
                 .by_kind
-                .entry((group.to_string(), kind.to_string()))
+                .entry((package.group.clone(), package.kind.clone()))
                 .or_default()
-                .push(Package {
-                    group: group.to_string(),
-                    kind: kind.to_string(),
-                    root: root.to_path_buf(),
-                    composition: api_dir.join("composition.yaml"),
-                    xrd,
-                });
+                .push(package);
         }
         if packages.by_kind.is_empty() {
             return Err(format!(
@@ -112,6 +119,91 @@ impl Packages {
     pub fn has_group(&self, group: &str) -> bool {
         self.by_kind.keys().any(|(known, _)| known == group)
     }
+}
+
+/// Every non-hidden file under `dir` as one template, the way
+/// function-go-templating's filesystem source builds it: in lexical order,
+/// each file followed by `\n---\n`.
+pub fn templates(dir: &Path) -> Result<String, String> {
+    let mut template = String::new();
+    append_templates(dir, &mut template)?;
+    if template.is_empty() {
+        return Err(format!("{} holds no templates", dir.display()));
+    }
+    Ok(template)
+}
+
+fn append_templates(dir: &Path, template: &mut String) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            append_templates(&path, template)?;
+        } else {
+            let text = fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            template.push_str(&text);
+            template.push_str("\n---\n");
+        }
+    }
+    Ok(())
+}
+
+fn is_identifier(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether templates may read the status of the XR they render.
+///
+/// Every Hops package reads the XR as `$xr := getCompositeResource .` and
+/// then only `$xr.spec`, `$xr.metadata`, `$xr.kind` and `$xr.apiVersion`.
+/// Anything else (another use of the variable, `getCompositeResource`
+/// without such an assignment, `.observed.composite`) may reach the status,
+/// so it answers true. Wrongly true only costs render passes; it is wrongly
+/// false only for a template that reaches the XR in a way not listed here.
+pub fn reads_own_status(template: &str) -> bool {
+    const GETTER: &str = "getCompositeResource";
+    if template.contains(".observed.composite") {
+        return true;
+    }
+    let mut variables: Vec<&str> = Vec::new();
+    for (at, _) in template.match_indices(GETTER) {
+        // `$name := getCompositeResource` or `$name = getCompositeResource`.
+        let before = template[..at].trim_end();
+        let before = before.strip_suffix(":=").or_else(|| before.strip_suffix('=')).map(str::trim_end);
+        let name = before.and_then(|before| {
+            let start = before.rfind('$')?;
+            let name = &before[start + 1..];
+            (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
+        });
+        match name {
+            Some(name) => variables.push(name),
+            None => return true,
+        }
+    }
+    variables.iter().any(|name| {
+        let variable = format!("${name}");
+        template.match_indices(&variable).any(|(at, _)| {
+            let rest = &template[at + variable.len()..];
+            if rest.starts_with(is_identifier) {
+                return false; // A longer name that starts the same.
+            }
+            let assigned = rest.trim_start();
+            let assigned = assigned.strip_prefix(":=").or_else(|| assigned.strip_prefix('='));
+            if assigned.is_some_and(|value| value.trim_start().starts_with(GETTER)) {
+                return false;
+            }
+            ![".spec", ".metadata", ".kind", ".apiVersion"].iter().any(|field| {
+                rest.strip_prefix(field)
+                    .is_some_and(|after| !after.starts_with(is_identifier))
+            })
+        })
+    })
 }
 
 fn find_definitions(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
@@ -189,6 +281,41 @@ pub(super) mod tests {
         let managed = json!({ "apiVersion": "organizations.aws.m.upbound.io/v1beta1", "kind": "Account" });
         assert!(packages.find(&managed).unwrap().is_none(), "same kind, other group");
         assert!(packages.has_group("aws.hops.ops.com.ai"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_spec_and_metadata_reads_leave_the_xr_status_unread() {
+        let hops = "{{- $xr := getCompositeResource . }}\n{{- $spec := $xr.spec | default dict }}\nname: {{ $xr.metadata.name }}\nkind: {{ lower $xr.kind }}\n{{ $xrd := 1 }}{{ $resource.status.atProvider.id }}";
+        assert!(!reads_own_status(hops));
+        assert!(!reads_own_status("no composite at all: {{ .observed.resources }}"));
+        for reads in [
+            "{{- $xr := getCompositeResource . }}{{ $xr.status.accountId }}",
+            "{{- $xr := getCompositeResource . }}{{ $xr | toYaml }}",
+            "{{- $xr := getCompositeResource . }}{{ index $xr \"status\" }}",
+            "{{- $xr := getCompositeResource . }}{{ $xr.specification }}",
+            "{{ (getCompositeResource .).status.ready }}",
+            "{{ .observed.composite.resource.status.ready }}",
+        ] {
+            assert!(reads_own_status(reads), "{reads}");
+        }
+    }
+
+    #[test]
+    fn a_package_records_whether_its_templates_read_the_xr_status() {
+        let dir = temp_dir();
+        write_package(&dir, "account", "Account", "{{- $xr := getCompositeResource . }}{{ $xr.spec.email }}");
+        write_package(&dir, "network", "Network", "{{- $xr := getCompositeResource . }}{{ $xr.status.vpcId }}");
+        let unknown = write_package(&dir, "other", "Other", "");
+        fs::remove_dir_all(unknown.join("functions")).unwrap();
+        let packages = Packages::discover(&dir).unwrap();
+        let reads = |kind: &str| {
+            let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
+            packages.find(&xr).unwrap().unwrap().reads_own_status
+        };
+        assert!(!reads("Account"));
+        assert!(reads("Network"));
+        assert!(reads("Other"), "templates that cannot be read are assumed to");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -18,22 +18,25 @@
 //! - The function images below can be pulled (or are already local).
 //! - Nothing is written into the package directory: generated files go to a
 //!   temporary directory that is removed when the renderer is dropped.
-//! - Each `crossplane render` starts and removes its own containers and
-//!   network. Nothing here removes a container it did not start: the Docker
-//!   daemon is shared with other renders on the same machine.
+//! - The Docker daemon is shared with other renders on the same machine, so
+//!   everything this renderer creates carries its own random name
+//!   (`hops-scan-<id>`: one network and one container per function, reused
+//!   by every render and removed when the renderer is dropped) and nothing
+//!   else is ever removed. A process killed before the drop leaves those
+//!   behind; `docker ps -a --filter name=hops-scan-` finds them.
 //! - A pipeline step this module does not know how to supply (anything other
 //!   than a `functions/<dir>` template function, function-go-templating with
 //!   its own input, or function-auto-ready) is an error, not a skipped step.
 
-use super::packages::{read_yaml, Package};
+use super::packages::{read_yaml, templates, Package};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Condvar, Mutex};
+use std::process::{Command, Output};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// Pinned so the same scan gives the same plan on every machine.
 const GO_TEMPLATING: &str = "xpkg.crossplane.io/crossplane-contrib/function-go-templating:v0.12.3";
@@ -41,8 +44,9 @@ const AUTO_READY: &str = "xpkg.crossplane.io/crossplane-contrib/function-auto-re
 const GO_TEMPLATING_NAME: &str = "function-go-templating";
 const AUTO_READY_NAME: &str = "function-auto-ready";
 
-/// `crossplane render` processes running at once. Each starts three containers.
-const PARALLEL_RENDERS: usize = 4;
+/// `crossplane render` processes running at once. Each starts one container
+/// (the Crossplane render engine); the function containers are shared.
+const PARALLEL_RENDERS: usize = 8;
 const RENDER_TIMEOUT: &str = "3m";
 
 pub const RESOURCE_NAME_ANNOTATION: &str = "crossplane.io/composition-resource-name";
@@ -129,71 +133,41 @@ fn function_dirs(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The directory's templates as one template, as function-go-templating's
-/// filesystem source builds it.
-fn templates(dir: &Path) -> Result<String, String> {
-    let mut template = String::new();
-    append_templates(dir, &mut template)?;
-    if template.is_empty() {
-        return Err(format!("{} holds no templates", dir.display()));
-    }
-    Ok(template)
-}
-
-fn append_templates(dir: &Path, template: &mut String) -> Result<(), String> {
-    let unreadable = |error| format!("cannot read {}: {error}", dir.display());
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(unreadable)?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
-        .collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            append_templates(&path, template)?;
-        } else {
-            let text = fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            template.push_str(&text);
-            template.push_str("\n---\n");
-        }
-    }
-    Ok(())
-}
-
-/// Splits what `crossplane render --include-full-xr` prints into the XR and
-/// its composed resources.
+/// Splits what `crossplane render --include-full-xr` prints into the XR
+/// (always the first document) and its composed resources.
+///
+/// The XR is told by its position and identity, not by lacking the
+/// composition resource name annotation: an XR that is itself composed by
+/// another XR carries that annotation too.
 pub fn parse_output(output: &str, xr: &Value) -> Result<Rendered, String> {
-    let mut rendered = Rendered::default();
-    let mut found_xr = false;
+    let mut documents = Vec::new();
     for document in serde_yaml::Deserializer::from_str(output) {
         let document = Value::deserialize(document)
             .map_err(|error| format!("crossplane render printed something that is not YAML: {error}"))?;
-        if document.is_null() {
-            continue;
+        if !document.is_null() {
+            documents.push(document);
         }
-        let is_composed = document["metadata"]["annotations"][RESOURCE_NAME_ANNOTATION].is_string();
-        if !is_composed
-            && !found_xr
+    }
+    let mut documents = documents.into_iter();
+    let is_xr = |document: &Value| {
+        document["apiVersion"] == xr["apiVersion"]
             && document["kind"] == xr["kind"]
-            && document["apiVersion"] == xr["apiVersion"]
-        {
-            rendered.xr = document;
-            found_xr = true;
-        } else if is_composed {
-            rendered.resources.push(document);
-        } else {
-            return Err(format!(
-                "crossplane render printed a {} that is neither the XR nor a composed resource",
-                document["kind"].as_str().unwrap_or("document without a kind")
-            ));
-        }
+            && document["metadata"]["name"] == xr["metadata"]["name"]
+    };
+    let Some(rendered_xr) = documents.next().filter(is_xr) else {
+        return Err("crossplane render did not print the XR first".to_string());
+    };
+    let resources: Vec<Value> = documents.collect();
+    if let Some(stray) = resources
+        .iter()
+        .find(|resource| !resource["metadata"]["annotations"][RESOURCE_NAME_ANNOTATION].is_string())
+    {
+        return Err(format!(
+            "crossplane render printed a {} that is not a composed resource",
+            stray["kind"].as_str().unwrap_or("document without a kind")
+        ));
     }
-    if !found_xr {
-        return Err("crossplane render did not print the XR".to_string());
-    }
-    Ok(rendered)
+    Ok(Rendered { xr: rendered_xr, resources })
 }
 
 /// Counting semaphore: at most `free` holders at a time.
@@ -219,14 +193,25 @@ impl Slots {
 
 pub struct CrossplaneRender {
     work: PathBuf,
-    /// Package root -> directory holding its generated composition and functions.
-    prepared: Mutex<BTreeMap<PathBuf, Result<PathBuf, String>>>,
+    /// Docker network of this renderer's containers. Its name, with a
+    /// function's name appended, names that function's container.
+    network: String,
+    /// Package root -> its generated files and the functions it runs.
+    prepared: Mutex<BTreeMap<PathBuf, Result<Prepared, String>>>,
+    /// Functions whose container is known to be up.
+    started: Mutex<BTreeSet<String>>,
     slots: Slots,
 }
 
-fn tool_runs(program: &str, args: &[&str], needed_for: &str) -> Result<(), String> {
+#[derive(Clone)]
+struct Prepared {
+    dir: PathBuf,
+    functions: BTreeSet<String>,
+}
+
+fn tool(program: &str, args: &[&str], needed_for: &str) -> Result<String, String> {
     match Command::new(program).args(args).output() {
-        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
         Ok(output) => Err(format!(
             "the plan check needs {needed_for}, but `{program} {}` failed: {}",
             args.join(" "),
@@ -239,25 +224,35 @@ fn tool_runs(program: &str, args: &[&str], needed_for: &str) -> Result<(), Strin
     }
 }
 
+fn function_name(function: &Value) -> String {
+    function["metadata"]["name"].as_str().unwrap_or_default().to_string()
+}
+
 impl CrossplaneRender {
     /// Fails, naming what is missing, unless `crossplane` and a Docker daemon
     /// are both usable.
     pub fn new() -> Result<Self, String> {
-        tool_runs(
+        tool(
             "crossplane",
             &["version", "--client"],
             "the Crossplane CLI (v2) to render compositions",
         )?;
-        tool_runs(
-            "docker",
-            &["version", "--format", "{{.Server.Version}}"],
-            "a running Docker daemon (crossplane render runs composition functions in containers)",
-        )?;
-        let work = std::env::temp_dir().join(format!("hops-scan-plan-{}", uuid::Uuid::new_v4()));
+        let docker = "a running Docker daemon (crossplane render runs composition functions in containers)";
+        tool("docker", &["version", "--format", "{{.Server.Version}}"], docker)?;
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let network = format!("hops-scan-{}", &id[..12]);
+        let work = std::env::temp_dir().join(&network);
         fs::create_dir_all(&work).map_err(|error| format!("cannot create {}: {error}", work.display()))?;
+        if let Err(error) = tool("docker", &["network", "create", &network], docker) {
+            let _ = fs::remove_dir_all(&work);
+            return Err(error);
+        }
         Ok(Self {
             work,
+            network,
             prepared: Mutex::new(BTreeMap::new()),
+            started: Mutex::new(BTreeSet::new()),
             slots: Slots {
                 free: Mutex::new(PARALLEL_RENDERS),
                 released: Condvar::new(),
@@ -265,22 +260,55 @@ impl CrossplaneRender {
         })
     }
 
+    fn container(&self, function: &str) -> String {
+        format!("{}-{function}", self.network)
+    }
+
     /// Writes the package's composition and functions files once.
-    fn prepare(&self, package: &Package) -> Result<PathBuf, String> {
-        let mut prepared = self.prepared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn prepare(&self, package: &Package) -> Result<Prepared, String> {
+        let mut prepared = lock(&self.prepared);
         if let Some(known) = prepared.get(&package.root) {
             return known.clone();
         }
+        let dir = self.work.join(format!("package-{}", prepared.len()));
         let result = (|| {
-            let (composition, functions) = pipeline(package)?;
-            let dir = self.work.join(format!("package-{}", prepared.len()));
+            let (composition, mut functions) = pipeline(package)?;
+            for function in &mut functions {
+                // One container per function for the whole check, on this
+                // renderer's own network, instead of one per render.
+                function["metadata"]["annotations"] = json!({
+                    "render.crossplane.io/runtime-docker-name": self.container(&function_name(function)),
+                    "render.crossplane.io/runtime-docker-network": self.network,
+                    "render.crossplane.io/runtime-docker-cleanup": "Orphan",
+                });
+            }
             write(&dir.join("composition.json"), &composition.to_string())?;
             write(&dir.join("functions.yaml"), &documents(&functions))?;
-            Ok(dir)
+            Ok(Prepared { dir, functions: functions.iter().map(function_name).collect() })
         })();
         prepared.insert(package.root.clone(), result.clone());
         result
     }
+
+    fn crossplane_render(&self, command: &mut Command, functions: &BTreeSet<String>) -> std::io::Result<Output> {
+        // The first render that needs a function creates its container.
+        // Two renders doing that at once would fight over the name, so
+        // renders wait here until every function they need is up.
+        let mut started = lock(&self.started);
+        if functions.is_subset(&started) {
+            drop(started);
+            return self.slots.run(|| command.output());
+        }
+        let output = command.output();
+        if output.as_ref().is_ok_and(|output| output.status.success()) {
+            started.extend(functions.iter().cloned());
+        }
+        output
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
@@ -302,27 +330,28 @@ fn documents(values: &[Value]) -> String {
 impl Renderer for CrossplaneRender {
     fn render(&self, package: &Package, xr: &Value, observed: &[Value]) -> Result<Rendered, String> {
         let prepared = self.prepare(package)?;
-        let run = self.work.join(format!("render-{}", uuid::Uuid::new_v4()));
-        write(&run.join("xr.json"), &xr.to_string())?;
+        let scratch = self.work.join(format!("render-{}", uuid::Uuid::new_v4().simple()));
+        write(&scratch.join("xr.json"), &xr.to_string())?;
 
         let mut command = Command::new("crossplane");
         command
             .arg("render")
-            .arg(run.join("xr.json"))
-            .arg(prepared.join("composition.json"))
-            .arg(prepared.join("functions.yaml"))
+            .arg(scratch.join("xr.json"))
+            .arg(prepared.dir.join("composition.json"))
+            .arg(prepared.dir.join("functions.yaml"))
             .arg("--include-full-xr")
             .arg(format!("--timeout={RENDER_TIMEOUT}"))
+            .arg(format!("--crossplane-docker-network={}", self.network))
             // The XRD's defaults apply to the XR, as they would in a cluster.
             .arg("--xrd")
             .arg(&package.xrd);
         if !observed.is_empty() {
-            write(&run.join("observed.yaml"), &documents(observed))?;
-            command.arg("--observed-resources").arg(run.join("observed.yaml"));
+            write(&scratch.join("observed.yaml"), &documents(observed))?;
+            command.arg("--observed-resources").arg(scratch.join("observed.yaml"));
         }
 
-        let output = self.slots.run(|| command.output());
-        let _ = fs::remove_dir_all(&run);
+        let output = self.crossplane_render(&mut command, &prepared.functions);
+        let _ = fs::remove_dir_all(&scratch);
         let output = output.map_err(|error| format!("could not run crossplane render: {error}"))?;
         if !output.status.success() {
             return Err(format!(
@@ -337,7 +366,18 @@ impl Renderer for CrossplaneRender {
 }
 
 impl Drop for CrossplaneRender {
+    /// Removes what this renderer created, and only that: its own function
+    /// containers and network, by the names it gave them.
     fn drop(&mut self) {
+        let functions: BTreeSet<String> = lock(&self.prepared)
+            .values()
+            .flatten()
+            .flat_map(|prepared| prepared.functions.iter().cloned())
+            .collect();
+        for function in functions {
+            let _ = Command::new("docker").args(["rm", "--force", &self.container(&function)]).output();
+        }
+        let _ = Command::new("docker").args(["network", "rm", &self.network]).output();
         let _ = fs::remove_dir_all(&self.work);
     }
 }
@@ -410,16 +450,28 @@ mod tests {
     }
 
     #[test]
+    fn an_xr_composed_by_another_xr_is_still_the_xr() {
+        let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account", "metadata": { "name": "a" } });
+        // As the parent's composition rendered it: with a composition resource name.
+        let output = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: a\n  annotations:\n    crossplane.io/composition-resource-name: account-a\n";
+        let rendered = parse_output(output, &xr).unwrap();
+        assert_eq!(rendered.xr["metadata"]["name"], "a");
+        assert!(rendered.resources.is_empty());
+    }
+
+    #[test]
     fn output_without_the_xr_or_with_strays_is_an_error() {
-        let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
+        let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account", "metadata": { "name": "a" } });
         assert!(parse_output("", &xr).unwrap_err().contains("did not print the XR"));
-        let stray = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\n---\napiVersion: v1\nkind: ConfigMap\n";
+        let other = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: b\n";
+        assert!(parse_output(other, &xr).unwrap_err().contains("did not print the XR"));
+        let stray = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: a\n---\napiVersion: v1\nkind: ConfigMap\n";
         assert!(parse_output(stray, &xr).unwrap_err().contains("ConfigMap"));
     }
 
     #[test]
     fn a_missing_tool_is_named() {
-        let error = tool_runs("hops-scan-no-such-tool", &["version"], "a tool that does not exist").unwrap_err();
+        let error = tool("hops-scan-no-such-tool", &["version"], "a tool that does not exist").unwrap_err();
         assert!(error.contains("`hops-scan-no-such-tool` is not on PATH"), "{error}");
     }
 }

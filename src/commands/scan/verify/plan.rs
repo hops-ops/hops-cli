@@ -420,36 +420,44 @@ impl PlanReport {
             Status::WouldCreate,
         );
 
-        let differing: Vec<&ResourcePlan> = self
-            .xrs
-            .iter()
-            .flat_map(|xr| &xr.resources)
-            .filter(|resource| !resource.differences.is_empty())
-            .collect();
-        if !differing.is_empty() {
+        // One row per kind and field: an organization with two hundred
+        // accounts has the same few differences two hundred times. The JSON
+        // report lists every resource.
+        let mut fields: BTreeMap<(&str, &str, &str), (usize, &ResourcePlan, &Difference)> = BTreeMap::new();
+        for resource in self.xrs.iter().flat_map(|xr| &xr.resources) {
+            for difference in &resource.differences {
+                let live = match difference.why {
+                    Why::Differs => "",
+                    Why::NoLiveValue => "no live value",
+                    Why::NotRead => "not read by the scan",
+                    Why::Reference => "a reference; not resolved",
+                };
+                fields
+                    .entry((resource.kind.as_str(), difference.path.as_str(), live))
+                    .or_insert((0, resource, difference))
+                    .0 += 1;
+            }
+        }
+        if !fields.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Differences\n\nFields the composition sets that are not known to equal the live resource.\n"
+                "\n### Differences\n\nFields the composition sets that are not known to equal the live resource, by kind and field, each with the first resource it was found on.\n"
             );
-            let _ = writeln!(md, "| Managed resource | Field | Rendered | Live |\n|---|---|---|---|");
-            for resource in differing {
-                for difference in &resource.differences {
-                    let live = match (&difference.live, difference.why) {
-                        (Some(live), _) => code(live),
-                        (None, Why::NotRead) => "not read by the scan".to_string(),
-                        (None, Why::Reference) => "a reference; not resolved".to_string(),
-                        (None, _) => "no live value".to_string(),
-                    };
-                    let rendered = match &difference.rendered {
-                        Value::Null => "not set".to_string(),
-                        rendered => code(rendered),
-                    };
-                    let _ = writeln!(
-                        md,
-                        "| `{}/{}` in {} | `{}` | {rendered} | {live} |",
-                        resource.kind, resource.name, resource.owner, difference.path
-                    );
-                }
+            let _ = writeln!(
+                md,
+                "| Kind | Field | Managed resources | For example | Rendered | Live |\n|---|---|---|---|---|---|"
+            );
+            for ((kind, path, live), (count, resource, difference)) in fields {
+                let live = difference.live.as_ref().map_or_else(|| live.to_string(), code);
+                let rendered = match &difference.rendered {
+                    Value::Null => "not set".to_string(),
+                    rendered => code(rendered),
+                };
+                let _ = writeln!(
+                    md,
+                    "| `{kind}` | `{path}` | {count} | `{}` | {rendered} | {live} |",
+                    resource.name
+                );
             }
         }
 
@@ -462,12 +470,27 @@ impl PlanReport {
                 let _ = writeln!(md, "- `{kind}`: {count}");
             }
         }
-        self.list(
-            &mut md,
-            "Outside AWS",
-            "These write to a cluster. The plan check assumes they apply as rendered and does not judge them.",
-            Status::OutsideAws,
-        );
+        let mut outside: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+        for resource in self.with_status(Status::OutsideAws) {
+            outside
+                .entry((resource.kind.as_str(), resource.detail.as_str()))
+                .or_default()
+                .push(&resource.name);
+        }
+        if !outside.is_empty() {
+            let _ = writeln!(
+                md,
+                "\n### Outside AWS\n\nThese write to a cluster. The plan check assumes they apply as rendered and does not judge them.\n"
+            );
+            for ((kind, detail), names) in outside {
+                let shown: Vec<String> = names.iter().take(3).map(|name| format!("`{name}`")).collect();
+                let more = match names.len().saturating_sub(shown.len()) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let _ = writeln!(md, "- {} `{kind}` ({}{more}): {detail}", names.len(), shown.join(", "));
+            }
+        }
 
         if !self.adopted_but_not_imported.is_empty() {
             let _ = writeln!(
