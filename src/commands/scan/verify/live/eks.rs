@@ -1,7 +1,7 @@
 //! EKS clusters, node groups, pod identities and the IAM and KMS resources
 //! they own: the managed resource kinds `EKSCluster`, `AutoEKSCluster`,
-//! `EKSNodeGroup`, `PodIdentity` and the `IRSA` nested in an `EKSCluster`
-//! render, from `domains::eks::Inventory`.
+//! `EKSNodeGroup`, `PodIdentity` and `IRSA`, nested in an `EKSCluster` or
+//! not, render, from `domains::eks::Inventory`.
 //!
 //! # How the provider names each kind
 //! Read from `config/externalname.go` of provider-upjet-aws **v2.5.0** (the
@@ -892,7 +892,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 72);
+        assert_eq!(adopted, 74);
     }
 
     #[test]
@@ -1737,14 +1737,22 @@ mod tests {
     //
     // Every managed resource the EKS packages render for a generated spec
     // imports a resource the scan adopted and plans no change.
-    const XRS: [&str; 4] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity"];
+    const XRS: [&str; 5] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity", "IRSA"];
+
+    /// The resources rendered for the manifests of `XRS`, each once: an
+    /// EKSCluster has an IRSA of its own.
+    fn rendered_for(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
+        XRS.iter()
+            .flat_map(|xr| under(report, xr).into_iter().filter(move |resource| resource.owner.starts_with(&format!("{xr}/"))))
+            .collect()
+    }
 
     /// The resources rendered under the EKS XRs, every one exact.
     fn all_right(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
         for xr in &report.xrs {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
-        let resources: Vec<_> = XRS.iter().flat_map(|xr| under(report, xr)).collect();
+        let resources = rendered_for(report);
         for resource in &resources {
             println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
         }
@@ -1794,17 +1802,18 @@ mod tests {
         let report = plan_of(&result, &XRS);
         let resources = all_right(&report);
         let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
-        // Seven clusters with everything they own, a pod identity and six node
-        // groups, three of them with their own role. Two clusters have no node
-        // role, two a key that is not theirs, two no tagging policy, one no
-        // IRSA for its EBS CSI driver: none of those is rendered.
+        // Seven clusters with everything they own, a pod identity, six node
+        // groups, three of them with their own role, and the role and policy
+        // of an add-on. Two clusters have no node role, two a key that is not
+        // theirs, two no tagging policy, one no IRSA for its EBS CSI driver:
+        // none of those is rendered.
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
             ("Cluster", 7),
-            ("Role", 19),
-            ("Policy", 3),
-            ("RolePolicyAttachment", 34),
+            ("Role", 20),
+            ("Policy", 4),
+            ("RolePolicyAttachment", 35),
             ("Key", 2),
             ("Alias", 2),
             ("OpenIDConnectProvider", 3),
@@ -1898,12 +1907,12 @@ mod tests {
 
     /// Changes the spec of the generated cluster `name`.
     fn mistake(result: &mut crate::commands::scan::ScanResult, name: &str, wrong: impl Fn(&mut Value)) {
-        let clusters = result
+        let manifests = result
             .manifests
             .iter_mut()
-            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster")));
-        let mut named = clusters.filter(|manifest| manifest.document["metadata"]["name"] == name);
-        let spec = &mut named.next().unwrap_or_else(|| panic!("no cluster {name}")).document["spec"];
+            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster" | "IRSA")));
+        let mut named = manifests.filter(|manifest| manifest.document["metadata"]["name"] == name);
+        let spec = &mut named.next().unwrap_or_else(|| panic!("no cluster or IRSA {name}")).document["spec"];
         let before = spec.clone();
         wrong(spec);
         assert_ne!(*spec, before, "{name}: no mistake");
@@ -1913,7 +1922,7 @@ mod tests {
     /// the fields that differ.
     fn not_exact(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<(&str, &str, &str, Status, Vec<&str>)> {
         let mut found: Vec<(&str, &str, &str, Status, Vec<&str>)> = Vec::new();
-        for resource in XRS.iter().flat_map(|xr| under(report, xr)) {
+        for resource in rendered_for(report) {
             if resource.status != Status::AdoptedExact {
                 let paths = resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider."));
                 let name = resource.external_name.as_deref().unwrap_or("unknown");
@@ -2114,6 +2123,41 @@ mod tests {
             [
                 ("eks:addon", "arn:aws:eks:eu-west-1:121212121212:addon/lab/metrics-server/5ac8b1c2-demo"),
                 ("eks:addon", "arn:aws:eks:us-east-1:999999999999:addon/moved/coredns/5ac8b1c2-demo"),
+            ]
+        );
+    }
+
+    // The same for the role of an add-on.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_the_role_of_an_addon_is_never_exact() {
+        let mut result = edge_cases();
+        // A policy looked for without its path, and one of the two policies
+        // attached left out.
+        mistake(&mut result, "tools-vpc-cni", |spec| {
+            assert!(spec["policy"]["forProvider"].as_object_mut().unwrap().remove("path").is_some());
+            spec["role"]["forProvider"]["managedPolicyArns"].as_array_mut().unwrap().remove(1);
+        });
+        // Another role, which is there, and a document that says less.
+        mistake(&mut result, "archive-aws-mountpoint-s3-csi-driver", |spec| {
+            spec["role"]["externalName"] = json!("archive-cluster");
+            spec["policy"]["document"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}");
+        });
+        let report = plan_of(&result, &["IRSA"]);
+        let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
+        let (tools, archive) = ("IRSA/tools-vpc-cni", "IRSA/archive-aws-mountpoint-s3-csi-driver");
+        let role = "eksctl-tools-addon-vpc-cni-Role1-6WD1K4NE9U7A";
+        let attached = format!("{role}/arn:aws:iam::555555555555:policy/tools-cni-metrics");
+        let trust_and_more = vec!["assumeRolePolicy", "description", "inlinePolicy", "maxSessionDuration", "permissionsBoundary"];
+        assert_eq!(
+            not_exact(&report),
+            [
+                (archive, "Policy", "archive-buckets", differs, vec!["policy"]),
+                (archive, "Role", "archive-cluster", differs, trust_and_more),
+                (archive, "RolePolicyAttachment", "archive-cluster/arn:aws:iam::131313131313:policy/archive-buckets", creates, vec![]),
+                (tools, "Policy", "tools-cni-metrics", creates, vec![]),
+                (tools, "Role", role, differs, vec!["managedPolicyArns"]),
+                (tools, "RolePolicyAttachment", attached.as_str(), creates, vec![]),
             ]
         );
     }

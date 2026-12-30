@@ -4,17 +4,18 @@
 //! can show: a cluster that could not be described is absent, a child list
 //! that could not be read is named in `Cluster::unread`, a role whose
 //! policies could not be listed has `None` there. Mapping reads those holes
-//! as "unknown", never as "nothing there".
+//! as "unknown", never as "nothing there". What a cluster names and AWS says
+//! does not exist is in `Inventory::gone`.
 
 use super::{
-    role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
+    aws_made, role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
     LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation, Policy, RemoteAccess, Role, Scaling, Tags, Taint,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
 use crate::commands::scan::domains::Scope;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// IAM is global: its calls carry no region.
 pub(super) fn call(service: &str, operation: &str, account: &str, region: Option<&str>) -> AwsCall {
@@ -138,24 +139,66 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         let clusters: Vec<Cluster> = regions.into_iter().flatten().flatten().collect();
         // IAM and KMS are read only for what clusters refer to, so an account
         // without clusters costs one call per region.
-        if clusters.is_empty() {
-            return (clusters, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut read = Inventory::default();
+        if !clusters.is_empty() {
+            read.roles = existing(roles(ctx, &account, &clusters), &mut read.gone);
+            read.policies = policies(ctx, &account, &read.roles);
+            read.keys = existing(keys(ctx, &account, &clusters), &mut read.gone);
+            read.oidc_providers = oidc_providers(ctx, &account);
+            read.clusters = clusters;
         }
-        let roles = roles(ctx, &account, &clusters);
-        let policies = policies(ctx, &account, &roles);
-        let keys = keys(ctx, &account, &clusters);
-        let oidc_providers = oidc_providers(ctx, &account);
-        (clusters, roles, policies, keys, oidc_providers)
+        read
     });
     let mut inventory = Inventory::default();
-    for (clusters, roles, policies, keys, oidc_providers) in accounts {
-        inventory.roles.extend(roles);
-        inventory.policies.extend(policies);
-        inventory.keys.extend(keys);
-        inventory.oidc_providers.extend(oidc_providers);
-        inventory.clusters.extend(clusters);
+    for account in accounts {
+        inventory.roles.extend(account.roles);
+        inventory.policies.extend(account.policies);
+        inventory.keys.extend(account.keys);
+        inventory.oidc_providers.extend(account.oidc_providers);
+        inventory.gone.extend(account.gone);
+        inventory.clusters.extend(account.clusters);
     }
     inventory
+}
+
+/// Why something a cluster names was not read.
+enum Missing {
+    /// AWS says that there is nothing at this ARN.
+    Gone(String),
+    Unread,
+}
+
+/// `object` for the thing at `arn`. That there is no such thing is noted as
+/// a failed read too: something still names it.
+fn find(ctx: &Ctx, call: AwsCall, key: &str, arn: &str) -> Result<Value, Missing> {
+    match ctx.try_read(&call) {
+        Ok(answer) if answer[key].is_object() => Ok(answer[key].clone()),
+        Ok(_) => {
+            unexpected(ctx, &call, key);
+            Err(Missing::Unread)
+        }
+        Err(error) => {
+            ctx.note_unread(&call, &error);
+            // IAM's code, and KMS's.
+            let gone = matches!(error.code.as_str(), "NoSuchEntity" | "NotFoundException");
+            Err(if gone { Missing::Gone(arn.to_string()) } else { Missing::Unread })
+        }
+    }
+}
+
+/// What was read. The ARNs of what does not exist go into `gone`.
+fn existing<T>(found: Vec<Result<T, Missing>>, gone: &mut BTreeSet<String>) -> Vec<T> {
+    let mut read = Vec::new();
+    for one in found {
+        match one {
+            Ok(thing) => read.push(thing),
+            Err(Missing::Gone(arn)) => {
+                gone.insert(arn);
+            }
+            Err(Missing::Unread) => {}
+        }
+    }
+    read
 }
 
 /// Reads every listed child of a cluster, side by side, into `into`. False
@@ -406,38 +449,22 @@ fn node_group(live: &Value, cluster_arn: &str, name: &str) -> NodeGroup {
 }
 
 /// The roles `clusters` refer to that live in `account`, each read once.
-fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
-    let mut wanted: BTreeSet<&str> = BTreeSet::new();
-    for cluster in clusters {
-        let mut arns = vec![cluster.role_arn.as_str(), cluster.auto_mode.node_role_arn.as_str()];
-        arns.extend(cluster.nodegroups.iter().map(|nodegroup| nodegroup.node_role_arn.as_str()));
-        // Node roles show up as EC2-type access entries even when no managed
-        // node group uses them (Karpenter, self-managed nodes).
-        arns.extend(
-            cluster
-                .access_entries
-                .iter()
-                .filter(|entry| entry.entry_type.starts_with("EC2"))
-                .map(|entry| entry.principal_arn.as_str()),
-        );
-        arns.extend(
-            cluster
-                .addons
-                .iter()
-                .filter(|addon| addon.name == "aws-ebs-csi-driver")
-                .filter_map(|addon| addon.service_account_role_arn.as_deref()),
-        );
-        arns.extend(cluster.pod_identities.iter().map(|association| association.role_arn.as_str()));
-        wanted.extend(arns.into_iter().filter_map(|arn| role_name(arn, account)));
-    }
+fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Result<Role, Missing>> {
+    // Name -> ARN. AWS's own roles are not a manifest's to import.
+    let wanted: BTreeMap<&str, &str> = clusters
+        .iter()
+        .flat_map(Cluster::references)
+        .filter(|reference| reference.kind == "iam:role" && aws_made(reference.id).is_none())
+        .filter_map(|reference| Some((role_name(reference.id, account)?, reference.id)))
+        .collect();
 
     let iam = |operation: &str, name: &str| call("iam", operation, account, None).arg("--role-name", name);
-    let roles = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, name| {
-        let live = object(ctx, iam("get-role", name), "Role")?;
+    ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (name, arn)| {
+        let live = find(ctx, iam("get-role", name), "Role", arn)?;
         let attached_policies = list(ctx, iam("list-attached-role-policies", name), "AttachedPolicies")
             .map(|policies| policies.iter().map(|policy| text(policy, "PolicyArn")).collect());
         let arn = some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:iam::{account}:role/{name}"));
-        Some(Role {
+        Ok(Role {
             account: account.to_string(),
             name: name.to_string(),
             path: some_text(&live, "Path").unwrap_or_else(|| role_path(&arn).to_string()),
@@ -450,8 +477,7 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
             attached_policies,
             inline_policies: inline_policies(ctx, account, name),
         })
-    });
-    roles.into_iter().flatten().collect()
+    })
 }
 
 /// The customer managed policies attached to `roles`: the account's own, not
@@ -516,7 +542,7 @@ pub(super) fn key_arn_parts(arn: &str) -> Option<(&str, &str, &str)> {
 
 /// Keys that encrypt secrets of `clusters`, when they are in the cluster's
 /// own account and region. Any other key is not one a cluster XR can import.
-fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
+fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Result<Key, Missing>> {
     let mut wanted: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
     for cluster in clusters {
         for encryption in &cluster.encryption {
@@ -527,10 +553,10 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
             }
         }
     }
-    let keys = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (region, arn, id)| {
+    ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (region, arn, id)| {
         let kms = |operation: &str| call("kms", operation, account, Some(region)).arg("--key-id", arn);
-        let live = object(ctx, kms("describe-key"), "KeyMetadata")?;
-        Some(Key {
+        let live = find(ctx, kms("describe-key"), "KeyMetadata", arn)?;
+        Ok(Key {
             account: account.to_string(),
             region: region.to_string(),
             id: id.to_string(),
@@ -557,8 +583,7 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
                     .collect()
             }),
         })
-    });
-    keys.into_iter().flatten().collect()
+    })
 }
 
 /// `KeyRotationEnabled`, or `None` after noting why it is not known.

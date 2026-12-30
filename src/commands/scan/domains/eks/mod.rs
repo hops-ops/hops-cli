@@ -8,6 +8,9 @@
 //! - a managed node group -> its own `EKSNodeGroup` (`eks-node-group`); neither
 //!   cluster package renders node groups
 //! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
+//! - the IAM role an add-on's service account assumes through the cluster's
+//!   OIDC provider -> `IRSA` (`irsa`), when it has a policy of the account's
+//!   own; `EKSCluster` renders the one of the EBS CSI driver itself
 //!
 //! Both cluster packages render much more than the cluster, and most of it
 //! unconditionally. A cluster is adopted when every AWS resource its
@@ -21,12 +24,17 @@
 //!   NodePools and NodeClasses, Helm releases, StorageClasses) is invisible,
 //!   so every in-cluster part of a composition is switched off in the spec
 //!   rather than guessed.
+//! - Every role, KMS key and launch template that a cluster or something in
+//!   it names ([`Cluster::references`]) ends in the ledger once, also when it
+//!   could not be read or nothing can import it. Only what AWS says does not
+//!   exist (`Inventory::gone`) is left out.
 //! - Not read in this version: Fargate profiles, launch templates, the
-//!   Karpenter interruption queue and its IAM role, IRSA roles other than the
-//!   EBS CSI driver's. `fargate` and `karpenter` are switched off in an
-//!   `EKSCluster` so the composition renders none of them; a node group that
-//!   uses a launch template states the reference EKS reports (id and
-//!   version) and leaves the template itself alone.
+//!   Karpenter interruption queue and its IAM role, IRSA roles that no add-on
+//!   names. `fargate` and `karpenter` are switched off in an `EKSCluster` so
+//!   the composition renders none of them; a node group that uses a launch
+//!   template states the reference EKS reports (id and version) and leaves
+//!   the template itself alone.
+//! - Security groups and log groups are in no count: no Hops package has one.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
 //!   so a cluster in another partition is a misfit.
 //! - Tags: a manifest states the whole tag map of each resource it imports,
@@ -65,7 +73,7 @@ pub(crate) use map::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCANNED: bool = true;
 
@@ -102,8 +110,8 @@ type Tags = BTreeMap<String, String>;
 pub struct Inventory {
     /// In the order accounts and regions were scanned, then by name.
     pub clusters: Vec<Cluster>,
-    /// IAM roles that clusters, node groups, the EBS CSI add-on and pod
-    /// identity associations refer to, in their own account.
+    /// IAM roles that clusters and what is in them refer to, in their own
+    /// account, but for the ones AWS makes ([`aws_made`]).
     pub roles: Vec<Role>,
     /// Customer managed policies attached to those roles.
     pub policies: Vec<Policy>,
@@ -111,6 +119,9 @@ pub struct Inventory {
     pub oidc_providers: Vec<OidcProvider>,
     /// KMS keys that encrypt cluster secrets.
     pub keys: Vec<Key>,
+    /// ARNs of roles and keys that something still names and AWS says do not
+    /// exist.
+    pub gone: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -387,6 +398,90 @@ impl Cluster {
                 self.pod_identities.iter().find(|association| association.id == id)
             })
             .collect()
+    }
+
+    /// Every role, key and launch template the cluster and what is in it
+    /// name, one for each place that does.
+    pub(crate) fn references(&self) -> Vec<Reference<'_>> {
+        let name = &self.name;
+        let cluster = || format!("the cluster {name}");
+        let role = |id, by, why| Reference { kind: "iam:role", id, of: &self.arn, by, why };
+        let mut found = vec![
+            role(self.role_arn.as_str(), cluster(), None),
+            role(self.auto_mode.node_role_arn.as_str(), cluster(), None),
+        ];
+        for nodegroup in &self.nodegroups {
+            let by = format!("the node group {name}/{}", nodegroup.name);
+            if let Some(template) = &nodegroup.launch_template {
+                found.push(Reference {
+                    kind: "ec2:launch-template",
+                    of: &nodegroup.arn,
+                    id: if template.id.is_empty() { &template.name } else { &template.id },
+                    by: by.clone(),
+                    why: Some("the scan does not read launch templates, and EKSNodeGroup states the one a node group uses by id"),
+                });
+            }
+            found.push(Reference { of: &nodegroup.arn, ..role(&nodegroup.node_role_arn, by, None) });
+        }
+        for entry in &self.access_entries {
+            // Node roles show up as EC2-type access entries even when no
+            // managed node group uses them (Karpenter, self-managed nodes).
+            let why = match entry.entry_type.as_str() {
+                kind if kind.starts_with("EC2") => None,
+                "FARGATE_LINUX" => Some("Fargate pods run as it, and the scan does not read Fargate profiles"),
+                _ => Some("it only has access to the cluster, and no Hops package renders such a role"),
+            };
+            found.push(role(&entry.principal_arn, format!("an access entry of the cluster {name}"), why));
+        }
+        for addon in &self.addons {
+            let arn = addon.service_account_role_arn.as_deref().unwrap_or_default();
+            found.push(role(arn, format!("the add-on {name}/{}", addon.name), None));
+        }
+        for association in &self.pod_identities {
+            let itself = || format!("the pod identity association {name}/{}/{}", association.namespace, association.service_account);
+            found.push(match &association.owner_arn {
+                None => role(&association.role_arn, itself(), None),
+                Some(owner) => {
+                    let addon = owner.split_once(":addon/").and_then(|(_, path)| path.rsplit_once('/'));
+                    let by = addon.map_or_else(itself, |(addon, _)| format!("the add-on {addon}"));
+                    role(&association.role_arn, by, Some("it has the role through a pod identity association that it creates and removes itself, and PodIdentity imports a role only together with an association (pod-identity functions/render/200-pod-identity-association.yaml.gotmpl:9)"))
+                }
+            });
+            let target = association.target_role_arn.as_deref().unwrap_or_default();
+            found.push(role(target, itself(), Some("the association's own role assumes it in turn, and PodIdentity only states its ARN")));
+        }
+        for encryption in &self.encryption {
+            found.push(Reference { kind: "kms:key", ..role(&encryption.key_arn, cluster(), None) });
+        }
+        // An access entry can also be an IAM user's.
+        found.retain(|one| !one.id.is_empty() && (one.kind != "iam:role" || one.id.contains(":role/")));
+        found
+    }
+}
+
+/// A role, key or launch template that a cluster or something in it names.
+pub(crate) struct Reference<'a> {
+    /// Its kind in the ledger.
+    pub kind: &'static str,
+    /// Its ARN; the id of a launch template, or its name without one.
+    pub id: &'a str,
+    /// ARN of the cluster or node group it is in use by, while that runs.
+    pub of: &'a str,
+    /// What names it.
+    pub by: String,
+    /// Why no manifest imports it when nothing else names it. `None` when
+    /// the manifest of what names it would.
+    pub why: Option<&'static str>,
+}
+
+/// Why the role at `arn` is AWS's own to manage, if it is.
+fn aws_made(arn: &str) -> Option<&'static str> {
+    if arn.contains(":role/aws-reserved/sso.amazonaws.com/") {
+        Some("IAM Identity Center makes it from a permission set, and changes it with the permission set")
+    } else if arn.contains(":role/aws-service-role/") {
+        Some("it is a service-linked role, which AWS makes and manages")
+    } else {
+        None
     }
 }
 

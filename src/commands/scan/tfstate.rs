@@ -134,6 +134,7 @@ const TABLE: &[Row] = &[
     part("aws_vpc_endpoint_security_group_association", "ec2:vpc-endpoint", &["{vpc_endpoint_id}"]),
     is("aws_ec2_transit_gateway_vpc_attachment", "ec2:transit-gateway-vpc-attachment", &["{id}"]),
     is("aws_flow_log", "ec2:flow-log", &["{id}"]),
+    is("aws_launch_template", "ec2:launch-template", &["{id}"]),
     is("aws_vpc_ipam", "ec2:ipam", &["{id}"]),
     is("aws_vpc_ipam_scope", "ec2:ipam-scope", &["{id}"]),
     is("aws_vpc_ipam_pool", "ec2:ipam-pool", &["{id}"]),
@@ -1481,6 +1482,7 @@ mod tests {
             ("aws_vpc_endpoint", json!({ "id": "vpce-0a1" }), "ec2:vpc-endpoint", "vpce-0a1".into()),
             ("aws_ec2_transit_gateway_vpc_attachment", json!({ "id": "tgw-attach-0a1" }), "ec2:transit-gateway-vpc-attachment", "tgw-attach-0a1".into()),
             ("aws_flow_log", json!({ "id": "fl-0a1" }), "ec2:flow-log", "fl-0a1".into()),
+            ("aws_launch_template", json!({ "id": "lt-0a1", "name": "workers", "latest_version": 4 }), "ec2:launch-template", "lt-0a1".into()),
             ("aws_vpc_ipam", json!({ "id": "ipam-0a1", "arn": "arn:aws:ec2::111111111111:ipam/ipam-0a1" }), "ec2:ipam", "ipam-0a1".into()),
             ("aws_vpc_ipam_scope", json!({ "id": "ipam-scope-0a1" }), "ec2:ipam-scope", "ipam-scope-0a1".into()),
             ("aws_vpc_ipam_pool", json!({ "id": "ipam-pool-0aa", "arn": pool_arn }), "ec2:ipam-pool", "ipam-pool-0aa".into()),
@@ -2449,6 +2451,9 @@ mod tests {
             );
             *vouched.entry(row.kind).or_default() += 1;
         }
+        // The scan knows a launch template only by the id a node group names,
+        // so there is nothing observed to spell it from.
+        assert_eq!(vouched.remove("ec2:launch-template"), Some(0));
         for (kind, count) in vouched {
             assert!(count > 0, "{kind}: none of its demo resources vouches for its spelling");
         }

@@ -943,6 +943,28 @@ fn edge_unlisted_nodes(fake: &mut Fake) {
     fake.role(account, "archive-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
     let mut s3 = addon("aws-mountpoint-s3-csi-driver", "v2.0.0-eksbuild.1");
     s3["serviceAccountRoleArn"] = json!(role_arn(account, "archive-s3-csi"));
+    // Made by hand: its trust policy tests with a pattern that has none, and
+    // most of what it may do is in an inline policy.
+    let issuer = issuer(region, name);
+    let mut s3_trust = irsa_trust(account, &issuer, "kube-system", "s3-csi-driver-sa");
+    s3_trust["Statement"][0]["Condition"] = json!({
+        "StringLike": {
+            format!("{}:sub", issuer.trim_start_matches("https://")): ["system:serviceaccount:kube-system:s3-csi-driver-sa"],
+        },
+    });
+    let mut s3_role = json!({ "Description": "S3 mounts: archive", "MaxSessionDuration": 7200 });
+    s3_role["PermissionsBoundary"] = boundary(account);
+    fake.role(account, "archive-s3-csi", s3_trust, &[format!("arn:aws:iam::{account}:policy/archive-buckets")], s3_role);
+    fake.inline_policy(
+        account,
+        "archive-s3-csi",
+        "2024",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::archive/*" }],
+        }),
+    );
+    people(fake, account, "archive-admin");
     s3["tags"] = json!({ "owner": "archive" });
     let mut kubecost = addon("kubecost_kubecost", "v2.8.0-eksbuild.1");
     kubecost["configurationValues"] = json!("{\"prometheus\":{\"enabled\":false}}");
@@ -986,6 +1008,8 @@ fn edge_auto_config_map(fake: &mut Fake) {
     fake.role(account, "moved-nodes", node_trust(), &node_policies, json!({}));
     let mut vpc_cni = addon("vpc-cni", "v1.19.5-eksbuild.1");
     vpc_cni["serviceAccountRoleArn"] = json!(role_arn(account, "moved-vpc-cni"));
+    let cni_trust = irsa_trust(account, &issuer(region, name), "kube-system", "aws-node");
+    fake.role(account, "moved-vpc-cni", cni_trust, &[aws_policy("AmazonEKS_CNI_Policy")], json!({}));
     fake.cluster(
         account,
         region,
@@ -1233,6 +1257,7 @@ fn data(fake: &mut Fake) {
         &[aws_policy("CloudWatchAgentServerPolicy")],
         json!({}),
     );
+    people(fake, account, "platform-admin");
 
     fake.cluster(
         account,
@@ -1286,6 +1311,7 @@ fn shop(fake: &mut Fake) {
         ],
         json!({}),
     );
+    people(fake, account, "staging-admin");
     fake.cluster(
         account,
         region,
@@ -1303,6 +1329,20 @@ fn shop(fake: &mut Fake) {
             ..Parts::default()
         },
     );
+}
+
+/// A role people of the account sign in with, which an access entry lets
+/// into a cluster.
+fn people(fake: &mut Fake, account: &str, name: &str) {
+    let trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": format!("arn:aws:iam::{account}:root") },
+            "Action": "sts:AssumeRole",
+        }],
+    });
+    fake.role(account, name, trust, &[aws_policy("AdministratorAccess")], json!({}));
 }
 
 /// A role under `path` (`/platform/`), to merge into what `get-role` returns.
@@ -1483,7 +1523,8 @@ fn legacy(fake: &mut Fake) {
 /// which is not the policy EKSCluster attaches, so neither is the cluster's:
 /// the node group imports the one it uses, and nothing can import that of the
 /// self-managed runners. The CNI plugin and the EBS CSI driver have roles of
-/// their own, the driver's with AWS's managed policy; the KMS key has no
+/// their own: the plugin's has a policy of the account's next to AWS's, and
+/// an `IRSA` imports it; the driver's has AWS's only. The KMS key has no
 /// alias. Fits, but for the runners' role, the driver's role and the key.
 fn tools(fake: &mut Fake) {
     let (account, region, name) = ("555555555555", "us-east-1", "tools");
@@ -1525,6 +1566,27 @@ fn tools(fake: &mut Fake) {
         &[aws_policy("service-role/AmazonEBSCSIDriverPolicy")],
         tagged("addon-aws-ebs-csi-driver"),
     );
+    fake.role(
+        account,
+        &cni_role,
+        irsa_trust(account, &issuer, "kube-system", "aws-node"),
+        &[
+            aws_policy("AmazonEKS_CNI_Policy"),
+            format!("arn:aws:iam::{account}:policy/platform/tools-cni-metrics"),
+        ],
+        tagged("addon-vpc-cni"),
+    );
+    fake.described_policy(
+        account,
+        "platform/tools-cni-metrics",
+        Some("The CNI plugin's metrics: written to CloudWatch"),
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Sid": "Metrics", "Effect": "Allow", "Action": "cloudwatch:PutMetricData", "Resource": "*" }],
+        }),
+        &[("team".to_string(), "platform".to_string())],
+    );
+    people(fake, account, "platform-admin");
     fake.oidc_provider(
         account,
         &issuer,
@@ -1563,7 +1625,8 @@ fn tools(fake: &mut Fake) {
 }
 
 /// Sandbox, eu-west-1: an Auto Mode cluster with EKS add-ons, one of them
-/// with a role. Its node role has an access entry without
+/// with a role, which has only policies AWS manages and which an `IRSA` can
+/// then not import. Its node role has an access entry without
 /// `AmazonEKSAutoNodePolicy`, and its secrets are encrypted with a key of
 /// Shared Services. Fits.
 fn lab(fake: &mut Fake) {
@@ -1578,6 +1641,14 @@ fn lab(fake: &mut Fake) {
     fake.role(account, "lab-auto-nodes", node_trust(), &node_policies, json!({}));
     let mut cloudwatch = addon("amazon-cloudwatch-observability", "v4.1.0-eksbuild.1");
     cloudwatch["serviceAccountRoleArn"] = json!(role_arn(account, "lab-cloudwatch"));
+    fake.role(
+        account,
+        "lab-cloudwatch",
+        irsa_trust(account, &issuer(region, name), "amazon-cloudwatch", "cloudwatch-agent"),
+        &["CloudWatchAgentServerPolicy", "AWSXrayWriteOnlyAccess"].map(aws_policy),
+        json!({}),
+    );
+    people(fake, account, "lab-admin");
     cloudwatch["configurationValues"] = json!("{\"containerLogs\":{\"enabled\":false}}");
     let mut metrics = addon("metrics-server", "v0.7.2-eksbuild.3");
     metrics["tags"] = json!({ "team": "lab" });

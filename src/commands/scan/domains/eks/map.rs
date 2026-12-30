@@ -86,14 +86,31 @@
 //! Rendered only when the spec asks, and so a misfit on its own that leaves
 //! the cluster fitting: the IAM OIDC provider, further access entries, and
 //! the add-ons: for `EKSCluster` five by a field of their own, any other,
-//! and every one of an `AutoEKSCluster`, by name in `addons.additional`. An
-//! add-on's IAM role is stated by ARN and not imported, but for the EBS CSI
-//! driver of an `EKSCluster`: the nested IRSA (`70-oidc-irsa:254`) imports
-//! its role when the cluster has an OIDC provider and the role a customer
-//! managed policy, because it always renders `Role`, `Policy` and attachment
-//! (`irsa/100-role:3`, `200-policy:3`, `300-attachment:3`). A driver with any
-//! other role, as with `AmazonEBSCSIDriverPolicy`, has
-//! `addons.ebsCsi.irsa.enabled: false`; its role is a misfit of its own.
+//! and every one of an `AutoEKSCluster`, by name in `addons.additional`.
+//!
+//! # The roles of add-ons
+//! An add-on's service account role is stated by ARN in the cluster's
+//! manifest, and imported by an `IRSA`, which always renders `Role`,
+//! `Policy` and attachment (`irsa/100-role:3`, `200-policy:3`,
+//! `300-attachment:3`). So it can be imported when its trust policy is for
+//! one service account of the cluster's OIDC provider and it has a customer
+//! managed policy attached; what else it has, further policies attached and
+//! inline ones, is stated on the role. A role with only policies AWS manages,
+//! as most add-ons have, is a misfit of its own.
+//!
+//! The IRSA is the one `EKSCluster` nests for the EBS CSI driver
+//! (`70-oidc-irsa:254`) when the cluster has an OIDC provider; else, and for
+//! any other add-on, `addon_roles` writes an `IRSA`. That comes after every
+//! cluster, node group and pod identity has its roles, so none of them has
+//! a second owner. The cluster itself need not fit.
+//!
+//! # What nothing imports
+//! `leftovers` gives every other role, key, launch template and customer
+//! managed policy that a cluster, a part of it or one of these roles names a
+//! ledger entry of its own: a misfit, because it is in use. Out of scope are
+//! only what a cluster or node group that does not run uses, roles AWS makes,
+//! and what is in an account outside the organization. Attachments and inline
+//! policies are part of their role, adopted or not, and have no entry.
 //!
 //! Where a template writes a value unquoted, a name that YAML reads as a
 //! number or keyword cannot be stated (`plain`): role external names
@@ -119,8 +136,8 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    role_name, AccessEntry, AccessPolicy, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider,
-    PodIdentityAssociation, Policy, Role, Tags,
+    aws_made, role_name, AccessEntry, AccessPolicy, Addon, Cluster, Inventory, Key, NodeGroup, OidcProvider,
+    PodIdentityAssociation, Policy, Reference, Role, Tags,
 };
 use crate::commands::scan::core::{observe_only, Manifest, MapCtx, Names, Resource};
 use crate::commands::scan::domains;
@@ -158,7 +175,11 @@ pub fn map(inventory: &domains::Inventory, out: &mut MapCtx) {
     for cluster in &eks.clusters {
         mapper.cluster(cluster);
     }
-    mapper.leftovers(eks);
+    for cluster in &eks.clusters {
+        mapper.addon_roles(cluster);
+    }
+    let organization = inventory.organization.accounts.iter().map(|account| account.id.as_str()).collect();
+    mapper.leftovers(eks, &organization);
 }
 
 /// A lowercase RFC 1123 label.
@@ -271,8 +292,51 @@ fn segment(text: &str) -> String {
     }
 }
 
+/// The kind of XR that imports `cluster`, and the manifest's name: that of
+/// the Hops tag the cluster carries, when it has one.
+fn manifest_of(cluster: &Cluster) -> (&'static str, &str) {
+    let kind = if cluster.auto_mode.compute == Some(true) { "AutoEKSCluster" } else { "EKSCluster" };
+    (kind, hops_name(&cluster.tags, kind).unwrap_or(&cluster.name))
+}
+
 fn service_role(addon: &Addon) -> Option<&str> {
     addon.service_account_role_arn.as_deref().filter(|arn| !arn.is_empty())
+}
+
+/// The namespace and name of the one service account that the trust policy
+/// of an add-on's role lets in through the OIDC provider of `cluster`.
+fn irsa_subject<'r>(role: &'r Role, cluster: &Cluster) -> Result<(&'r str, &'r str), String> {
+    // IAM answers a list of one as either.
+    fn only(value: &Value) -> Option<&Value> {
+        match value {
+            Value::Array(items) => <&[Value; 1]>::try_from(items.as_slice()).ok().map(|[item]| item),
+            other => Some(other),
+        }
+    }
+    let issuer = cluster.oidc_issuer.trim_start_matches("https://");
+    let provider = format!("arn:aws:iam::{}:oidc-provider/{issuer}", cluster.account);
+    let statement = only(&role.trust_policy["Statement"]).unwrap_or(&Value::Null);
+    if statement["Principal"] != json!({ "Federated": provider }) {
+        return Err(format!(
+            "its trust policy is not one statement for {provider}, the OIDC provider of the cluster {}, as that of an IRSA is",
+            cluster.name
+        ));
+    }
+    let subject = format!("{issuer}:sub");
+    ["StringEquals", "StringLike"]
+        .into_iter()
+        .filter_map(|test| only(&statement["Condition"][test][&subject])?.as_str())
+        .filter_map(|account| account.strip_prefix("system:serviceaccount:")?.split_once(':'))
+        .find(|(namespace, name)| k8s_name(namespace) && !name.is_empty() && !name.contains(['*', '?']))
+        .ok_or_else(|| "its trust policy does not name one service account, and an IRSA is for one".to_string())
+}
+
+/// The inline policies of `role`, as a `Role` states them. `None` without
+/// any, or when they could not be read.
+fn inline_stated(role: &Role) -> Option<Value> {
+    let inline = role.inline_policies.as_ref().filter(|inline| !inline.is_empty())?;
+    let policies = inline.iter().map(|policy| json!({ "name": policy.name, "policy": policy.document.to_string() }));
+    Some(policies.collect())
 }
 
 /// What an import states for any add-on: its version, configuration values,
@@ -348,9 +412,12 @@ fn one_node_role(kind: &str, cluster: &str) -> String {
 /// The ARNs of the customer managed policies attached to `role`: the
 /// account's own, not the ones AWS manages.
 fn own_policies(role: &Role) -> Vec<&str> {
-    let own = format!(":iam::{}:policy/", role.account);
     let attached = role.attached_policies.iter().flatten().map(String::as_str);
-    attached.filter(|arn| arn.contains(&own)).collect()
+    attached.filter(|arn| own_policy_of(&role.account, arn)).collect()
+}
+
+fn own_policy_of(account: &str, arn: &str) -> bool {
+    arn.contains(&format!(":iam::{account}:policy/"))
 }
 
 fn short(arn: &str) -> &str {
@@ -408,6 +475,18 @@ pub(crate) fn provider_resource(provider: &OidcProvider) -> Resource {
     Resource::new("iam:oidc-provider", &provider.arn).in_account(&provider.account)
 }
 
+/// Something `cluster` names that was not read, as it would be identified
+/// if it had been.
+fn unread_resource(cluster: &Cluster, reference: &Reference) -> Resource {
+    let resource = Resource::new(reference.kind, reference.id);
+    let mut arn = reference.id.split(':').skip(3);
+    match (reference.kind, arn.next(), arn.next()) {
+        ("iam:role", _, Some(account)) => resource.named(short(reference.id)).in_account(account),
+        ("kms:key", Some(region), Some(account)) => resource.in_account(account).in_region(region),
+        _ => resource.in_account(&cluster.account).in_region(&cluster.region),
+    }
+}
+
 /// What adopting one cluster writes and accounts for.
 struct Plan {
     spec: Map<String, Value>,
@@ -446,11 +525,21 @@ struct Mapper<'a, 'o> {
     /// Role or key ARN -> why the imported cluster that refers to it did not
     /// import it. Another manifest may.
     unowned: BTreeMap<String, String>,
+    /// ARN of a cluster or node group nothing is generated for -> whether
+    /// that puts what it uses out of scope, and why.
+    blocked: BTreeMap<&'a str, (bool, String)>,
+    /// Id of a resource that no manifest imports -> whether it is out of
+    /// scope.
+    left: BTreeMap<String, bool>,
     /// Key ARN -> number of clusters that encrypt with it.
     key_uses: BTreeMap<&'a str, usize>,
+    /// Role ARN -> the add-ons (`<cluster>/<add-on>`) whose service account
+    /// has it.
+    addon_users: BTreeMap<&'a str, Vec<String>>,
     cluster_xrs: Names,
     node_group_xrs: Names,
     pod_identity_xrs: Names,
+    irsa_xrs: Names,
 }
 
 impl<'a, 'o> Mapper<'a, 'o> {
@@ -464,6 +553,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
             let keys: BTreeSet<&str> = cluster.encryption.iter().map(|one| one.key_arn.as_str()).collect();
             for key in keys {
                 *key_uses.entry(key).or_default() += 1;
+            }
+        }
+        let mut addon_users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for cluster in &eks.clusters {
+            for addon in &cluster.addons {
+                if let Some(role) = service_role(addon) {
+                    addon_users.entry(role).or_default().push(format!("{}/{}", cluster.name, addon.name));
+                }
             }
         }
         Self {
@@ -493,10 +590,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 .collect(),
             declined: BTreeMap::new(),
             unowned: BTreeMap::new(),
+            blocked: BTreeMap::new(),
+            left: BTreeMap::new(),
             key_uses,
+            addon_users,
             cluster_xrs: Names::default(),
             node_group_xrs: Names::default(),
             pod_identity_xrs: Names::default(),
+            irsa_xrs: Names::default(),
         }
     }
 
@@ -524,6 +625,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     /// Records a resource that a generated manifest leaves out.
     fn leave(&mut self, resource: Resource, out_of_scope: bool, reason: &str) {
         self.accounted.insert(resource.id.clone());
+        self.left.insert(resource.id.clone(), out_of_scope);
         if out_of_scope {
             self.out.ledger.out_of_scope(resource, reason);
         } else {
@@ -550,10 +652,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
     }
 
     fn cluster(&mut self, cluster: &'a Cluster) {
-        let kind = if cluster.auto_mode.compute == Some(true) { "AutoEKSCluster" } else { "EKSCluster" };
-        // The manifest is named after the Hops tag the cluster carries, when
-        // it has one.
-        let label = hops_name(&cluster.tags, kind).unwrap_or(&cluster.name).to_string();
+        let (kind, label) = manifest_of(cluster);
         let resource = cluster_resource(cluster);
 
         let Some(provider_config) = self.out.provider_config_for(&cluster.account) else {
@@ -561,6 +660,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.out.ledger.misfit(resource, reason);
             self.leave_parts(cluster, false, reason);
             self.leave_separate(cluster, false, reason);
+            self.blocked.insert(&cluster.arn, (false, reason.to_string()));
             return;
         };
         if !matches!(cluster.status.as_str(), "ACTIVE" | "UPDATING") {
@@ -571,13 +671,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
             let reason = format!("its cluster {} is not running", cluster.name);
             self.leave_parts(cluster, true, &reason);
             self.leave_separate(cluster, true, &reason);
+            self.blocked.insert(&cluster.arn, (true, reason));
             return;
         }
 
         let fit = self.fit(cluster, kind, &provider_config).and_then(|plan| {
             // Taken only by clusters that fit, so that one that does not
             // cannot push a fitting one off its name.
-            let assigned = self.cluster_xrs.assign(&cluster.arn, &label, "cluster");
+            let assigned = self.cluster_xrs.assign(&cluster.arn, label, "cluster");
             if assigned == label {
                 Ok(plan)
             } else {
@@ -599,7 +700,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     self.unowned.entry(arn).or_insert(reason);
                 }
                 let path = format!("{}/{}.yaml", self.directory(cluster), segment(&cluster.name));
-                self.manifest(path, kind, &label, plan.spec);
+                self.manifest(path, kind, label, plan.spec);
                 self.cluster_names.insert(&cluster.name);
                 if kind == "AutoEKSCluster" {
                     "autoEksCluster"
@@ -609,64 +710,29 @@ impl<'a, 'o> Mapper<'a, 'o> {
             }
             Err(reasons) => {
                 self.out.ledger.misfit(resource, reasons.join("; "));
-                self.leave_parts(cluster, false, &format!("its cluster {} does not fit {kind}", cluster.name));
+                let reason = format!("its cluster {} does not fit {kind}", cluster.name);
+                self.leave_parts(cluster, false, &reason);
+                self.leave_shared(cluster, &reason);
                 "external"
             }
         };
 
         for nodegroup in &cluster.nodegroups {
-            self.node_group(cluster, nodegroup, &label, cluster_type, &provider_config);
+            self.node_group(cluster, nodegroup, label, cluster_type, &provider_config);
         }
         for association in &cluster.pod_identities {
-            self.pod_identity(cluster, association, &label, &provider_config);
+            self.pod_identity(cluster, association, label, &provider_config);
         }
     }
 
-    /// Leaves out everything that only a cluster XR could have imported.
-    fn leave_parts(&mut self, cluster: &'a Cluster, out_of_scope: bool, reason: &str) {
+    /// Leaves out the add-ons and access entries, which only a cluster XR
+    /// could have imported.
+    fn leave_parts(&mut self, cluster: &Cluster, out_of_scope: bool, reason: &str) {
         for addon in &cluster.addons {
             self.leave(addon_resource(cluster, addon), out_of_scope, reason);
         }
         for entry in &cluster.access_entries {
             self.leave(entry_resource(cluster, entry), out_of_scope, reason);
-        }
-        // Roles only the cluster XR could have imported. One that a node
-        // group or pod identity association of the cluster uses is theirs.
-        let elsewhere: BTreeSet<&str> = cluster
-            .nodegroups
-            .iter()
-            .map(|nodegroup| nodegroup.node_role_arn.as_str())
-            .chain(cluster.pod_identities.iter().map(|association| association.role_arn.as_str()))
-            .collect();
-        let node_entries = cluster
-            .access_entries
-            .iter()
-            .filter(|entry| entry.entry_type.starts_with("EC2"))
-            .map(|entry| entry.principal_arn.as_str());
-        let addon_roles = cluster
-            .addons
-            .iter()
-            .filter(|addon| addon.name == "aws-ebs-csi-driver")
-            .filter_map(|addon| addon.service_account_role_arn.as_deref());
-        let roles: Vec<Resource> = [cluster.role_arn.as_str(), cluster.auto_mode.node_role_arn.as_str()]
-            .into_iter()
-            .chain(node_entries)
-            .chain(addon_roles)
-            .filter(|arn| !elsewhere.contains(arn))
-            .filter_map(|arn| self.role(&cluster.account, arn))
-            .map(role_resource)
-            .collect();
-        let keys = cluster
-            .encryption
-            .iter()
-            .filter_map(|encryption| self.keys.get(encryption.key_arn.as_str()))
-            .map(|key| key_resource(key));
-        let provider = self.provider(cluster).map(provider_resource);
-        let shared: Vec<Resource> = roles.into_iter().chain(keys).chain(provider).collect();
-        for resource in shared {
-            if !self.accounted.contains(&resource.id) {
-                self.leave(resource, out_of_scope, reason);
-            }
         }
     }
 
@@ -679,18 +745,19 @@ impl<'a, 'o> Mapper<'a, 'o> {
         for association in &cluster.pod_identities {
             self.leave(association_resource(cluster, association), out_of_scope, reason);
         }
-        let roles: Vec<Resource> = cluster
-            .nodegroups
-            .iter()
-            .map(|nodegroup| nodegroup.node_role_arn.as_str())
-            .chain(cluster.pod_identities.iter().map(|association| association.role_arn.as_str()))
-            .filter_map(|arn| self.role(&cluster.account, arn))
-            .map(role_resource)
-            .collect();
-        for resource in roles {
-            if !self.accounted.contains(&resource.id) {
-                self.leave(resource, out_of_scope, reason);
-            }
+    }
+
+    /// Says why a cluster that does not fit does not import its roles, key
+    /// and OIDC provider. Another manifest may.
+    fn leave_shared(&mut self, cluster: &Cluster, reason: &str) {
+        let roles = [cluster.role_arn.as_str(), cluster.auto_mode.node_role_arn.as_str()]
+            .into_iter()
+            .chain(node_entries(cluster).map(|entry| entry.principal_arn.as_str()))
+            .filter_map(|arn| Some(self.role(&cluster.account, arn)?.arn.clone()));
+        let keys = cluster.encryption.iter().map(|encryption| encryption.key_arn.clone());
+        let provider = self.provider(cluster).map(|provider| provider.arn.clone());
+        for arn in roles.chain(keys).chain(provider).collect::<Vec<_>>() {
+            self.unowned.entry(arn).or_insert_with(|| reason.to_string());
         }
     }
 
@@ -1154,35 +1221,22 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
         // The role and policy of the EBS CSI driver are imported with the
         // IRSA EKSCluster renders, when they are what it renders. Else, and
-        // for any other add-on, the role is only stated.
-        if let Some(addon) = cluster.addons.iter().find(|addon| addon.name == "aws-ebs-csi-driver") {
-            let irsa = if auto {
-                Err("AutoEKSCluster renders no IAM role for an add-on".to_string())
-            } else {
-                self.irsa_fit(cluster, addon, provider.is_some(), &used)
-            };
-            let setting = addons.get_mut("ebsCsi").filter(|setting| setting["enabled"] == json!(true));
-            match (irsa, setting) {
-                (Ok((role, policy, irsa)), Some(setting)) => {
-                    used.insert(&role.arn);
-                    used.insert(&policy.arn);
-                    adopted.push((role_resource(role), "spec.addons.ebsCsi.irsa.role".to_string()));
-                    adopted.push((policy_resource(policy), "spec.addons.ebsCsi.irsa.policy".to_string()));
-                    setting["irsa"] = irsa;
-                    // The composition writes the ARN of that role.
-                    if let Some(stated) = setting["forProvider"].as_object_mut() {
-                        stated.remove("serviceAccountRoleArn");
-                    }
-                }
-                (irsa, setting) => {
-                    if let Some(setting) = setting {
-                        setting["irsa"] = json!({ "enabled": false });
-                    }
-                    if let Some(role) = service_role(addon) {
-                        let reason = irsa.err().unwrap_or_else(|| "the add-on itself does not fit".to_string());
-                        let reason = format!("the add-on {name}/{} uses it, and no manifest imports it: {reason}", addon.name);
-                        unowned.push((role.to_string(), reason));
-                    }
+        // for any other add-on, the role is only stated here.
+        if let Some(setting) = addons.get_mut("ebsCsi").filter(|setting| setting["enabled"] == json!(true)) {
+            let addon = cluster.addons.iter().find(|addon| addon.name == "aws-ebs-csi-driver");
+            setting["irsa"] = json!({ "enabled": false });
+            // EKSCluster renders it only with the cluster's OIDC provider
+            // (005-state-ekscluster.yaml.gotmpl:30).
+            let addon = addon.filter(|_| provider.is_some());
+            if let Some((role, policy, irsa)) = addon.and_then(|addon| self.irsa_fit(cluster, addon, &used)) {
+                used.insert(&role.arn);
+                used.insert(&policy.arn);
+                adopted.push((role_resource(role), "spec.addons.ebsCsi.irsa.role".to_string()));
+                adopted.push((policy_resource(policy), "spec.addons.ebsCsi.irsa.policy".to_string()));
+                setting["irsa"] = irsa;
+                // The composition writes the ARN of that role.
+                if let Some(stated) = setting["forProvider"].as_object_mut() {
+                    stated.remove("serviceAccountRoleArn");
                 }
             }
         }
@@ -1400,43 +1454,114 @@ impl<'a, 'o> Mapper<'a, 'o> {
     /// The role and policy of the EBS CSI driver, and `spec.addons.ebsCsi.irsa`
     /// for them, when they are what the IRSA that EKSCluster renders for the
     /// driver would import (70-oidc-irsa.yaml.gotmpl:254).
-    fn irsa_fit(
-        &self,
-        cluster: &Cluster,
-        addon: &Addon,
-        oidc: bool,
-        used: &BTreeSet<&str>,
-    ) -> Result<(&'a Role, &'a Policy, Value), String> {
-        let Some(live) = service_role(addon) else {
-            return Err("it has no IAM role for its service account".to_string());
-        };
-        if !oidc {
-            return Err(
-                "EKSCluster renders the IRSA that imports such a role only with the cluster's IAM OIDC provider (eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:30), and the cluster has none"
-                    .to_string(),
-            );
+    fn irsa_fit(&self, cluster: &Cluster, addon: &Addon, used: &BTreeSet<&str>) -> Option<(&'a Role, &'a Policy, Value)> {
+        let role = self.role(&cluster.account, service_role(addon)?)?;
+        if !plain(&role.name) || self.accounted.contains(&role.arn) || used.contains(role.arn.as_str()) {
+            return None;
         }
-        let Some(role) = self.role(&cluster.account, live) else {
-            return Err("it could not be read, or belongs to another account".to_string());
-        };
+        let (policy, policy_import) = self.own_policy(role, &format!("{}-ebs-csi", cluster.name), used).ok()?;
+        Some((role, policy, json!({ "role": role_import(role).ok()?, "policy": policy_import })))
+    }
+
+    /// Imports the service account roles of a cluster's add-ons that nothing
+    /// above owns, each with an `IRSA`, or says why that cannot be. Whether
+    /// the cluster fits does not matter to it.
+    fn addon_roles(&mut self, cluster: &'a Cluster) {
+        let Some(provider_config) = self.out.provider_config_for(&cluster.account) else { return };
+        if self.blocked.contains_key(cluster.arn.as_str()) {
+            return;
+        }
+        for addon in &cluster.addons {
+            let Some(arn) = service_role(addon) else { continue };
+            // `leftovers` says of a role that it could not be read.
+            let Some(role) = self.role(&cluster.account, arn).filter(|role| !self.accounted.contains(&role.arn)) else {
+                continue;
+            };
+            if let Err(why) = self.irsa(cluster, addon, role, &provider_config) {
+                let users = self.addon_users.get(arn).map(|users| users.join(", ")).unwrap_or_default();
+                let reason = format!("it is the service account role of the add-on {users}, and no manifest imports it: {why}");
+                self.unowned.entry(role.arn.clone()).or_insert(reason);
+            }
+        }
+    }
+
+    fn irsa(&mut self, cluster: &Cluster, addon: &Addon, role: &'a Role, provider_config: &str) -> Result<(), String> {
         if !plain(&role.name) {
-            return Err("its name reads as a number or keyword in YAML, where the IRSA package writes it unquoted".to_string());
+            return Err("its name reads as a number or keyword in YAML, where IRSA writes it unquoted (irsa functions/render/100-role.yaml.gotmpl:9)".to_string());
         }
-        if self.accounted.contains(&role.arn) || used.contains(role.arn.as_str()) {
-            return Err("another cluster or manifest imports it; the IRSA that EKSCluster renders has a Role of its own".to_string());
-        }
-        let (policy, policy_import) = self.own_policy(role, &format!("{}-ebs-csi", cluster.name), used).map_err(|reason| {
+        let (namespace, service_account) = irsa_subject(role, cluster)?;
+        let Some(attached) = &role.attached_policies else {
+            return Err("the policies attached to it could not be read".to_string());
+        };
+        // Hops gives the policy of an IRSA the name of its role.
+        let (policy, mut policy_spec) = self.own_policy(role, &role.name, &BTreeSet::new()).map_err(|reason| {
+            let example = attached.first().filter(|_| own_policies(role).is_empty());
+            let managed = example.map(|arn| format!(" (an AWS managed policy such as {} is not one)", short(arn)));
             format!(
-                "{reason} (an AWS managed policy such as AmazonEBSCSIDriverPolicy is not one), and the IRSA that EKSCluster renders always creates a Policy and attaches it (irsa functions/render/200-policy.yaml.gotmpl:3, 300-attachment.yaml.gotmpl:3)"
+                "{reason}{}, and IRSA always renders a Policy and attaches it (irsa functions/render/200-policy.yaml.gotmpl:3, 300-attachment.yaml.gotmpl:3)",
+                managed.unwrap_or_default()
             )
         })?;
-        Ok((role, policy, json!({ "role": role_import(role)?, "policy": policy_import })))
+        let mut role_spec = role_import(role)?;
+
+        let preferred = hops_name(&role.tags, "IRSA")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}-{}", manifest_of(cluster).1, addon.name));
+        let name = self.irsa_xrs.assign(&role.arn, &preferred, "irsa");
+        self.claim_role_name(&name)
+            .map_err(|reason| format!("IRSA would name its Role resource {name}, and {reason}"))?;
+        let xr = format!("IRSA/{name}");
+
+        // IRSA attaches the one policy. What more the role has is stated on
+        // the role, in full, as PodIdentity states it.
+        if attached.len() > 1 {
+            let attached: BTreeSet<&String> = attached.iter().collect();
+            role_spec["forProvider"]["managedPolicyArns"] = json!(attached);
+        }
+        if let Some(inline) = inline_stated(role) {
+            role_spec["forProvider"]["inlinePolicy"] = inline;
+        }
+        // The document has a field of its own, which IRSA requires.
+        if let Some(document) = policy_spec["forProvider"].as_object_mut().and_then(|stated| stated.remove("policy")) {
+            policy_spec["document"] = document;
+        }
+        // By default IRSA puts the cluster's name before the XR's.
+        role_spec["nameOverride"] = json!(name);
+        policy_spec["nameOverride"] = json!(name);
+
+        let mut spec = Map::new();
+        spec.insert("managementPolicies".to_string(), observe_only());
+        spec.insert(
+            "providerConfigRef".to_string(),
+            json!({ "name": provider_config, "kind": "ProviderConfig" }),
+        );
+        spec.insert("accountId".to_string(), json!(cluster.account));
+        if safe_name(&cluster.name) {
+            spec.insert("clusterName".to_string(), json!(cluster.name));
+        }
+        spec.insert("oidc".to_string(), json!(cluster.oidc_issuer.trim_start_matches("https://")));
+        spec.insert("serviceAccount".to_string(), json!({ "name": service_account, "namespace": namespace }));
+        spec.insert("role".to_string(), role_spec);
+        spec.insert("policy".to_string(), policy_spec);
+
+        for (resource, path) in [(role_resource(role), "spec.role"), (policy_resource(policy), "spec.policy")] {
+            self.accounted.insert(resource.id.clone());
+            self.out.ledger.adopted(resource, &xr, path);
+        }
+        let path = format!(
+            "{}/{}/irsas/{}.yaml",
+            self.directory(cluster),
+            segment(&cluster.name),
+            segment(&addon.name)
+        );
+        self.manifest(path, "IRSA", &name, spec);
+        Ok(())
     }
 
     fn node_group(
         &mut self,
-        cluster: &Cluster,
-        nodegroup: &NodeGroup,
+        cluster: &'a Cluster,
+        nodegroup: &'a NodeGroup,
         cluster_label: &str,
         cluster_type: &str,
         provider_config: &str,
@@ -1445,6 +1570,8 @@ impl<'a, 'o> Mapper<'a, 'o> {
         if !matches!(nodegroup.status.as_str(), "ACTIVE" | "UPDATING" | "DEGRADED") {
             let reason = format!("its status is {}; only running node groups are imported", or_none(&nodegroup.status));
             self.leave(resource, true, &reason);
+            let reason = format!("the node group {}/{} that uses it is not running", cluster.name, nodegroup.name);
+            self.blocked.insert(&nodegroup.arn, (true, reason));
             return;
         }
         let scaling = nodegroup.scaling.clone().unwrap_or_default();
@@ -1764,16 +1891,12 @@ impl<'a, 'o> Mapper<'a, 'o> {
             attached.sort();
             spec.insert("managedPolicyArns".to_string(), json!(attached));
         }
-        if let Some(inline) = role.inline_policies.as_ref().filter(|inline| !inline.is_empty()) {
-            let policies: Vec<Value> = inline
-                .iter()
-                .map(|policy| json!({ "name": policy.name, "policy": policy.document.to_string() }))
-                .collect();
+        if let Some(policies) = inline_stated(role) {
             // 100-iam-role.yaml.gotmpl:43 writes each name unquoted.
-            if inline.iter().all(|policy| plain(&policy.name)) {
-                spec.insert("inlinePolicy".to_string(), Value::Array(policies));
+            if role.inline_policies.iter().flatten().all(|policy| plain(&policy.name)) {
+                spec.insert("inlinePolicy".to_string(), policies);
             } else {
-                stated.insert("inlinePolicy".to_string(), Value::Array(policies));
+                stated.insert("inlinePolicy".to_string(), policies);
             }
         }
         spec.insert("role".to_string(), json!({ "externalName": role.name, "forProvider": stated }));
@@ -1791,47 +1914,85 @@ impl<'a, 'o> Mapper<'a, 'o> {
         self.manifest(path, "PodIdentity", &name, spec);
     }
 
-    /// Roles, policies, providers and keys that were read but that nothing above owns.
-    fn leftovers(&mut self, eks: &Inventory) {
-        for role in &eks.roles {
-            if self.accounted.contains(&role.arn) {
+    /// Accounts for every role, key, launch template and customer managed
+    /// policy that is named somewhere and that nothing above owns, read or
+    /// not, and for the OIDC providers. `organization` has the ids of the
+    /// organization's accounts, or nothing when it could not be read.
+    fn leftovers(&mut self, eks: &'a Inventory, organization: &BTreeSet<&str>) {
+        let mut references: Vec<(&Cluster, Reference, Option<(bool, String)>)> = Vec::new();
+        for cluster in &eks.clusters {
+            for reference in cluster.references() {
+                let blocked = self.blocked.get(cluster.arn.as_str()).or_else(|| self.blocked.get(reference.of));
+                let blocked = blocked.cloned();
+                references.push((cluster, reference, blocked));
+            }
+        }
+        // What something that runs uses is in use, whatever else names it.
+        references.sort_by_key(|(_, _, blocked)| matches!(blocked, Some((true, _))));
+        for (cluster, reference, blocked) in references {
+            let role = self.role(&cluster.account, reference.id).map(role_resource);
+            let key = self.keys.get(reference.id).map(|key| key_resource(key));
+            let read = role.or(key);
+            let unread = read.is_none();
+            let resource = read.unwrap_or_else(|| unread_resource(cluster, &reference));
+            if self.accounted.contains(&resource.id) || eks.gone.contains(reference.id) {
                 continue;
             }
-            match self.declined.remove(&role.arn).or_else(|| self.unowned.remove(&role.arn)) {
-                Some(reason) => self.leave(role_resource(role), false, &reason),
-                None => self.leave(
-                    role_resource(role),
-                    true,
-                    "an access entry, add-on or pod identity association refers to it, but no generated manifest owns it",
-                ),
+            let account = resource.account.as_deref().unwrap_or_default();
+            let by = &reference.by;
+            let (out_of_scope, reason) = if let Some(why) = aws_made(&resource.id) {
+                (true, why.to_string())
+            } else if account != cluster.account && !organization.is_empty() && !organization.contains(account) {
+                (true, format!("{by} refers to it, but it is in the account {account}, which is not in the organization"))
+            } else if let Some(blocked) = blocked {
+                blocked
+            } else {
+                let known = self.declined.remove(&resource.id).or_else(|| self.unowned.remove(&resource.id));
+                let why = reference.why.unwrap_or(if unread {
+                    "it could not be read, or belongs to another account"
+                } else {
+                    "what refers to it is not what would import it"
+                });
+                (false, known.unwrap_or_else(|| format!("{by} refers to it, and no manifest imports it: {why}")))
+            };
+            self.leave(resource, out_of_scope, &reason);
+        }
+
+        // A policy is in use when one of its roles is.
+        let mut roles: Vec<&Role> = eks.roles.iter().collect();
+        roles.sort_by_key(|role| self.left.get(&role.arn) == Some(&true));
+        for role in roles {
+            let attached = own_policies(role).into_iter().map(|arn| (arn, "it is attached to the role"));
+            let boundary = role.permissions_boundary.as_deref().filter(|arn| own_policy_of(&role.account, arn));
+            let boundary = boundary.map(|arn| (arn, "it is the permissions boundary of the role"));
+            for (arn, how) in attached.chain(boundary) {
+                if self.accounted.contains(arn) {
+                    continue;
+                }
+                let resource = Resource::new("iam:policy", arn).named(short(arn)).in_account(&role.account);
+                let why = match self.left.get(&role.arn) {
+                    Some(true) => "which is out of scope too",
+                    Some(false) => "and no manifest imports either of them",
+                    None => "whose manifest does not render it: an IRSA and a cluster render at most one customer managed policy for a role, an EKSNodeGroup and a PodIdentity none",
+                };
+                let out_of_scope = self.left.get(&role.arn) == Some(&true);
+                self.leave(resource, out_of_scope, &format!("{how} {}, {why}", role.name));
             }
         }
-        for policy in &eks.policies {
-            if !self.accounted.contains(&policy.arn) {
-                self.leave(
-                    policy_resource(policy),
-                    true,
-                    "a customer managed policy attached to a role the scan read; no generated manifest renders it",
-                );
-            }
-        }
+
         for provider in &eks.oidc_providers {
-            if !self.accounted.contains(&provider.arn) {
-                self.leave(
-                    provider_resource(provider),
-                    true,
-                    "no scanned cluster has this issuer; its cluster may be gone, or in a region that was not scanned",
-                );
-            }
-        }
-        for key in &eks.keys {
-            if self.accounted.contains(&key.arn) {
+            if self.accounted.contains(&provider.arn) {
                 continue;
             }
-            match self.unowned.remove(&key.arn) {
-                Some(reason) => self.leave(key_resource(key), false, &reason),
-                None => self.leave(key_resource(key), true, "no generated manifest owns it"),
-            }
+            let cluster = eks.clusters.iter().find(|cluster| self.provider(cluster).is_some_and(|its| its.arn == provider.arn));
+            let blocked = cluster.and_then(|cluster| self.blocked.get(cluster.arn.as_str())).cloned();
+            let (out_of_scope, reason) = blocked
+                .or_else(|| Some((false, self.unowned.remove(&provider.arn)?)))
+                .unwrap_or_else(|| {
+                    let gone = "no scanned cluster has this issuer; its cluster may be gone, or in a region that was not scanned";
+                    (true, gone.to_string())
+                });
+            self.leave(provider_resource(provider), out_of_scope, &reason);
         }
     }
 }
