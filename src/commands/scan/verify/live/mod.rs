@@ -554,6 +554,8 @@ mod tests {
     fn a_silence_rule_has_a_live_value_or_says_it_is_not_read() {
         // Set by the synthesizer when the inventory has them; no demo resource does.
         const NOT_IN_THE_DEMO: &[&str] = &[
+            // The Outpost of the demo has no NAT gateway on it.
+            "ec2 EIP customerOwnedIpv4Pool",
             // The resource a flow log is of, by the prefix of its id.
             "ec2 FlowLog eniId",
             "ec2 FlowLog regionalNatGatewayId",

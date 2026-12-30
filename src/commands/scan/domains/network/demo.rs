@@ -174,13 +174,27 @@ impl Site {
             "State": "available",
             "MapPublicIpOnLaunch": public,
             "AssignIpv6AddressOnCreation": false,
+            "MapCustomerOwnedIpOnLaunch": false,
             "DefaultForAz": false,
             "Ipv6CidrBlockAssociationSet": [],
+            "EnableDns64": false,
+            "Ipv6Native": false,
+            "PrivateDnsNameOptionsOnLaunch": {
+                "HostnameType": "ip-name",
+                "EnableResourceNameDnsARecord": false,
+                "EnableResourceNameDnsAAAARecord": false,
+            },
             "Tags": name_tag(name),
         }));
         if !table.is_empty() {
             self.associate(id, table);
         }
+    }
+
+    /// Puts the keys of `answer` over what the answer says of a subnet.
+    pub fn set_subnet(&mut self, id: &str, answer: Value) {
+        let subnet = item(&mut self.subnets, "SubnetId", id).as_object_mut().unwrap();
+        subnet.extend(answer.as_object().unwrap().clone());
     }
 
     /// Associates a subnet with a route table, replacing any association it had.
@@ -681,9 +695,14 @@ fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
 /// What a Network only says when told, each somewhere: tags of every kind
 /// (none at all, AWS's own, the provider's own), public subnets that give no
 /// public IP, a subnet that does not assign from its IPv6 range, dedicated
-/// tenancy, transit gateway attachments (in every private subnet of a layout;
-/// in some of the subnets of a list), and flow logs to S3, to a log group by
-/// name, and to a delivery stream of another account.
+/// tenancy, transit gateway attachments (in every private subnet of a layout,
+/// for traffic that passes an appliance; in some of the subnets of a list, at
+/// its defaults), and flow logs to S3 (as Parquet files by the hour, and at
+/// the defaults), to a log group by name with tags of the instances in it, and
+/// to a delivery stream of another account. Subnets with DNS64, with DNS
+/// records by resource name, on an Outpost rack and on an Outpost server; and
+/// one that has IPv6 addresses only, which a Network does not render, so its
+/// VPC is the one that does not fit.
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -734,6 +753,8 @@ pub fn demo(aws: &mut MemoryAws) {
         "TrafficType": "ALL",
         "LogDestinationType": "s3",
         "LogDestination": "arn:aws:s3:::acme-flow-logs",
+        "DestinationOptions": { "FileFormat": "parquet", "HiveCompatiblePartitions": true, "PerHourPartition": true },
+        "MaxAggregationInterval": 600,
         "FlowLogStatus": "ACTIVE",
         "Tags": [],
     }));
@@ -759,6 +780,10 @@ pub fn demo(aws: &mut MemoryAws) {
     // "edge" has a public IPv6 range from an IPAM pool (`ipam.ipv6Gua`).
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
+    // Its private subnets reach what has IPv4 only through DNS64.
+    for zone in ["a", "b"] {
+        network.set_subnet(&format!("subnet-{EDGE}pri{zone}"), json!({ "EnableDns64": true }));
+    }
 
     // "billing" and "checkout" (below) hand their ranges to planning pools,
     // and every subnet takes its own from those. They have private subnets
@@ -779,6 +804,7 @@ pub fn demo(aws: &mut MemoryAws) {
         "VpcOwnerId": "444444444444",
         "State": "available",
         "SubnetIds": ["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"],
+        "Options": { "ApplianceModeSupport": "enable", "DnsSupport": "enable", "Ipv6Support": "disable" },
         "Tags": [],
     }));
     for zone in ZONES {
@@ -813,6 +839,8 @@ pub fn demo(aws: &mut MemoryAws) {
         "TrafficType": "REJECT",
         "LogDestinationType": "s3",
         "LogDestination": "arn:aws:s3:::acme-flow-logs/shared/",
+        "DestinationOptions": { "FileFormat": "plain-text", "HiveCompatiblePartitions": false, "PerHourPartition": false },
+        "MaxAggregationInterval": 600,
         "FlowLogStatus": "ACTIVE",
         "Tags": name_tag("shared-rejected"),
     }));
@@ -883,6 +911,8 @@ pub fn demo(aws: &mut MemoryAws) {
         "LogDestinationType": "cloud-watch-logs",
         "LogGroupName": "/vpc/data-prod",
         "DeliverLogsPermissionArn": "arn:aws:iam::777777777777:role/flow-logs",
+        "TagFieldSpecifications": [{ "ResourceType": "instance", "TagKeys": ["team", "service"] }],
+        "MaxAggregationInterval": 600,
         "FlowLogStatus": "ACTIVE",
         "Tags": name_tag("data-prod-flow-logs"),
     }));
@@ -892,6 +922,7 @@ pub fn demo(aws: &mut MemoryAws) {
         "TrafficType": "REJECT",
         "LogDestinationType": "kinesis-data-firehose",
         "LogDestination": "arn:aws:firehose:us-east-1:777777777777:deliverystream/rejected-traffic",
+        "MaxAggregationInterval": 600,
         "FlowLogStatus": "ACTIVE",
         "Tags": [],
     }));
@@ -899,7 +930,8 @@ pub fn demo(aws: &mut MemoryAws) {
     // In Europe, a VPC a Network built from an explicit subnets list: a
     // public subnet in zone a only, private ones in a and b, one NAT gateway,
     // and an Amazon-provided IPv6 range each subnet has a /64 of. Only the
-    // subnet in zone b assigns IPv6 addresses on creation.
+    // subnet in zone b assigns IPv6 addresses on creation, and names what is in
+    // it after the instance.
     let mut site = at("777777777777", "eu-west-1");
     site.listed(
         "0e770001",
@@ -909,6 +941,12 @@ pub fn demo(aws: &mut MemoryAws) {
         true,
     );
     site.listed_ipv6("0e770001", "2a05:d018:abc:de", &[("puba", 0, false), ("pria", 1, false), ("prib", 2, true)]);
+    site.set_subnet(
+        "subnet-0e770001prib",
+        json!({ "PrivateDnsNameOptionsOnLaunch": {
+            "HostnameType": "resource-name", "EnableResourceNameDnsARecord": true, "EnableResourceNameDnsAAAARecord": true,
+        } }),
+    );
     done.push(site);
 
     // Storefront Staging: two zones, a name that is not Kubernetes-safe, its
@@ -944,6 +982,7 @@ pub fn demo(aws: &mut MemoryAws) {
         "VpcOwnerId": "999999999999",
         "State": "available",
         "SubnetIds": ["subnet-0a990001pric", "subnet-0a990001dmz", "subnet-0a990001prib"],
+        "Options": { "ApplianceModeSupport": "disable", "DnsSupport": "enable", "Ipv6Support": "disable" },
         "Tags": name_tag("dev-to-core"),
     }));
     done.push(site);
@@ -954,11 +993,29 @@ pub fn demo(aws: &mut MemoryAws) {
     site.route_table("vpc-0e990001", "rtb-0e990001db", "dev-eu-db", "10.91.0.0/16");
     site.add_route("rtb-0e990001db", "DestinationCidrBlock", "10.90.0.0/16", "VpcPeeringConnectionId", "pcx-0e990001");
     site.subnet("vpc-0e990001", "subnet-0e990001prix", "dev-eu-db", "a", "10.91.200.0/24", false, "rtb-0e990001db");
+    // That one is on an Outpost rack, and gives out the Outpost's own
+    // addresses; another is on an Outpost server.
+    let outpost = "arn:aws:outposts:eu-west-1:999999999999:outpost/op-0e99000";
+    site.set_subnet(
+        "subnet-0e990001prix",
+        json!({
+            "OutpostArn": format!("{outpost}1"),
+            "CustomerOwnedIpv4Pool": "ipv4pool-coip-0e990001",
+            "MapCustomerOwnedIpOnLaunch": true,
+        }),
+    );
+    site.set_subnet("subnet-0e990001prib", json!({ "OutpostArn": format!("{outpost}2"), "EnableLniAtDeviceIndex": 1 }));
     done.push(site);
 
-    // Sandbox: only a default VPC.
+    // Sandbox: a default VPC, and in Europe one with a subnet that has no IPv4
+    // addresses at all.
     let mut site = at("121212121212", "us-east-1");
     site.default_vpc("0a1c0001");
+    done.push(site);
+    let mut site = at("121212121212", "eu-west-1");
+    site.listed("0e1c0001", "v6-only", "10.92.0.0/16", &[(false, "a", "10.92.0.0/24")], false);
+    site.listed_ipv6("0e1c0001", "2a05:d018:abc:fe", &[("pria", 0, true)]);
+    site.set_subnet("subnet-0e1c0001pria", json!({ "CidrBlock": null, "Ipv6Native": true, "EnableDns64": true }));
     done.push(site);
 
     // Legacy App: tidy, and as good as any other account's.

@@ -50,6 +50,9 @@
 //! - `Subnet.mapPublicIpOnLaunch`, and `.assignIpv6AddressOnCreation` where
 //!   the layout would turn it on;
 //! - `NATGateway.connectivityType`, `EIP.domain`;
+//! - what no template mentions and the provider would reset, where it is not
+//!   at the value silence means (`domains::network`, `Settings`): of a
+//!   `Subnet`, `TransitGatewayVPCAttachment`, `FlowLog` and `EIP`;
 //! - `TransitGatewayVPCAttachment.subnetIds` (as `subnetIdRefs`, naming the
 //!   subnet resources), `FlowLog.trafficType`, `.logDestinationType`,
 //!   `.logDestination`, `.iamRoleArn` (through `flowLogs.config`, or where
@@ -130,11 +133,21 @@
 //!   with it is not known here, and nothing is stripped on either side.
 //!
 //! # Not read by the scan
-//! - `EIP`: `domain` and `tags` where `ec2 describe-addresses` could not be
-//!   read; the address is then known only as the allocation id its NAT
-//!   gateway holds, and the scan states neither for it.
-//! - `TransitGatewayVPCAttachment`: `subnetIds` where the answer named none
-//!   (the scan adopts no such attachment).
+//! A field is called unread below when AWS always has a value for it and the
+//! answer had none: from an older `aws` CLI, say, or a recording of one. With
+//! the value there, the entry says nothing.
+//! - `EIP`: `domain`, `tags` and `customerOwnedIpv4Pool` where
+//!   `ec2 describe-addresses` could not be read; the address is then known
+//!   only as the allocation id its NAT gateway holds, and the scan states
+//!   none of them for it.
+//! - `Subnet`: `enableDns64`, `ipv6Native` and the two resource-name records.
+//! - `TransitGatewayVPCAttachment`: its three options, and `subnetIds` where
+//!   the answer named none (the scan adopts no such attachment).
+//! - `FlowLog`: `maxAggregationInterval`.
+//! - `NATGateway`: `availabilityZoneAddress` of a regional gateway, which the
+//!   scan does not adopt.
+//! - `VPCEndpointSecurityGroupAssociation`: `replaceDefaultAssociation`, which
+//!   is no property of anything in AWS but an order to the provider.
 //! - `VPCEndpoint`: its policy, IP address type and DNS options. The scan does
 //!   not state them and the package renders none, and the provider then plans
 //!   nothing for them (same file: all three are optional and computed).
@@ -279,6 +292,7 @@ pub(super) const KINDS: &[Kind] = &[
             "unstated:maxAggregationInterval=600",
             "unstated:regionalNatGatewayId",
             "unstated:subnetId",
+            "tagFieldSpecification",
             "unstated:tagFieldSpecification",
             "unstated:trafficType",
             "unstated:transitGatewayAttachmentId",
@@ -341,19 +355,6 @@ pub(super) const KINDS: &[Kind] = &[
             Some(Live { unread: &["replaceDefaultAssociation"], ..live })
         },
     },
-];
-
-/// Fields of `KINDS` whose silence the provider would act on and that the
-/// answers the scan already gets hold, but the inventory does not keep.
-const SUBNET_UNREAD: &[&str] = &[
-    "customerOwnedIpv4Pool",
-    "enableDns64",
-    "enableLniAtDeviceIndex",
-    "enableResourceNameDnsARecordOnLaunch",
-    "enableResourceNameDnsAaaaRecordOnLaunch",
-    "ipv6Native",
-    "mapCustomerOwnedIpOnLaunch",
-    "outpostArn",
 ];
 
 /// The scans a managed resource may live in: those of the region it states.
@@ -473,6 +474,7 @@ fn subnet(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     set(&mut fields, "mapPublicIpOnLaunch", subnet.map_public_ip);
     set(&mut fields, "assignIpv6AddressOnCreation", subnet.assign_ipv6);
     set(&mut fields, "tags", tags(&subnet.tags));
+    fields.extend(subnet.settings.clone());
     if let Some(length) = netmask(&subnet.cidr) {
         set(&mut fields, "ipv4NetmaskLength", length);
     }
@@ -491,7 +493,15 @@ fn subnet(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     Some(Live {
         resource: scan.resource("ec2:subnet", &subnet.id, Some(&subnet.tags)),
         at_provider: Value::Object(fields),
-        unread: SUBNET_UNREAD,
+        // What EC2 says of every subnet. Of the others it says nothing for a
+        // subnet that is not on an Outpost, and the provider reads that as no
+        // value.
+        unread: &[
+            "enableDns64",
+            "enableResourceNameDnsARecordOnLaunch",
+            "enableResourceNameDnsAaaaRecordOnLaunch",
+            "ipv6Native",
+        ],
     })
 }
 
@@ -554,13 +564,16 @@ fn elastic_ip(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
     let address = scan.address(allocation);
     if let Some(address) = address {
         set(&mut fields, "domain", address.domain.as_str());
+        if !address.customer_owned_pool.is_empty() {
+            set(&mut fields, "customerOwnedIpv4Pool", address.customer_owned_pool.as_str());
+        }
         set(&mut fields, "tags", tags(&address.tags));
     }
     Some(Live {
         resource: scan.resource("ec2:elastic-ip", allocation, address.map(|address| &address.tags)),
         at_provider: Value::Object(fields),
-        // An address the read did not list has no domain or tags to state.
-        unread: if address.is_some() { &["customerOwnedIpv4Pool"] } else { &["customerOwnedIpv4Pool", "domain", "tags"] },
+        // An address the read did not list has nothing to state.
+        unread: if address.is_some() { &[] } else { &["customerOwnedIpv4Pool", "domain", "tags"] },
     })
 }
 
@@ -828,19 +841,16 @@ fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, render
     set(&mut fields, "vpcId", attachment.vpc_id.as_str());
     set(&mut fields, "vpcOwnerId", attachment.vpc_owner_id.as_str());
     set(&mut fields, "tags", tags(&attachment.tags));
-    let subnets_known = !attachment.subnet_ids.is_empty();
-    if subnets_known {
+    fields.extend(attachment.settings.clone());
+    if !attachment.subnet_ids.is_empty() {
         set(&mut fields, "subnetIds", json!(attachment.subnet_ids));
     }
     Some(Live {
         resource: scan.resource("ec2:transit-gateway-vpc-attachment", &attachment.id, Some(&attachment.tags)),
         at_provider: Value::Object(fields),
-        // An attachment is in at least one subnet: none means none was read.
-        unread: if subnets_known {
-            &["applianceModeSupport", "dnsSupport", "ipv6Support"]
-        } else {
-            &["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"]
-        },
+        // EC2 says all of these of every attachment, and one is in at least
+        // one subnet: none means none was read.
+        unread: &["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"],
     })
 }
 
@@ -881,14 +891,14 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     if let Some(seconds) = flow_log.aggregation_interval {
         set(&mut fields, "maxAggregationInterval", seconds);
     }
+    fields.extend(flow_log.settings.clone());
     Some(Live {
         resource: scan.resource("ec2:flow-log", &flow_log.id, Some(&flow_log.tags)),
         at_provider: Value::Object(fields),
-        unread: if flow_log.aggregation_interval.is_some() {
-            &["destinationOptions", "tagFieldSpecification"]
-        } else {
-            &["destinationOptions", "maxAggregationInterval", "tagFieldSpecification"]
-        },
+        // EC2 says the interval of every flow log. File options and tag fields
+        // it says only of one that has them, and the provider reads none as no
+        // value.
+        unread: &["maxAggregationInterval"],
     })
 }
 
@@ -896,8 +906,9 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
 mod tests {
     use super::*;
     use crate::commands::scan::core::{Disposition, Resource};
+    use crate::commands::scan::verify::compare::{differences, Why};
     use crate::commands::scan::verify::live::kind_of;
-    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, Status};
+    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
 
     fn in_region(region: &str) -> Value {
         json!({ "spec": { "forProvider": { "region": region } } })
@@ -1015,9 +1026,52 @@ mod tests {
                 "ipv6CidrBlock": "fd7a:c3e0:1210:1200::/64",
                 "mapPublicIpOnLaunch": false,
                 "assignIpv6AddressOnCreation": true,
+                "enableDns64": false,
+                "enableResourceNameDnsARecordOnLaunch": false,
+                "enableResourceNameDnsAaaaRecordOnLaunch": false,
+                "ipv6Native": false,
+                "mapCustomerOwnedIpOnLaunch": false,
                 "tags": { "Name": "platform-private-a", "ipam": "acme" },
             })
         );
+        let on_the_outpost = subnet(&result.inventory, "subnet-0e990001prix", &in_region("eu-west-1")).unwrap().at_provider;
+        assert_eq!(on_the_outpost["outpostArn"], "arn:aws:outposts:eu-west-1:999999999999:outpost/op-0e990001");
+        assert_eq!(on_the_outpost["customerOwnedIpv4Pool"], "ipv4pool-coip-0e990001");
+        assert_eq!(on_the_outpost["mapCustomerOwnedIpOnLaunch"], true);
+        let native = subnet(&result.inventory, "subnet-0e1c0001pria", &in_region("eu-west-1")).unwrap().at_provider;
+        assert_eq!((&native["ipv6Native"], &native["enableDns64"]), (&json!(true), &json!(true)));
+    }
+
+    /// An answer from before EC2, or the `aws` that asked, had a setting: it is
+    /// not known, which is not the same as off. What EC2 leaves out when there
+    /// is none is none.
+    #[test]
+    fn a_setting_the_answer_did_not_have_is_unread_where_ec2_always_says_it() {
+        let mut result = demo();
+        for scan in &mut result.inventory.network.regions {
+            scan.subnets.iter_mut().for_each(|subnet| subnet.settings.clear());
+            scan.transit_gateway_attachments.iter_mut().for_each(|attachment| attachment.settings.clear());
+            for flow_log in &mut scan.flow_logs {
+                flow_log.settings.clear();
+                flow_log.aggregation_interval = None;
+            }
+        }
+        for (kind, id, wanted) in [
+            ("Subnet", "subnet-0a440001pria", vec!["enableDns64", "enableResourceNameDnsARecordOnLaunch", "enableResourceNameDnsAaaaRecordOnLaunch", "ipv6Native"]),
+            ("TransitGatewayVPCAttachment", "tgw-attach-0a440001", vec!["applianceModeSupport", "dnsSupport", "ipv6Support"]),
+            ("FlowLog", "fl-0a770001", vec!["maxAggregationInterval"]),
+        ] {
+            let known = kind_of(GROUP, kind).unwrap();
+            let live = (known.live)(&result.inventory, id, &in_region("us-east-1")).unwrap();
+            // Rendered with everything the scan does know.
+            let rendered = live.at_provider.clone();
+            let found: Vec<_> = differences(&rendered, &live, known.sets)
+                .into_iter()
+                .map(|difference| (difference.path, difference.why))
+                .collect();
+            let wanted: Vec<_> = wanted.into_iter().map(|field| (format!("spec.forProvider.{field}"), Why::NotRead)).collect();
+            assert_eq!(found, wanted, "{kind}");
+        }
     }
 
     #[test]
@@ -1065,7 +1119,14 @@ mod tests {
         assert_eq!(live.at_provider["id"], "eipalloc-0a440002a");
         assert_eq!(live.at_provider["domain"], "vpc");
         assert!(live.at_provider["tags"].is_object());
-        assert_eq!(live.unread, ["customerOwnedIpv4Pool"]);
+        assert!(live.unread.is_empty());
+        for scan in &mut result.inventory.network.regions {
+            for address in scan.addresses.iter_mut().flatten() {
+                address.customer_owned_pool = "ipv4pool-coip-1".to_string();
+            }
+        }
+        let live = elastic_ip(&result.inventory, "eipalloc-0a440002a", &region).unwrap();
+        assert_eq!(live.at_provider["customerOwnedIpv4Pool"], "ipv4pool-coip-1");
 
         // The read failed: the address is still its NAT gateway's, and what
         // the templates set on it is reported as not read.
@@ -1194,11 +1255,12 @@ mod tests {
                 "vpcId": "vpc-0a440001",
                 "vpcOwnerId": "444444444444",
                 "subnetIds": ["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"],
+                "applianceModeSupport": "enable",
+                "dnsSupport": "enable",
+                "ipv6Support": "disable",
                 "tags": {},
             })
         );
-        // `Options` of the answer the scan reads, which it does not keep.
-        assert_eq!(live.unread, ["applianceModeSupport", "dnsSupport", "ipv6Support"]);
 
         // An answer that named no subnet: not stated as "in none".
         for scan in &mut result.inventory.network.regions {
@@ -1208,7 +1270,7 @@ mod tests {
         }
         let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
         assert!(live.at_provider.get("subnetIds").is_none());
-        assert_eq!(live.unread, ["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"]);
+        assert!(live.unread.contains(&"subnetIds"));
     }
 
     #[test]
@@ -1227,11 +1289,11 @@ mod tests {
                 "trafficType": "ALL",
                 "logDestinationType": "s3",
                 "logDestination": "arn:aws:s3:::acme-flow-logs",
+                "destinationOptions": { "fileFormat": "parquet", "hiveCompatiblePartitions": true, "perHourPartition": true },
+                "maxAggregationInterval": 600,
                 "tags": {},
             })
         );
-        // This answer did not say the interval either.
-        assert_eq!(to_s3.unread, ["destinationOptions", "maxAggregationInterval", "tagFieldSpecification"]);
 
         // Made by log group name: AWS lists no ARN, and the provider reports
         // the ARN of that group.
@@ -1251,6 +1313,12 @@ mod tests {
         );
         assert_eq!(to_logs.at_provider["iamRoleArn"], "arn:aws:iam::777777777777:role/flow-logs");
         assert_eq!(to_logs.at_provider["tags"], json!({ "Name": "data-prod-flow-logs" }));
+        assert_eq!(
+            to_logs.at_provider["tagFieldSpecification"],
+            json!([{ "resourceType": "instance", "tagKeys": ["team", "service"] }])
+        );
+        // One to a log group has no files.
+        assert!(to_logs.at_provider.get("destinationOptions").is_none());
 
         // To a delivery stream of another account, every minute.
         let to_stream = flow_log(inventory, "fl-0e440001", &in_region("eu-west-1")).unwrap();
@@ -1324,11 +1392,20 @@ mod tests {
     //
     // Nothing stands between the demo's networks and a plan with no change:
     // every resource the package renders for them is found live and is the
-    // same in every field compared; nothing rendered would be created;
-    // nothing adopted is left without an import.
+    // same in every field compared, those it leaves out included; nothing
+    // rendered would be created; nothing adopted is left without an import.
+    // All but one: see `NOT_STATED`.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn rendered_networks_are_exactly_what_is_live() {
+        // The package does not state `replaceDefaultAssociation`
+        // (`008-state-network-routing.yaml.gotmpl`, `$endpoint.securityGroupIds`)
+        // and has no `forProvider` for it, so what the provider would make of
+        // the silence stands: see the kind's rules. Once it does, this fails,
+        // and the line goes.
+        const NOT_STATED: &[&str] = &[
+            "Network/data-prod > VPCEndpointSecurityGroupAssociation/data-prod-endpoint-ecr-api.sg-0a770001ecr: AdoptedWithDifferences 1 fields are not known to stay as they are live [\"spec.forProvider.replaceDefaultAssociation is NotRead (rendered null, live None)\"]",
+        ];
         let report = plan_of(&demo(), &["Network", "Foundation"]);
         // The Foundation composes other domains' XRs too; theirs to assert on.
         for xr in report.xrs.iter().filter(|xr| xr.xr.starts_with("Network/")) {
@@ -1346,10 +1423,9 @@ mod tests {
             let label = format!("{} > {}/{}", resource.owner, resource.kind, resource.name);
             assert!(kind_of(GROUP, &resource.kind).is_some(), "{label} is not registered");
             assert!(resource.live.is_some(), "{label}: {:?} {}", resource.status, resource.detail);
-            let differences = known_differences(resource);
-            let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
-            if !adopted || !differences.is_empty() {
-                let differences: Vec<String> = differences
+            if resource.status != Status::AdoptedExact {
+                let differences: Vec<String> = resource
+                    .differences
                     .iter()
                     .map(|difference| {
                         format!(
@@ -1361,7 +1437,7 @@ mod tests {
                 inexact.push(format!("{label}: {:?} {} {differences:?}", resource.status, resource.detail));
             }
         }
-        assert_eq!(inexact, Vec::<String>::new());
+        assert_eq!(inexact, NOT_STATED);
         for kind in [
             "VPC",
             "Subnet",
@@ -1511,10 +1587,10 @@ mod tests {
             .into_iter()
             .filter(|resource| resource.status != Status::OutsideAws)
             .map(|resource| {
-                let paths: Vec<&str> = known_differences(resource).iter().map(|difference| difference.path.as_str()).collect();
+                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
                 (resource.external_name.as_deref().unwrap_or_default(), resource.status, paths)
             })
-            .filter(|(_, status, paths)| !(paths.is_empty() && matches!(status, Status::AdoptedExact | Status::AdoptedWithDifferences)))
+            .filter(|(_, status, _)| *status != Status::AdoptedExact)
             .collect();
         wrong.sort_by_key(|(id, _, _)| *id);
         assert_eq!(

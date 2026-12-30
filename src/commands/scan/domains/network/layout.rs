@@ -20,7 +20,9 @@
 //! replaces that field whole. The scan states with it what a template
 //! otherwise fixes: every resource's complete tag map (`tags`; without it
 //! the package stamps `Name`, `hops.ops.com.ai/*`, `kubernetes.io/role/*`
-//! and `spec.tags`), and the settings named in rules 1, 5, 6 and 11.
+//! and `spec.tags`), and the settings named in rules 1, 5, 6 and 11; and what
+//! no template mentions, where it is not at its default (`stated_settings` in
+//! `mod.rs`).
 //!
 //! What the layout form renders. `i` is the position of a zone in the zone
 //! letters sorted alphabetically, `o1.o2` the first two octets of the VPC
@@ -117,7 +119,8 @@
 //!     `enabled` (branch only) (008, 91). The rest is said in its
 //!     `forProvider`: the role of a flow log to S3, that the first one goes to
 //!     a delivery stream ([`flow_log_config`]), the
-//!     role of another account it delivers to (`deliverCrossAccountRole`), and
+//!     role of another account it delivers to (`deliverCrossAccountRole`),
+//!     its file options and tag fields, and
 //!     `maxAggregationInterval`. That last one always, when it was read:
 //!     unstated, the provider takes 600 seconds (`vpc_flow_log.go`, a schema
 //!     default on a field that forces a new resource) and would replace a flow
@@ -215,7 +218,7 @@
 //! without an IPv4 one.
 
 use super::pools::{Holder, Pools, Source};
-use super::{Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
+use super::{stated_settings, Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
@@ -1018,6 +1021,7 @@ pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog, first: bool) -> Re
     if let Some(seconds) = flow_log.aggregation_interval {
         for_provider.insert("maxAggregationInterval".to_string(), json!(seconds));
     }
+    for_provider.extend(stated_settings(&flow_log.settings));
     Ok((config, for_provider))
 }
 

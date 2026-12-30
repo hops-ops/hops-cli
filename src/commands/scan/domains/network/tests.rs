@@ -3356,6 +3356,123 @@ fn nat_in_a_listed_network_follows_the_public_subnets() {
     assert_eq!(counts(&result).1, 0);
 }
 
+/// The pieces of `outpost`, below, whose settings no template mentions.
+fn settings_of(spec: &Value) -> [Value; 5] {
+    let subnet = |id: &str| -> Value {
+        match spec["subnets"].as_array() {
+            Some(subnets) => subnets.iter().find(|subnet| subnet["externalName"] == id).unwrap()["forProvider"].clone(),
+            None => {
+                let names = spec["subnetLayout"]["externalNames"].as_object().unwrap();
+                let (key, _) = names.iter().find(|(_, name)| *name == id).unwrap();
+                spec["subnetLayout"]["forProvider"][key].clone()
+            }
+        }
+    };
+    [
+        subnet("subnet-1pria"),
+        subnet("subnet-1prib"),
+        spec["nat"]["eipForProvider"]["a"].clone(),
+        spec["transitGateway"]["forProvider"].clone(),
+        spec["flowLogs"]["forProvider"].clone(),
+    ]
+}
+
+/// What a spec leaves out the provider turns off or resets, so a setting that
+/// is not at that value is stated, and one that is goes unsaid: the network of
+/// a VPC at its defaults is the one written before the scan read any of this.
+#[test]
+fn settings_no_template_mentions_are_stated_unless_silence_means_the_same() {
+    let outpost = |listed: bool, answers: &dyn Fn(&mut Site)| -> ScanResult {
+        with(&|site| {
+            site.attachments.push(json!({
+                "TransitGatewayAttachmentId": "tgw-attach-1", "TransitGatewayId": "tgw-1", "VpcId": "vpc-1", "VpcOwnerId": ACCOUNT,
+                "State": "available", "SubnetIds": ["subnet-1pria"], "Tags": [],
+            }));
+            site.flow_logs.push(json!({
+                "FlowLogId": "fl-1", "ResourceId": "vpc-1", "TrafficType": "ALL", "LogDestinationType": "s3",
+                "LogDestination": "arn:aws:s3:::logs", "Tags": [],
+            }));
+            if listed {
+                site.set_subnet("subnet-1pria", json!({ "CidrBlock": "10.9.200.0/24" }));
+            }
+            answers(site);
+        })
+    };
+    let spec = |result: &ScanResult, listed: bool| match listed {
+        true => own_network(result, "main").document["spec"].clone(),
+        false => network(result, "main"),
+    };
+    // Answers of an `aws` that knows none of the settings.
+    let untold = |site: &mut Site| {
+        for subnet in &mut site.subnets {
+            for key in ["EnableDns64", "Ipv6Native", "PrivateDnsNameOptionsOnLaunch", "MapCustomerOwnedIpOnLaunch"] {
+                subnet.as_object_mut().unwrap().remove(key);
+            }
+        }
+    };
+    let at_defaults = |site: &mut Site| {
+        item(&mut site.attachments, "TransitGatewayAttachmentId", "tgw-attach-1")["Options"] =
+            json!({ "ApplianceModeSupport": "disable", "DnsSupport": "enable", "Ipv6Support": "disable" });
+        let flow_log = item(&mut site.flow_logs, "FlowLogId", "fl-1");
+        flow_log["DestinationOptions"] =
+            json!({ "FileFormat": "plain-text", "HiveCompatiblePartitions": false, "PerHourPartition": false });
+        flow_log["TagFieldSpecifications"] = json!([]);
+    };
+    let changed = |site: &mut Site| {
+        site.set_subnet(
+            "subnet-1pria",
+            json!({
+                "CustomerOwnedIpv4Pool": "ipv4pool-coip-1", "MapCustomerOwnedIpOnLaunch": true,
+                "OutpostArn": "arn:aws:outposts:us-east-1:100000000001:outpost/op-1",
+            }),
+        );
+        site.set_subnet(
+            "subnet-1prib",
+            json!({
+                "EnableDns64": true, "EnableLniAtDeviceIndex": 1, "Ipv6Native": true,
+                "PrivateDnsNameOptionsOnLaunch": { "EnableResourceNameDnsARecord": true, "EnableResourceNameDnsAAAARecord": true },
+            }),
+        );
+        item(&mut site.addresses, "AllocationId", "eipalloc-1a")["CustomerOwnedIpv4Pool"] = json!("ipv4pool-coip-1");
+        item(&mut site.attachments, "TransitGatewayAttachmentId", "tgw-attach-1")["Options"] =
+            json!({ "ApplianceModeSupport": "enable", "DnsSupport": "disable", "Ipv6Support": "enable" });
+        let flow_log = item(&mut site.flow_logs, "FlowLogId", "fl-1");
+        flow_log["DestinationOptions"] =
+            json!({ "FileFormat": "parquet", "HiveCompatiblePartitions": false, "PerHourPartition": true });
+        flow_log["TagFieldSpecifications"] = json!([{ "ResourceType": "instance", "TagKeys": ["team"] }]);
+    };
+    for listed in [false, true] {
+        let before = outpost(listed, &untold);
+        clean(&before);
+        assert_eq!(outcome(&outpost(listed, &at_defaults)), outcome(&before));
+
+        let result = outpost(listed, &changed);
+        clean(&result);
+        assert_eq!(counts(&result), counts(&before));
+        // Each states what it stated before, and the settings with it.
+        let mut wanted = settings_of(&spec(&before, listed));
+        for (settings, more) in wanted.iter_mut().zip([
+            json!({
+                "customerOwnedIpv4Pool": "ipv4pool-coip-1", "mapCustomerOwnedIpOnLaunch": true,
+                "outpostArn": "arn:aws:outposts:us-east-1:100000000001:outpost/op-1",
+            }),
+            json!({
+                "enableDns64": true, "enableLniAtDeviceIndex": 1, "ipv6Native": true,
+                "enableResourceNameDnsARecordOnLaunch": true, "enableResourceNameDnsAaaaRecordOnLaunch": true,
+            }),
+            json!({ "customerOwnedIpv4Pool": "ipv4pool-coip-1" }),
+            json!({ "applianceModeSupport": "enable", "dnsSupport": "disable", "ipv6Support": "enable" }),
+            json!({
+                "destinationOptions": { "fileFormat": "parquet", "hiveCompatiblePartitions": false, "perHourPartition": true },
+                "tagFieldSpecification": [{ "resourceType": "instance", "tagKeys": ["team"] }],
+            }),
+        ]) {
+            settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        }
+        assert_eq!(settings_of(&spec(&result, listed)), wanted);
+    }
+}
+
 #[test]
 fn a_network_of_its_own_never_takes_the_name_of_one_the_foundation_renders() {
     let mut site = site();
@@ -3625,7 +3742,12 @@ fn demo_networks_are_adopted_or_explained() {
             "externalName": "fl-0e330001",
             "managementPolicies": ["Observe"],
             "config": { "destination": "s3", "logDestinationArn": "arn:aws:s3:::acme-flow-logs", "trafficType": "ALL" },
-            "forProvider": { "tags": {} },
+            // Its files are not the plain text ones of the default.
+            "forProvider": {
+                "destinationOptions": { "fileFormat": "parquet", "hiveCompatiblePartitions": true, "perHourPartition": true },
+                "maxAggregationInterval": 600,
+                "tags": {},
+            },
         })
     );
 
@@ -3664,7 +3786,14 @@ fn demo_networks_are_adopted_or_explained() {
             "trafficType": "ALL",
         })
     );
-    assert_eq!(data["flowLogs"]["forProvider"], json!({ "tags": { "Name": "data-prod-flow-logs" } }));
+    assert_eq!(
+        data["flowLogs"]["forProvider"],
+        json!({
+            "maxAggregationInterval": 600,
+            "tagFieldSpecification": [{ "resourceType": "instance", "tagKeys": ["team", "service"] }],
+            "tags": { "Name": "data-prod-flow-logs" },
+        })
+    );
     // The second goes to a delivery stream, and there are VPC endpoints for S3
     // on the private route tables and for ECR in two private subnets. The
     // Foundation has no place for any of these, so this VPC is a Network of
@@ -3680,7 +3809,7 @@ fn demo_networks_are_adopted_or_explained() {
                 "logDestinationArn": "arn:aws:firehose:us-east-1:777777777777:deliverystream/rejected-traffic",
                 "trafficType": "REJECT",
             },
-            "forProvider": { "tags": {} },
+            "forProvider": { "maxAggregationInterval": 600, "tags": {} },
         }])
     );
     assert_eq!(
@@ -3736,6 +3865,7 @@ fn demo_networks_are_adopted_or_explained() {
             "managementPolicies": ["Observe"],
             "config": { "tgwId": "tgw-0a440001" },
             "forProvider": {
+                "applianceModeSupport": "enable",
                 "subnetIdRefs": [
                     { "name": "acme-core-private-a" },
                     { "name": "acme-core-private-b" },
@@ -3859,6 +3989,8 @@ fn demo_networks_are_adopted_or_explained() {
     );
     assert_eq!(edge["subnetLayout"]["availabilityZones"], json!(["a", "b"]));
     assert_eq!(edge["subnetLayout"]["externalNames"]["private-b"], "subnet-0a440003prib");
+    assert_eq!(edge["subnetLayout"]["forProvider"]["private-b"]["enableDns64"], true);
+    assert!(edge["subnetLayout"]["forProvider"]["public-b"].get("enableDns64").is_none());
     assert!(edge.get("subnets").is_none());
     assert_eq!(adopted_at(&result, "eigw-0a440003"), "spec.networks[edge].egressOnlyInternetGateway.externalName");
     // A second public subnet in zone a, which the attachment is in: named as
@@ -3927,7 +4059,8 @@ fn demo_networks_are_adopted_or_explained() {
                 "logDestinationArn": "arn:aws:s3:::acme-flow-logs/shared/",
                 "trafficType": "REJECT",
             },
-            "forProvider": { "tags": { "Name": "shared-rejected" } },
+            // Its file options are the defaults, and go without saying.
+            "forProvider": { "maxAggregationInterval": 600, "tags": { "Name": "shared-rejected" } },
         })
     );
 
@@ -3948,6 +4081,7 @@ fn demo_networks_are_adopted_or_explained() {
 
     for (vpc, wanted) in [
         ("vpc-0a150001", "is in account 151515151515, which is not one of the Foundation's accounts"),
+        ("vpc-0e1c0001", "private subnet subnet-0e1c0001pria has no IPv4 range, and a Network renders nothing for a listed subnet without one"),
     ] {
         let reason = misfit(&result, vpc);
         assert!(reason.contains(wanted), "{vpc}: {reason}");
@@ -3971,8 +4105,9 @@ fn demo_networks_are_adopted_or_explained() {
     // core (eu) 16, storefront-prod 24, staging 15, edge 14, legacy-app 20,
     // checkout 8, billing 5; and on their own analytics 14, data-prod 25,
     // dev 23, dev-eu 18, shared 21. Planning pools are the IPAM domain's to
-    // count. Left: Partner Lab's VPC and the route table nobody uses.
-    assert_eq!(counts(&result), (293, 2, 33));
+    // count. Left: Partner Lab's VPC, the route table nobody uses, and the VPC
+    // with the IPv6-only subnet with its 4 pieces.
+    assert_eq!(counts(&result), (293, 7, 34));
 }
 
 #[test]
@@ -3989,7 +4124,7 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
     // "platform" with its 20 pieces, "edge" with its 13, "checkout" with its
     // 7 and "billing" with its 4 are misfits now.
-    assert_eq!(counts(&result), (245, 50, 33));
+    assert_eq!(counts(&result), (245, 55, 34));
 }
 
 #[test]
@@ -4004,7 +4139,7 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (293, 2, 33));
+    assert_eq!(counts(&replayed), (293, 7, 34));
     assert_eq!(standalone(&replayed).len(), 5);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();

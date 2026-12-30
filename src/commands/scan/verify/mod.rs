@@ -526,9 +526,15 @@ mod tests {
         let flow_log = |name: &str, for_provider: Value| {
             in_data("ec2.aws.m.upbound.io", "FlowLog", name, Some("fl-0e440001"), json!(["Observe"]), for_provider)
         };
-        let report = check_fixed(&demo(), vec![
+        // And a subnet whose answer is from before EC2 had DNS64.
+        let mut result = demo();
+        for scan in &mut result.inventory.network.regions {
+            scan.subnets.iter_mut().for_each(|subnet| subnet.settings.clear());
+        }
+        let report = check_fixed(&result, vec![
             flow_log("silent", json!({ "region": "eu-west-1" })),
             flow_log("stated", json!({ "region": "eu-west-1", "maxAggregationInterval": 60 })),
+            in_data("ec2.aws.m.upbound.io", "Subnet", "untold", Some("subnet-0e770001pria"), json!(["Observe"]), json!({ "region": "eu-west-1" })),
         ]);
         let interval = |name: &str| {
             let found = &resource_of(&report, name).differences;
@@ -545,7 +551,7 @@ mod tests {
             markdown.contains("| `FlowLog` | `spec.forProvider.maxAggregationInterval` | 1 | `silent` | not set: the provider would plan `600` | `60` |"),
             "{markdown}"
         );
-        assert!(markdown.contains("| `spec.forProvider.destinationOptions` | 2 | `silent` | not set: the provider would plan no value | not read by the scan |"), "{markdown}");
+        assert!(markdown.contains("| `spec.forProvider.enableDns64` | 1 | `untold` | not set: the provider would plan no value | not read by the scan |"), "{markdown}");
         assert_eq!(report.headline.exact, 0);
     }
 

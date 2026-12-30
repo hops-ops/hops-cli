@@ -81,6 +81,9 @@
 //!   `domain`.
 //! - `flowLogs.forProvider` and that of each of `additionalFlowLogs`: what the
 //!   `config` next to it has no word for (`layout.rs`, rule 14).
+//! - On a subnet, the transit gateway attachment, a flow log and an elastic
+//!   IP: each of their [`Settings`] that is not at its default. The package
+//!   renders nothing for these.
 //!
 //! Routes and secondary IPv4 ranges have no tags in AWS and nothing else to
 //! state.
@@ -232,13 +235,17 @@
 //!   Foundation names its networks' XRs `<foundation>-<network>` (read from
 //!   the Foundation package).
 //! - `describe-vpcs` gives `InstanceTenancy`; for a VPC without it no
-//!   tenancy is stated. Other settings of a VPC or subnet that the package's
-//!   templates do not set are not read and so not stated or checked: a VPC's
-//!   network address usage metrics, a subnet's DNS64, resource-name DNS
-//!   records and private DNS hostname type, a flow log's log format and the
-//!   file options of one to S3 (the provider plans nothing for these two when
-//!   they are not stated: `vpc_flow_log.go`, `log_format` is computed and
-//!   `destination_options` suppresses a missing block).
+//!   tenancy is stated. Not read, and so neither stated nor checked: a VPC's
+//!   network address usage metrics, a subnet's private DNS hostname type and
+//!   a flow log's log format. The provider plans nothing for these when a spec
+//!   leaves them out (each is optional and computed).
+//! - Settings a template never mentions, but that the provider turns off or
+//!   resets when a spec leaves them out ([`Settings`]): a subnet's DNS64,
+//!   resource-name DNS records, IPv6-only and Outpost settings, a transit
+//!   gateway attachment's three options, a flow log's file options and tag
+//!   fields, an elastic IP's customer-owned pool. Each is stated only where it
+//!   is not what silence means anyway ([`stated_settings`]), so a resource at
+//!   its defaults is written as it was before the scan knew of them.
 //! - `describe-transit-gateway-vpc-attachments` gives `SubnetIds` and
 //!   `State`, and
 //!   `describe-flow-logs` gives `TrafficType`, `LogDestinationType`,
@@ -304,6 +311,11 @@ pub const OPERATIONS: &[(&str, &str)] = &[
 ];
 
 pub type Tags = BTreeMap<String, String>;
+
+/// Settings of a resource by the provider's name for them, each as AWS
+/// answered it. One the answer did not have is not here: an older `aws` CLI
+/// leaves out what it does not know of, and so does an older recording.
+pub type Settings = Map<String, Value>;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Inventory {
@@ -388,6 +400,9 @@ pub struct Subnet {
     pub ipv6_cidrs: Vec<String>,
     pub map_public_ip: bool,
     pub assign_ipv6: bool,
+    /// [`SUBNET_SETTINGS`].
+    #[serde(default)]
+    pub settings: Settings,
     pub tags: Tags,
 }
 
@@ -453,6 +468,9 @@ pub struct Address {
     pub allocation_id: String,
     /// `vpc` for every address made since EC2-Classic went away.
     pub domain: String,
+    /// The pool of an Outpost's own addresses it is from. Empty for any other.
+    #[serde(default)]
+    pub customer_owned_pool: String,
     pub tags: Tags,
 }
 
@@ -502,6 +520,9 @@ pub struct TransitGatewayAttachment {
     /// `available`, `pendingAcceptance`, `failed`, and so on.
     #[serde(default)]
     pub state: String,
+    /// [`ATTACHMENT_SETTINGS`].
+    #[serde(default)]
+    pub settings: Settings,
     pub tags: Tags,
 }
 
@@ -535,6 +556,9 @@ pub struct FlowLog {
     /// `None` when the answer did not say.
     #[serde(default)]
     pub aggregation_interval: Option<u64>,
+    /// `destinationOptions` and `tagFieldSpecification`, where it has any.
+    #[serde(default)]
+    pub settings: Settings,
     pub tags: Tags,
 }
 
@@ -665,6 +689,84 @@ fn parse_vpc(value: &Value) -> Vpc {
     }
 }
 
+/// Where `describe-subnets` holds each setting of a subnet, as the provider
+/// reads it (`internal/service/ec2/vpc_subnet.go:794-833`).
+const SUBNET_SETTINGS: &[(&str, &str)] = &[
+    ("/CustomerOwnedIpv4Pool", "customerOwnedIpv4Pool"),
+    ("/EnableDns64", "enableDns64"),
+    ("/EnableLniAtDeviceIndex", "enableLniAtDeviceIndex"),
+    ("/Ipv6Native", "ipv6Native"),
+    ("/MapCustomerOwnedIpOnLaunch", "mapCustomerOwnedIpOnLaunch"),
+    ("/OutpostArn", "outpostArn"),
+    ("/PrivateDnsNameOptionsOnLaunch/EnableResourceNameDnsARecord", "enableResourceNameDnsARecordOnLaunch"),
+    ("/PrivateDnsNameOptionsOnLaunch/EnableResourceNameDnsAAAARecord", "enableResourceNameDnsAaaaRecordOnLaunch"),
+];
+
+/// The same for `describe-transit-gateway-vpc-attachments`
+/// (`transitgateway_vpc_attachment.go:229-234`).
+const ATTACHMENT_SETTINGS: &[(&str, &str)] = &[
+    ("/Options/ApplianceModeSupport", "applianceModeSupport"),
+    ("/Options/DnsSupport", "dnsSupport"),
+    ("/Options/Ipv6Support", "ipv6Support"),
+];
+
+fn settings(answer: &Value, fields: &[(&str, &str)]) -> Settings {
+    fields
+        .iter()
+        .filter_map(|(at, field)| {
+            let value = answer.pointer(at).filter(|value| !value.is_null())?;
+            Some((field.to_string(), value.clone()))
+        })
+        .collect()
+}
+
+/// The settings of a flow log (`vpc_flow_log.go:328-347`, flattened at
+/// `:428-489`). Only one to S3 has file options.
+fn flow_log_settings(answer: &Value) -> Settings {
+    let mut settings = Settings::new();
+    let options = &answer["DestinationOptions"];
+    if options.is_object() {
+        let on = |key: &str| options[key].as_bool().unwrap_or(false);
+        settings.insert(
+            "destinationOptions".to_string(),
+            json!({
+                "fileFormat": text(options, "FileFormat"),
+                "hiveCompatiblePartitions": on("HiveCompatiblePartitions"),
+                "perHourPartition": on("PerHourPartition"),
+            }),
+        );
+    }
+    let fields: Vec<Value> = list(answer, "TagFieldSpecifications")
+        .iter()
+        .map(|field| json!({ "resourceType": field["ResourceType"], "tagKeys": field["TagKeys"] }))
+        .collect();
+    if !fields.is_empty() {
+        settings.insert("tagFieldSpecification".to_string(), Value::Array(fields));
+    }
+    settings
+}
+
+/// The settings a network has to state: those that are not what the provider
+/// makes of a spec without them. That is off, zero or nothing but for the
+/// ones named here (the `Default` of each schema; the `unstated:` rules of
+/// `verify/live/network.rs` say the same to the plan check).
+fn stated_settings(settings: &Settings) -> Settings {
+    let silence = |field: &str| match field {
+        "applianceModeSupport" | "ipv6Support" => json!("disable"),
+        "dnsSupport" => json!("enable"),
+        "destinationOptions" => {
+            json!({ "fileFormat": "plain-text", "hiveCompatiblePartitions": false, "perHourPartition": false })
+        }
+        _ => Value::Null,
+    };
+    let nothing = |value: &Value| [json!(false), json!(0), json!("")].contains(value);
+    settings
+        .iter()
+        .filter(|(field, value)| !nothing(value) && **value != silence(field))
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect()
+}
+
 fn parse_subnet(value: &Value) -> Subnet {
     Subnet {
         id: text(value, "SubnetId"),
@@ -680,6 +782,7 @@ fn parse_subnet(value: &Value) -> Subnet {
             .collect(),
         map_public_ip: value["MapPublicIpOnLaunch"].as_bool().unwrap_or(false),
         assign_ipv6: value["AssignIpv6AddressOnCreation"].as_bool().unwrap_or(false),
+        settings: settings(value, SUBNET_SETTINGS),
         tags: tags(value),
     }
 }
@@ -858,6 +961,7 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
             .map(|address| Address {
                 allocation_id: text(address, "AllocationId"),
                 domain: text(address, "Domain"),
+                customer_owned_pool: text(address, "CustomerOwnedIpv4Pool"),
                 tags: tags(address),
             })
             .collect()
@@ -909,6 +1013,7 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
             vpc_owner_id: text(attachment, "VpcOwnerId"),
             subnet_ids,
             state: text(attachment, "State"),
+            settings: settings(attachment, ATTACHMENT_SETTINGS),
             tags: tags(attachment),
         }
     })
@@ -925,6 +1030,7 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
             role_arn: text(flow_log, "DeliverLogsPermissionArn"),
             cross_account_role_arn: text(flow_log, "DeliverCrossAccountRole"),
             aggregation_interval: flow_log["MaxAggregationInterval"].as_u64(),
+            settings: flow_log_settings(flow_log),
             tags: tags(flow_log),
         })
         .collect();
@@ -1284,10 +1390,9 @@ fn adopt<'a>(
         subnet_resources.insert(&subnet.id, format!("{rendered_as}-{key}"));
         // Whether instances get a public IP is the subnet's own setting, said
         // whatever its tier (rule 5).
-        let mut settings = json!({
-            "mapPublicIpOnLaunch": subnet.map_public_ip,
-            "tags": stated_tags(&subnet.tags),
-        });
+        let mut settings = stated_settings(&subnet.settings);
+        settings.insert("mapPublicIpOnLaunch".to_string(), json!(subnet.map_public_ip));
+        settings.insert("tags".to_string(), stated_tags(&subnet.tags));
         // Associations are imported under `<tier>-<zone>`; a further subnet of
         // a tier in a zone under its own name (`layout.rs`, L7).
         let mut association_key = key.clone();
@@ -1313,18 +1418,18 @@ fn adopt<'a>(
                 let field = plan.ipv6.listed_field();
                 listing["ipv6"] = json!({ field: cidr, "assignAddressOnCreation": subnet.assign_ipv6 });
             }
-            listing["forProvider"] = settings;
+            listing["forProvider"] = Value::Object(settings);
             subnets.push(listing);
             format!("subnets[{item}].externalName")
         } else {
             // The layout turns assigning on for a subnet with an IPv6 range
             // and has no field of its own to say otherwise (rule 6).
             if !subnet.ipv6_cidrs.is_empty() {
-                settings["assignIpv6AddressOnCreation"] = json!(subnet.assign_ipv6);
+                settings.insert("assignIpv6AddressOnCreation".to_string(), json!(subnet.assign_ipv6));
             }
             subnet_keys.insert(&subnet.id, key.clone());
             subnet_names.insert(key.clone(), json!(subnet.id));
-            subnet_settings.insert(key.clone(), settings);
+            subnet_settings.insert(key.clone(), Value::Object(settings));
             format!("subnetLayout.externalNames.{key}")
         };
         association_names.insert(association_key.clone(), json!(slot.association));
@@ -1571,6 +1676,9 @@ fn adopt<'a>(
                         if !address.domain.is_empty() {
                             settings["domain"] = json!(address.domain);
                         }
+                        if !address.customer_owned_pool.is_empty() {
+                            settings["customerOwnedIpv4Pool"] = json!(address.customer_owned_pool);
+                        }
                         eip_settings.insert(zone.clone(), settings);
                     }
                     books.adopted(
@@ -1665,6 +1773,9 @@ fn adopt<'a>(
         }
         attached = true;
         let subnet_refs: Vec<Value> = subnet_refs.into_iter().map(|name| json!({ "name": name })).collect();
+        let mut settings = stated_settings(&attachment.settings);
+        settings.insert("subnetIdRefs".to_string(), Value::Array(subnet_refs));
+        settings.insert("tags".to_string(), stated_tags(&attachment.tags));
         network.insert(
             "transitGateway".to_string(),
             json!({
@@ -1672,7 +1783,7 @@ fn adopt<'a>(
                 "externalName": attachment.id,
                 "managementPolicies": observe_only(),
                 "config": { "tgwId": attachment.transit_gateway_id },
-                "forProvider": { "subnetIdRefs": subnet_refs, "tags": stated_tags(&attachment.tags) },
+                "forProvider": settings,
             }),
         );
         books.adopted(piece, &xr, at("transitGateway.externalName"));
