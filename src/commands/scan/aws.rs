@@ -153,6 +153,12 @@ impl std::error::Error for AwsError {}
 
 pub trait AwsReader: Send + Sync {
     fn call(&self, call: &AwsCall) -> Result<Value, AwsError>;
+
+    /// The role the member accounts are read through (`--member-role`), when
+    /// one was given: to this scan, or to the one a recording was made by.
+    fn member_role(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Refuses anything that is not a known, registered, read-only operation.
@@ -349,6 +355,10 @@ pub fn read_only_policy_arn(partition: &str) -> String {
 }
 
 impl AwsReader for LiveAws {
+    fn member_role(&self) -> Option<&str> {
+        self.config.member_role.as_deref()
+    }
+
     fn call(&self, call: &AwsCall) -> Result<Value, AwsError> {
         ensure_read_only(&call.service, &call.operation)?;
         let result = self.credentials_for(call).and_then(|credentials| {
@@ -432,6 +442,18 @@ struct Transcript {
     error: Option<AwsError>,
 }
 
+/// Next to a recording's answers: the role its member accounts were read
+/// through. Empty when none was given; a recording from before this file was
+/// written has none, and replays as one made without a role.
+const MEMBER_ROLE_FILE: &str = "member-role.txt";
+
+/// Makes a recording say which role it was read through, so that it replays
+/// to the files the recorded scan wrote.
+pub fn record_member_role(root: &Path, role: Option<&str>) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    fs::write(root.join(MEMBER_ROLE_FILE), role.unwrap_or_default())
+}
+
 pub fn write_transcript(
     root: &Path,
     call: &AwsCall,
@@ -462,15 +484,21 @@ pub fn write_transcript(
 /// Answers from a directory written by `--record` (or by a fixture generator).
 pub struct ReplayAws {
     root: PathBuf,
+    member_role: Option<String>,
 }
 
 impl ReplayAws {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        let member_role = fs::read_to_string(root.join(MEMBER_ROLE_FILE)).ok().filter(|role| !role.is_empty());
+        Self { root, member_role }
     }
 }
 
 impl AwsReader for ReplayAws {
+    fn member_role(&self) -> Option<&str> {
+        self.member_role.as_deref()
+    }
+
     fn call(&self, call: &AwsCall) -> Result<Value, AwsError> {
         ensure_read_only(&call.service, &call.operation)?;
         let path = self.root.join(call.transcript_path());
@@ -499,6 +527,8 @@ pub struct MemoryAws {
     /// instead of `NotRecorded`. Made-up organizations set this so one
     /// domain's test data does not have to answer every other domain's reads.
     pub quiet: bool,
+    /// What [`AwsReader::member_role`] answers.
+    pub member_role: Option<String>,
 }
 
 impl MemoryAws {
@@ -513,6 +543,7 @@ impl MemoryAws {
 
     /// Writes every answer as a transcript directory, usable with `--replay`.
     pub fn dump(&self, root: &Path) -> std::io::Result<()> {
+        record_member_role(root, self.member_role.as_deref())?;
         for (call, result) in self.answers.values() {
             write_transcript(root, call, result)?;
         }
@@ -521,6 +552,10 @@ impl MemoryAws {
 }
 
 impl AwsReader for MemoryAws {
+    fn member_role(&self) -> Option<&str> {
+        self.member_role.as_deref()
+    }
+
     fn call(&self, call: &AwsCall) -> Result<Value, AwsError> {
         ensure_read_only(&call.service, &call.operation)?;
         match self.answers.get(&call.transcript_path()) {

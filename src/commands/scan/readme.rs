@@ -33,7 +33,13 @@
 //!   it, which is what the plan check is for.
 //! - The Foundation package makes a provider config for each member
 //!   account, named after the account (`core::MapCtx::provider_config_for`
-//!   names them the same way when it writes the other files).
+//!   names them the same way when it writes the other files). Where the
+//!   Foundation states no credentials for them, the package takes
+//!   `PodIdentity`
+//!   (`foundation/functions/render/000-state-init.yaml.gotmpl:146`).
+//! - The AWS provider's assume-role chain takes a role ARN, an external id
+//!   and session tags, and no session policy (provider-upjet-aws v2.11.0
+//!   `apis/namespaced/v1beta1/types.go:53-74`).
 
 use super::cluster::apply;
 use super::core::{Disposition, Manifest};
@@ -354,14 +360,23 @@ pub fn markdown(result: &ScanResult) -> String {
     }
     if let (Some(foundation), false) = (foundation, member_configs.is_empty()) {
         let spec = &foundation.manifest.document["spec"];
+        let members = &spec["memberAccountsProviderConfigs"];
         // What the Foundation package takes where the file states nothing.
-        let made_in = spec["memberAccountsProviderConfigs"]["namespace"].as_str().unwrap_or("default");
+        let made_in = members["namespace"].as_str().unwrap_or("default");
         let through = spec["kubernetesProviderConfigRef"]["name"].as_str().unwrap_or("default");
+        let role = members["roleName"].as_str().unwrap_or(super::domains::organization::ACCESS_ROLE);
         let _ = writeln!(
             md,
-            "- A way into each member account. The Foundation makes one provider config per member account, and each of those assumes the role `{}` in its account, from the credentials of the management account. It makes them in the namespace `{made_in}` (`spec.memberAccountsProviderConfigs.namespace` of `{}`), where the files that name one look for it.",
-            super::domains::organization::ACCESS_ROLE,
+            "- A way into each member account. The Foundation makes one provider config per member account, and each of those assumes the role `{role}` in its account (`spec.memberAccountsProviderConfigs.roleName` of `{}`, or `roleName` of one account there). It makes them in the namespace `{made_in}` (`spec.memberAccountsProviderConfigs.namespace`), where the files that name one look for it.",
             foundation.manifest.path
+        );
+        let _ = writeln!(
+            md,
+            "- Credentials those provider configs start from, before they assume the role. They come from `PodIdentity` unless `spec.memberAccountsProviderConfigs.credentials` is set, and `PodIdentity` works only on EKS: set it first if the control plane runs anywhere else. The scan does not set it, because nothing in AWS says where the control plane will run. The role in each account has to trust the identity these credentials belong to."
+        );
+        let _ = writeln!(
+            md,
+            "- The role `{role}` is assumed with everything it allows: the AWS provider has no way to cap the session with a policy. What keeps these files from changing anything is their `managementPolicies`, not the role."
         );
         let _ = writeln!(
             md,
@@ -821,13 +836,13 @@ mod tests {
         assert_eq!(row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml")[3], "`dev`: yours, see above");
         assert!(!readme.contains("member account") || !readme.contains("A way into each member account"), "{readme}");
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
-        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 260 |"), "{readme}");
+        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 276 |"), "{readme}");
 
         // The scan states where the Foundation makes them: the README says
         // where that is, and has nothing left to ask the reader to check.
         // (`scan::tests` scans into another namespace.)
         let readme = markdown(&result);
-        assert!(readme.contains("It makes them in the namespace `default` (`spec.memberAccountsProviderConfigs.namespace` of `foundation/acme.yaml`), where the files that name one look for it."), "{readme}");
+        assert!(readme.contains("It makes them in the namespace `default` (`spec.memberAccountsProviderConfigs.namespace`), where the files that name one look for it."), "{readme}");
         assert!(readme.contains("- A Kubernetes provider config named `default` in the namespace `default`, allowed to create AWS provider configs in `default`:"), "{readme}");
         assert!(readme.contains("what is asked for above has to be in `default`."), "{readme}");
 
@@ -837,6 +852,29 @@ mod tests {
         let readme = markdown(&empty);
         assert!(readme.contains("This scan wrote no manifest: it adopted nothing."), "{readme}");
         assert!(!readme.contains("## The order to apply in") && !readme.contains("## From observe-only to managed"), "{readme}");
+    }
+
+    #[test]
+    fn the_way_into_the_member_accounts_is_stated_with_what_it_does_not_guard() {
+        let mut aws = synth::acme();
+        aws.member_role = Some("scanners/ReadOnlyScan".to_string());
+        let options = ScanOptions { only: vec!["organization alone".to_string()], name: "acme", namespace: "default", provider_config: "default", regions: Vec::new() };
+        for (result, role) in [(demo(), "OrganizationAccountAccessRole"), (scan(&aws, &options).unwrap(), "scanners/ReadOnlyScan")] {
+            let readme = markdown(&result);
+            // The role the Foundation states, not the package's default.
+            assert_eq!(result.manifests[0].document["spec"]["memberAccountsProviderConfigs"]["roleName"], role);
+            assert!(readme.contains(&format!("assumes the role `{role}` in its account (`spec.memberAccountsProviderConfigs.roleName` of `foundation/acme.yaml`, or `roleName` of one account there).")), "{readme}");
+            assert!(readme.contains(&format!("- The role `{role}` is assumed with everything it allows: the AWS provider has no way to cap the session with a policy. What keeps these files from changing anything is their `managementPolicies`, not the role.")), "{readme}");
+            // The scan states no credentials, and the README says what that means.
+            assert!(result.manifests[0].document["spec"]["memberAccountsProviderConfigs"].get("credentials").is_none());
+            assert!(readme.contains("They come from `PodIdentity` unless `spec.memberAccountsProviderConfigs.credentials` is set, and `PodIdentity` works only on EKS"), "{readme}");
+        }
+
+        // No member account, no way into one to speak of.
+        let mut alone = demo();
+        alone.manifests[0].document["spec"].as_object_mut().unwrap().remove("accounts");
+        let readme = markdown(&alone);
+        assert!(!readme.contains("PodIdentity` unless") && !readme.contains("is assumed with everything it allows"), "{readme}");
     }
 
     fn rendered(name: &str, status: Status) -> ResourcePlan {

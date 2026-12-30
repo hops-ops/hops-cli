@@ -34,6 +34,16 @@
 //!   source). Two that do not mean the same are a difference, reported as
 //!   what each document has that the other lacks. Which fields are policy
 //!   documents is declared, never guessed from the value.
+//! - **JSON documents**: a field the kind declares `json:<path>` holds JSON
+//!   text the provider compares as JSON and not as an IAM policy
+//!   (`DiffSuppressFunc: verify.SuppressEquivalentJSONDiffs` on the
+//!   Terraform attribute; `internal/verify/json.go:54-56` and `:102-128`
+//!   of upbound/terraform-provider-aws at 582d6d5ef287, the commit
+//!   provider-upjet-aws v2.11.0 builds from: both texts are parsed and the
+//!   values compared with `reflect.DeepEqual`). Whitespace and the order of
+//!   an object's keys make no difference; the order of a list does, and so
+//!   does a single value against a list of one. [`same_json`] is that.
+//!   Text that is not JSON must be the same text.
 //! - **Parameters AWS never returns**: a field the kind declares
 //!   `write-only:<path>` is one no AWS API reports. It is not compared and
 //!   is not a difference: the provider starts an import from the parameters
@@ -127,6 +137,7 @@ pub const PROVIDER_TAGS: [&str; 5] = [
 pub const POLICY: &str = "policy:";
 pub const WRITE_ONLY: &str = "write-only:";
 pub const OPENID_URL: &str = "openid-url:";
+pub const JSON: &str = "json:";
 
 /// The OIDC provider rule, as the reports state it under "What was assumed".
 pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the same with and without `https://`: IAM returns it without the scheme, the provider stores it so, and its diff suppression gives the stored value the scheme `https` before it compares (`suppressOpenIDURL`, terraform-provider-aws `internal/service/iam/diff.go:12`). Any other difference between the two is a difference.";
@@ -135,7 +146,27 @@ pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the sa
 /// registry's test holds every kind to it.
 #[cfg(test)]
 pub fn is_unknown_rule(entry: &str) -> bool {
-    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL].iter().any(|prefix| entry.starts_with(prefix))
+    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL, JSON].iter().any(|prefix| entry.starts_with(prefix))
+}
+
+/// `verify.JSONStringsEqual`: both texts are JSON, and the values they hold
+/// are the same. Go reads every number as a float and an object as a map,
+/// so `1` is `1.0` and the order of keys is nothing; a list keeps its order.
+fn same_json(rendered: &str, live: &str) -> bool {
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+            }
+            (a, b) => a == b,
+        }
+    }
+    match (serde_json::from_str::<Value>(rendered), serde_json::from_str::<Value>(live)) {
+        (Ok(rendered), Ok(live)) => same(&rendered, &live),
+        _ => false,
+    }
 }
 
 /// `suppressOpenIDURL(k, old, new)` for a stored `observed` and a configured
@@ -190,6 +221,7 @@ pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]
         policies: rule(POLICY),
         write_only: rule(WRITE_ONLY),
         openid_urls: rule(OPENID_URL),
+        jsons: rule(JSON),
     };
     let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
@@ -205,6 +237,7 @@ struct Rules<'a> {
     policies: Vec<&'a str>,
     write_only: Vec<&'a str>,
     openid_urls: Vec<&'a str>,
+    jsons: Vec<&'a str>,
 }
 
 struct Walk<'a> {
@@ -295,6 +328,13 @@ impl Walk<'_> {
             (self.rules.openid_urls.contains(&schema), rendered, live)
         {
             if same_openid_url(configured, observed) {
+                return;
+            }
+        }
+        if let (true, Value::String(document), Some(Value::String(observed))) =
+            (self.rules.jsons.contains(&schema), rendered, live)
+        {
+            if same_json(document, observed) {
                 return;
             }
         }
@@ -645,6 +685,33 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_json_document_is_compared_as_json_and_not_as_a_policy() {
+        let held = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:*"],"Resource":"*","Count":1}]}"#;
+        let observed = live(json!({ "content": held }));
+        let rule = ["json:content"];
+        let found = |content: &str| paths(&differences(&json!({ "content": content }), &observed, &rule)).len();
+        // Whitespace and the order of keys are nothing, nor is 1 against 1.0.
+        let rewritten = "{\n\t\"Statement\": [ { \"Count\": 1.0, \"Resource\": \"*\", \"Action\": [\"s3:*\"], \"Effect\": \"Deny\" } ],\n\t\"Version\": \"2012-10-17\"\n}\n";
+        assert_eq!(found(rewritten), 0);
+        // Undeclared, it is text, and the text differs.
+        assert_eq!(differences(&json!({ "content": rewritten }), &observed, &[]).len(), 1);
+        // What an IAM policy comparison would let pass is a difference here:
+        // a single value for a list of one, and another letter case.
+        assert_eq!(found(&held.replace(r#"["s3:*"]"#, r#""s3:*""#)), 1);
+        assert_eq!(found(&held.replace("Deny", "deny")), 1);
+        assert_eq!(differences(&json!({ "content": held.replace(r#"["s3:*"]"#, r#""s3:*""#) }), &observed, &["policy:content"]), Vec::new());
+        // Another meaning, and a list in another order.
+        assert_eq!(found(&held.replace("s3:*", "ec2:*")), 1);
+        let two = live(json!({ "content": r#"{"a":[1,2]}"# }));
+        assert_eq!(differences(&json!({ "content": r#"{"a":[2,1]}"# }), &two, &rule).len(), 1);
+        // Text that is not JSON is the same only as text.
+        assert_eq!(differences(&json!({ "content": "nonsense" }), &live(json!({ "content": "nonsense" })), &rule), Vec::new());
+        assert_eq!(differences(&json!({ "content": "nonsense" }), &live(json!({ "content": "nonsense " })), &rule).len(), 1);
+        // No live document is still "no live value".
+        assert_eq!(paths(&differences(&json!({ "content": held }), &live(json!({})), &rule)), vec![("spec.forProvider.content", Why::NoLiveValue)]);
+    }
+
+    #[test]
     fn a_parameter_aws_never_returns_is_listed_not_compared() {
         let rendered = json!({ "deletionWindowInDays": 7, "bootstrap": false, "pool": "ipam-pool-1", "unset": "", "block": [{ "secret": "x" }] });
         let observed = live(json!({ "pool": "ipam-pool-2", "block": [{}] }));
@@ -669,6 +736,7 @@ mod tests {
         assert!(is_unknown_rule("polcy:policy"));
         assert!(!is_unknown_rule("policy:policy") && !is_unknown_rule("write-only:x") && !is_unknown_rule("rule.filters"));
         assert!(!is_unknown_rule("openid-url:url") && is_unknown_rule("openid:url"));
+        assert!(!is_unknown_rule("json:content"));
     }
 
     #[test]
