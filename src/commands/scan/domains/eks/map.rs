@@ -32,23 +32,40 @@
 //! Kubernetes objects that hang off it are asked for.
 //!
 //! # What still decides whether a cluster fits
-//! A cluster XR renders these AWS resources whatever the spec says. Each
-//! must exist, or importing would create it. Template lines are those of the
-//! packages at eks-cluster 22f1ad4, auto-eks-cluster 1502aaf, irsa 496f808,
-//! eks-node-group 48a80c7 and pod-identity e96b002 (`functions/render/`):
+//! A cluster XR renders these AWS resources unless the spec switches them
+//! off. Each must exist, or importing would create it. Template lines are
+//! those of the packages at eks-cluster 8ba5d7d, auto-eks-cluster bfc245c,
+//! irsa 496f808, eks-node-group 48a80c7 and pod-identity e96b002
+//! (`functions/render/`):
 //!
-//! | rendered always | `EKSCluster` | `AutoEKSCluster` |
+//! | rendered | `EKSCluster` | `AutoEKSCluster` |
 //! |---|---|---|
-//! | cluster `Role`, node `Role` | `10-iam-roles:9`, `:48` | `10-iam-roles:9`, `:48` |
-//! | their `RolePolicyAttachment`s | `30-iam-attachments:9-16` | `30-iam-attachments:17-156` |
-//! | node `AccessEntry` | `60-access:10` | `60-access:12`, and its `AmazonEKSAutoNodePolicy` at `:36` |
-//! | KMS `Key` and `Alias`, with encryption | `40-kms:11`, `:37` | the same; and encryption cannot be off (`000-state-init:79`) |
-//! | a customer managed `Policy`, attached | IPv6 only: `20-iam-policies:10` | always: `005-state-automode:31`, `20-iam-policies:9` |
+//! | cluster `Role` | `10-iam-roles:9` | `10-iam-roles:9` |
+//! | node `Role` | `10-iam-roles:49`, unless `iam.nodeRole.enabled: false` | `10-iam-roles:48` |
+//! | their `RolePolicyAttachment`s | `30-iam-attachments:9-18` | `30-iam-attachments:17-156` |
+//! | node `AccessEntry` | `60-access:11`, unless `iam.nodeRole.accessEntry.enabled: false` | `60-access:12`, and its `AmazonEKSAutoNodePolicy` at `:36` |
+//! | KMS `Key` and `Alias` | `40-kms:11`, `:37`, unless `encryptionEnabled: false` | the same, unless `kms.enabled: false` |
+//! | a customer managed `Policy`, attached | IPv6 node role only: `20-iam-policies:10` | `20-iam-policies:9`, unless `iam.resourceTaggingPolicy.enabled: false` |
 //!
-//! So a cluster does not fit when a role lacks one of the attachments, has
-//! no access entry for a node role, encrypts with a key that has no alias
-//! (or, Auto Mode, with no key of its own), or lacks the customer managed
-//! policy. The other reasons: its account is outside the Foundation; its
+//! What the spec can switch off is switched off when the cluster has none of
+//! it, and never written otherwise:
+//!
+//! - No access entry for a node role: none in authentication mode
+//!   `CONFIG_MAP`, where EKS refuses them, or none made. The nodes come in
+//!   through the `aws-auth` ConfigMap, which is inside the cluster and not
+//!   read. The node role is then that of a node group, if one has everything
+//!   `EKSCluster` attaches; without one, the cluster is imported without a
+//!   node role, and each `EKSNodeGroup` imports its own. A role only
+//!   self-managed nodes use is in neither, because no API the scan reads
+//!   names it.
+//! - Auto Mode without a KMS key of its own, or without a customer managed
+//!   policy on the cluster role: both as the console makes one.
+//!
+//! So a cluster does not fit when a role lacks one of the attachments, when
+//! it encrypts with a key that has no alias, or, Auto Mode, when its node
+//! role has no access entry. One with access entries for node roles, none of
+//! which has all the attachments, does not fit either: that is the first of
+//! these. The other reasons: its account is outside the Foundation; its
 //! name cannot name Kubernetes objects; it is in another partition than
 //! `aws`, which the templates write into every IAM ARN
 //! (`eks-cluster/005-state-ekscluster:68-72`,
@@ -58,19 +75,22 @@
 //!
 //! Rendered only when the spec asks, and so a misfit on its own that leaves
 //! the cluster fitting: the IAM OIDC provider, further access entries, and
-//! for `EKSCluster` its five add-ons. The EBS CSI driver needs the OIDC
-//! provider, an IAM role and a customer managed policy attached to it,
-//! because the add-on is rendered only with the role of the nested IRSA
-//! (`85-addons:19`), which always renders `Role`, `Policy` and attachment
-//! (`irsa/100-role:3`, `200-policy:3`, `300-attachment:3`).
+//! for `EKSCluster` the add-ons: five by a field of their own, any other by
+//! name in `addons.additional`, its IAM role stated by ARN and not imported.
+//! The EBS CSI driver needs the OIDC provider, an IAM role and a customer
+//! managed policy attached to it, because the add-on is rendered only with
+//! the role of the nested IRSA (`85-addons:24`), which always renders
+//! `Role`, `Policy` and attachment (`irsa/100-role:3`, `200-policy:3`,
+//! `300-attachment:3`).
 //!
 //! Where a template writes a value unquoted, a name that YAML reads as a
 //! number or keyword cannot be stated (`plain`): role external names
-//! (`10-iam-roles:16`, `:55`, `irsa/100-role:9`, `eks-node-group/100-node-
-//! role:16`, `pod-identity/100-iam-role:14`), the IRSA policy's
-//! (`irsa/200-policy:9`), the key id (`40-kms:18`), a node group's name
-//! (`eks-node-group/300-node-group:18`) and a pod identity's namespace and
-//! service account (`pod-identity/200-pod-identity-association:33`, `:39`).
+//! (`10-iam-roles:16`, `:55` or `:56`, `irsa/100-role:9`,
+//! `eks-node-group/100-node-role:16`, `pod-identity/100-iam-role:14`), the
+//! IRSA policy's (`irsa/200-policy:9`), the key id (`40-kms:18`), a node
+//! group's name (`eks-node-group/300-node-group:18`) and a pod identity's
+//! namespace and service account
+//! (`pod-identity/200-pod-identity-association:33`, `:39`).
 //!
 //! `bootstrapClusterCreatorAdminPermissions` is stated `true`, as the
 //! compositions write it: EKS takes it at creation and never reports it, and
@@ -96,7 +116,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const API_VERSION: &str = "aws.hops.ops.com.ai/v1alpha1";
-/// Add-ons `EKSCluster` models: (spec key, EKS add-on name), from
+/// Add-ons `EKSCluster` has a field for: (spec key, EKS add-on name), from
 /// `eks-cluster/functions/render/85-addons.yaml.gotmpl:10-16`.
 const ADDONS: [(&str, &str); 5] = [
     ("vpcCni", "vpc-cni"),
@@ -237,6 +257,55 @@ fn segment(text: &str) -> String {
     } else {
         safe
     }
+}
+
+/// What an import states for any add-on: its version, configuration values,
+/// tags and associations.
+fn addon_setting(cluster: &Cluster, addon: &Addon) -> Result<Value, String> {
+    if addon.version.is_empty() {
+        return Err("its version could not be read".to_string());
+    }
+    let mut setting = json!({ "version": addon.version, "forProvider": { "tags": stated_tags(&addon.tags) } });
+    if let Some(values) = addon.configuration_values.as_deref().filter(|values| !values.is_empty()) {
+        setting["configurationValues"] = json!(values);
+    }
+    // The associations the add-on owns are its own to state: the add-on
+    // creates and removes them. One the scan did not read is left out, and
+    // the plan check then says so.
+    let associations = cluster.addon_pod_identities(addon).unwrap_or_default();
+    if !associations.is_empty() {
+        setting["forProvider"]["podIdentityAssociation"] = associations
+            .iter()
+            .map(|association| json!({ "roleArn": association.role_arn, "serviceAccount": association.service_account }))
+            .collect();
+    }
+    Ok(setting)
+}
+
+/// An entry of `spec.addons.additional`.
+fn additional_addon(cluster: &Cluster, addon: &Addon) -> Result<Value, String> {
+    // EKSCluster names the Addon <cluster>-<name>, with `_` as `-` and in
+    // lower case (85-addons.yaml.gotmpl:20).
+    if !addon.name.is_ascii() || !k8s_name(&addon.name.replace('_', "-").to_ascii_lowercase()) {
+        return Err(format!(
+            "its name \"{}\" is not one spec.addons.additional of EKSCluster accepts (letters, digits, hyphens and underscores, 63 at most)",
+            addon.name
+        ));
+    }
+    let mut item = addon_setting(cluster, addon)?;
+    item["name"] = json!(addon.name);
+    if let Some(role) = addon.service_account_role_arn.as_deref().filter(|arn| !arn.is_empty()) {
+        item["forProvider"]["serviceAccountRoleArn"] = json!(role);
+    }
+    Ok(item)
+}
+
+/// The ARNs of the customer managed policies attached to `role`: the
+/// account's own, not the ones AWS manages.
+fn own_policies(role: &Role) -> Vec<&str> {
+    let own = format!(":iam::{}:policy/", role.account);
+    let attached = role.attached_policies.iter().flatten().map(String::as_str);
+    attached.filter(|arn| arn.contains(&own)).collect()
 }
 
 fn short(arn: &str) -> &str {
@@ -633,7 +702,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 spec.insert("privateAccess".to_string(), json!(private));
                 spec.insert("publicAccess".to_string(), json!(public));
                 // The block is stated whole or not at all. AutoEKSCluster's
-                // 000-state-init.yaml.gotmpl:77 reads privateAccess with
+                // 000-state-init.yaml.gotmpl:88 reads privateAccess with
                 // `| default true`, which turns a stated false back on, and
                 // neither template writes the cluster's own security groups.
                 let groups = &cluster.security_group_ids;
@@ -681,10 +750,12 @@ impl<'a, 'o> Mapper<'a, 'o> {
 
         // Secrets encryption: the KMS key and one of its aliases.
         match cluster.encryption.as_slice() {
-            [] if auto => why.push(format!(
-                "its secrets are not encrypted with a KMS key of its own; AutoEKSCluster renders a Key and an Alias all the same, because {} reads spec.encryptionEnabled with `| default true` and that turns a stated false back on. Importing it would create a key",
-                at("000-state-init.yaml.gotmpl:79")
-            )),
+            // AutoEKSCluster reads encryptionEnabled with `| default true`,
+            // which turns a stated false back on; this is what leaves the
+            // key out (000-state-init.yaml.gotmpl:56).
+            [] if auto => {
+                spec.insert("kms".to_string(), json!({ "enabled": false }));
+            }
             [] => {}
             [one] if !one.key_arn.is_empty() => match self.key_fit(cluster, kind, &one.key_arn) {
                 Ok((key, kms)) => {
@@ -731,17 +802,18 @@ impl<'a, 'o> Mapper<'a, 'o> {
             if !ipv6 {
                 node.push(managed("AmazonEKS_CNI_Policy"));
             }
-            (vec![managed("AmazonEKSClusterPolicy")], node, at("30-iam-attachments.yaml.gotmpl:9-16"))
+            (vec![managed("AmazonEKSClusterPolicy")], node, at("30-iam-attachments.yaml.gotmpl:9-18"))
         };
         let cluster_role = self.role_fit(account, &cluster.role_arn, "cluster", (kind, &cluster_policies, &attachments));
+        let node_cni_policy = format!("{name}-node-cni-ipv6");
+        // `None`: the cluster has no node role of its own.
         let node_role = if auto {
             let arn = &cluster.auto_mode.node_role_arn;
-            self.role_fit(account, arn, "node", (kind, &node_policies, &attachments))
+            Some(self.role_fit(account, arn, "node", (kind, &node_policies, &attachments)))
         } else {
-            // EKSCluster always renders a node role and an access entry for
-            // it, so the role to import is one that has such an entry: the
-            // one Hops would have named, else a Linux one, else the first
-            // that fits.
+            // The role to import is one that has an access entry: the one
+            // Hops would have named, else a Linux one, else the first that
+            // fits.
             let hops_role = format!("arn:aws:iam::{account}:role/{name}-node");
             let mut candidates: Vec<&AccessEntry> = cluster
                 .access_entries
@@ -756,42 +828,49 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 .map(|entry| self.role_fit(account, &entry.principal_arn, "node", (kind, &node_policies, &attachments)))
                 .collect();
             match fits.iter().position(Result::is_ok) {
-                Some(index) => fits.swap_remove(index),
-                // EKS keeps no access entries for a cluster that only uses
-                // the aws-auth ConfigMap, and refuses to create one.
-                None if fits.is_empty() && cluster.authentication_mode == "CONFIG_MAP" => Err(vec![format!(
-                    "its authentication mode is CONFIG_MAP, so it has no access entries; EKSCluster always renders a node Role and an AccessEntry for it ({}, {}), which EKS refuses in that mode. The cluster fits once its authentication mode is API_AND_CONFIG_MAP or API and its node role has an access entry",
-                    at("10-iam-roles.yaml.gotmpl:48"),
-                    at("60-access.yaml.gotmpl:10")
-                )]),
-                None if fits.is_empty() => Err(vec![format!(
-                    "it has no access entry for a node role (type EC2_LINUX, EC2_WINDOWS or EC2); EKSCluster always renders a node Role and an AccessEntry for it ({}, {}) and would create both. The cluster fits once the role its nodes use has an access entry",
-                    at("10-iam-roles.yaml.gotmpl:48"),
-                    at("60-access.yaml.gotmpl:10")
-                )]),
-                None => fits.swap_remove(0),
+                Some(index) => Some(fits.swap_remove(index)),
+                // Without such an entry (EKS keeps none for a cluster that
+                // only uses the aws-auth ConfigMap), it is the role of a node
+                // group that has all EKSCluster attaches. When none has, the
+                // node groups' own manifests import their roles.
+                None if fits.is_empty() => cluster
+                    .nodegroups
+                    .iter()
+                    .filter(|nodegroup| nodegroup.node_role_arn != cluster.role_arn)
+                    .filter_map(|nodegroup| {
+                        self.role_fit(account, &nodegroup.node_role_arn, "node", (kind, &node_policies, &attachments)).ok()
+                    })
+                    .filter(|role| role_stated(role).is_some())
+                    .filter(|role| !ipv6 || self.own_policy(role, &node_cni_policy, &used).is_ok())
+                    .min_by_key(|role| (role.arn != hops_role, role.arn.as_str()))
+                    .map(Ok),
+                None => Some(fits.swap_remove(0)),
             }
         };
-        if let (Ok(control), Ok(node)) = (&cluster_role, &node_role) {
+        if let (Ok(control), Some(Ok(node))) = (&cluster_role, &node_role) {
             if control.arn == node.arn {
                 why.push(format!(
                     "its cluster role and node role are the same role, {}; {kind} renders two Role resources ({}), which would both manage it",
                     node.name,
-                    at("10-iam-roles.yaml.gotmpl:9 and :48")
+                    at(if auto { "10-iam-roles.yaml.gotmpl:9 and :48" } else { "10-iam-roles.yaml.gotmpl:9 and :49" })
                 ));
             }
         }
         // The node role's access entry, which the composition renders itself.
-        let node_entry = node_role.as_ref().ok().map(|role| {
+        let node_entry = node_role.as_ref().and_then(|role| role.as_ref().ok()).map(|role| {
             let entry = cluster.access_entries.iter().find(|entry| entry.principal_arn == role.arn);
             (*role, entry)
         });
         let mut iam = Map::new();
-        for (key, role) in [("controlPlaneRole", cluster_role), ("nodeRole", node_role)] {
+        for (key, role) in [("controlPlaneRole", Some(cluster_role)), ("nodeRole", node_role)] {
             let role = match role {
-                Ok(role) => role,
-                Err(reasons) => {
+                Some(Ok(role)) => role,
+                Some(Err(reasons)) => {
                     why.extend(reasons);
+                    continue;
+                }
+                None => {
+                    iam.insert(key.to_string(), json!({ "enabled": false }));
                     continue;
                 }
             };
@@ -805,8 +884,12 @@ impl<'a, 'o> Mapper<'a, 'o> {
             used.insert(&role.arn);
             adopted.push((role_resource(role), format!("spec.iam.{key}")));
             // The customer managed policy the composition renders for this
-            // role and attaches to it.
+            // role and attaches to it. AutoEKSCluster can leave out its own.
             let rendered = match (key, auto) {
+                ("controlPlaneRole", true) if own_policies(role).is_empty() => {
+                    iam.insert("resourceTaggingPolicy".to_string(), json!({ "enabled": false }));
+                    None
+                }
                 ("controlPlaneRole", true) => Some((
                     "resourceTaggingPolicy",
                     format!("{name}-resource-tagging"),
@@ -819,8 +902,8 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 )),
                 ("nodeRole", false) if ipv6 => Some((
                     "nodeCniIpv6Policy",
-                    format!("{name}-node-cni-ipv6"),
-                    format!("{}, {}", at("20-iam-policies.yaml.gotmpl:10"), at("30-iam-attachments.yaml.gotmpl:14")),
+                    node_cni_policy.clone(),
+                    format!("{}, {}", at("20-iam-policies.yaml.gotmpl:10"), at("30-iam-attachments.yaml.gotmpl:15")),
                 )),
                 _ => None,
             };
@@ -831,15 +914,22 @@ impl<'a, 'o> Mapper<'a, 'o> {
                         iam.insert(policy_key.to_string(), policy_import);
                         adopted.push((policy_resource(policy), format!("spec.iam.{policy_key}")));
                     }
+                    // One that is attached but not importable is not switched
+                    // off: that would leave it out without a word.
                     Err(reason) => why.push(format!(
-                        "{reason}; {kind} always renders the Policy {default_name} and attaches it to that role ({lines}), so importing would create one. The cluster fits once such a policy is attached to that role and readable"
+                        "{reason}; {kind} renders the Policy {default_name} and attaches it to that role ({lines}), so importing would create one. The cluster fits once such a policy is attached to that role and readable"
                     )),
                 }
             }
             if key == "nodeRole" {
-                if let Some((_, Some(entry))) = node_entry {
-                    import["accessEntry"] =
-                        json!({ "forProvider": { "type": entry.entry_type, "tags": stated_tags(&entry.tags) } });
+                match node_entry {
+                    Some((_, Some(entry))) => {
+                        import["accessEntry"] =
+                            json!({ "forProvider": { "type": entry.entry_type, "tags": stated_tags(&entry.tags) } });
+                    }
+                    // An Auto Mode cluster without one does not fit (below).
+                    _ if auto => {}
+                    _ => import["accessEntry"] = json!({ "enabled": false }),
                 }
             }
             iam.insert(key.to_string(), import);
@@ -926,11 +1016,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
             entries.push(item);
             adopted.push((resource, "spec.accessEntries".to_string()));
         }
-        if let Some((role, None)) = node_entry {
+        if let (true, Some((role, None))) = (auto, node_entry) {
             why.push(format!(
                 "it has no access entry for its node role {}; {kind} always renders one ({}) and would create it",
                 role.name,
-                at(if auto { "60-access.yaml.gotmpl:12" } else { "60-access.yaml.gotmpl:10" })
+                at("60-access.yaml.gotmpl:12")
             ));
         }
         if !entries.is_empty() {
@@ -993,17 +1083,23 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 };
                 addons.insert(key.to_string(), setting);
             }
+            // Any other add-on goes by its name. Its IAM role is stated by
+            // ARN and not imported: EKSCluster renders none for it.
+            let mut additional = Vec::new();
             for addon in &cluster.addons {
-                if !ADDONS.iter().any(|(_, known)| *known == addon.name) {
-                    rejected.push((
-                        addon_resource(cluster, addon),
-                        format!(
-                            "EKSCluster only models the add-ons {} ({})",
-                            ADDONS.map(|(_, known)| known).join(", "),
-                            at("85-addons.yaml.gotmpl:10-16")
-                        ),
-                    ));
+                if ADDONS.iter().any(|(_, known)| *known == addon.name) {
+                    continue;
                 }
+                match additional_addon(cluster, addon) {
+                    Ok(item) => {
+                        additional.push(item);
+                        adopted.push((addon_resource(cluster, addon), "spec.addons.additional".to_string()));
+                    }
+                    Err(reason) => rejected.push((addon_resource(cluster, addon), reason)),
+                }
+            }
+            if !additional.is_empty() {
+                addons.insert("additional".to_string(), Value::Array(additional));
             }
             spec.insert("addons".to_string(), Value::Object(addons));
         }
@@ -1031,10 +1127,10 @@ impl<'a, 'o> Mapper<'a, 'o> {
         spec.insert("clusterAuth".to_string(), off.clone());
         spec.insert("storage".to_string(), json!({ "defaultClass": off }));
         if auto {
-            // 000-state-init.yaml.gotmpl:127 reads this through `| default
+            // 000-state-init.yaml.gotmpl:139 reads this through `| default
             // true`, which turns `false` back on; what keeps the NodeClass
             // and NodePool from rendering is the ClusterAuth being off
-            // (005-state-automode.yaml.gotmpl:42). This says what is meant.
+            // (005-state-automode.yaml.gotmpl:45). This says what is meant.
             spec.insert("nodeConfig".to_string(), off);
         } else {
             // Fargate profiles and Karpenter's AWS side are not read either.
@@ -1059,7 +1155,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
             return Err(vec![format!(
                 "its {what} role {} could not be read (it no longer exists, the read was denied, or it belongs to another account); {kind} always renders that Role ({package} functions/render/10-iam-roles.yaml.gotmpl:{}) and would create one",
                 or_none(arn),
-                if what == "cluster" { 9 } else { 48 }
+                match (what, kind) {
+                    ("cluster", _) => 9,
+                    (_, "AutoEKSCluster") => 48,
+                    _ => 49,
+                }
             )]);
         };
         let mut why = Vec::new();
@@ -1108,15 +1208,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         preferred: &str,
         used: &BTreeSet<&str>,
     ) -> Result<(&'a Policy, Value), String> {
-        // A customer managed policy is the account's own; AWS's are `aws`'s.
-        let own = format!(":iam::{}:policy/", role.account);
-        let attached: Vec<&str> = role
-            .attached_policies
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .filter(|arn| arn.contains(&own))
-            .collect();
+        let attached = own_policies(role);
         attached
             .iter()
             .filter_map(|arn| self.policies.get(*arn).copied())
@@ -1224,39 +1316,19 @@ impl<'a, 'o> Mapper<'a, 'o> {
         oidc: bool,
         used: &BTreeSet<&str>,
     ) -> Result<(Value, Option<(&'a Role, &'a Policy)>), String> {
-        if addon.version.is_empty() {
-            return Err("its version could not be read".to_string());
+        let mut setting = addon_setting(cluster, addon)?;
+        setting["enabled"] = json!(true);
+        // EKSCluster gives CoreDNS {"computeType":"Fargate"} unless other
+        // values are set (000-state-init.yaml.gotmpl:134 and :149); the
+        // empty value stated here replaces that.
+        if key == "coredns" && setting.get("configurationValues").is_none() {
+            setting["forProvider"]["configurationValues"] = json!("");
         }
-        let mut setting = json!({ "enabled": true, "version": addon.version });
-        let mut stated = Map::new();
-        stated.insert("tags".to_string(), stated_tags(&addon.tags));
-        match addon.configuration_values.as_deref() {
-            Some(values) if !values.is_empty() => setting["configurationValues"] = json!(values),
-            // EKSCluster gives CoreDNS {"computeType":"Fargate"} unless other
-            // values are set (000-state-init.yaml.gotmpl:122 and :137); the
-            // empty value stated here replaces that.
-            _ if key == "coredns" => {
-                stated.insert("configurationValues".to_string(), json!(""));
-            }
-            _ => {}
-        }
-        // The associations the add-on owns are its own to state: the add-on
-        // creates and removes them. One the scan did not read is left out,
-        // and the plan check then says so.
-        let associations = cluster.addon_pod_identities(addon).unwrap_or_default();
-        if !associations.is_empty() {
-            let associations: Vec<Value> = associations
-                .iter()
-                .map(|association| json!({ "roleArn": association.role_arn, "serviceAccount": association.service_account }))
-                .collect();
-            stated.insert("podIdentityAssociation".to_string(), Value::Array(associations));
-        }
-        setting["forProvider"] = Value::Object(stated);
         if key != "ebsCsi" {
             return Ok((setting, None));
         }
 
-        // 85-addons.yaml.gotmpl:19 renders the add-on only with the role of
+        // 85-addons.yaml.gotmpl:24 renders the add-on only with the role of
         // the IRSA that 70-oidc-irsa.yaml.gotmpl:254 renders, and that IRSA
         // needs the OIDC provider (005-state-ekscluster.yaml.gotmpl:30).
         let account = &cluster.account;
@@ -1268,7 +1340,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
         let Some(live) = addon.service_account_role_arn.as_deref().filter(|arn| !arn.is_empty()) else {
             return Err(
-                "it has no IAM role for its service account; EKSCluster renders the add-on only with the role of the IRSA it renders (eks-cluster functions/render/85-addons.yaml.gotmpl:19)"
+                "it has no IAM role for its service account; EKSCluster renders the add-on only with the role of the IRSA it renders (eks-cluster functions/render/85-addons.yaml.gotmpl:24)"
                     .to_string(),
             );
         };

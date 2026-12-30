@@ -700,9 +700,9 @@ fn clusters(fake: &mut Fake) {
     legacy(fake);
 }
 
-/// The demo, and next to it two clusters that have what the demo's do not:
+/// The demo, and next to it four clusters that have what the demo's do not:
 /// each value an import states because a package would fix or derive it
-/// otherwise. Only the plan check's own test scans them
+/// otherwise, and each way to have no access entry for a node role. Only the plan check's own test scans them
 /// (`verify/live/eks.rs`), so that `--demo` stays a small organization.
 #[cfg(test)]
 pub(crate) fn demo_with_edge_cases(aws: &mut MemoryAws) {
@@ -710,6 +710,8 @@ pub(crate) fn demo_with_edge_cases(aws: &mut MemoryAws) {
     clusters(&mut fake);
     edge_auto(&mut fake);
     edge_standard(&mut fake);
+    edge_config_map(&mut fake);
+    edge_unlisted_nodes(&mut fake);
     fake.finish(&DEMO_ACCOUNTS, DEMO_REGIONS);
 }
 
@@ -879,6 +881,66 @@ fn edge_standard(fake: &mut Fake) {
     );
 }
 
+/// Legacy App, eu-west-1: a cluster that only uses the aws-auth ConfigMap,
+/// like the demo's `legacy`, but whose node group's role has every policy
+/// `EKSCluster` attaches. It is the cluster's node role, without an access
+/// entry. A second node group has a role that lacks one.
+#[cfg(test)]
+fn edge_config_map(fake: &mut Fake) {
+    let (account, region, name) = ("131313131313", "eu-west-1", "billing");
+    let mut cluster = cluster(account, region, name, "billing-cluster");
+    cluster["accessConfig"] = json!({ "authenticationMode": "CONFIG_MAP" });
+    let policies = ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryPullOnly", "AmazonEKS_CNI_Policy"].map(aws_policy);
+    fake.role(account, "billing-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
+    fake.role(account, "billing-nodes", node_trust(), &policies, role_at(account, "/nodes/", "billing-nodes"));
+    fake.role(account, "billing-batch", node_trust(), &policies[..2], json!({}));
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            nodegroups: vec![
+                nodegroup("batch", &role_arn(account, "billing-batch"), "SPOT"),
+                nodegroup("main", &format!("arn:aws:iam::{account}:role/nodes/billing-nodes"), "ON_DEMAND"),
+            ],
+            addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2")],
+            ..Parts::default()
+        },
+    );
+}
+
+/// Legacy App, eu-west-1: a cluster in `API_AND_CONFIG_MAP` with an access
+/// entry for people and none for its nodes, which it does not have through a
+/// node group either. Its add-ons are ones `EKSCluster` has no field for: one
+/// with a role for its service account, one with a marketplace name.
+#[cfg(test)]
+fn edge_unlisted_nodes(fake: &mut Fake) {
+    let (account, region, name) = ("131313131313", "eu-west-1", "archive");
+    let mut cluster = cluster(account, region, name, "archive-cluster");
+    cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
+    fake.role(account, "archive-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
+    let mut s3 = addon("aws-mountpoint-s3-csi-driver", "v2.0.0-eksbuild.1");
+    s3["serviceAccountRoleArn"] = json!(role_arn(account, "archive-s3-csi"));
+    s3["tags"] = json!({ "owner": "archive" });
+    let mut kubecost = addon("kubecost_kubecost", "v2.8.0-eksbuild.1");
+    kubecost["configurationValues"] = json!("{\"prometheus\":{\"enabled\":false}}");
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            addons: vec![s3, kubecost],
+            entries: vec![entry(
+                &role_arn(account, "archive-admin"),
+                "STANDARD",
+                &[],
+                &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
+            )],
+            ..Parts::default()
+        },
+    );
+}
+
 /// Storefront Prod, us-east-1: an Auto Mode cluster Hops created, so that
 /// everything carries the tags AutoEKSCluster writes. Fits.
 fn storefront(fake: &mut Fake) {
@@ -986,8 +1048,8 @@ fn storefront(fake: &mut Fake) {
 }
 
 /// Data Prod, eu-west-1: a standard private cluster Hops created, with two
-/// managed node groups and six add-ons. Fits, apart from the one add-on
-/// EKSCluster does not model.
+/// managed node groups and six add-ons, one of which EKSCluster has no field
+/// for and takes by name. Fits.
 fn data(fake: &mut Fake) {
     let (account, region, name) = ("777777777777", "eu-west-1", "data");
     let custom = [("cost-center", "data-platform"), ("environment", "prod")];
@@ -1105,6 +1167,9 @@ fn data(fake: &mut Fake) {
         &role_arn(account, "data-cloudwatch-agent"),
     );
     observability["ownerArn"] = json!(of_addon("amazon-cloudwatch-observability"));
+    let mut cloudwatch = addon("amazon-cloudwatch-observability", "v4.1.0-eksbuild.1");
+    cloudwatch["podIdentityAssociations"] =
+        json!([format!("arn:aws:eks:{region}:{account}:podidentityassociation/{name}/a-0data2cloudwatch")]);
     fake.role(
         account,
         "data-cloudwatch-agent",
@@ -1127,8 +1192,8 @@ fn data(fake: &mut Fake) {
                 // writes the Fargate ones unless the import states none.
                 tagged("coredns", "v1.11.4-eksbuild.10", "coredns"),
                 ebs_csi,
-                // Not one of the five add-ons EKSCluster models.
-                addon("amazon-cloudwatch-observability", "v4.1.0-eksbuild.1"),
+                // Not one of the five add-ons EKSCluster has a field for.
+                cloudwatch,
             ],
             entries: vec![
                 entry(&role_arn(account, "data-node"), "EC2_LINUX", &[], &[]),
@@ -1147,7 +1212,7 @@ fn data(fake: &mut Fake) {
 
 /// Storefront Staging, us-east-1: an Auto Mode cluster made in the console.
 /// It has no KMS key of its own and no customer managed policy on its
-/// cluster role, and AutoEKSCluster renders both whatever the spec says.
+/// cluster role; the import switches both off. Fits.
 fn shop(fake: &mut Fake) {
     let (account, region, name) = ("888888888888", "us-east-1", "shop");
     let node_role = role_arn(account, "AmazonEKSAutoNodeRole");
@@ -1322,8 +1387,9 @@ fn dev(fake: &mut Fake) {
     );
 }
 
-/// Legacy App, us-east-1: a cluster from before access entries. EKSCluster
-/// cannot take it, but its node group is one like any other.
+/// Legacy App, us-east-1: a cluster from before access entries. The role of
+/// its node group lacks policies EKSCluster would attach, so the cluster is
+/// imported without a node role and the node group imports it. Fits.
 fn legacy(fake: &mut Fake) {
     let (account, region, name) = ("131313131313", "us-east-1", "legacy");
     let node_role = role_arn(account, "legacy-nodes");
