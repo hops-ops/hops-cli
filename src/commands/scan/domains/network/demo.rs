@@ -598,19 +598,20 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
 ///
 /// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway (once not in
 /// the first zone), with none, one of them dual-stack, one with both ranges
-/// from IPAM pools, one in the management account, two with the same name,
-/// one whose name is not Kubernetes-safe. Outside the layout but written as
+/// from IPAM pools, one with a public IPv6 range from one, one with private
+/// subnets only, one in the management account, two with the same name, one
+/// whose name is not Kubernetes-safe. Outside the layout, so written as
 /// Networks of their own: one with a public subnet in a single zone, one with
-/// private subnets only, one with ranges of its own choosing. Untidy: five
-/// VPCs that do not fit, each for a different reason, and adopted VPCs
-/// carrying pieces the package has no place for.
+/// two in one zone, one with ranges of its own choosing. Untidy: two VPCs
+/// that do not fit, each for a different reason, and adopted VPCs carrying
+/// pieces the package has no place for.
 ///
 /// What a Network only says when told, each somewhere: tags of every kind
 /// (none at all, AWS's own, the provider's own), public subnets that give no
 /// public IP, a subnet that does not assign from its IPv6 range, dedicated
 /// tenancy, transit gateway attachments (in every private subnet of a layout;
 /// in some of the subnets of a list), and flow logs to S3, to a log group by
-/// name, and to a delivery stream (which a Network cannot hold).
+/// name, and to a delivery stream of another account.
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -683,9 +684,7 @@ pub fn demo(aws: &mut MemoryAws) {
             json!({ "Key": "crossplane-name", "Value": "platform" }),
             json!({ "Key": "crossplane-providerconfig", "Value": "default" }),
         ]);
-    // "edge" has a public IPv6 range from an IPAM pool. A Foundation network
-    // cannot ask for one, so the layout it fits is written as a Network of
-    // its own (`ipam.ipv6Gua`).
+    // "edge" has a public IPv6 range from an IPAM pool (`ipam.ipv6Gua`).
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
 
@@ -713,8 +712,22 @@ pub fn demo(aws: &mut MemoryAws) {
     for zone in ZONES {
         network.add_route(&format!("rtb-0a440001pri{zone}"), "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-0a440001");
     }
+    // The European one sends its flow log to a delivery stream of the Log
+    // Archive account, which takes a role in each account, every minute.
     let mut site = at("444444444444", "eu-west-1");
-    site.layout("0e440001", "core", "10.41.0.0/16", &["a", "b"], NatGateways::Single);
+    let core_eu = site.layout("0e440001", "core", "10.41.0.0/16", &["a", "b"], NatGateways::Single);
+    site.flow_logs.push(json!({
+        "FlowLogId": "fl-0e440001",
+        "ResourceId": core_eu,
+        "TrafficType": "ALL",
+        "LogDestinationType": "kinesis-data-firehose",
+        "LogDestination": "arn:aws:firehose:eu-west-1:222222222222:deliverystream/flow-logs",
+        "DeliverLogsPermissionArn": "arn:aws:iam::444444444444:role/flow-logs-out",
+        "DeliverCrossAccountRole": "arn:aws:iam::222222222222:role/flow-logs-in",
+        "MaxAggregationInterval": 60,
+        "FlowLogStatus": "ACTIVE",
+        "Tags": name_tag("core-to-log-archive"),
+    }));
     done.push(site);
 
     // Shared Services: built with a common Terraform module; its subnet
@@ -751,7 +764,8 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(network);
 
     // Data Prod: tidy and dual-stack, with an S3 gateway endpoint and two flow
-    // logs: one to a log group, made by name, and one to a delivery stream.
+    // logs, one more than a Network holds: one to a log group, made by name,
+    // and one to a delivery stream.
     // One public subnet does not assign addresses from its IPv6 range.
     let mut site = at("777777777777", "us-east-1");
     let vpc = site.layout("0a770001", "data-prod", "10.20.0.0/16", ZONES, NatGateways::Single);
@@ -840,13 +854,13 @@ pub fn demo(aws: &mut MemoryAws) {
     site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e990001prib");
     done.push(site);
 
-    // Sandbox (its organizational unit does not fit the Foundation): only a default VPC.
+    // Sandbox: only a default VPC.
     let mut site = at("121212121212", "us-east-1");
     site.default_vpc("0a1c0001");
     done.push(site);
 
-    // Legacy App sits directly under the organization root, so its otherwise
-    // tidy VPC has no Foundation account to live under.
+    // Legacy App is in an organizational unit the Foundation cannot hold, so
+    // its otherwise tidy VPC has no Foundation account to live under.
     let mut site = at("131313131313", "us-east-1");
     site.layout("0a130001", "legacy-app", "10.130.0.0/16", ZONES, NatGateways::Single);
     done.push(site);

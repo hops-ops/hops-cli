@@ -47,7 +47,9 @@
 //! - `NATGateway.connectivityType`, `EIP.domain`;
 //! - `TransitGatewayVPCAttachment.subnetIds` (as `subnetIdRefs`, naming the
 //!   subnet resources), `FlowLog.trafficType`, `.logDestinationType`,
-//!   `.logDestination`, `.iamRoleArn` (through `flowLogs.config`).
+//!   `.logDestination`, `.iamRoleArn` (through `flowLogs.config`, or where
+//!   that cannot say them through its `forProvider`),
+//!   `.deliverCrossAccountRole`, `.maxAggregationInterval`.
 //!
 //! What is left for a template to decide is what `classify` checks against
 //! live before it lets a VPC through: ranges, zones, which table a subnet
@@ -579,10 +581,14 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
         ("logDestinationType", &flow_log.destination_type),
         ("logDestination", &destination),
         ("iamRoleArn", &flow_log.role_arn),
+        ("deliverCrossAccountRole", &flow_log.cross_account_role_arn),
     ] {
         if !value.is_empty() {
             set(&mut fields, field, value.as_str());
         }
+    }
+    if let Some(seconds) = flow_log.aggregation_interval {
+        set(&mut fields, "maxAggregationInterval", seconds);
     }
     Some(Live {
         resource: scan.resource("ec2:flow-log", &flow_log.id, Some(&flow_log.tags)),
@@ -886,6 +892,24 @@ mod tests {
         );
         assert_eq!(to_logs.at_provider["iamRoleArn"], "arn:aws:iam::777777777777:role/flow-logs");
         assert_eq!(to_logs.at_provider["tags"], json!({ "Name": "data-prod-flow-logs" }));
+
+        // To a delivery stream of another account, every minute.
+        let to_stream = flow_log(inventory, "fl-0e440001", &in_region("eu-west-1")).unwrap();
+        assert_eq!(
+            to_stream.at_provider,
+            json!({
+                "id": "fl-0e440001",
+                "region": "eu-west-1",
+                "vpcId": "vpc-0e440001",
+                "trafficType": "ALL",
+                "logDestinationType": "kinesis-data-firehose",
+                "logDestination": "arn:aws:firehose:eu-west-1:222222222222:deliverystream/flow-logs",
+                "iamRoleArn": "arn:aws:iam::444444444444:role/flow-logs-out",
+                "deliverCrossAccountRole": "arn:aws:iam::222222222222:role/flow-logs-in",
+                "maxAggregationInterval": 60,
+                "tags": { "Name": "core-to-log-archive" },
+            })
+        );
     }
 
     /// The ids Terraform is known to give the two default routes.
@@ -1003,5 +1027,46 @@ mod tests {
             .map(|stranger| format!("{} imports {} {}", stranger.managed_resource, stranger.live.kind, stranger.live.id))
             .collect();
         assert_eq!(strangers, Vec::<String>::new());
+    }
+
+    // The same, with one thing wrong in each of two of the Foundation's
+    // networks: what is rendered then is not what is live, and the check has
+    // to say so. It compares what is rendered, so it would not notice that
+    // the interval was left out: `domains/network/tests.rs` asserts it is
+    // written.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_a_network_is_a_difference() {
+        let mut result = demo();
+        let foundation = result.manifests.iter_mut().find(|manifest| manifest.document["kind"] == "Foundation").unwrap();
+        let networks = foundation.document["spec"]["networks"].as_array_mut().unwrap();
+        let mut network = |name: &str, path: &str, value: Value| {
+            let network = networks.iter_mut().find(|network| network["name"] == name).unwrap();
+            let field = network.pointer_mut(path).unwrap_or_else(|| panic!("{name} states no {path}"));
+            assert_ne!(*field, value, "{name}{path} is no mistake");
+            *field = value;
+        };
+        // A flow log to a delivery stream, every ten minutes instead of every one.
+        network("core-440001", "/flowLogs/forProvider/maxAggregationInterval", json!(600));
+        // An IPv6 range from the private pool instead of the public one.
+        network("edge", "/ipam/ipv6Gua/poolId", json!("ipam-pool-0a1b2c3d4e5f6a7bf"));
+
+        let report = plan_of(&result, &["Foundation"]);
+        let mut wrong: Vec<_> = under(&report, "Network")
+            .into_iter()
+            .filter(|resource| !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws))
+            .map(|resource| {
+                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
+                (resource.external_name.as_deref().unwrap(), resource.status, paths)
+            })
+            .collect();
+        wrong.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(
+            wrong,
+            [
+                ("fl-0e440001", Status::AdoptedWithDifferences, vec!["spec.forProvider.maxAggregationInterval"]),
+                ("vpc-0a440003", Status::AdoptedWithDifferences, vec!["spec.forProvider.ipv6IpamPoolId"]),
+            ]
+        );
     }
 }
