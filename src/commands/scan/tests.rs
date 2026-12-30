@@ -1,7 +1,7 @@
 use super::aws::{ensure_read_only, parse_cli_error, AwsCall, AwsError, AwsReader, MemoryAws, ReplayAws};
 use super::core::{dns_label, Ctx, Disposition, Names};
 use super::synth::{self, OrgBuilder};
-use super::{domains, report, scan, scan_with, write_output, ScanOptions, ScanResult};
+use super::{domains, report, scan, scan_with, write_output, yaml, ScanOptions, ScanResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1296,6 +1296,31 @@ fn a_denied_read_is_reported_not_swallowed() {
 #[test]
 fn scan_fails_when_the_caller_cannot_be_identified() {
     assert!(scan(&MemoryAws::default(), &options()).is_err());
+}
+
+/// What sigs.k8s.io/yaml v1.6.0, which kubectl reads a file with, made of
+/// each of these as serde_yaml writes it: a boolean or a number.
+#[test]
+fn text_kubectl_would_read_as_something_else_is_quoted() {
+    let misread = [
+        "y", "N", "yes", "No", "NO", "on", "OFF", "1_000", "-1_0", "+1_0", "1_", "1__2", "09_1", "0_1", "1_0.5", "1e_3", "0b1_0",
+        "0B1_0", "0x1_F", "0X1_F", "0O17", "+0X1F", "-0B1", "+_1", "-._01", "0b+1",
+    ];
+    for text in misread {
+        assert_eq!(yaml(&json!({ "locale": text })).unwrap(), format!("locale: '{text}'\n"));
+        assert_eq!(yaml(&json!([{ text: [text] }])).unwrap(), format!("- '{text}':\n  - '{text}'\n"));
+    }
+    // Everything else as serde_yaml has it: a value that is no text, a word
+    // inside a longer text, and what it quotes by itself.
+    let document = json!({
+        "observed": true, "count": 1000, "none": null, "title": "On call: yes", "lines": "no\nyes\n",
+        "id": "111111111111", "postalCode": "02139", "language": "nb", "word": "true", "at": "@home",
+        "cidr": "10.0.0.0/8_ipam-pool-0a1b", "name": "1_prod",
+    });
+    assert_eq!(yaml(&document).unwrap(), serde_yaml::to_string(&document).unwrap());
+    // Whatever it writes reads back as the document.
+    let document = json!({ "no": { "a": ["yes", "@y", "'no'", "1_0", true, 1.5] } });
+    assert_eq!(serde_yaml::from_str::<Value>(&yaml(&document).unwrap()).unwrap(), document);
 }
 
 #[test]
