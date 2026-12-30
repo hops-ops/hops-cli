@@ -658,7 +658,7 @@ mod tests {
 
         // What it is, kind, provider config, external name, fields; and the
         // field that is wrong, with its wrong value.
-        let cases = [
+        let mut cases = [
             ("second-ipam", "VPCIpam", "dev", "ipam-0d0e0f0a0b0c0d0e0".to_string(), json!({ "tier": "free" }), "tier", json!("advanced")),
             // Three deep: the pool above its parent is not its parent.
             ("third-level", "VPCIpamPool", "dev", team("c"), json!({ "sourceIpamPoolId": team("b") }), "sourceIpamPoolId", json!(team("a"))),
@@ -698,6 +698,17 @@ mod tests {
             resource["spec"]["providerConfigRef"]["name"] = json!(config);
             resource
         };
+        // The cases name the fields that make the shape. What they leave out
+        // and the provider would change, the check says, and is stated here.
+        let bare = cases.iter().map(|(name, kind, config, external_name, fields, ..)| import(name.to_string(), kind, config, external_name, fields));
+        let bare = check_fixed(&demo(), bare.collect());
+        for (name, _, _, _, fields, ..) in &mut cases {
+            for left_out in &resource_of(&bare, name).differences {
+                assert_eq!(left_out.why, Why::Unstated, "{name}: {left_out:?}");
+                let field = left_out.path.strip_prefix("spec.forProvider.").unwrap();
+                fields[field] = left_out.live.clone().unwrap();
+            }
+        }
         let mut resources = Vec::new();
         for (name, kind, config, external_name, fields, field, wrong) in &cases {
             resources.push(import(format!("{name}-right"), kind, config, external_name, fields));

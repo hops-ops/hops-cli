@@ -331,7 +331,7 @@ fn principal_association(inventory: &Inventory, external_name: &str, rendered: &
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, Status};
+    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
     use std::collections::BTreeSet;
 
     const IPAM: &str = "ipam-0a1b2c3d4e5f6a7b0";
@@ -603,16 +603,14 @@ mod tests {
             assert_eq!(resource.management_policies, ["Observe"], "{}", resource.name);
             // References are resolved within the render (a pool's scope, an
             // association's share), and an association is found by the id
-            // the provider derives, `<share ARN>,<entity>`: nothing is known
-            // to differ.
-            let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
-            assert!(
-                adopted && known_differences(resource).is_empty(),
-                "{}/{}: {} {:?}",
+            // the provider derives, `<share ARN>,<entity>`: nothing differs.
+            assert_eq!(
+                (resource.status, &resource.differences),
+                (Status::AdoptedExact, &Vec::new()),
+                "{}/{}: {}",
                 resource.kind,
                 resource.name,
-                resource.detail,
-                resource.differences
+                resource.detail
             );
         }
 
