@@ -156,7 +156,9 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "clusters/legacy-app/us-east-1/legacy.yaml",
             "clusters/legacy-app/us-east-1/legacy/node-groups/nodes.yaml",
             "clusters/sandbox/eu-west-1/lab.yaml",
+            "clusters/sandbox/eu-west-1/lab/irsas/amazon-cloudwatch-observability.yaml",
             "clusters/shared-services/us-east-1/tools.yaml",
+            "clusters/shared-services/us-east-1/tools/irsas/aws-ebs-csi-driver.yaml",
             "clusters/shared-services/us-east-1/tools/irsas/vpc-cni.yaml",
             "clusters/shared-services/us-east-1/tools/node-groups/main.yaml",
             "clusters/storefront-prod/us-east-1/storefront.yaml",
@@ -185,13 +187,13 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.inventory.policies.len(), 5);
     assert_eq!(run.inventory.queues.len(), 1);
     assert_eq!(run.inventory.rules.len(), 5);
-    // 88 adopted, 4 out of scope, and 16 that no manifest can import as they
+    // 90 adopted, 4 out of scope, and 14 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
     assert_eq!(entries.iter().filter(own).count(), 108);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 88);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 90);
     let mut misfits: Vec<&str> = entries
         .iter()
         .filter(own)
@@ -204,10 +206,8 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
         [
             "arn:aws:eks:eu-west-1:121212121212:fargateprofile/lab/experiments/7ec9d2f4-demo",
             "arn:aws:iam::121212121212:role/lab-admin",
-            "arn:aws:iam::121212121212:role/lab-cloudwatch",
             "arn:aws:iam::121212121212:role/lab-fargate-pods",
             "arn:aws:iam::555555555555:role/KarpenterNodeRole-tools",
-            "arn:aws:iam::555555555555:role/eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R",
             "arn:aws:iam::555555555555:role/eksctl-tools-nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S",
             "arn:aws:iam::555555555555:role/platform-admin",
             "arn:aws:iam::777777777777:role/data-cloudwatch-agent",
@@ -920,11 +920,21 @@ fn demo_clusters_state_what_a_package_renders_otherwise() {
     for (kind, id, fragment) in [
         ("iam:role", runners.as_str(), "AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role"),
         ("iam:role", &of_karpenter, "AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role"),
-        ("iam:role", &driver, "IRSA always renders a Policy and attaches it"),
         ("kms:key", key, "it has no alias"),
     ] {
         assert!(run.misfit(kind, id).contains(fragment), "{fragment:?} missing from {:?}", run.misfit(kind, id));
     }
+    // The role of the driver has AWS's policy alone, so the nested IRSA is off
+    // and one that renders only the role imports it.
+    assert_eq!(adopted(run.state("iam:role", &driver)), ("IRSA/tools-aws-ebs-csi-driver", "spec.role"));
+    let irsa = run.spec("clusters/shared-services/us-east-1/tools/irsas/aws-ebs-csi-driver.yaml");
+    assert_eq!(irsa["policy"], off);
+    assert_eq!(
+        irsa["role"]["forProvider"]["managedPolicyArns"],
+        json!(["arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"])
+    );
+    let cloudwatch = "IRSA/lab-amazon-cloudwatch-observability";
+    assert_eq!(adopted(run.state("iam:role", "lab-cloudwatch")), (cloudwatch, "spec.role"));
 
     let spec = run.spec("clusters/sandbox/eu-west-1/lab.yaml");
     assert_eq!((&spec["kms"], &spec["encryptionEnabled"]), (&off, &json!(true)));
@@ -991,7 +1001,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 15);
+    assert_eq!(documents(&live).len(), 17);
 }
 
 /// A recording made before the scan asked for a key's rotation has no answer
@@ -2837,38 +2847,33 @@ fn addons_are_imported_one_by_one() {
 
     // A driver whose role the nested IRSA would change by importing it is
     // imported without that IRSA, its role stated by ARN: with who imports
-    // the role, or else why nothing does.
-    let cases: Vec<(&str, &str, &[&str], Change)> = vec![
+    // the role.
+    let cases: Vec<(&str, &str, Change)> = vec![
         (
             // EKSCluster renders the nested one only with an OIDC provider.
             "ebs-driver-role",
             "IRSA/app-aws-ebs-csi-driver",
-            &[],
             Box::new(move |fake| {
                 with_ebs(fake, Some("ebs-driver-role"), false);
                 driver_role(fake, own_policy());
             }),
         ),
         (
-            // The usual setup: AWS's policy and no other.
+            // The usual setup: AWS's policy and no other. The nested one
+            // always renders a policy.
             "ebs-driver-role",
-            "",
-            &[
-                "it is the service account role of the add-on app/aws-ebs-csi-driver, and no manifest imports it",
-                "its role ebs-driver-role has no customer managed policy attached (an AWS managed policy such as AmazonEBSCSIDriverPolicy is not one)",
-                "irsa functions/render/200-policy.yaml.gotmpl:3",
-            ],
+            "IRSA/app-aws-ebs-csi-driver",
             Box::new(move |fake| {
                 with_ebs(fake, Some("ebs-driver-role"), true);
                 driver_role(fake, aws_policy("service-role/AmazonEBSCSIDriverPolicy"));
             }),
         ),
         // The cluster has that role already.
-        ("app-node", "EKSCluster/app", &[], Box::new(move |fake| with_ebs(fake, Some("app-node"), true))),
+        ("app-node", "EKSCluster/app", Box::new(move |fake| with_ebs(fake, Some("app-node"), true))),
         // It gets the node role's permissions.
-        ("", "", &[], Box::new(move |fake| with_ebs(fake, None, true))),
+        ("", "", Box::new(move |fake| with_ebs(fake, None, true))),
     ];
-    for (role, owner, fragments, build) in cases {
+    for (role, owner, build) in cases {
         let run = run(build);
         run.clean();
         let mut expected = json!({
@@ -2885,10 +2890,6 @@ fn addons_are_imported_one_by_one() {
             adopted(run.state("eks:addon", "app/aws-ebs-csi-driver")),
             ("EKSCluster/app", "spec.addons.ebsCsi")
         );
-        for fragment in fragments {
-            let reason = run.misfit("iam:role", role);
-            assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-        }
         if !owner.is_empty() {
             assert_eq!(adopted(run.state("iam:role", role)).0, owner);
         }
@@ -3034,14 +3035,7 @@ fn an_addon_role_that_is_not_an_irsas_is_a_misfit_that_says_who_uses_it() {
     let two = json!({ "StringEquals": { &subject: ["system:serviceaccount:a:b", "system:serviceaccount:a:c"] } });
     let provider = "its trust policy is not one statement for arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-west-2.amazonaws.com/id/";
     let one_account = "its trust policy does not name one service account, and an IRSA is for one";
-    let always = "and IRSA always renders a Policy and attaches it (irsa functions/render/200-policy.yaml.gotmpl:3, 300-attachment.yaml.gotmpl:3)";
     let cases: Vec<(Value, Vec<String>, String)> = vec![
-        (
-            cni_trust(),
-            vec![aws_policy("AmazonEKS_CNI_Policy")],
-            format!("its role cni has no customer managed policy attached (an AWS managed policy such as AmazonEKS_CNI_Policy is not one), {always}"),
-        ),
-        (cni_trust(), vec![], format!("its role cni has no customer managed policy attached, {always}")),
         (pod_identity_trust(), own(), provider.to_string()),
         (another, own(), provider.to_string()),
         (
@@ -3077,10 +3071,75 @@ fn an_addon_role_that_is_not_an_irsas_is_a_misfit_that_says_who_uses_it() {
     let build = |fake: &mut Fake| with_cni_role(fake, cni_trust(), &own(), json!({}));
     let unlisted = run_with(build, |aws| aws.fail(iam_call("list-attached-role-policies", "cni"), "AccessDenied", "no"));
     assert!(unlisted.misfit("iam:role", "cni").contains("the policies attached to it could not be read"));
+}
+
+/// Without a policy to import, an IRSA is the role alone: with every policy
+/// it has, and nothing attached that it has not.
+#[test]
+fn a_role_with_only_policies_of_others_is_imported_without_one() {
+    let role_of = |run: &Run, path: &str| {
+        let spec = run.spec(path);
+        assert_eq!(spec["policy"], json!({ "enabled": false }));
+        spec["role"].clone()
+    };
+    let path = irsa_path("app", "vpc-cni");
+    let import = |stated: Value| {
+        let mut role = json!({
+            "nameOverride": "app-vpc-cni",
+            "externalName": "cni",
+            "forProvider": { "assumeRolePolicy": cni_trust().to_string(), "tags": {} },
+        });
+        for (field, value) in stated.as_object().unwrap() {
+            role["forProvider"][field] = value.clone();
+        }
+        role
+    };
+
+    // One that AWS manages, two of them, and none at all.
+    let [one, two] = ["AmazonEKS_CNI_Policy", "CloudWatchAgentServerPolicy"].map(aws_policy);
+    for (attached, stated) in [
+        (vec![one.clone()], json!({ "managedPolicyArns": [one] })),
+        (vec![two.clone(), one.clone()], json!({ "managedPolicyArns": [one, two] })),
+        (vec![], json!({})),
+    ] {
+        let read = run(|fake| with_cni_role(fake, cni_trust(), &attached, json!({})));
+        read.clean();
+        assert_eq!(role_of(&read, &path), import(stated));
+        assert_eq!(adopted(read.state("iam:role", "cni")), ("IRSA/app-vpc-cni", "spec.role"));
+        assert_eq!(read.count("iam:policy"), 0);
+        all_accounted_for(&read);
+    }
+
+    // Only an inline policy.
+    let inline = json!({ "Version": "2012-10-17", "Statement": [] });
+    let read = run(|fake| {
+        with_cni_role(fake, cni_trust(), &[], json!({}));
+        fake.inline_policy(ACCOUNT, "cni", "more", inline.clone());
+    });
+    read.clean();
+    assert_eq!(role_of(&read, &path), import(json!({ "inlinePolicy": [{ "name": "more", "policy": inline.to_string() }] })));
+
+    // Two roles with one policy: it is imported once, with the first.
+    let shared = run(|fake| {
+        let own = [own_policy("cni-metrics")];
+        with_cni_role(fake, cni_trust(), &own, json!({}));
+        standard(fake, REGION, "web", |_, parts| parts.addons.push(cni_with(&role_arn(ACCOUNT, "web-cni"))));
+        fake.role(ACCOUNT, "web-cni", irsa_trust(ACCOUNT, &issuer(REGION, "web"), "kube-system", "aws-node"), &own, json!({}));
+    });
+    shared.clean();
+    assert_eq!(adopted(shared.state("iam:policy", "cni-metrics")), ("IRSA/app-vpc-cni", "spec.policy"));
+    assert_eq!(adopted(shared.state("iam:role", "web-cni")), ("IRSA/web-vpc-cni", "spec.role"));
+    let second = role_of(&shared, &irsa_path("web", "vpc-cni"));
+    assert_eq!(second["forProvider"]["managedPolicyArns"], json!([own_policy("cni-metrics")]));
+    all_accounted_for(&shared);
+
+    // A policy that could not be read is stated by ARN, and is a misfit.
+    let build = |fake: &mut Fake| with_cni_role(fake, cni_trust(), &[own_policy("cni-metrics")], json!({}));
     let unread = run_with(build, |aws| aws.fail(policy_call("get-policy", "cni-metrics"), "AccessDenied", "no"));
-    assert!(unread
-        .misfit("iam:role", "cni")
-        .contains("the customer managed policies attached to its role cni (cni-metrics) could not be read with their documents"));
+    assert_eq!(role_of(&unread, &path), import(json!({ "managedPolicyArns": [own_policy("cni-metrics")] })));
+    let reason = unread.misfit("iam:policy", &own_policy("cni-metrics"));
+    assert!(reason.starts_with("it is attached to the role cni, whose manifest does not render it"), "{reason}");
+    all_accounted_for(&unread);
 }
 
 #[test]
@@ -3097,7 +3156,7 @@ fn an_addon_role_has_one_owner() {
     assert_eq!(adopted(shared.state("iam:role", "cni")).0, "IRSA/app-vpc-cni");
     let unfit = run(|fake| {
         standard(fake, REGION, "aaa", |_, parts| parts.addons.push(cni_with(&role_arn(ACCOUNT, "cni"))));
-        with_cni_role(fake, cni_trust(), &[], json!({}));
+        with_cni_role(fake, pod_identity_trust(), &[], json!({}));
     });
     assert!(unfit.misfit("iam:role", "cni").starts_with("it is the service account role of the add-on aaa/vpc-cni, app/vpc-cni, "));
 
@@ -3632,11 +3691,22 @@ fn a_controller_role_the_cluster_cannot_import_gets_an_irsa_or_says_why() {
     assert_eq!(adopted(two.state("iam:role", "canary")).0, "IRSA/app-karpenter-controller");
     all_accounted_for(&two);
 
+    // The nested one always renders a policy, and this role has none.
     let managed = with_role(true, &[aws_policy("AmazonEC2FullAccess")]);
     managed.clean();
-    let reason = managed.misfit("iam:role", "controller");
-    assert!(reason.contains("the role of Karpenter's service account in the cluster app"), "{reason}");
+    assert_eq!(adopted(managed.state("iam:role", "controller")).0, "IRSA/app-karpenter-controller");
+    assert_eq!(managed.spec(&irsa_path("app", "karpenter-controller"))["policy"], json!({ "enabled": false }));
     all_accounted_for(&managed);
+
+    let odd = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        fake.role(ACCOUNT, "2024", irsa_trust(ACCOUNT, &issuer(REGION, "app"), "ops", "karpenter"), &[], json!({}));
+    });
+    odd.clean();
+    assert!(odd
+        .misfit("iam:role", "2024")
+        .starts_with("it is the role of Karpenter's service account in the cluster app, and no manifest imports it: its name reads as a number"));
+    all_accounted_for(&odd);
 }
 
 #[test]
@@ -4044,9 +4114,6 @@ fn everything_a_cluster_names_is_in_the_ledger_once() {
     );
     assert!(reason_of("iam:role", "data-vpc-cni")
         .starts_with("the add-on data/vpc-cni refers to it, and no manifest imports it: it has the role through a pod identity association that it creates and removes itself"));
-    assert!(reason_of("iam:role", "lab-cloudwatch").contains(
-        "the add-on lab/amazon-cloudwatch-observability, and no manifest imports it: its role lab-cloudwatch has no customer managed policy attached"
-    ));
     assert_eq!(
         reason_of("kms:key", "arn:aws:kms:eu-west-1:555555555555:key/0b9a8c7d-6e5f-4d3c-8b2a-1f0e9d8c7b6a"),
         "the cluster lab encrypts its secrets with it and states it by ARN, without importing it: it is a key of another account or region"

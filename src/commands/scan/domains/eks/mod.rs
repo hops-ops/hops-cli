@@ -12,9 +12,10 @@
 //!   and EC2 Spot service-linked role -> the cluster's `EKSCluster`;
 //!   `AutoEKSCluster` renders neither
 //! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
-//! - the IAM role an add-on's service account assumes through the cluster's
-//!   OIDC provider -> `IRSA` (`irsa`), when it has a policy of the account's
-//!   own; `EKSCluster` renders the one of the EBS CSI driver itself
+//! - the IAM role an add-on's or Karpenter's service account assumes through
+//!   the cluster's OIDC provider -> `IRSA` (`irsa`), with a policy of the
+//!   account's own that it has; `EKSCluster` renders the ones of the EBS CSI
+//!   driver and of Karpenter itself, when they have such a policy
 //!
 //! Both cluster packages render much more than the cluster, and most of it
 //! unconditionally. A cluster is adopted when every AWS resource its

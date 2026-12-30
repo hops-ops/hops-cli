@@ -35,7 +35,7 @@
 //! A cluster XR renders these AWS resources unless the spec switches them
 //! off. Each must exist, or importing would create it. Template lines are
 //! those of the packages at eks-cluster 0997b4d, auto-eks-cluster 78d8402,
-//! irsa 496f808, eks-node-group 48a80c7 and pod-identity e96b002
+//! irsa 00404ac, eks-node-group 48a80c7 and pod-identity e96b002
 //! (`functions/render/`):
 //!
 //! | rendered | `EKSCluster` | `AutoEKSCluster` |
@@ -124,17 +124,18 @@
 //!
 //! # The roles of add-ons
 //! An add-on's service account role is stated by ARN in the cluster's
-//! manifest, and imported by an `IRSA`, which always renders `Role`,
-//! `Policy` and attachment (`irsa/100-role:3`, `200-policy:3`,
-//! `300-attachment:3`). So it can be imported when its trust policy is for
-//! one service account of the cluster's OIDC provider and it has a customer
-//! managed policy attached; what else it has, further policies attached and
+//! manifest, and imported by an `IRSA` (`irsa/100-role:3`) when its trust
+//! policy is for one service account of the cluster's OIDC provider. A
+//! customer managed policy it has is imported with it (`200-policy:4`,
+//! `300-attachment:4`); what else it has, further policies attached and
 //! inline ones, is stated on the role. A role with only policies AWS manages,
-//! as most add-ons have, is a misfit of its own.
+//! as most add-ons have, or ones another manifest imports, is imported alone
+//! (`policy.enabled: false`).
 //!
 //! The IRSA is the one `EKSCluster` nests for the EBS CSI driver
-//! (`70-oidc-irsa:254`) when the cluster has an OIDC provider; else, and for
-//! any other add-on, `addon_roles` writes an `IRSA`. That comes after every
+//! (`70-oidc-irsa:254`) when the cluster has an OIDC provider and the role a
+//! policy of its own, which that one always renders; else, and for any other
+//! add-on, `service_account_roles` writes an `IRSA`. That comes after every
 //! cluster, node group and pod identity has its roles, so none of them has
 //! a second owner. The cluster itself need not fit.
 //!
@@ -152,7 +153,7 @@
 //! number or keyword cannot be stated (`plain`): role external names
 //! (`10-iam-roles:16`, `:55` or `:56`, `irsa/100-role:9`,
 //! `eks-node-group/100-node-role:16`, `pod-identity/100-iam-role:14`), the
-//! IRSA policy's (`irsa/200-policy:9`), the key id (`40-kms:18`), a node
+//! IRSA policy's (`irsa/200-policy:10`), the key id (`40-kms:18`), a node
 //! group's name (`eks-node-group/300-node-group:18`) and a pod identity's
 //! namespace and service account
 //! (`pod-identity/200-pod-identity-association:33`, `:39`).
@@ -319,12 +320,12 @@ fn role_import(role: &Role) -> Result<Value, String> {
     }
 }
 
-/// [`role_import`] of a role whose manifest renders one of its policy
-/// attachments and no more: what else it has is stated on the role, in full,
-/// as `PodIdentity` states it.
-fn whole_role(role: &Role) -> Result<Value, String> {
+/// [`role_import`] of a role whose manifest renders `rendered` of its policy
+/// attachments: when it has more, all are stated on the role, as `PodIdentity`
+/// states them, and so are its inline policies.
+fn whole_role(role: &Role, rendered: usize) -> Result<Value, String> {
     let mut import = role_import(role)?;
-    if let Some(attached) = role.attached_policies.as_ref().filter(|attached| attached.len() > 1) {
+    if let Some(attached) = role.attached_policies.as_ref().filter(|attached| attached.len() > rendered) {
         let attached: BTreeSet<&String> = attached.iter().collect();
         import["forProvider"]["managedPolicyArns"] = json!(attached);
     }
@@ -1600,7 +1601,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 "it does not have the policy {POLICY} attached; EKSCluster renders that attachment with the role (eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:21) and would attach it"
             ));
         }
-        Ok((role, whole_role(role)?))
+        Ok((role, whole_role(role, 1)?))
     }
 
     /// `spec.karpenter`: the parts of Karpenter that are in AWS, and that
@@ -1623,7 +1624,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let controller = controllers.into_iter().find_map(|arn| {
             let (role, policy, mut irsa) = self.nested_irsa(cluster, arn, &object, used)?;
             let (namespace, _) = irsa_subject(role, cluster).ok()?;
-            irsa["role"] = whole_role(role).ok()?;
+            irsa["role"] = whole_role(role, 1).ok()?;
             Some((role, policy, irsa, namespace))
         });
         let controlled = controller.is_some();
@@ -1951,20 +1952,13 @@ impl<'a, 'o> Mapper<'a, 'o> {
             return Err("its name reads as a number or keyword in YAML, where IRSA writes it unquoted (irsa functions/render/100-role.yaml.gotmpl:9)".to_string());
         }
         let (namespace, service_account) = irsa_subject(role, cluster)?;
-        let Some(attached) = &role.attached_policies else {
+        if role.attached_policies.is_none() {
             return Err("the policies attached to it could not be read".to_string());
-        };
-        // Hops gives the policy of an IRSA the name of its role.
-        let (policy, mut policy_spec) = self.own_policy(role, &role.name, &BTreeSet::new()).map_err(|reason| {
-            let example = attached.first().filter(|_| own_policies(role).is_empty());
-            let managed = example.map(|arn| format!(" (an AWS managed policy such as {} is not one)", short(arn)));
-            format!(
-                "{reason}{}, and IRSA always renders a Policy and attaches it (irsa functions/render/200-policy.yaml.gotmpl:3, 300-attachment.yaml.gotmpl:3)",
-                managed.unwrap_or_default()
-            )
-        })?;
-        // IRSA attaches the one policy. What more the role has is stated.
-        let mut role_spec = whole_role(role)?;
+        }
+        // Hops gives the policy of an IRSA the name of its role. Without one
+        // to import the IRSA is the role alone.
+        let own = self.own_policy(role, &role.name, &BTreeSet::new()).ok();
+        let mut role_spec = whole_role(role, usize::from(own.is_some()))?;
 
         let preferred = hops_name(&role.tags, "IRSA")
             .map(str::to_string)
@@ -1974,13 +1968,21 @@ impl<'a, 'o> Mapper<'a, 'o> {
             .map_err(|reason| format!("IRSA would name its Role resource {name}, and {reason}"))?;
         let xr = format!("IRSA/{name}");
 
-        // The document has a field of its own, which IRSA requires.
-        if let Some(document) = policy_spec["forProvider"].as_object_mut().and_then(|stated| stated.remove("policy")) {
-            policy_spec["document"] = document;
-        }
         // By default IRSA puts the cluster's name before the XR's.
         role_spec["nameOverride"] = json!(name);
-        policy_spec["nameOverride"] = json!(name);
+        let mut adopted = vec![(role_resource(role), "spec.role")];
+        let policy_spec = match own {
+            Some((policy, mut import)) => {
+                adopted.push((policy_resource(policy), "spec.policy"));
+                import["nameOverride"] = json!(name);
+                // The document has a field of its own.
+                if let Some(document) = import["forProvider"].as_object_mut().and_then(|stated| stated.remove("policy")) {
+                    import["document"] = document;
+                }
+                import
+            }
+            None => json!({ "enabled": false }),
+        };
 
         let mut spec = Map::new();
         spec.insert("managementPolicies".to_string(), observe_only());
@@ -1997,7 +1999,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
         spec.insert("role".to_string(), role_spec);
         spec.insert("policy".to_string(), policy_spec);
 
-        for (resource, path) in [(role_resource(role), "spec.role"), (policy_resource(policy), "spec.policy")] {
+        for (resource, path) in adopted {
             self.accounted.insert(resource.id.clone());
             self.out.ledger.adopted(resource, &xr, path);
         }
@@ -2428,7 +2430,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 let why = match self.left.get(&role.arn) {
                     Some(true) => "which is out of scope too",
                     Some(false) => "and no manifest imports either of them",
-                    None => "whose manifest does not render it: an IRSA and a cluster render at most one customer managed policy for a role, an EKSNodeGroup and a PodIdentity none",
+                    None => "whose manifest does not render it: an IRSA and a cluster render at most one customer managed policy for a role, when it was read with its document, an EKSNodeGroup and a PodIdentity none",
                 };
                 let out_of_scope = self.left.get(&role.arn) == Some(&true);
                 self.leave(resource, out_of_scope, &format!("{how} {}, {why}", role.name));

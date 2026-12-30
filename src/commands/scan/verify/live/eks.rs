@@ -1208,7 +1208,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 88);
+        assert_eq!(adopted, 90);
     }
 
     #[test]
@@ -2456,7 +2456,7 @@ mod tests {
         // the specs switch it off.
         let rendered = [
             ("Cluster", 7),
-            ("Role", 22),
+            ("Role", 24),
             ("Policy", 5),
             ("RolePolicyAttachment", 37),
             ("Key", 2),
@@ -2896,9 +2896,21 @@ mod tests {
             spec["role"]["externalName"] = json!("archive-cluster");
             spec["policy"]["document"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}");
         });
+        // A role that is imported alone: with a policy it has not, and with
+        // one of its own, which the package would then make and attach.
+        let has = |spec: &mut Value, policy: &str| {
+            spec["role"]["forProvider"]["managedPolicyArns"] = json!([format!("arn:aws:iam::aws:policy/{policy}")]);
+        };
+        mistake(&mut result, "lab-amazon-cloudwatch-observability", |spec| has(spec, "AWSXrayWriteOnlyAccess"));
+        mistake(&mut result, "tools-aws-ebs-csi-driver", |spec| {
+            spec["policy"] = json!({ "document": "{}", "externalName": "ebs-csi" });
+        });
         let report = plan_of(&result, &["IRSA"]);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
         let (tools, archive) = ("IRSA/tools-vpc-cni", "IRSA/archive-aws-mountpoint-s3-csi-driver");
+        let ebs = "IRSA/tools-aws-ebs-csi-driver";
+        let ebs_role = "eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R";
+        let ebs_attached = format!("{ebs_role}/arn:aws:iam::555555555555:policy/ebs-csi");
         let role = "eksctl-tools-addon-vpc-cni-Role1-6WD1K4NE9U7A";
         let attached = format!("{role}/arn:aws:iam::555555555555:policy/tools-cni-metrics");
         let trust_and_more = vec!["assumeRolePolicy", "description", "inlinePolicy", "maxSessionDuration", "permissionsBoundary"];
@@ -2908,6 +2920,9 @@ mod tests {
                 (archive, "Policy", "archive-buckets", differs, vec!["policy"]),
                 (archive, "Role", "archive-cluster", differs, trust_and_more),
                 (archive, "RolePolicyAttachment", "archive-cluster/arn:aws:iam::131313131313:policy/archive-buckets", creates, vec![]),
+                ("IRSA/lab-amazon-cloudwatch-observability", "Role", "lab-cloudwatch", differs, vec!["managedPolicyArns"]),
+                (ebs, "Policy", "ebs-csi", creates, vec![]),
+                (ebs, "RolePolicyAttachment", ebs_attached.as_str(), creates, vec![]),
                 (tools, "Policy", "tools-cni-metrics", creates, vec![]),
                 (tools, "Role", role, differs, vec!["managedPolicyArns"]),
                 (tools, "RolePolicyAttachment", attached.as_str(), creates, vec![]),
