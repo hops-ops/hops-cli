@@ -42,7 +42,14 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "Organization",
         ledger: "organizations:organization",
-        sets: &["awsServiceAccessPrincipals", "enabledPolicyTypes"],
+        sets: &[
+            "awsServiceAccessPrincipals",
+            "enabledPolicyTypes",
+            // `internal/service/organizations/organization.go:287-353`.
+            "unstated:awsServiceAccessPrincipals",
+            "unstated:enabledPolicyTypes",
+            "unstated:featureSet=ALL",
+        ],
         live: organization,
     },
     Kind {
@@ -70,7 +77,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "Policy",
         ledger: "organizations:policy",
-        sets: &["json:content"],
+        sets: &["json:content", "unstated:description", "unstated:type=SERVICE_CONTROL_POLICY"],
         live: policy,
     },
     Kind {

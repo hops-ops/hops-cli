@@ -66,14 +66,33 @@ pub(super) const KINDS: &[Kind] = &[
         group: IDENTITY_STORE,
         kind: "Group",
         ledger: kind::GROUP,
-        sets: &[],
+        sets: &["unstated:description"],
         live: group,
     },
     Kind {
         group: IDENTITY_STORE,
         kind: "User",
         ledger: kind::USER,
-        sets: &[],
+        // `internal/service/identitystore/user.go:347-373`.
+        sets: &[
+            "unstated:addresses",
+            "unstated:emails",
+            "unstated:emails.primary",
+            "unstated:emails.type",
+            "unstated:emails.value",
+            "unstated:locale",
+            "unstated:name.formatted",
+            "unstated:name.honorificPrefix",
+            "unstated:name.honorificSuffix",
+            "unstated:name.middleName",
+            "unstated:nickname",
+            "unstated:phoneNumbers",
+            "unstated:preferredLanguage",
+            "unstated:profileUrl",
+            "unstated:timezone",
+            "unstated:title",
+            "unstated:userType",
+        ],
         live: user,
     },
     Kind {
@@ -87,7 +106,8 @@ pub(super) const KINDS: &[Kind] = &[
         group: SSO_ADMIN,
         kind: "PermissionSet",
         ledger: kind::PERMISSION_SET,
-        sets: &[],
+        // `internal/service/ssoadmin/permission_set.go:161-167`.
+        sets: &["unstated:description", "unstated:relayState", "unstated:sessionDuration=PT1H"],
         live: permission_set,
     },
     Kind {
@@ -101,7 +121,11 @@ pub(super) const KINDS: &[Kind] = &[
         group: SSO_ADMIN,
         kind: "PermissionsBoundaryAttachment",
         ledger: kind::BOUNDARY,
-        sets: &[],
+        sets: &[
+            "unstated:permissionsBoundary.customerManagedPolicyReference",
+            "unstated:permissionsBoundary.customerManagedPolicyReference.path=/",
+            "unstated:permissionsBoundary.managedPolicyArn",
+        ],
         live: boundary,
     },
     Kind {
@@ -115,7 +139,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: SSO_ADMIN,
         kind: "CustomerManagedPolicyAttachment",
         ledger: kind::CUSTOMER_POLICY,
-        sets: &[],
+        sets: &["unstated:customerManagedPolicyReference.path=/"],
         live: customer_policy,
     },
     Kind {
@@ -132,6 +156,10 @@ pub(super) const KINDS: &[Kind] = &[
 const USER_UNREAD: &[&str] = &[
     "addresses",
     "locale",
+    "name.formatted",
+    "name.honorificPrefix",
+    "name.honorificSuffix",
+    "name.middleName",
     "nickname",
     "phoneNumbers",
     "preferredLanguage",
@@ -312,7 +340,7 @@ fn permission_set(inventory: &Inventory, external_name: &str, _: &Value) -> Opti
     Some(Live {
         resource: found.resource(kind::PERMISSION_SET, &set.arn),
         at_provider,
-        unread: &[],
+        unread: if set.complete { &[] } else { &["description", "name", "relayState", "sessionDuration", "tags"] },
     })
 }
 
@@ -465,7 +493,7 @@ fn assignment(inventory: &Inventory, external_name: &str, _: &Value) -> Option<L
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::testing::{demo, plan_of, under, ResourcePlan, Status};
+    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, ResourcePlan, Status};
     use crate::commands::scan::ScanResult;
 
     const INSTANCE: &str = "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6";
@@ -899,14 +927,12 @@ mod tests {
                 .collect();
             assert_eq!(of_kind.len(), count, "{kind}");
             for resource in of_kind {
-                assert_eq!(
-                    resource.status,
-                    Status::AdoptedExact,
-                    "{kind}/{}: {} {:?}",
-                    resource.name,
-                    resource.detail,
-                    resource.differences
-                );
+                let right = match kind {
+                    // The scan does not read all of a user that the package leaves out.
+                    "User" => resource.status == Status::AdoptedWithDifferences && known_differences(resource).is_empty(),
+                    _ => resource.status == Status::AdoptedExact,
+                };
+                assert!(right, "{kind}/{}: {} {:?}", resource.name, resource.detail, resource.differences);
             }
         }
         assert_eq!(resources.len(), 49, "nine kinds, and no others");

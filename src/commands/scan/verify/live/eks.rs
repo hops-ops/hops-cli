@@ -148,14 +148,25 @@ pub(super) const KINDS: &[Kind] = &[
         group: IAM,
         kind: "Role",
         ledger: "iam:role",
-        sets: &["managedPolicyArns", "inlinePolicy", "policy:assumeRolePolicy", "policy:inlinePolicy.policy"],
+        sets: &[
+            "managedPolicyArns",
+            "inlinePolicy",
+            "policy:assumeRolePolicy",
+            "policy:inlinePolicy.policy",
+            // `resourceRoleFlatten`, `internal/service/iam/role.go:743-775`.
+            "unstated:description",
+            "unstated:maxSessionDuration=3600",
+            "unstated:path=/",
+            "unstated:permissionsBoundary",
+        ],
         live: role,
     },
     Kind {
         group: IAM,
         kind: "Policy",
         ledger: "iam:policy",
-        sets: &["policy:policy"],
+        // A policy is found by its path, so one left out needs no rule.
+        sets: &["policy:policy", "unstated:description"],
         live: policy,
     },
     Kind {
@@ -176,7 +187,16 @@ pub(super) const KINDS: &[Kind] = &[
         group: KMS,
         kind: "Key",
         ledger: "kms:key",
-        sets: &["write-only:deletionWindowInDays"],
+        sets: &[
+            "write-only:deletionWindowInDays",
+            // `resourceKeyFlatten`, `internal/service/kms/key.go:749-780`.
+            "unstated:customKeyStoreId",
+            "unstated:customerMasterKeySpec=SYMMETRIC_DEFAULT",
+            "unstated:enableKeyRotation",
+            "unstated:isEnabled=true",
+            "unstated:keyUsage=ENCRYPT_DECRYPT",
+            "unstated:xksKeyId",
+        ],
         live: key,
     },
     Kind {
@@ -198,6 +218,24 @@ pub(super) const KINDS: &[Kind] = &[
             "vpcConfig.subnetIds",
             "write-only:bootstrapSelfManagedAddons",
             "write-only:accessConfig.bootstrapClusterCreatorAdminPermissions",
+            // `resourceClusterFlatten`, `internal/service/eks/cluster.go:1147-1230`.
+            // No answer has these two. Left out, the first is read as `false`
+            // (`:1163`) and planned as `true`, the second read as `true`
+            // (`flattenAccessConfigResponse`, `:2333`) and planned as nothing:
+            // refused either way, whatever the cluster was made with.
+            "unstated:bootstrapSelfManagedAddons=true",
+            "unstated:accessConfig.bootstrapClusterCreatorAdminPermissions",
+            "unstated:computeConfig.nodePools",
+            "unstated:computeConfig.nodeRoleArn",
+            "unstated:enabledClusterLogTypes",
+            "unstated:encryptionConfig",
+            "unstated:outpostConfig",
+            "unstated:remoteNetworkConfig",
+            "unstated:storageConfig.blockStorage",
+            "unstated:vpcConfig.endpointPrivateAccess",
+            "unstated:vpcConfig.endpointPublicAccess=true",
+            "unstated:vpcConfig.securityGroupIds",
+            "unstated:zonalShiftConfig",
         ],
         live: cluster,
     },
@@ -205,21 +243,27 @@ pub(super) const KINDS: &[Kind] = &[
         group: EKS,
         kind: "Addon",
         ledger: "eks:addon",
-        sets: &["write-only:resolveConflictsOnCreate", "write-only:resolveConflictsOnUpdate"],
+        sets: &[
+            "write-only:resolveConflictsOnCreate",
+            "write-only:resolveConflictsOnUpdate",
+            // `resourceAddonFlatten`, `internal/service/eks/addon.go:371-397`.
+            "unstated:podIdentityAssociation",
+            "unstated:serviceAccountRoleArn",
+        ],
         live: addon,
     },
     Kind {
         group: EKS,
         kind: "AccessEntry",
         ledger: "eks:access-entry",
-        sets: &["kubernetesGroups"],
+        sets: &["kubernetesGroups", "unstated:type=STANDARD"],
         live: access_entry,
     },
     Kind {
         group: EKS,
         kind: "AccessPolicyAssociation",
         ledger: "eks:access-entry",
-        sets: &["accessScope.namespaces"],
+        sets: &["accessScope.namespaces", "unstated:accessScope.namespaces"],
         live: access_policy_association,
     },
     Kind {
@@ -227,14 +271,32 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "NodeGroup",
         ledger: "eks:nodegroup",
         // `labels` is a map: the provider replaces it whole.
-        sets: &["subnetIds", "taint", "remoteAccess.sourceSecurityGroupIds", "labels"],
+        sets: &[
+            "subnetIds",
+            "taint",
+            "remoteAccess.sourceSecurityGroupIds",
+            "labels",
+            // `resourceNodeGroupFlatten`, `internal/service/eks/node_group.go:677-736`.
+            "unstated:labels",
+            "unstated:launchTemplate",
+            "unstated:remoteAccess",
+            "unstated:remoteAccess.ec2SshKey",
+            "unstated:remoteAccess.sourceSecurityGroupIds",
+            "unstated:taint",
+            "unstated:taint.value",
+            "unstated:updateConfig.maxUnavailable",
+            "unstated:updateConfig.maxUnavailablePercentage",
+            "unstated:updateConfig.updateStrategy",
+            "unstated:warmPoolConfig",
+        ],
         live: node_group,
     },
     Kind {
         group: EKS,
         kind: "PodIdentityAssociation",
         ledger: "eks:pod-identity-association",
-        sets: &[],
+        // `internal/service/eks/pod_identity_association.go:75-122`.
+        sets: &["unstated:disableSessionTags", "unstated:policy", "unstated:targetRoleArn"],
         live: pod_identity_association,
     },
 ];
@@ -299,10 +361,10 @@ fn role(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<
         // What a read failed for, or was never asked: only pod identity
         // roles have their inline policies read.
         unread: match (&role.attached_policies, &role.inline_policies) {
-            (Some(_), Some(_)) => &[],
-            (Some(_), None) => &["inlinePolicy"],
-            (None, Some(_)) => &["managedPolicyArns"],
-            (None, None) => &["managedPolicyArns", "inlinePolicy"],
+            (Some(_), Some(_)) => &["description", "maxSessionDuration"],
+            (Some(_), None) => &["description", "maxSessionDuration", "inlinePolicy"],
+            (None, Some(_)) => &["description", "maxSessionDuration", "managedPolicyArns"],
+            (None, None) => &["description", "maxSessionDuration", "managedPolicyArns", "inlinePolicy"],
         },
     })
 }
@@ -387,7 +449,13 @@ fn key(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
             "description": key.description,
             "tags": key.tags,
         })),
-        unread: if key.tags.is_some() { &[] } else { &["tags"] },
+        // `customerMasterKeySpec` and the rest are in the `describe-key` the
+        // scan reads, but not kept; `enableKeyRotation` is another call.
+        unread: if key.tags.is_some() {
+            &["customKeyStoreId", "customerMasterKeySpec", "enableKeyRotation", "isEnabled", "keyUsage", "xksKeyId"]
+        } else {
+            &["customKeyStoreId", "customerMasterKeySpec", "enableKeyRotation", "isEnabled", "keyUsage", "xksKeyId", "tags"]
+        },
     })
 }
 
@@ -463,7 +531,14 @@ fn cluster(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opti
             "identity": [{ "oidc": [{ "issuer": cluster.oidc_issuer }] }],
             "tags": cluster.tags,
         })),
-        unread: &[],
+        unread: &[
+            "accessConfig.bootstrapClusterCreatorAdminPermissions",
+            "bootstrapSelfManagedAddons",
+            "outpostConfig",
+            "remoteNetworkConfig",
+            "vpcConfig.securityGroupIds",
+            "zonalShiftConfig",
+        ],
     })
 }
 
@@ -485,7 +560,7 @@ fn addon(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
             "serviceAccountRoleArn": addon.service_account_role_arn,
             "tags": addon.tags,
         })),
-        unread: &[],
+        unread: &["podIdentityAssociation"],
     })
 }
 
@@ -595,7 +670,7 @@ fn node_group(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
             }))),
             "tags": group.tags,
         })),
-        unread: &[],
+        unread: &["updateConfig.updateStrategy", "warmPoolConfig"],
     })
 }
 
@@ -624,8 +699,9 @@ fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered
             "serviceAccount": association.service_account,
             "roleArn": association.role_arn,
         }),
-        // The scan reads no tags of associations; the package sets none.
-        unread: &["tags"],
+        // `describe-pod-identity-association` has all of these; the scan
+        // keeps none.
+        unread: &["disableSessionTags", "policy", "tags", "targetRoleArn"],
     })
 }
 
@@ -634,8 +710,8 @@ mod tests {
     use super::*;
     use crate::commands::scan::core::{Disposition, MapCtx, Resource};
     use crate::commands::scan::domains::organization;
-    use crate::commands::scan::verify::compare::{differences, Why};
-    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
+    use crate::commands::scan::verify::compare::{differences, Difference, Why};
+    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, Status};
     use std::collections::BTreeSet;
 
     const STOREFRONT: &str = "666666666666";
@@ -665,10 +741,22 @@ mod tests {
         KINDS.iter().find(|kind| kind.kind == name).unwrap()
     }
 
-    /// Where a rendered `forProvider` differs from the live resource, and why.
+    /// Where what a rendered `forProvider` states differs from the live
+    /// resource, and why.
     fn differing(kind_name: &str, live: &Live, for_provider: Value) -> Vec<(String, Why)> {
-        let found = differences(&for_provider, live, kind(kind_name).sets);
-        found.into_iter().map(|difference| (difference.path, difference.why)).collect()
+        let found = differences(&for_provider, live, kind(kind_name).sets).into_iter();
+        found.filter(|difference| !is_left_out(difference)).map(|difference| (difference.path, difference.why)).collect()
+    }
+
+    /// The fields `for_provider` leaves out that the provider would change,
+    /// or that the scan does not know it would not.
+    fn left_out(kind_name: &str, live: &Live, for_provider: Value) -> Vec<(String, Why)> {
+        let found = differences(&for_provider, live, kind(kind_name).sets).into_iter();
+        found.filter(is_left_out).map(|difference| (difference.path, difference.why)).collect()
+    }
+
+    fn is_left_out(difference: &Difference) -> bool {
+        difference.why == Why::Unstated || (difference.why == Why::NotRead && difference.rendered.is_null())
     }
 
     fn at(path: &str, why: Why) -> (String, Why) {
@@ -981,11 +1069,12 @@ mod tests {
         assert_eq!(inline["Statement"][0]["Resource"], "arn:aws:dynamodb:us-east-1:666666666666:table/orders");
         assert_eq!(observed["tags"]["hops.ops.com.ai/podidentity"], "checkout");
         assert!(observed.get("permissionsBoundary").is_none());
-        assert_eq!(checkout.unread, [""; 0]);
+        // Of every role: `get-role` answers them, the scan does not keep them.
+        assert_eq!(checkout.unread, ["description", "maxSessionDuration"]);
         // Inline policies are read only for the roles of pod identities.
         let node = role(inventory, "data-node", &data).expect("a node role");
         assert!(node.at_provider.get("inlinePolicy").is_none());
-        assert_eq!(node.unread, ["inlinePolicy"]);
+        assert_eq!(node.unread, ["description", "maxSessionDuration", "inlinePolicy"]);
         // By name, not ARN, in the account the provider config reaches.
         assert!(role(inventory, "arn:aws:iam::666666666666:role/storefront-checkout", &storefront).is_none());
         assert!(role(inventory, "storefront-checkout", &data).is_none());
@@ -1168,7 +1257,7 @@ mod tests {
         let node = role(inventory, "data-node", &data).expect("the role is still there");
         assert!(node.at_provider.get("managedPolicyArns").is_none());
         assert!(node.at_provider.get("assumeRolePolicy").is_none());
-        assert_eq!(node.unread, ["managedPolicyArns", "inlinePolicy"]);
+        assert_eq!(node.unread, ["description", "maxSessionDuration", "managedPolicyArns", "inlinePolicy"]);
         let attached = "data-node/arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy";
         assert!(role_policy_attachment(inventory, attached, &data).is_none());
 
@@ -1178,7 +1267,7 @@ mod tests {
 
         let secrets = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).expect("the key is still there");
         assert!(secrets.at_provider.get("tags").is_none());
-        assert_eq!(secrets.unread, ["tags"]);
+        assert!(secrets.unread.contains(&"tags"));
         assert!(alias(inventory, "data-secrets", &data).is_none());
 
         let observed = cluster(inventory, "data", &data).unwrap().at_provider;
@@ -1199,10 +1288,10 @@ mod tests {
     }
 
     // What each package renders for a resource Hops created, next to the
-    // live resource: nothing differs. The packages' fixed values that no
-    // API returns are not compared, policy documents are read as documents,
-    // and the provider's own tags on the demo cluster are not a
-    // composition's to set.
+    // live resource: nothing it states differs, and what it leaves out is
+    // named. The packages' fixed values that no API returns are not
+    // compared, policy documents are read as documents, and the provider's
+    // own tags on the demo cluster are not a composition's to set.
     #[test]
     fn the_comparison_reads_the_synthesized_values_the_way_the_templates_set_them() {
         let result = demo();
@@ -1237,7 +1326,20 @@ mod tests {
             "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": false, "subnetIds": subnets },
         });
         assert!(live.at_provider["tags"]["crossplane-name"].is_string(), "the demo cluster carries the provider's tags");
-        assert_eq!(differing("Cluster", &live, for_provider), none);
+        assert_eq!(differing("Cluster", &live, for_provider.clone()), none);
+        let never_read = [
+            at("outpostConfig", Why::NotRead),
+            at("remoteNetworkConfig", Why::NotRead),
+            at("vpcConfig.securityGroupIds", Why::NotRead),
+            at("zonalShiftConfig", Why::NotRead),
+        ];
+        let mut silent = never_read.to_vec();
+        silent.insert(0, at("enabledClusterLogTypes", Why::Unstated));
+        let sorted = |mut found: Vec<(String, Why)>| {
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found
+        };
+        assert_eq!(sorted(left_out("Cluster", &live, for_provider)), silent);
 
         // auto-eks-cluster 50-cluster.
         let live = cluster(inventory, "storefront", &rendered("us-east-1", "storefront-prod")).unwrap();
@@ -1255,7 +1357,9 @@ mod tests {
             "version": "1.33",
             "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": true },
         });
-        assert_eq!(differing("Cluster", &live, for_provider), none);
+        assert_eq!(differing("Cluster", &live, for_provider.clone()), none);
+        let silent = sorted(left_out("Cluster", &live, for_provider));
+        assert!(never_read.iter().all(|field| silent.contains(field)), "{silent:?}");
 
         // eks-cluster 85-addons.
         let live = addon(inventory, "data:vpc-cni", &data).unwrap();
@@ -1269,7 +1373,8 @@ mod tests {
             "resolveConflictsOnUpdate": "OVERWRITE",
             "tags": hops_tags("data-vpc-cni"),
         });
-        assert_eq!(differing("Addon", &live, for_provider), none);
+        assert_eq!(differing("Addon", &live, for_provider.clone()), none);
+        assert!(left_out("Addon", &live, for_provider).contains(&at("podIdentityAssociation", Why::NotRead)));
 
         // eks-cluster 40-kms: the key, and its alias once the reference is the key's id.
         let live = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).unwrap();
@@ -1279,7 +1384,9 @@ mod tests {
             "region": "eu-west-1",
             "tags": hops_tags("data-secrets"),
         });
-        assert_eq!(differing("Key", &live, for_provider), none);
+        assert_eq!(differing("Key", &live, for_provider.clone()), none);
+        let silent = ["customKeyStoreId", "customerMasterKeySpec", "enableKeyRotation", "isEnabled", "keyUsage", "xksKeyId"];
+        assert_eq!(left_out("Key", &live, for_provider), silent.map(|field| at(field, Why::NotRead)));
         let live = alias(inventory, "data-secrets", &data).unwrap();
         let for_provider = json!({ "region": "eu-west-1", "targetKeyId": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f" });
         assert_eq!(differing("Alias", &live, for_provider), none);
@@ -1288,7 +1395,8 @@ mod tests {
         let live = role(inventory, "data-controlplane", &data).unwrap();
         let template = "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Service\": [\"eks.amazonaws.com\"]\n      },\n      \"Action\": [\"sts:AssumeRole\", \"sts:TagSession\"]\n    }\n  ]\n}\n";
         let for_provider = json!({ "assumeRolePolicy": template, "tags": hops_tags("data-controlplane") });
-        assert_eq!(differing("Role", &live, for_provider), none);
+        assert_eq!(differing("Role", &live, for_provider.clone()), none);
+        assert_eq!(left_out("Role", &live, for_provider), ["description", "maxSessionDuration"].map(|field| at(field, Why::NotRead)));
         // Another principal is another document.
         let other = json!({ "assumeRolePolicy": template.replace("eks.amazonaws.com", "ec2.amazonaws.com") });
         assert_eq!(differing("Role", &live, other), [at("assumeRolePolicy", Why::Differs)]);
@@ -1403,8 +1511,9 @@ mod tests {
     // imports a resource the scan adopted and plans no change.
     const XRS: [&str; 4] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity"];
 
-    /// The resources rendered under the EKS XRs, each proven exact.
-    fn all_exact(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
+    /// The resources rendered under the EKS XRs, none with a difference but
+    /// in what the scan does not read or the mapper does not state yet.
+    fn all_right(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
         for xr in &report.xrs {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
@@ -1423,7 +1532,12 @@ mod tests {
         };
         for resource in &resources {
             let name = format!("{}/{}", resource.kind, resource.name);
-            assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
+            let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
+            assert!(adopted, "{name}: {:?} {}", resource.status, resource.detail);
+            // `domains/eks` reads which logs a cluster keeps and does not state it.
+            let mut known = known_differences(resource);
+            known.retain(|difference| difference.path != "spec.forProvider.enabledClusterLogTypes");
+            assert!(known.is_empty(), "{name}: {known:?}");
             assert_eq!(resource.management_policies, ["Observe"], "{name}");
             let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
             assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
@@ -1456,7 +1570,7 @@ mod tests {
     fn every_rendered_cluster_resource_imports_what_the_scan_adopted_and_plans_no_change() {
         let result = demo();
         let report = plan_of(&result, &XRS);
-        let resources = all_exact(&report);
+        let resources = all_right(&report);
         let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
         // Three clusters with everything they own, a pod identity and five
         // node groups, one of them with its own role and on a cluster that
@@ -1521,7 +1635,7 @@ mod tests {
             assert!(adopted.contains(xr), "{xr} is not adopted: {adopted:?}");
         }
         let report = plan_of(&result, &XRS);
-        let resources = all_exact(&report);
+        let resources = all_right(&report);
         let under_edge = |xr: &str| resources.iter().filter(|resource| resource.owner.contains(xr)).count();
         // Cluster, key and alias, two roles with eight attachments, the
         // tagging policy, the node access entry and its policy.

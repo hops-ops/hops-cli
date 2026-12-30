@@ -131,10 +131,16 @@
 //!      resource's external name or to one of these fields.
 //!   Hold only what the inventory really knows. Do not echo the rendered
 //!   value back: that would prove nothing.
-//! - `unread`: top-level `forProvider` fields your domain does not collect
-//!   (`&["tags"]`). A rendered value for one of them is reported as "not
-//!   read by the scan" instead of "live has no value". It still counts
-//!   against the figure: read the field in `collect` to make it count for.
+//! - `unread`: `forProvider` fields your domain does not collect
+//!   (`&["tags"]`), as dotted paths; one names everything under it. A
+//!   rendered value for one of them is reported as "not read by the scan"
+//!   instead of "live has no value". It still counts against the figure:
+//!   read the field in `collect` to make it count for.
+//!   A field declared `unstated:` (below) that is in neither `at_provider`
+//!   nor `unread` is taken for one the live resource has no value for. So
+//!   name it here whenever a missing value can mean "not read"; the test
+//!   `a_silence_rule_has_a_live_value_or_says_it_is_not_read` finds a field
+//!   that no demo resource has and nothing names.
 //!
 //! ## The `Kind` line
 //! - `group`, `kind`: of the managed resource (`ec2.aws.m.upbound.io`,
@@ -151,8 +157,8 @@
 //!   compared as a block, over the rendered keys only, and a rendered `{}`
 //!   would pass against anything. `tags` is always a map; do not list it.
 //!   `tagsAll` is never compared.
-//!   Three more things are declared in the same list, by prefix, with the
-//!   same dotted path:
+//!   More is declared in the same list, by prefix, with the same dotted
+//!   path:
 //!   - `policy:<path>` (`policy:assumeRolePolicy`,
 //!     `policy:inlinePolicy.policy`): the field holds an IAM policy document
 //!     as JSON text, which the provider compares by meaning
@@ -179,7 +185,31 @@
 //!     verify.SuppressEquivalentJSONDiffs`. Whitespace and key order make
 //!     no difference; everything else does. Report the live text as AWS
 //!     returned it.
+//!   - `unstated:<path>` (`unstated:permissionsBoundary`): the provider
+//!     plans to remove or zero the live value when the spec does not have
+//!     the field. `unstated:<path>=<value>` (`unstated:instanceTenancy=default`)
+//!     when it plans that value instead; `|` separates further live values it
+//!     leaves alone (`unstated:locale=None|`, where the empty one is no
+//!     value), and a JSON object is a block with those fields. A composition
+//!     that leaves such a field out while live has another value is a
+//!     difference. Read the Terraform attribute to decide: `Computed` needs
+//!     no entry, a `Default` needs one with that value, neither needs a bare
+//!     one, and a field the read function never sets or a map of tags needs
+//!     none.
+//!     `compare.rs`, "What silence means", has the reasons and the source.
 //!   Any other prefix fails the registry's test.
+//!
+//! # Which fields have a silence rule
+//! Every registered kind was gone through against its Terraform schema and
+//! read function in upbound/terraform-provider-aws at 582d6d5ef287 (paths
+//! below `internal/service/`), as provider-upjet-aws v2.11.0 configures it.
+//! A kind with no `unstated:` entry has only required, computed or never-read
+//! parameters: `InternetGateway`, `EgressOnlyInternetGateway`, `RouteTable`,
+//! `VPCIpamPoolCidr`, the two RAM associations, `OrganizationalUnit`,
+//! `Account`, `DelegatedAdministrator`, `PolicyAttachment`,
+//! `GroupMembership`, `PermissionSetInlinePolicy`,
+//! `ManagedPolicyAttachment`, `AccountAssignment`, `RolePolicyAttachment`,
+//! `OpenIDConnectProvider`, `Alias`.
 //!
 //! ## References
 //! Do nothing for them in a synthesizer. When a composition sets a field
@@ -195,8 +225,9 @@
 //! that cannot be resolved stays in place and is reported with the reason.
 //!
 //! ## How the comparison reads your values
-//! Rules are in `compare.rs`. In short: only fields the composition sets
-//! are compared; scalars must have the same text form (`"10"` is not `10`);
+//! Rules are in `compare.rs`. In short: the fields the composition sets
+//! are compared, and the ones it leaves out that the kind declares
+//! `unstated:`; scalars must have the same text form (`"10"` is not `10`);
 //! `tags` are compared as a map, ignoring live `aws:` keys; empty (`null`,
 //! `""`, `[]`, `{}`) equals absent. When in doubt it is a difference.
 //!
@@ -252,7 +283,8 @@ pub struct Live {
     /// What the provider would observe, in the provider's `atProvider` field
     /// names. Hold only what the inventory really knows.
     pub at_provider: Value,
-    /// Top-level `forProvider` fields the scan does not read for this kind.
+    /// `forProvider` fields the scan does not read for this kind, as dotted
+    /// paths; one names everything under it.
     pub unread: &'static [&'static str],
 }
 
@@ -269,8 +301,9 @@ pub struct Kind {
     /// over the rendered keys only). `tags` is always a map.
     /// Also, by prefix: `policy:<path>`, an IAM policy document compared by
     /// meaning, `write-only:<path>`, a parameter AWS never returns,
-    /// `openid-url:<path>`, an IAM OIDC provider's URL, and `json:<path>`,
-    /// JSON text compared as JSON.
+    /// `openid-url:<path>`, an IAM OIDC provider's URL, `json:<path>`,
+    /// JSON text compared as JSON, and `unstated:<path>[=<value>]`, a field
+    /// the provider would change if the composition leaves it out.
     pub sets: &'static [&'static str],
     /// The live resource the provider would find under this external name,
     /// if the inventory has it.
@@ -372,6 +405,7 @@ pub fn ambiguous_provider_config(inventory: &Inventory, own: &str) -> Option<Str
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
+    use crate::commands::scan::verify::compare::{differences, Why, UNSTATED};
     use crate::commands::scan::verify::testing::demo;
     use std::collections::BTreeSet;
 
@@ -438,10 +472,137 @@ mod tests {
         for known in kinds() {
             for entry in known.sets {
                 assert!(!crate::commands::scan::verify::compare::is_unknown_rule(entry), "{}.{}: `{entry}`", known.kind, known.group);
-                let path = entry.rsplit(':').next().unwrap_or_default();
+                // After `=` a silence rule has values, which may hold anything.
+                let path = entry.split('=').next().unwrap_or_default();
+                let path = path.rsplit(':').next().unwrap_or_default();
                 assert!(!path.is_empty() && !path.contains('['), "{}.{}: `{entry}`", known.kind, known.group);
             }
         }
+    }
+
+    /// `value` at a dotted path, with the block it is in as a list of one
+    /// where the kind declares that block a set.
+    fn at_path(path: &str, value: Value, sets: &[&str]) -> Value {
+        let mut value = value;
+        let mut rest = path;
+        loop {
+            let (block, key) = rest.rsplit_once('.').unwrap_or(("", rest));
+            value = serde_json::json!({ key: value });
+            if block.is_empty() {
+                return value;
+            }
+            if sets.contains(&block) {
+                value = serde_json::json!([value]);
+            }
+            rest = block;
+        }
+    }
+
+    /// Every silence rule of every kind does what it says, through the rest
+    /// of that kind's rules: left out against another live value it is a
+    /// difference, against the value the provider plans it is none, and
+    /// stated it is compared as before.
+    #[test]
+    fn every_silence_rule_works_among_its_kinds_others() {
+        let mut rules = 0;
+        for known in kinds() {
+            for entry in known.sets.iter().filter_map(|entry| entry.strip_prefix(UNSTATED)) {
+                rules += 1;
+                let (path, planned) = entry.split_once('=').unwrap_or((entry, ""));
+                let planned = planned.split('|').next().unwrap_or_default();
+                let block = path.rsplit_once('.').map(|(block, _)| block);
+                // An item of a set matches or not: the set is what differs.
+                let set = block.filter(|block| known.sets.contains(block));
+                let shown = format!("spec.forProvider.{}", set.unwrap_or(path));
+                let at = |rendered: &Value, live: Value| -> Vec<Why> {
+                    let live = Live { resource: Resource::new("", ""), at_provider: at_path(path, live, known.sets), unread: &[] };
+                    differences(rendered, &live, known.sets)
+                        .into_iter()
+                        .filter(|difference| difference.path == shown)
+                        .map(|difference| difference.why)
+                        .collect()
+                };
+                let silent = match (block, set) {
+                    (Some(block), Some(_)) => at_path(block, serde_json::json!([{}]), known.sets),
+                    (Some(block), None) => at_path(block, serde_json::json!({}), known.sets),
+                    (None, _) => serde_json::json!({}),
+                };
+                let case = format!("{}.{}: {entry}", known.kind, known.group);
+                let changed = if set.is_some() { Why::Differs } else { Why::Unstated };
+                assert_eq!(at(&silent, serde_json::json!("another")), [changed], "{case}");
+                let planned = serde_json::from_str(planned).unwrap_or_else(|_| Value::String(planned.to_string()));
+                assert_eq!(at(&silent, planned), [], "{case}");
+                let stated = at_path(path, serde_json::json!("another"), known.sets);
+                assert_eq!(at(&stated, serde_json::json!("another")), [], "{case}");
+                if !known.sets.contains(&format!("write-only:{path}").as_str()) {
+                    assert_eq!(at(&stated, serde_json::json!("other")), [Why::Differs], "{case}");
+                }
+            }
+        }
+        assert!(rules > 100, "{rules}");
+    }
+
+    /// A silence rule about a field that no live resource of the demo has,
+    /// and that the synthesizer does not call unread, is a rule that never
+    /// speaks: either the demo lacks the case (name it here, with where the
+    /// inventory has it from) or the synthesizer forgot the field.
+    #[test]
+    fn a_silence_rule_has_a_live_value_or_says_it_is_not_read() {
+        // Set by the synthesizer when the inventory has them; no demo resource does.
+        const NOT_IN_THE_DEMO: &[&str] = &[
+            // The resource a flow log is of, by the prefix of its id.
+            "ec2 FlowLog eniId",
+            "ec2 FlowLog regionalNatGatewayId",
+            "ec2 FlowLog subnetId",
+            "ec2 FlowLog transitGatewayAttachmentId",
+            "ec2 FlowLog transitGatewayId",
+            // Unread for a regional gateway, and only that one has any.
+            "ec2 NATGateway availabilityZoneAddress",
+            "ec2 RouteTableAssociation gatewayId",
+            "eks NodeGroup remoteAccess",
+            "eks NodeGroup remoteAccess.ec2SshKey",
+            "eks NodeGroup remoteAccess.sourceSecurityGroupIds",
+            "iam Policy description",
+            "iam Role permissionsBoundary",
+        ];
+        let result = demo();
+        let mut unseen = BTreeSet::new();
+        let mut not_looked_at = BTreeSet::new();
+        for known in kinds() {
+            let group = known.group.split('.').next().unwrap_or_default();
+            let mut looked_at = false;
+            let mut answered: BTreeSet<String> = BTreeSet::new();
+            for entry in result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger) {
+                let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
+                // The external name: the id, or of an ARN one of its parts,
+                // or `<cluster>:<name>` of an add-on.
+                let id = entry.resource.id.as_str();
+                let mut names: Vec<String> = id.split('/').map(str::to_string).collect();
+                names.push(names.get(1..3).map(|parts| parts.join(":")).unwrap_or_default());
+                names.push(id.to_string());
+                let Some(live) = names.iter().find_map(|name| (known.live)(&result.inventory, name, &rendered)) else {
+                    continue;
+                };
+                looked_at = true;
+                answered.extend(live.unread.iter().map(|field| (*field).to_string()));
+                answered.extend(live.at_provider.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).map(|(key, _)| key.clone()));
+            }
+            for entry in known.sets.iter().filter_map(|entry| entry.strip_prefix(UNSTATED)) {
+                let path = entry.split('=').next().unwrap_or_default();
+                let top = path.split('.').next().unwrap_or_default();
+                if !looked_at {
+                    not_looked_at.insert(format!("{group} {}", known.kind));
+                } else if !answered.contains(path) && !answered.contains(top) {
+                    unseen.insert(format!("{group} {} {path}", known.kind));
+                }
+            }
+        }
+        assert_eq!(unseen.into_iter().collect::<Vec<_>>(), NOT_IN_THE_DEMO);
+        // The ledger's id does not hold what these are imported by.
+        assert_eq!(
+            not_looked_at.into_iter().collect::<Vec<_>>(),
+            ["ec2 Route", "eks AccessEntry", "eks AccessPolicyAssociation", "ssoadmin PermissionSet", "ssoadmin PermissionsBoundaryAttachment"]
+        );
     }
 
     #[test]

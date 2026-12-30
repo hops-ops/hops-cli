@@ -48,21 +48,37 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "PullThroughCacheRule",
         ledger: RULE,
-        sets: &[],
+        // `internal/service/ecr/pull_through_cache_rule.go:136-141`.
+        sets: &["unstated:credentialArn", "unstated:customRoleArn", "unstated:upstreamRepositoryPrefix"],
         live: rule,
     },
     Kind {
         group: GROUP,
         kind: "RepositoryCreationTemplate",
         ledger: TEMPLATE,
-        sets: &["appliedFor", "resourceTags"],
+        // `internal/service/ecr/repository_creation_template.go:227-263`.
+        // `encryptionConfiguration` left out passes only with its default: the
+        // suppression covers the block's count and not what is in it
+        // (`internal/verify/diff.go:16`).
+        sets: &[
+            "appliedFor",
+            "resourceTags",
+            "unstated:customRoleArn",
+            "unstated:description",
+            r#"unstated:encryptionConfiguration={"encryptionType":"AES256"}|"#,
+            "unstated:encryptionConfiguration.encryptionType=AES256",
+            "unstated:imageTagMutability=MUTABLE",
+            "unstated:imageTagMutabilityExclusionFilter",
+            "unstated:lifecyclePolicy",
+            "unstated:repositoryPolicy",
+        ],
         live: template,
     },
     Kind {
         group: GROUP,
         kind: "RegistryScanningConfiguration",
         ledger: SCANNING,
-        sets: &["rule", "rule.repositoryFilter"],
+        sets: &["rule", "rule.repositoryFilter", "unstated:rule"],
         live: scanning,
     },
 ];
@@ -179,7 +195,7 @@ fn scanning(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
 mod tests {
     use super::*;
     use crate::commands::scan::domains::ecr::Rule;
-    use crate::commands::scan::verify::compare::differences;
+    use crate::commands::scan::verify::compare::{differences, Why};
     use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
 
     const SHARED: &str = "555555555555";
@@ -351,9 +367,10 @@ mod tests {
     fn order_is_ignored_only_where_the_provider_has_a_set() {
         let result = demo();
         let inventory = &result.inventory;
+        // Of what is stated: these state only the fields asked about.
         let paths = |kind: &Kind, live: &Live, for_provider: Value| -> Vec<String> {
-            let found = differences(&for_provider, live, kind.sets);
-            found.into_iter().map(|difference| difference.path).collect()
+            let found = differences(&for_provider, live, kind.sets).into_iter();
+            found.filter(|difference| difference.why != Why::Unstated).map(|difference| difference.path).collect()
         };
 
         let live = scanning(inventory, SHARED, &rendered("us-east-1", "shared-services")).unwrap();

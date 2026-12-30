@@ -58,21 +58,36 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "VPCIpam",
         ledger: "ec2:ipam",
         // A set in the provider's schema; AWS lists the regions in its own order.
-        sets: &["operatingRegions"],
+        // Silence: `internal/service/ec2/vpc_ipam.go:197-209`.
+        sets: &["operatingRegions", "unstated:description", "unstated:enablePrivateGua", "unstated:tier=advanced"],
         live: vpc_ipam,
     },
     Kind {
         group: EC2,
         kind: "VPCIpamScope",
         ledger: "ec2:ipam-scope",
-        sets: &[],
+        sets: &["unstated:description"],
         live: vpc_ipam_scope,
     },
     Kind {
         group: EC2,
         kind: "VPCIpamPool",
         ledger: "ec2:ipam-pool",
-        sets: &[],
+        // `internal/service/ec2/vpc_ipam_pool.go:34-215`, read back at `:311-338`.
+        sets: &[
+            "unstated:allocationDefaultNetmaskLength",
+            "unstated:allocationMaxNetmaskLength",
+            "unstated:allocationMinNetmaskLength",
+            "unstated:autoImport",
+            "unstated:awsService",
+            "unstated:description",
+            // AWS says `None` for a pool with no locale; the scan leaves it out.
+            "unstated:locale=None|",
+            "unstated:publicIpSource=|byoip",
+            "unstated:publiclyAdvertisable",
+            "unstated:sourceIpamPoolId",
+            "unstated:sourceResource",
+        ],
         live: vpc_ipam_pool,
     },
     Kind {
@@ -86,7 +101,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: RAM,
         kind: "ResourceShare",
         ledger: "ram:resource-share",
-        sets: &["permissionArns"],
+        sets: &["permissionArns", "unstated:allowExternalPrincipals"],
         live: resource_share,
     },
     Kind {
@@ -291,7 +306,7 @@ fn principal_association(inventory: &Inventory, external_name: &str, _: &Value) 
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
+    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under};
     use std::collections::BTreeSet;
 
     const IPAM: &str = "ipam-0a1b2c3d4e5f6a7b0";
@@ -553,14 +568,15 @@ mod tests {
             assert_eq!(resource.management_policies, ["Observe"], "{}", resource.name);
             // References are resolved within the render (a pool's scope, an
             // association's share), and an association is found by the id
-            // the provider derives, `<share ARN>,<entity>`: nothing differs.
-            assert_eq!(
-                (resource.status, &resource.differences),
-                (Status::AdoptedExact, &Vec::new()),
-                "{}/{}: {}",
+            // the provider derives, `<share ARN>,<entity>`: nothing is known
+            // to differ.
+            assert!(
+                resource.live.is_some() && known_differences(resource).is_empty(),
+                "{}/{}: {} {:?}",
                 resource.kind,
                 resource.name,
-                resource.detail
+                resource.detail,
+                resource.differences
             );
         }
 

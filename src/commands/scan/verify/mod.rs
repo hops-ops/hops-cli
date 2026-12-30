@@ -24,7 +24,9 @@
 //!   fields; see `identity`) names a live resource in the inventory;
 //! - every field its composition sets under `spec.forProvider` and
 //!   `spec.initProvider` equals the live value, by the rules in `compare`,
-//!   after its references are resolved (`references`).
+//!   after its references are resolved (`references`);
+//! - no field it leaves out is one the provider would then change
+//!   (`compare`, "What silence means").
 //!
 //! And a live resource counts as proven only when every managed resource
 //! that imports it does, and none that is part of it is one the provider
@@ -38,6 +40,9 @@
 //! - a parameter AWS never returns is not a difference; the report lists
 //!   it with the value the package sets, because that value takes effect on
 //!   the next create or update;
+//! - which fields a composition may not leave out is declared per kind from
+//!   the Terraform schema (`unstated:` in `live`); a field nobody declared is
+//!   not looked at;
 //! - the provider's own `crossplane-*` tags are nobody's difference; the
 //!   report says how many live resources would have them rewritten;
 //! - `ClusterAuth.eks` changes nothing in AWS and is listed as outside it,
@@ -507,7 +512,40 @@ mod tests {
             resource.differences.iter().map(|found| (found.path.as_str(), found.why)).collect::<Vec<_>>()
         };
         assert_eq!(differences("another-action"), [("spec.forProvider.content", Why::Differs)]);
-        assert_eq!(differences("another-policy"), [("spec.forProvider.content", Why::Differs), ("spec.forProvider.name", Why::Differs)]);
+        // That one has a description, which the package does not state.
+        assert_eq!(
+            differences("another-policy"),
+            [("spec.forProvider.content", Why::Differs), ("spec.forProvider.description", Why::Unstated), ("spec.forProvider.name", Why::Differs)]
+        );
+    }
+
+    #[test]
+    fn a_field_left_out_that_the_provider_would_change_is_not_exact() {
+        // Live, it aggregates for 60 seconds; the provider's default is 600.
+        let flow_log = |name: &str, for_provider: Value| {
+            in_data("ec2.aws.m.upbound.io", "FlowLog", name, Some("fl-0e440001"), json!(["Observe"]), for_provider)
+        };
+        let report = check_fixed(&demo(), vec![
+            flow_log("silent", json!({ "region": "eu-west-1" })),
+            flow_log("stated", json!({ "region": "eu-west-1", "maxAggregationInterval": 60 })),
+        ]);
+        let interval = |name: &str| {
+            let found = &resource_of(&report, name).differences;
+            found.iter().find(|difference| difference.path == "spec.forProvider.maxAggregationInterval").cloned()
+        };
+        let found = interval("silent").expect("the interval is left out");
+        assert_eq!((found.why, found.live), (Why::Unstated, Some(json!(60))));
+        assert_eq!(interval("stated"), None);
+        assert_eq!(resource_of(&report, "silent").status, Status::AdoptedWithDifferences);
+        // The reason outlives the notes about references, and is in the report.
+        assert_eq!(found.note.as_deref(), Some("not set: the provider would plan `600`"));
+        let markdown = report.markdown();
+        assert!(
+            markdown.contains("| `FlowLog` | `spec.forProvider.maxAggregationInterval` | 1 | `silent` | not set: the provider would plan `600` | `60` |"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("| `spec.forProvider.destinationOptions` | 2 | `silent` | not set: the provider would plan no value | not read by the scan |"), "{markdown}");
+        assert_eq!(report.headline.exact, 0);
     }
 
     #[test]
@@ -560,19 +598,23 @@ mod tests {
     #[test]
     fn a_live_resource_is_not_proven_while_a_part_of_it_cannot_be_found() {
         let observe = json!(["Observe"]);
-        let role = in_data(IAM, "Role", "controlplane", Some("data-controlplane"), observe.clone(), json!({}));
-        let attachment = |name: &str, policy: &str| {
-            in_data(IAM, "RolePolicyAttachment", name, None, observe.clone(), json!({
+        let identified = |name: &str, id: Option<&str>, policy: &str| {
+            in_data(IAM, "RolePolicyAttachment", name, id, observe.clone(), json!({
                 "role": "data-controlplane",
                 "policyArn": format!("arn:aws:iam::aws:policy/{policy}"),
             }))
         };
+        let attachment = |name: &str, policy: &str| identified(name, None, policy);
+        // The import that stands for the role: an attachment of it that can
+        // be found. The role's own import is not exact, whatever it states:
+        // the scan does not read two of the fields it leaves out.
+        let found = identified("found", Some("data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"), "AmazonEKSClusterPolicy");
         let result = demo();
-        let alone = check_fixed(&result, vec![role.clone()]);
-        assert_eq!(resource_of(&alone, "controlplane").status, Status::AdoptedExact);
+        let alone = check_fixed(&result, vec![found.clone()]);
+        assert_eq!(resource_of(&alone, "found").status, Status::AdoptedExact);
 
         let report = check_fixed(&result, vec![
-            role,
+            found,
             attachment("cluster-policy", "AmazonEKSClusterPolicy"),
             // Not attached to the live role: it stands in nothing's way.
             attachment("not-attached", "AmazonSSMManagedInstanceCore"),
@@ -588,8 +630,8 @@ mod tests {
             found.detail
         );
         assert_eq!(resource_of(&report, "not-attached").blocks, None);
-        // The role itself still renders exact; it is the headline that holds it back.
-        assert_eq!(resource_of(&report, "controlplane").status, Status::AdoptedExact);
+        // The other still renders exact; it is the headline that holds the role back.
+        assert_eq!(resource_of(&report, "found").status, Status::AdoptedExact);
         assert_eq!(report.headline.exact + 1, alone.headline.exact);
         assert_eq!(report.headline.not_exact, alone.headline.not_exact + 1);
         let markdown = report.markdown();
@@ -624,7 +666,8 @@ mod tests {
         }));
         let report = check_fixed(&demo(), vec![key]);
         let key = resource_of(&report, "secrets");
-        assert_eq!(key.status, Status::AdoptedExact, "{:?}", key.differences);
+        // Nothing it sets is a difference; what it leaves out is another matter.
+        assert!(key.differences.iter().all(|difference| difference.rendered.is_null()), "{:?}", key.differences);
         assert_eq!(key.write_only.len(), 1);
         assert_eq!(key.write_only[0].path, "spec.forProvider.deletionWindowInDays");
         let markdown = report.markdown();
@@ -643,7 +686,8 @@ mod tests {
         // The live cluster was `data`, under provider config `data-prod`.
         let report = check_fixed(&demo(), vec![cluster("data-cluster")]);
         let found = resource_of(&report, "data-cluster");
-        assert_eq!(found.status, Status::AdoptedExact, "{:?}", found.differences);
+        // The fields it leaves out are differences; no tag is one.
+        assert!(found.differences.iter().all(|difference| !difference.path.contains("tags")), "{:?}", found.differences);
         let rewrites: Vec<(&str, &str)> =
             found.provider_tags.iter().map(|tag| (tag.key.as_str(), tag.would_write.as_str())).collect();
         assert_eq!(rewrites, [("crossplane-name", "data-cluster")]);

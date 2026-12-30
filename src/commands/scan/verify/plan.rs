@@ -21,10 +21,12 @@ use std::fmt::Write as _;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
-    /// Observe-only, imports a live resource, and nothing it sets differs.
+    /// Observe-only, imports a live resource, and nothing it sets or leaves
+    /// out would change it.
     AdoptedExact,
     /// Observe-only and imports a live resource, but not every field it
-    /// sets is known to equal the live value.
+    /// sets is known to equal the live value, or it leaves out one the
+    /// provider would then change.
     AdoptedWithDifferences,
     /// Not a resource of an AWS provider (a Kubernetes object, a Helm
     /// release): it writes to a cluster, which this check cannot see.
@@ -405,12 +407,14 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
             }
             plan.provider_tags = tag_rewrites(&resolved.resource, &live);
             for difference in &mut plan.differences {
-                difference.note = resolved.unresolved.get(&difference.path).cloned();
+                if let Some(unresolved) = resolved.unresolved.get(&difference.path) {
+                    difference.note = Some(unresolved.clone());
+                }
             }
             plan.live = Some(live.resource);
             if !plan.differences.is_empty() {
                 plan.status = Status::AdoptedWithDifferences;
-                plan.detail = format!("{} of the fields it sets are not known to equal live", plan.differences.len());
+                plan.detail = format!("{} fields are not known to stay as they are live", plan.differences.len());
             }
         }
         Err(missing) => {
@@ -915,6 +919,7 @@ impl PlanReport {
 - **Other JSON documents** (an organization policy's `content`) are compared as JSON, as the provider's diff suppression does (`verify.SuppressEquivalentJSONDiffs`): whitespace and the order of an object's keys make no difference, anything else does.\n\
 - **Parameters AWS never returns** are not compared: the provider starts an import from the spec's parameters and reads back only what AWS returns, so it plans nothing for them. They are listed below with the value the package sets.\n\
 - {openid_url}\n\
+- **Fields left out.** The provider plans from the spec before it fills in what the spec does not have, so a field left out is a planned change when the Terraform schema gives it a default other than the live value, or neither a default nor a value of the provider's own. Which fields those are is declared per kind, read in terraform-provider-aws at 582d6d5ef287. Any other field the composition does not set is not looked at.\n\
 - **The provider's own tags** ({tags}) are ignored on both sides of every tag comparison: the provider writes them, no composition does. What happens to them is stated below.\n\
 - **Tags and other maps** are replaced whole, so a live entry the composition does not set is a difference; live `aws:` tags are ignored. Lists are compared in order unless the kind declares them a set.",
             source = identity::SOURCE,
@@ -977,7 +982,7 @@ impl PlanReport {
             for difference in &resource.differences {
                 let live = match difference.why {
                     Why::Differs => "",
-                    Why::NoLiveValue => "no live value",
+                    Why::NoLiveValue | Why::Unstated => "no live value",
                     Why::NotRead => "not read by the scan",
                     Why::Reference => "a reference; not resolved",
                 };
@@ -990,7 +995,7 @@ impl PlanReport {
         if !fields.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Differences\n\nFields the composition sets that are not known to equal the live resource, by kind and field, each with the first resource it was found on.\n"
+                "\n### Differences\n\nFields that are not known to stay as they are live, by kind and field, each with the first resource it was found on: fields the composition sets to something else, and fields it does not set that the provider would then change.\n"
             );
             let _ = writeln!(
                 md,
@@ -998,9 +1003,10 @@ impl PlanReport {
             );
             for ((kind, path, live), (count, resource, difference)) in fields {
                 let live = difference.live.as_ref().map_or_else(|| live.to_string(), code);
-                let rendered = match &difference.rendered {
-                    Value::Null => "not set".to_string(),
-                    rendered => code(rendered),
+                let rendered = match (&difference.rendered, &difference.note) {
+                    (Value::Null, Some(note)) => note.replace('|', "\\|"),
+                    (Value::Null, None) => "not set".to_string(),
+                    (rendered, _) => code(rendered),
                 };
                 let _ = writeln!(
                     md,
