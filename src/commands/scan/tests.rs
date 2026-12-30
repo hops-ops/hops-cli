@@ -1679,3 +1679,22 @@ fn a_panic_on_a_helping_thread_is_not_swallowed() {
         assert!(std::thread::current().id() == caller, "an item fails on a thread that helps");
     });
 }
+
+/// The two texts a user of `hops scan` reads: the README and the reference
+/// the Hops skill ships with.
+#[test]
+fn the_documentation_has_every_flag_and_the_number_of_operations() {
+    let command = <super::ScanArgs as clap::Args>::augment_args(clap::Command::new("scan"));
+    let operations = domains::operations().collect::<std::collections::BTreeSet<_>>().len();
+    for (name, text) in [
+        ("README.md", include_str!("../../../README.md")),
+        ("skills/claude/references/scan.md", include_str!("../../../skills/claude/references/scan.md")),
+    ] {
+        for flag in command.get_arguments().filter_map(|argument| argument.get_long()) {
+            let row = |line: &str| line.strip_prefix(&format!("| `--{flag}")).is_some_and(|rest| rest.starts_with(['`', ' ']));
+            assert!(text.lines().any(row), "{name} has no table row for --{flag}");
+        }
+        let sentence = format!("{operations} operations pass");
+        assert!(text.contains(&sentence), "{name} should say \"{sentence}\"");
+    }
+}
