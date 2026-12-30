@@ -138,7 +138,8 @@ impl<'a> Fake<'a> {
                 json!(format!("arn:aws:eks:{region}:{account}:podidentityassociation/{name}/{id}"));
             let mut summary = association.clone();
             if let Some(summary) = summary.as_object_mut() {
-                summary.retain(|key, _| key != "roleArn" && key != "tags");
+                let summarized = ["associationArn", "associationId", "clusterName", "namespace", "ownerArn", "serviceAccount"];
+                summary.retain(|key, _| summarized.contains(&key.as_str()));
             }
             summaries.push(summary);
             self.aws.answer(
@@ -153,7 +154,8 @@ impl<'a> Fake<'a> {
     }
 
     /// A role with `trust` as its trust policy. `extra` is merged into the
-    /// `Role` object (`Tags`, `PermissionsBoundary`).
+    /// `Role` object (`Tags`, `PermissionsBoundary`, `Description`,
+    /// `MaxSessionDuration`).
     pub(super) fn role(&mut self, account: &str, name: &str, trust: Value, attached: &[String], extra: Value) {
         let iam = |operation: &str| call("iam", operation, account, None).arg("--role-name", name);
         let mut role = json!({
@@ -194,27 +196,39 @@ impl<'a> Fake<'a> {
         }
     }
 
-    /// A customer managed policy with one version, `document`. `name` may
-    /// start with the policy's path (`platform/name`).
+    /// A customer managed policy with one version, `document`, and no
+    /// description. `name` may start with the policy's path (`platform/name`).
     pub(super) fn policy(&mut self, account: &str, name: &str, document: Value, tags: &[(String, String)]) {
+        self.described_policy(account, name, None, document, tags);
+    }
+
+    pub(super) fn described_policy(
+        &mut self,
+        account: &str,
+        name: &str,
+        description: Option<&str>,
+        document: Value,
+        tags: &[(String, String)],
+    ) {
         let arn = format!("arn:aws:iam::{account}:policy/{name}");
         let (path, name) = name.rsplit_once('/').unwrap_or(("", name));
         let iam = |operation: &str| call("iam", operation, account, None).arg("--policy-arn", &arn);
-        self.aws.answer(
-            iam("get-policy"),
-            json!({ "Policy": {
-                "PolicyName": name,
-                "PolicyId": "ANPADEMOPOLICY000EXAMPLE",
-                "Arn": arn,
-                "Path": if path.is_empty() { "/".to_string() } else { format!("/{path}/") },
-                "DefaultVersionId": "v1",
-                "AttachmentCount": 1,
-                "IsAttachable": true,
-                "CreateDate": "2024-03-04T10:14:00+00:00",
-                "UpdateDate": "2024-03-04T10:14:00+00:00",
-                "Tags": tag_list(tags),
-            }}),
-        );
+        let mut policy = json!({
+            "PolicyName": name,
+            "PolicyId": "ANPADEMOPOLICY000EXAMPLE",
+            "Arn": arn,
+            "Path": if path.is_empty() { "/".to_string() } else { format!("/{path}/") },
+            "DefaultVersionId": "v1",
+            "AttachmentCount": 1,
+            "IsAttachable": true,
+            "CreateDate": "2024-03-04T10:14:00+00:00",
+            "UpdateDate": "2024-03-04T10:14:00+00:00",
+            "Tags": tag_list(tags),
+        });
+        if let Some(description) = description {
+            policy["Description"] = json!(description);
+        }
+        self.aws.answer(iam("get-policy"), json!({ "Policy": policy }));
         self.aws.answer(
             iam("get-policy-version").arg("--version-id", "v1"),
             json!({ "PolicyVersion": {
@@ -236,7 +250,8 @@ impl<'a> Fake<'a> {
         );
     }
 
-    /// A customer-managed key. Returns its ARN.
+    /// A customer-managed key as KMS makes it when asked for nothing special,
+    /// rotation off. Returns its ARN.
     pub(super) fn key(
         &mut self,
         (account, region, id): (&str, &str, &str),
@@ -244,25 +259,49 @@ impl<'a> Fake<'a> {
         aliases: &[&str],
         tags: &[(String, String)],
     ) -> String {
+        self.key_with((account, region, id), description, aliases, tags, json!({}), false)
+    }
+
+    /// The same with `extra` merged into its `KeyMetadata`, and `rotated`.
+    /// A key whose material is not KMS's own has no rotation to ask for.
+    pub(super) fn key_with(
+        &mut self,
+        (account, region, id): (&str, &str, &str),
+        description: &str,
+        aliases: &[&str],
+        tags: &[(String, String)],
+        extra: Value,
+        rotated: bool,
+    ) -> String {
         let arn = format!("arn:aws:kms:{region}:{account}:key/{id}");
         let kms = |operation: &str| call("kms", operation, account, Some(region)).arg("--key-id", &arn);
-        self.aws.answer(
-            kms("describe-key"),
-            json!({ "KeyMetadata": {
-                "AWSAccountId": account,
-                "KeyId": id,
-                "Arn": arn,
-                "CreationDate": "2024-03-04T10:12:00+00:00",
-                "Enabled": true,
-                "Description": description,
-                "KeyUsage": "ENCRYPT_DECRYPT",
-                "KeyState": "Enabled",
-                "Origin": "AWS_KMS",
-                "KeyManager": "CUSTOMER",
-                "KeySpec": "SYMMETRIC_DEFAULT",
-                "MultiRegion": false,
-            }}),
-        );
+        let mut metadata = json!({
+            "AWSAccountId": account,
+            "KeyId": id,
+            "Arn": arn,
+            "CreationDate": "2024-03-04T10:12:00+00:00",
+            "Enabled": true,
+            "Description": description,
+            "KeyUsage": "ENCRYPT_DECRYPT",
+            "KeyState": "Enabled",
+            "Origin": "AWS_KMS",
+            "KeyManager": "CUSTOMER",
+            "CustomerMasterKeySpec": "SYMMETRIC_DEFAULT",
+            "KeySpec": "SYMMETRIC_DEFAULT",
+            "MultiRegion": false,
+        });
+        if let (Some(metadata), Some(extra)) = (metadata.as_object_mut(), extra.as_object()) {
+            metadata.extend(extra.clone());
+        }
+        if metadata["Origin"] == "AWS_KMS" {
+            let mut status = json!({ "KeyId": arn, "KeyRotationEnabled": rotated });
+            if rotated {
+                status["RotationPeriodInDays"] = json!(365);
+                status["NextRotationDate"] = json!("2027-03-04T10:12:00+00:00");
+            }
+            self.aws.answer(kms("get-key-rotation-status"), status);
+        }
+        self.aws.answer(kms("describe-key"), json!({ "KeyMetadata": metadata }));
         let aliases: Vec<Value> = aliases
             .iter()
             .map(|alias| {
@@ -413,7 +452,8 @@ pub(super) fn irsa_trust(account: &str, issuer: &str, namespace: &str, service_a
 }
 
 /// A cluster as `describe-cluster` returns it: API authentication, both
-/// endpoints on, no encryption, no Auto Mode. Callers change what differs.
+/// endpoints on, two log types on, no encryption, no Auto Mode, no security
+/// group of its own. Callers change what differs.
 pub(super) fn cluster(account: &str, region: &str, name: &str, role: &str) -> Value {
     let id = made_up_id(name, 0);
     let hex = |salt: u8| made_up_id(name, salt)[..17].to_lowercase();
@@ -498,7 +538,7 @@ pub(super) fn nodegroup(name: &str, node_role_arn: &str, capacity_type: &str) ->
         "labels": {},
         "diskSize": 20,
         "health": { "issues": [] },
-        "updateConfig": { "maxUnavailable": 1 },
+        "updateConfig": { "maxUnavailable": 1, "updateStrategy": "DEFAULT" },
         "tags": {},
     })
 }
@@ -691,17 +731,20 @@ fn edge_auto(fake: &mut Fake) {
     let (account, region, name) = ("666666666666", "eu-west-1", "checkout");
     let owner = [("owner".to_string(), "payments".to_string())];
     let node_role = role_arn(account, "checkout-auto-nodes");
-    let key = fake.key(
+    let key = fake.key_with(
         (account, region, "5e6f1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b"),
         "checkout secrets",
         &["alias/payments/checkout"],
         &owner,
+        json!({ "Enabled": false, "KeyState": "Disabled" }),
+        true,
     );
 
     let mut cluster = cluster(account, region, name, "eks/checkout-cluster");
     auto_mode(&mut cluster, &node_role, &["general-purpose", "system"]);
     encrypt(&mut cluster, &key);
     cluster["resourcesVpcConfig"]["endpointPrivateAccess"] = json!(false);
+    cluster["resourcesVpcConfig"]["securityGroupIds"] = json!(["sg-0c4ec00000000d00d"]);
     cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
     cluster["tags"] = json!({ "owner": "payments", "aws:cloudformation:stack-name": "checkout" });
 
@@ -818,6 +861,7 @@ fn edge_standard(fake: &mut Fake) {
     let mut remote = nodegroup("remote", &remote_role, "SPOT");
     remote["remoteAccess"] = json!({ "ec2SshKey": "ops", "sourceSecurityGroups": ["sg-0123456789abcdef0"] });
     remote["taints"] = json!([{ "key": "spot", "effect": "PREFER_NO_SCHEDULE" }]);
+    remote["warmPoolConfig"] = json!({ "enabled": false });
 
     fake.cluster(
         account,
@@ -841,17 +885,21 @@ fn storefront(fake: &mut Fake) {
     let (account, region, name) = ("666666666666", "us-east-1", "storefront");
     let tags = |resource: &str| hops_tags(resource, "AutoEKSCluster", name, &[("team", "storefront")]);
     let node_role = role_arn(account, "storefront-node");
-    let key = fake.key(
+    // Rotation was switched on by hand; AutoEKSCluster has no word for it.
+    let key = fake.key_with(
         (account, region, "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"),
         "Encryption key for EKS secrets in cluster storefront",
         &["alias/storefront-secrets"],
         &tags("storefront-secrets"),
+        json!({}),
+        true,
     );
 
     let mut cluster = cluster(account, region, name, "storefront-controlplane");
     auto_mode(&mut cluster, &node_role, &["general-purpose"]);
     encrypt(&mut cluster, &key);
     cluster["tags"] = tag_map(&tags(name));
+    cluster["zonalShiftConfig"] = json!({ "enabled": true });
 
     let mut cluster_policies = auto_cluster_policies();
     cluster_policies.push(format!("arn:aws:iam::{account}:policy/storefront-resource-tagging"));
@@ -896,6 +944,26 @@ fn storefront(fake: &mut Fake) {
     );
 
     let sso = |name: &str| role_arn(account, &format!("aws-reserved/sso.amazonaws.com/{name}"));
+    let mut administrators = entry(
+        &sso("AWSReservedSSO_AdministratorAccess_1f2e3d4c5b6a7980"),
+        "STANDARD",
+        &[],
+        &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
+    );
+    administrators.0["tags"] = json!({ "granted-by": "platform: SRE", "aws:cloudformation:stack-name": "access" });
+    // It reads the orders of the data account, through a role there, and
+    // under a session policy, which EKS takes only without session tags.
+    let mut checkout = association(
+        "a-0storefront1checkout",
+        "storefront",
+        "checkout",
+        &role_arn(account, "storefront-checkout"),
+    );
+    checkout["disableSessionTags"] = json!(true);
+    checkout["policy"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"dynamodb:*\",\"sts:AssumeRole\"],\"Resource\":\"*\"}]}");
+    checkout["targetRoleArn"] = json!(role_arn("777777777777", "orders-reader"));
+    checkout["externalId"] = json!("us-east-1/666666666666/storefront/a-0storefront1checkout");
+    checkout["tags"] = json!({ "team": "storefront" });
     fake.cluster(
         account,
         region,
@@ -903,12 +971,7 @@ fn storefront(fake: &mut Fake) {
         Parts {
             entries: vec![
                 entry(&node_role, "EC2", &[], &[("AmazonEKSAutoNodePolicy", "cluster", &[])]),
-                entry(
-                    &sso("AWSReservedSSO_AdministratorAccess_1f2e3d4c5b6a7980"),
-                    "STANDARD",
-                    &[],
-                    &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
-                ),
+                administrators,
                 entry(
                     &sso("AWSReservedSSO_Developer_0a9b8c7d6e5f4a3b"),
                     "STANDARD",
@@ -916,12 +979,7 @@ fn storefront(fake: &mut Fake) {
                     &[("AmazonEKSEditPolicy", "namespace", &["storefront", "checkout"])],
                 ),
             ],
-            associations: vec![association(
-                "a-0storefront1checkout",
-                "storefront",
-                "checkout",
-                &role_arn(account, "storefront-checkout"),
-            )],
+            associations: vec![checkout],
             ..Parts::default()
         },
     );
@@ -953,6 +1011,17 @@ fn data(fake: &mut Fake) {
     cluster["version"] = json!("1.32");
     cluster["resourcesVpcConfig"]["endpointPublicAccess"] = json!(false);
     cluster["resourcesVpcConfig"]["publicAccessCidrs"] = json!([]);
+    // Given in the console: a security group next to the one EKS made, more
+    // logs than anyone asked for, and the networks of its hybrid nodes.
+    cluster["resourcesVpcConfig"]["securityGroupIds"] = json!(["sg-0da7a00000000c0de", "sg-0da7a0000000bee00"]);
+    cluster["logging"] = json!({ "clusterLogging": [
+        { "types": ["api", "audit", "authenticator", "controllerManager", "scheduler"], "enabled": true },
+    ]});
+    cluster["remoteNetworkConfig"] = json!({
+        "remoteNodeNetworks": [{ "cidrs": ["192.168.40.0/24", "192.168.41.0/24"] }],
+        "remotePodNetworks": [{ "cidrs": ["192.168.64.0/18"] }],
+    });
+    cluster["zonalShiftConfig"] = json!({ "enabled": false });
     // The provider adds its own tags next to the package's.
     let mut cluster_tags = tags(name);
     cluster_tags.push(("crossplane-kind".to_string(), "cluster.eks.aws.m.upbound.io".to_string()));
@@ -1002,7 +1071,7 @@ fn data(fake: &mut Fake) {
     batch["releaseVersion"] = json!("1.32.3-20250519");
     batch["instanceTypes"] = json!(["m7g.xlarge", "m6g.xlarge", "r7g.xlarge"]);
     batch["scalingConfig"] = json!({ "minSize": 0, "maxSize": 20, "desiredSize": 4 });
-    batch["updateConfig"] = json!({ "maxUnavailablePercentage": 33 });
+    batch["updateConfig"] = json!({ "maxUnavailablePercentage": 33, "updateStrategy": "MINIMAL" });
     batch["labels"] = json!({ "workload": "batch" });
     batch["taints"] = json!([{ "key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE" }]);
 
@@ -1013,6 +1082,19 @@ fn data(fake: &mut Fake) {
     };
     let mut vpc_cni = tagged("vpc-cni", "v1.19.5-eksbuild.1", "vpc-cni");
     vpc_cni["configurationValues"] = json!("{\"env\":{\"ENABLE_PREFIX_DELEGATION\":\"true\"}}");
+    // Its role comes through an association the add-on made for itself.
+    let of_addon = |addon: &str| format!("arn:aws:eks:{region}:{account}:addon/{name}/{addon}/5ac8b1c2-demo");
+    let mut cni_pods = association("a-0data3vpccni", "kube-system", "aws-node", &role_arn(account, "data-vpc-cni"));
+    cni_pods["ownerArn"] = json!(of_addon("vpc-cni"));
+    vpc_cni["podIdentityAssociations"] =
+        json!([format!("arn:aws:eks:{region}:{account}:podidentityassociation/{name}/a-0data3vpccni")]);
+    fake.role(
+        account,
+        "data-vpc-cni",
+        pod_identity_trust(),
+        &[aws_policy("AmazonEKS_CNI_Policy")],
+        json!({}),
+    );
     let mut ebs_csi = tagged("aws-ebs-csi-driver", "v1.44.0-eksbuild.1", "ebs-csi");
     ebs_csi["serviceAccountRoleArn"] = json!(role_arn(account, "data-ebs-csi"));
     // An association the CloudWatch add-on created for itself.
@@ -1022,9 +1104,7 @@ fn data(fake: &mut Fake) {
         "cloudwatch-agent",
         &role_arn(account, "data-cloudwatch-agent"),
     );
-    observability["ownerArn"] = json!(format!(
-        "arn:aws:eks:{region}:{account}:addon/{name}/amazon-cloudwatch-observability/5ac8b1c2-demo"
-    ));
+    observability["ownerArn"] = json!(of_addon("amazon-cloudwatch-observability"));
     fake.role(
         account,
         "data-cloudwatch-agent",
@@ -1060,7 +1140,7 @@ fn data(fake: &mut Fake) {
                     &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
                 ),
             ],
-            associations: vec![observability],
+            associations: vec![observability, cni_pods],
         },
     );
 }
@@ -1128,18 +1208,17 @@ fn dev(fake: &mut Fake) {
     cluster["version"] = json!("1.31");
     cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
     cluster["upgradePolicy"] = json!({ "supportType": "EXTENDED" });
+    cluster["logging"] = json!({ "clusterLogging": [
+        { "types": ["api", "audit", "authenticator", "controllerManager", "scheduler"], "enabled": false },
+    ]});
     cluster["tags"] = tag_map(&[
         ("alpha.eksctl.io/cluster-name".to_string(), name.to_string()),
         stack("eksctl-dev-cluster"),
     ]);
 
-    fake.role(
-        account,
-        "dev-eks-cluster",
-        cluster_trust(),
-        &[aws_policy("AmazonEKSClusterPolicy")],
-        role_at(account, "/platform/", "dev-eks-cluster"),
-    );
+    let mut cluster_role = role_at(account, "/platform/", "dev-eks-cluster");
+    cluster_role["Description"] = json!("Control plane of dev: made by hand, ask #platform");
+    fake.role(account, "dev-eks-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], cluster_role);
     let node_policies = [
         aws_policy("AmazonEKSWorkerNodePolicy"),
         aws_policy("AmazonEC2ContainerRegistryPullOnly"),
@@ -1164,6 +1243,8 @@ fn dev(fake: &mut Fake) {
     // The driver's role, with a policy of the account's own next to AWS's.
     let mut csi = role_at(account, "/platform/", "dev-ebs-csi-driver");
     csi["Tags"] = tag_list(&[("team".to_string(), "platform".to_string())]);
+    csi["Description"] = json!("EBS CSI driver of dev");
+    csi["MaxSessionDuration"] = json!(14400);
     fake.role(
         account,
         "dev-ebs-csi-driver",
@@ -1174,9 +1255,10 @@ fn dev(fake: &mut Fake) {
         ],
         csi,
     );
-    fake.policy(
+    fake.described_policy(
         account,
         "platform/dev-ebs-kms",
+        Some("Volumes of dev: grants on the account's keys"),
         json!({
             "Version": "2012-10-17",
             "Statement": [{
@@ -1201,6 +1283,13 @@ fn dev(fake: &mut Fake) {
     general["instanceTypes"] = json!(["t3.large"]);
     general["amiType"] = json!("AL2023_x86_64_STANDARD");
     general["tags"] = tag_map(&hops_tags("general", "EKSNodeGroup", "dev-general", &[]));
+    general["warmPoolConfig"] = json!({
+        "enabled": true,
+        "maxGroupPreparedCapacity": 5,
+        "minSize": 1,
+        "poolState": "STOPPED",
+        "reuseOnScaleIn": false,
+    });
     let mut custom = nodegroup("gpu", &old_role, "ON_DEMAND");
     custom["version"] = json!("1.31");
     custom["launchTemplate"] = json!({ "name": "dev-gpu", "version": "4", "id": "lt-0d3v9pu0000000001" });
@@ -1253,6 +1342,8 @@ fn legacy(fake: &mut Fake) {
 
     let mut nodes = nodegroup("nodes", &node_role, "ON_DEMAND");
     nodes["version"] = json!("1.29");
+    // From before update strategies.
+    nodes["updateConfig"] = json!({ "maxUnavailable": 1 });
     fake.cluster(
         account,
         region,

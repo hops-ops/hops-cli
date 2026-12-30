@@ -13,8 +13,8 @@ use super::{
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
 use crate::commands::scan::domains::Scope;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 /// IAM is global: its calls carry no region.
 pub(super) fn call(service: &str, operation: &str, account: &str, region: Option<&str>) -> AwsCall {
@@ -82,6 +82,30 @@ fn texts(value: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|item| item.as_str().map(str::to_string))
         .collect()
+}
+
+/// The `fields` a block of the answer has, under the names both EKS and the
+/// provider give them. `None` when the block is not there.
+fn block(answered: &Value, fields: &[&str]) -> Option<Value> {
+    let answered = answered.as_object()?;
+    let known = answered.iter().filter(|(key, value)| fields.contains(&key.as_str()) && !value.is_null());
+    Some(Value::Object(known.map(|(key, value)| (key.clone(), value.clone())).collect()))
+}
+
+/// `remoteNetworkConfig`: EKS answers each kind of network as a list with one
+/// entry at most, which the provider's parameters hold as one block.
+fn remote_networks(answered: &Value) -> Option<Value> {
+    answered.is_object().then(|| {
+        let mut networks = Map::new();
+        for kind in ["remoteNodeNetworks", "remotePodNetworks"] {
+            let entries = answered[kind].as_array().into_iter().flatten();
+            let cidrs: Vec<String> = entries.flat_map(|entry| texts(&entry["cidrs"])).collect();
+            if !cidrs.is_empty() {
+                networks.insert(kind.to_string(), json!({ "cidrs": cidrs }));
+            }
+        }
+        Value::Object(networks)
+    })
 }
 
 /// EKS tags and labels: a JSON object of strings.
@@ -178,6 +202,7 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
         endpoint_public_access: vpc["endpointPublicAccess"].as_bool(),
         endpoint_private_access: vpc["endpointPrivateAccess"].as_bool(),
         public_access_cidrs: texts(&vpc["publicAccessCidrs"]),
+        security_group_ids: texts(&vpc["securityGroupIds"]),
         ip_family: text(network, "ipFamily"),
         enabled_log_types: live["logging"]["clusterLogging"]
             .as_array()
@@ -212,6 +237,12 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
             load_balancing: enabled(&network["elasticLoadBalancing"]),
         },
         upgrade_support_type: text(&live["upgradePolicy"], "supportType"),
+        outpost_config: block(
+            &live["outpostConfig"],
+            &["controlPlaneInstanceType", "controlPlanePlacement", "etcdInstanceType", "etcdPlacement", "outpostArns"],
+        ),
+        remote_network_config: remote_networks(&live["remoteNetworkConfig"]),
+        zonal_shift_config: block(&live["zonalShiftConfig"], &["enabled"]),
         oidc_issuer: text(&live["identity"]["oidc"], "issuer"),
         tags: string_map(&live["tags"]),
         ..Cluster::default()
@@ -238,6 +269,7 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
             version: text(&live, "addonVersion"),
             configuration_values: some_text(&live, "configurationValues"),
             service_account_role_arn: some_text(&live, "serviceAccountRoleArn"),
+            pod_identity_associations: texts(&live["podIdentityAssociations"]),
             tags: string_map(&live["tags"]),
         })
     }) {
@@ -276,6 +308,7 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
                 entry_type: text(&live, "type"),
                 kubernetes_groups: texts(&live["kubernetesGroups"]),
                 username: text(&live, "username"),
+                tags: string_map(&live["tags"]),
                 policies,
             })
         }) {
@@ -284,7 +317,7 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
     }
 
     // Shape to verify: the list holds summaries (`associationId`, `namespace`,
-    // `serviceAccount`, `ownerArn`); the role is only in the description.
+    // `serviceAccount`, `ownerArn`); the rest is only in the description.
     let listed = list(ctx, of_cluster("list-pod-identity-associations"), "associations").map(|listed| {
         let ids: BTreeSet<String> = listed.iter().filter_map(|item| some_text(item, "associationId")).collect();
         ids.into_iter().collect()
@@ -299,6 +332,10 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
             service_account: text(&live, "serviceAccount"),
             role_arn: text(&live, "roleArn"),
             owner_arn: some_text(&live, "ownerArn"),
+            disable_session_tags: live["disableSessionTags"] == true,
+            policy: some_text(&live, "policy"),
+            target_role_arn: some_text(&live, "targetRoleArn"),
+            tags: string_map(&live["tags"]),
         })
     }) {
         unread.insert("pod identity associations");
@@ -311,7 +348,6 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
 
 fn node_group(live: &Value, cluster_arn: &str, name: &str) -> NodeGroup {
     let scaling = &live["scalingConfig"];
-    let update = &live["updateConfig"];
     NodeGroup {
         name: name.to_string(),
         arn: some_text(live, "nodegroupArn").unwrap_or_else(|| format!("{cluster_arn}/nodegroup/{name}")),
@@ -343,10 +379,17 @@ fn node_group(live: &Value, cluster_arn: &str, name: &str) -> NodeGroup {
                 effect: text(taint, "effect"),
             })
             .collect(),
-        update_config: ["maxUnavailable", "maxUnavailablePercentage"]
-            .into_iter()
-            .filter_map(|key| Some((key.to_string(), update[key].as_i64()?)))
-            .collect(),
+        update_config: block(
+            &live["updateConfig"],
+            &["maxUnavailable", "maxUnavailablePercentage", "updateStrategy"],
+        ),
+        // Without `enabled`, which the provider's block has no field for: it
+        // reads a warm pool that is switched off as a block too
+        // (`flattenWarmPoolConfig`, `internal/service/eks/node_group.go:1342`).
+        warm_pool_config: block(
+            &live["warmPoolConfig"],
+            &["maxGroupPreparedCapacity", "minSize", "poolState", "reuseOnScaleIn"],
+        ),
         launch_template: live["launchTemplate"].is_object().then(|| LaunchTemplate {
             id: text(&live["launchTemplate"], "id"),
             name: text(&live["launchTemplate"], "name"),
@@ -364,11 +407,10 @@ fn node_group(live: &Value, cluster_arn: &str, name: &str) -> NodeGroup {
 
 /// The roles `clusters` refer to that live in `account`, each read once.
 fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
-    // Role name -> whether its inline policies are needed too.
-    let mut wanted: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut wanted: BTreeSet<&str> = BTreeSet::new();
     for cluster in clusters {
-        let mut arns = vec![(cluster.role_arn.as_str(), false), (cluster.auto_mode.node_role_arn.as_str(), false)];
-        arns.extend(cluster.nodegroups.iter().map(|nodegroup| (nodegroup.node_role_arn.as_str(), false)));
+        let mut arns = vec![cluster.role_arn.as_str(), cluster.auto_mode.node_role_arn.as_str()];
+        arns.extend(cluster.nodegroups.iter().map(|nodegroup| nodegroup.node_role_arn.as_str()));
         // Node roles show up as EC2-type access entries even when no managed
         // node group uses them (Karpenter, self-managed nodes).
         arns.extend(
@@ -376,29 +418,24 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
                 .access_entries
                 .iter()
                 .filter(|entry| entry.entry_type.starts_with("EC2"))
-                .map(|entry| (entry.principal_arn.as_str(), false)),
+                .map(|entry| entry.principal_arn.as_str()),
         );
         arns.extend(
             cluster
                 .addons
                 .iter()
                 .filter(|addon| addon.name == "aws-ebs-csi-driver")
-                .filter_map(|addon| Some((addon.service_account_role_arn.as_deref()?, false))),
+                .filter_map(|addon| addon.service_account_role_arn.as_deref()),
         );
-        arns.extend(cluster.pod_identities.iter().map(|association| (association.role_arn.as_str(), true)));
-        for (arn, inline) in arns {
-            if let Some(name) = role_name(arn, account) {
-                *wanted.entry(name).or_default() |= inline;
-            }
-        }
+        arns.extend(cluster.pod_identities.iter().map(|association| association.role_arn.as_str()));
+        wanted.extend(arns.into_iter().filter_map(|arn| role_name(arn, account)));
     }
 
     let iam = |operation: &str, name: &str| call("iam", operation, account, None).arg("--role-name", name);
-    let roles = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (name, inline)| {
+    let roles = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, name| {
         let live = object(ctx, iam("get-role", name), "Role")?;
         let attached_policies = list(ctx, iam("list-attached-role-policies", name), "AttachedPolicies")
             .map(|policies| policies.iter().map(|policy| text(policy, "PolicyArn")).collect());
-        let inline_policies = if inline { inline_policies(ctx, account, name) } else { None };
         let arn = some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:iam::{account}:role/{name}"));
         Some(Role {
             account: account.to_string(),
@@ -406,10 +443,12 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Role> {
             path: some_text(&live, "Path").unwrap_or_else(|| role_path(&arn).to_string()),
             arn,
             trust_policy: live["AssumeRolePolicyDocument"].clone(),
+            description: some_text(&live, "Description"),
+            max_session_duration: live["MaxSessionDuration"].as_i64(),
             permissions_boundary: some_text(&live["PermissionsBoundary"], "PermissionsBoundaryArn"),
             tags: tag_list(&live["Tags"]),
             attached_policies,
-            inline_policies,
+            inline_policies: inline_policies(ctx, account, name),
         })
     });
     roles.into_iter().flatten().collect()
@@ -497,6 +536,18 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
             id: id.to_string(),
             arn: arn.to_string(),
             description: text(&live, "Description"),
+            spec: text(&live, "KeySpec"),
+            usage: text(&live, "KeyUsage"),
+            enabled: live["Enabled"].as_bool(),
+            // Asked only of a key whose material KMS made, as the provider
+            // does (`findKeyInfo`, `internal/service/kms/key.go:350`); no
+            // other key has automatic rotation.
+            rotation: match live["Origin"].as_str() {
+                Some(origin) if origin != "AWS_KMS" => Some(false),
+                _ => rotation(ctx, kms("get-key-rotation-status")),
+            },
+            custom_key_store_id: some_text(&live, "CustomKeyStoreId"),
+            xks_key_id: some_text(&live["XksKeyConfiguration"], "Id"),
             aliases: list(ctx, kms("list-aliases"), "Aliases")
                 .map(|aliases| aliases.iter().map(|alias| text(alias, "AliasName")).collect()),
             // KMS names the pair TagKey/TagValue, unlike IAM (shape to verify).
@@ -508,6 +559,15 @@ fn keys(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Key> {
         })
     });
     keys.into_iter().flatten().collect()
+}
+
+/// `KeyRotationEnabled`, or `None` after noting why it is not known.
+fn rotation(ctx: &Ctx, call: AwsCall) -> Option<bool> {
+    let enabled = ctx.read(call.clone())?["KeyRotationEnabled"].as_bool();
+    if enabled.is_none() {
+        unexpected(ctx, &call, "KeyRotationEnabled");
+    }
+    enabled
 }
 
 /// IAM OIDC providers of the account whose URL is an EKS issuer. Providers

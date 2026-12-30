@@ -90,6 +90,7 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("iam", "list-open-id-connect-providers"),
     ("iam", "get-open-id-connect-provider"),
     ("kms", "describe-key"),
+    ("kms", "get-key-rotation-status"),
     ("kms", "list-aliases"),
     ("kms", "list-resource-tags"),
 ];
@@ -132,6 +133,8 @@ pub struct Cluster {
     pub endpoint_public_access: Option<bool>,
     pub endpoint_private_access: Option<bool>,
     pub public_access_cidrs: Vec<String>,
+    /// Security groups given to the cluster next to the one EKS made.
+    pub security_group_ids: Vec<String>,
     pub ip_family: String,
     /// Control plane log types that are switched on.
     pub enabled_log_types: Vec<String>,
@@ -139,6 +142,12 @@ pub struct Cluster {
     pub authentication_mode: String,
     pub auto_mode: AutoMode,
     pub upgrade_support_type: String,
+    /// `outpostConfig`, `remoteNetworkConfig` and `zonalShiftConfig` as the
+    /// provider holds them. `None` when `describe-cluster` answered without
+    /// the block; one that is there and off is a block for the provider too.
+    pub outpost_config: Option<Value>,
+    pub remote_network_config: Option<Value>,
+    pub zonal_shift_config: Option<Value>,
     /// With its `https://` prefix, as EKS reports it.
     pub oidc_issuer: String,
     pub tags: Tags,
@@ -190,8 +199,9 @@ pub struct NodeGroup {
     pub disk_size: Option<i64>,
     pub labels: Tags,
     pub taints: Vec<Taint>,
-    /// `maxUnavailable` or `maxUnavailablePercentage`.
-    pub update_config: BTreeMap<String, i64>,
+    /// `updateConfig` and `warmPoolConfig` as the provider holds them.
+    pub update_config: Option<Value>,
+    pub warm_pool_config: Option<Value>,
     pub launch_template: Option<LaunchTemplate>,
     pub remote_access: Option<RemoteAccess>,
     pub tags: Tags,
@@ -237,6 +247,9 @@ pub struct Addon {
     pub version: String,
     pub configuration_values: Option<String>,
     pub service_account_role_arn: Option<String>,
+    /// ARNs of the pod identity associations the add-on owns. What each is
+    /// for is in the cluster's (`Cluster::addon_pod_identities`).
+    pub pod_identity_associations: Vec<String>,
     pub tags: Tags,
 }
 
@@ -249,6 +262,7 @@ pub struct AccessEntry {
     pub entry_type: String,
     pub kubernetes_groups: Vec<String>,
     pub username: String,
+    pub tags: Tags,
     /// `None` when the associated policies could not be read.
     pub policies: Option<Vec<AccessPolicy>>,
 }
@@ -272,6 +286,11 @@ pub struct PodIdentityAssociation {
     pub role_arn: String,
     /// Set when another resource (an EKS add-on) created the association.
     pub owner_arn: Option<String>,
+    pub disable_session_tags: bool,
+    /// The session policy, as the JSON text EKS holds.
+    pub policy: Option<String>,
+    pub target_role_arn: Option<String>,
+    pub tags: Tags,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -284,12 +303,14 @@ pub struct Role {
     pub path: String,
     /// The trust policy document, as JSON.
     pub trust_policy: Value,
+    pub description: Option<String>,
+    /// In seconds.
+    pub max_session_duration: Option<i64>,
     pub permissions_boundary: Option<String>,
     pub tags: Tags,
     /// ARNs of attached managed policies. `None` when they could not be read.
     pub attached_policies: Option<Vec<String>>,
-    /// Read only for roles of pod identity associations. `None` otherwise, or
-    /// when they could not be read.
+    /// `None` when they could not be read.
     pub inline_policies: Option<Vec<InlinePolicy>>,
 }
 
@@ -336,10 +357,37 @@ pub struct Key {
     /// The ARN the cluster refers to the key by.
     pub arn: String,
     pub description: String,
+    /// `KeySpec`, `KeyUsage` and `Enabled` of `describe-key`.
+    pub spec: String,
+    pub usage: String,
+    pub enabled: Option<bool>,
+    /// Whether KMS rotates the key material. `None` when it was not read.
+    pub rotation: Option<bool>,
+    /// Set for a key that lives in a custom key store.
+    pub custom_key_store_id: Option<String>,
+    /// Set for a key whose material is in an external key store.
+    pub xks_key_id: Option<String>,
     /// Alias names (`alias/...`). `None` when they could not be read.
     pub aliases: Option<Vec<String>>,
     /// `None` when they could not be read.
     pub tags: Option<Tags>,
+}
+
+impl Cluster {
+    /// The associations `addon` owns, as the provider resolves them: by the
+    /// id each ARN ends with (`flattenAddonPodIdentityAssociations`,
+    /// `internal/service/eks/addon.go:453` of upbound/terraform-provider-aws
+    /// at 582d6d5ef287). `None` when the scan did not read one of them.
+    pub(crate) fn addon_pod_identities(&self, addon: &Addon) -> Option<Vec<&PodIdentityAssociation>> {
+        addon
+            .pod_identity_associations
+            .iter()
+            .map(|arn| {
+                let id = arn.rsplit('/').next()?;
+                self.pod_identities.iter().find(|association| association.id == id)
+            })
+            .collect()
+    }
 }
 
 /// Name of the IAM role `arn` names, when it is a role of `account`.

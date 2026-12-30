@@ -12,10 +12,20 @@
 //! spec's own fields is what they carry exactly (version, subnets, endpoint
 //! access, add-on versions, a node group's sizes and labels).
 //!
-//! Tags are stated whole on every tagged resource: the live map without the
-//! keys nobody can state (`stated_tags`). `spec.tags` is never written, and
-//! a manifest's name no longer has to repeat a Hops tag; it still does when
-//! the resource carries one, so that what Hops created keeps its name.
+//! What no composition writes is stated when the resource has it and the
+//! provider would take it away for not being said: a description, a longer
+//! session, log types, security groups, a key's rotation, a node group's
+//! update strategy, an association's session policy. At the value the
+//! provider plans by itself it is left out, so a manifest names only what is
+//! out of the ordinary. `verify/live/eks.rs` has that value of each field
+//! (`unstated:`), and the plan check reports one that is neither stated nor
+//! at it.
+//!
+//! Tags are stated whole on every tagged resource, `{}` for none: the live
+//! map without the keys nobody can state (`stated_tags`). `spec.tags` is
+//! never written, and a manifest's name no longer has to repeat a Hops tag;
+//! it still does when the resource carries one, so that what Hops created
+//! keeps its name.
 //!
 //! `clusterAuth.enabled: false` in every cluster: nothing inside the cluster
 //! is read, so no `ClusterAuth` and none of the provider configs and
@@ -24,8 +34,8 @@
 //! # What still decides whether a cluster fits
 //! A cluster XR renders these AWS resources whatever the spec says. Each
 //! must exist, or importing would create it. Template lines are those of the
-//! packages at eks-cluster 7a0c4ff, auto-eks-cluster 3c8a7f8, irsa 496f808,
-//! eks-node-group 48a80c7 and pod-identity c65b935 (`functions/render/`):
+//! packages at eks-cluster 22f1ad4, auto-eks-cluster 1502aaf, irsa 496f808,
+//! eks-node-group 48a80c7 and pod-identity e96b002 (`functions/render/`):
 //!
 //! | rendered always | `EKSCluster` | `AutoEKSCluster` |
 //! |---|---|---|
@@ -165,8 +175,9 @@ fn stated_tags(tags: &Tags) -> Value {
 }
 
 /// What an import states for a role: each value the compositions write on a
-/// `Role` and the role's path, as they are in AWS. `None` when the trust
-/// policy was not read as a document.
+/// `Role`, and what a role has that they do not write (path, description,
+/// session duration, permissions boundary), as they are in AWS. `None` when
+/// the trust policy was not read as a document.
 fn role_stated(role: &Role) -> Option<Map<String, Value>> {
     if !role.trust_policy.is_object() {
         return None;
@@ -176,6 +187,12 @@ fn role_stated(role: &Role) -> Option<Map<String, Value>> {
     stated.insert("tags".to_string(), stated_tags(&role.tags));
     if role.path != "/" {
         stated.insert("path".to_string(), json!(role.path));
+    }
+    if let Some(description) = &role.description {
+        stated.insert("description".to_string(), json!(description));
+    }
+    if let Some(seconds) = role.max_session_duration.filter(|seconds| *seconds != 3600) {
+        stated.insert("maxSessionDuration".to_string(), json!(seconds));
     }
     if let Some(boundary) = &role.permissions_boundary {
         stated.insert("permissionsBoundary".to_string(), json!(boundary));
@@ -192,7 +209,8 @@ fn role_import(role: &Role) -> Result<Value, String> {
 }
 
 /// `{externalName, forProvider}` for a customer managed policy whose
-/// document was read: the document, the tags and the path, as they are in AWS.
+/// document was read: the document, the tags, the path and the description,
+/// as they are in AWS.
 fn policy_import(policy: &Policy) -> Option<Value> {
     let mut stated = Map::new();
     let document = policy.document.as_ref().filter(|document| document.is_object())?;
@@ -200,6 +218,9 @@ fn policy_import(policy: &Policy) -> Option<Value> {
     stated.insert("tags".to_string(), stated_tags(&policy.tags));
     if !policy.path.is_empty() && policy.path != "/" {
         stated.insert("path".to_string(), json!(policy.path));
+    }
+    if let Some(description) = &policy.description {
+        stated.insert("description".to_string(), json!(description));
     }
     Some(json!({ "externalName": policy.name, "forProvider": stated }))
 }
@@ -593,21 +614,39 @@ impl<'a, 'o> Mapper<'a, 'o> {
             json!({ "authenticationMode": cluster.authentication_mode, "bootstrapClusterCreatorAdminPermissions": true }),
         );
         stated.insert("tags".to_string(), stated_tags(&cluster.tags));
+        // No template writes any of these, so a cluster that has them loses
+        // them to the silence.
+        if !cluster.enabled_log_types.is_empty() {
+            stated.insert("enabledClusterLogTypes".to_string(), json!(cluster.enabled_log_types));
+        }
+        for (key, block) in [
+            ("outpostConfig", &cluster.outpost_config),
+            ("remoteNetworkConfig", &cluster.remote_network_config),
+            ("zonalShiftConfig", &cluster.zonal_shift_config),
+        ] {
+            if let Some(block) = block {
+                stated.insert(key.to_string(), block.clone());
+            }
+        }
         match (cluster.endpoint_private_access, cluster.endpoint_public_access) {
             (Some(private), Some(public)) => {
                 spec.insert("privateAccess".to_string(), json!(private));
                 spec.insert("publicAccess".to_string(), json!(public));
-                if auto && !private {
-                    // 000-state-init.yaml.gotmpl:77 reads privateAccess with
-                    // `| default true`, which turns a stated false back on.
-                    stated.insert(
-                        "vpcConfig".to_string(),
-                        json!({
-                            "endpointPrivateAccess": private,
-                            "endpointPublicAccess": public,
-                            "subnetIds": cluster.subnet_ids,
-                        }),
-                    );
+                // The block is stated whole or not at all. AutoEKSCluster's
+                // 000-state-init.yaml.gotmpl:77 reads privateAccess with
+                // `| default true`, which turns a stated false back on, and
+                // neither template writes the cluster's own security groups.
+                let groups = &cluster.security_group_ids;
+                if (auto && !private) || !groups.is_empty() {
+                    let mut vpc = json!({
+                        "endpointPrivateAccess": private,
+                        "endpointPublicAccess": public,
+                        "subnetIds": cluster.subnet_ids,
+                    });
+                    if !groups.is_empty() {
+                        vpc["securityGroupIds"] = json!(groups);
+                    }
+                    stated.insert("vpcConfig".to_string(), vpc);
                 }
             }
             _ => why.push("its API endpoint access could not be read".to_string()),
@@ -799,7 +838,8 @@ impl<'a, 'o> Mapper<'a, 'o> {
             }
             if key == "nodeRole" {
                 if let Some((_, Some(entry))) = node_entry {
-                    import["accessEntry"] = json!({ "forProvider": { "type": entry.entry_type } });
+                    import["accessEntry"] =
+                        json!({ "forProvider": { "type": entry.entry_type, "tags": stated_tags(&entry.tags) } });
                 }
             }
             iam.insert(key.to_string(), import);
@@ -863,7 +903,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 ));
                 continue;
             }
-            let mut item = json!({ "principalArn": entry.principal_arn, "type": entry.entry_type });
+            let mut item = json!({
+                "principalArn": entry.principal_arn,
+                "type": entry.entry_type,
+                "forProvider": { "tags": stated_tags(&entry.tags) },
+            });
             if !entry.kubernetes_groups.is_empty() {
                 item["kubernetesGroups"] = json!(entry.kubernetes_groups);
             }
@@ -1141,17 +1185,33 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 alias
             }
         };
-        match (alias, &key.tags, why.is_empty()) {
-            (Some(alias), Some(tags), true) => Ok((
-                key,
-                json!({
-                    "externalName": key.id,
-                    "forProvider": { "description": key.description, "tags": stated_tags(tags) },
-                    "alias": { "externalName": alias },
-                }),
-            )),
-            _ => Err(why),
+        let (Some(alias), Some(tags), true) = (alias, &key.tags, why.is_empty()) else {
+            return Err(why);
+        };
+        let mut stated = json!({ "description": key.description, "tags": stated_tags(tags) });
+        // Neither template writes these. What a key is by default is left
+        // out; a rotation that was not read is left out too, and the plan
+        // check then says so.
+        if key.rotation == Some(true) {
+            stated["enableKeyRotation"] = json!(true);
         }
+        if key.enabled == Some(false) {
+            stated["isEnabled"] = json!(false);
+        }
+        for (field, value, default) in [
+            ("customerMasterKeySpec", key.spec.as_str(), "SYMMETRIC_DEFAULT"),
+            ("keyUsage", key.usage.as_str(), "ENCRYPT_DECRYPT"),
+            ("customKeyStoreId", key.custom_key_store_id.as_deref().unwrap_or_default(), ""),
+            ("xksKeyId", key.xks_key_id.as_deref().unwrap_or_default(), ""),
+        ] {
+            if !value.is_empty() && value != default {
+                stated[field] = json!(value);
+            }
+        }
+        Ok((
+            key,
+            json!({ "externalName": key.id, "forProvider": stated, "alias": { "externalName": alias } }),
+        ))
     }
 
     /// `spec.addons.<key>` for a live add-on, and for the EBS CSI driver the
@@ -1179,6 +1239,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 stated.insert("configurationValues".to_string(), json!(""));
             }
             _ => {}
+        }
+        // The associations the add-on owns are its own to state: the add-on
+        // creates and removes them. One the scan did not read is left out,
+        // and the plan check then says so.
+        let associations = cluster.addon_pod_identities(addon).unwrap_or_default();
+        if !associations.is_empty() {
+            let associations: Vec<Value> = associations
+                .iter()
+                .map(|association| json!({ "roleArn": association.role_arn, "serviceAccount": association.service_account }))
+                .collect();
+            stated.insert("podIdentityAssociation".to_string(), Value::Array(associations));
         }
         setting["forProvider"] = Value::Object(stated);
         if key != "ebsCsi" {
@@ -1364,8 +1435,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 stated.insert("taint".to_string(), Value::Array(taints));
             }
         }
-        if !nodegroup.update_config.is_empty() {
-            group["updateConfig"] = json!(nodegroup.update_config);
+        if let Some(update) = nodegroup.update_config.as_ref().filter(|update| **update != json!({})) {
+            // The XRD's nodeGroup.updateConfig has no updateStrategy, and the
+            // provider would remove the one the node group has.
+            if update.get("updateStrategy").is_some() {
+                stated.insert("updateConfig".to_string(), update.clone());
+            } else {
+                group["updateConfig"] = update.clone();
+            }
+        }
+        if let Some(pool) = &nodegroup.warm_pool_config {
+            stated.insert("warmPoolConfig".to_string(), pool.clone());
         }
         for (key, value) in [
             ("amiType", &nodegroup.ami_type),
@@ -1528,7 +1608,18 @@ impl<'a, 'o> Mapper<'a, 'o> {
             json!({ "name": association.service_account, "namespace": association.namespace }),
         );
         let mut stated = role_stated(role).unwrap_or_default();
-        spec.insert("association".to_string(), json!({ "externalName": association.id }));
+        // The template writes none of these on the association.
+        let mut own = json!({ "tags": stated_tags(&association.tags) });
+        if association.disable_session_tags {
+            own["disableSessionTags"] = json!(true);
+        }
+        if let Some(policy) = &association.policy {
+            own["policy"] = json!(policy);
+        }
+        if let Some(target) = &association.target_role_arn {
+            own["targetRoleArn"] = json!(target);
+        }
+        spec.insert("association".to_string(), json!({ "externalName": association.id, "forProvider": own }));
         // Both lists are exclusive in the composition, so they are written
         // only when the scan read them in full; left out, nothing is managed.
         if let Some(attached) = role.attached_policies.as_ref().filter(|attached| !attached.is_empty()) {

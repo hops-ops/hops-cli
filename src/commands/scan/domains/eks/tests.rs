@@ -12,7 +12,6 @@ const REGION: &str = "us-west-2";
 const OTHER_REGION: &str = "eu-central-1";
 const THUMBPRINT: &str = "9e99a48a9960b14926bb7f3b02e22da2b0ab7280";
 
-
 /// Failed reads of this domain's services. Other domains read in the same
 /// scan; their failures are theirs to test.
 fn own_unread(unread: &[Unread]) -> Vec<&Unread> {
@@ -164,22 +163,22 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.count("eks:nodegroup"), 5);
     assert_eq!(run.count("eks:addon"), 10);
     assert_eq!(run.count("eks:access-entry"), 10);
-    assert_eq!(run.count("eks:pod-identity-association"), 2);
-    assert_eq!(run.count("iam:role"), 16);
+    assert_eq!(run.count("eks:pod-identity-association"), 3);
+    assert_eq!(run.count("iam:role"), 17);
     assert_eq!(run.count("iam:policy"), 3);
     assert_eq!(run.count("kms:key"), 2);
     assert_eq!(run.count("iam:oidc-provider"), 2);
     // Everything read is in the ledger: nothing dropped, nothing twice.
     assert_eq!(run.inventory.clusters.len(), 5);
-    assert_eq!(run.inventory.roles.len(), 16);
+    assert_eq!(run.inventory.roles.len(), 17);
     assert_eq!(run.inventory.policies.len(), 3);
-    // 44 adopted, 9 that do not fit, 2 out of scope: what exists is
+    // 44 adopted, 9 that do not fit, 4 out of scope: what exists is
     // imported as it is, whoever made it, unless importing would create
     // something.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 55);
+    assert_eq!(entries.iter().filter(own).count(), 57);
     assert_eq!(entries.iter().filter(own).filter(adopted).count(), 44);
     for entry in &run.out.ledger.entries {
         if let Disposition::Misfit { reason } | Disposition::OutOfScope { reason } = &entry.disposition {
@@ -231,12 +230,16 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                     "storageConfig": { "blockStorage": { "enabled": true } },
                     "encryptionConfig": { "provider": { "keyArn": key }, "resources": ["secrets"] },
                     "tags": tags("storefront"),
+                    // What the composition has no word for.
+                    "enabledClusterLogTypes": ["api", "audit"],
+                    "zonalShiftConfig": { "enabled": true },
                 },
                 "kms": {
                     "externalName": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
                     "forProvider": {
                         "description": "Encryption key for EKS secrets in cluster storefront",
                         "tags": tags("storefront-secrets"),
+                        "enableKeyRotation": true,
                     },
                     "alias": { "externalName": "alias/storefront-secrets" },
                 },
@@ -249,7 +252,7 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                         "externalName": "storefront-node",
                         "forProvider": stated_role(node_trust(), tags("storefront-node")),
                         // The node role's own entry is rendered by the composition.
-                        "accessEntry": { "forProvider": { "type": "EC2" } },
+                        "accessEntry": { "forProvider": { "type": "EC2", "tags": {} } },
                     },
                     "resourceTaggingPolicy": {
                         "externalName": "storefront-resource-tagging",
@@ -263,6 +266,8 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                     {
                         "principalArn": "arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_1f2e3d4c5b6a7980",
                         "type": "STANDARD",
+                        // Without the tag that is AWS's own.
+                        "forProvider": { "tags": { "granted-by": "platform: SRE" } },
                         "accessPolicies": [{
                             "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy",
                             "accessScope": { "type": "cluster" },
@@ -271,6 +276,7 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                     {
                         "principalArn": "arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Developer_0a9b8c7d6e5f4a3b",
                         "type": "STANDARD",
+                        "forProvider": { "tags": {} },
                         "kubernetesGroups": ["storefront-developers"],
                         "accessPolicies": [{
                             "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy",
@@ -324,6 +330,9 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
     let addon = |version: &str, name: &str| json!({ "enabled": true, "version": version, "forProvider": { "tags": tags(name) } });
     let mut vpc_cni = addon("v1.19.5-eksbuild.1", "data-vpc-cni");
     vpc_cni["configurationValues"] = json!("{\"env\":{\"ENABLE_PREFIX_DELEGATION\":\"true\"}}");
+    // The association the add-on made for itself is the add-on's to state.
+    vpc_cni["forProvider"]["podIdentityAssociation"] =
+        json!([{ "roleArn": "arn:aws:iam::777777777777:role/data-vpc-cni", "serviceAccount": "aws-node" }]);
     // Live CoreDNS has no configuration values; the empty value replaces the
     // Fargate ones the package would write.
     let mut coredns = addon("v1.11.4-eksbuild.10", "data-coredns");
@@ -366,6 +375,20 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                     "accessConfig": { "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true },
                     "encryptionConfig": { "provider": { "keyArn": key }, "resources": ["secrets"] },
                     "tags": tags("data"),
+                    "enabledClusterLogTypes": ["api", "audit", "authenticator", "controllerManager", "scheduler"],
+                    // AWS answers each half as a list of one.
+                    "remoteNetworkConfig": {
+                        "remoteNodeNetworks": { "cidrs": ["192.168.40.0/24", "192.168.41.0/24"] },
+                        "remotePodNetworks": { "cidrs": ["192.168.64.0/18"] },
+                    },
+                    "zonalShiftConfig": { "enabled": false },
+                    // Whole, for its security groups.
+                    "vpcConfig": {
+                        "endpointPrivateAccess": true,
+                        "endpointPublicAccess": false,
+                        "subnetIds": ["subnet-0dba13b4b1720e607", "subnet-0dba13b4b4720e607", "subnet-0dba13b4b3720e607"],
+                        "securityGroupIds": ["sg-0da7a00000000c0de", "sg-0da7a0000000bee00"],
+                    },
                 },
                 "kms": {
                     "externalName": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f",
@@ -384,7 +407,7 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                     "nodeRole": {
                         "externalName": "data-node",
                         "forProvider": stated_role(node_trust(), tags("data-node")),
-                        "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+                        "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
                     },
                 },
                 "oidc": {
@@ -397,10 +420,15 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                     },
                 },
                 "accessEntries": [
-                    { "principalArn": "arn:aws:iam::777777777777:role/data-batch-node", "type": "EC2_LINUX" },
+                    {
+                        "principalArn": "arn:aws:iam::777777777777:role/data-batch-node",
+                        "type": "EC2_LINUX",
+                        "forProvider": { "tags": {} },
+                    },
                     {
                         "principalArn": "arn:aws:iam::777777777777:role/platform-admin",
                         "type": "STANDARD",
+                        "forProvider": { "tags": {} },
                         "accessPolicies": [{
                             "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy",
                             "accessScope": { "type": "cluster" },
@@ -449,6 +477,10 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
     // nor reports them.
     assert_eq!(spec["forProvider"]["tags"], json!({ "alpha.eksctl.io/cluster-name": "dev" }));
     assert_eq!(spec["forProvider"]["accessConfig"]["authenticationMode"], "API_AND_CONFIG_MAP");
+    // Every log type is off, and it has none of the other settings: it says so by not saying.
+    for field in ["enabledClusterLogTypes", "outpostConfig", "remoteNetworkConfig", "vpcConfig", "zonalShiftConfig"] {
+        assert!(spec["forProvider"].get(field).is_none(), "{field}");
+    }
     assert!(spec.get("tags").is_none());
     assert_eq!(spec["encryptionEnabled"], false);
     assert!(spec.get("kms").is_none());
@@ -456,7 +488,12 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
         spec["iam"]["controlPlaneRole"],
         json!({
             "externalName": "dev-eks-cluster",
-            "forProvider": { "assumeRolePolicy": cluster_trust().to_string(), "tags": {}, "path": "/platform/" },
+            "forProvider": {
+                "assumeRolePolicy": cluster_trust().to_string(),
+                "tags": {},
+                "path": "/platform/",
+                "description": "Control plane of dev: made by hand, ask #platform",
+            },
         })
     );
     // The first role with a node access entry that has what the package attaches.
@@ -465,13 +502,17 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
         json!({
             "externalName": "dev-eks-nodes",
             "forProvider": stated_role(node_trust(), json!({})),
-            "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+            "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
         })
     );
     // The other node role's entry is one the spec lists.
     assert_eq!(
         spec["accessEntries"],
-        json!([{ "principalArn": "arn:aws:iam::999999999999:role/dev-general-node", "type": "EC2_LINUX" }])
+        json!([{
+            "principalArn": "arn:aws:iam::999999999999:role/dev-general-node",
+            "type": "EC2_LINUX",
+            "forProvider": { "tags": {} },
+        }])
     );
     assert_eq!(spec["oidc"]["forProvider"]["tags"], json!({ "alpha.eksctl.io/cluster-name": "dev" }));
     assert_eq!(
@@ -487,8 +528,11 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
     let irsa = &spec["addons"]["ebsCsi"]["irsa"];
     assert_eq!(irsa["role"]["externalName"], "dev-ebs-csi-driver");
     assert_eq!(irsa["role"]["forProvider"]["path"], "/platform/");
+    assert_eq!(irsa["role"]["forProvider"]["description"], "EBS CSI driver of dev");
+    assert_eq!(irsa["role"]["forProvider"]["maxSessionDuration"], 14400);
     assert_eq!(irsa["policy"]["externalName"], "dev-ebs-kms");
     assert_eq!(irsa["policy"]["forProvider"]["path"], "/platform/");
+    assert_eq!(irsa["policy"]["forProvider"]["description"], "Volumes of dev: grants on the account's keys");
     assert_eq!(irsa["policy"]["forProvider"]["tags"], json!({ "team": "platform" }));
 
     let entries = &run.out.ledger.entries;
@@ -528,7 +572,6 @@ fn managed_node_groups_become_their_own_xrs() {
                     "instanceTypes": ["m7g.large"],
                     "scaling": { "minSize": 2, "desiredSize": 3, "maxSize": 6 },
                     "labels": { "workload": "general" },
-                    "updateConfig": { "maxUnavailable": 1 },
                     "amiType": "AL2023_ARM_64_STANDARD",
                     "releaseVersion": "1.32.3-20250519",
                     "diskSize": 20,
@@ -541,6 +584,8 @@ fn managed_node_groups_become_their_own_xrs() {
                         },
                         // The template writes nodeGroup.version unquoted.
                         "version": "1.32",
+                        // nodeGroup.updateConfig has no update strategy.
+                        "updateConfig": { "maxUnavailable": 1, "updateStrategy": "DEFAULT" },
                     },
                 },
             },
@@ -559,7 +604,14 @@ fn managed_node_groups_become_their_own_xrs() {
     assert_eq!(batch["metadata"]["name"], "data-spot-batch");
     let group = &batch["spec"]["nodeGroup"];
     assert_eq!((&group["name"], &group["externalName"]), (&json!("data-spot-batch"), &json!("Spot_Batch")));
-    assert_eq!(group["forProvider"], json!({ "tags": {}, "version": "1.32" }));
+    assert_eq!(
+        group["forProvider"],
+        json!({
+            "tags": {},
+            "version": "1.32",
+            "updateConfig": { "maxUnavailablePercentage": 33, "updateStrategy": "MINIMAL" },
+        })
+    );
     assert_eq!(group["taints"], json!([{ "key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE" }]));
     assert_eq!(
         batch["spec"]["nodeRole"],
@@ -579,6 +631,15 @@ fn managed_node_groups_become_their_own_xrs() {
     let general = run.spec("clusters/dev/eu-west-1/dev/node-groups/general.yaml");
     assert_eq!(general["cluster"], json!({ "name": "dev", "type": "eksCluster" }));
     assert_eq!(general["nodeRole"]["externalName"], "dev-general-node");
+    // Its warm pool, without the word the provider has no field for.
+    assert_eq!(
+        general["nodeGroup"]["forProvider"]["warmPoolConfig"],
+        json!({ "maxGroupPreparedCapacity": 5, "minSize": 1, "poolState": "STOPPED", "reuseOnScaleIn": false })
+    );
+    // A node group without an update strategy states its update settings where the spec has a field.
+    let legacy = &run.spec("clusters/legacy-app/us-east-1/legacy/node-groups/nodes.yaml")["nodeGroup"];
+    assert_eq!(legacy["updateConfig"], json!({ "maxUnavailable": 1 }));
+    assert!(legacy["forProvider"].get("updateConfig").is_none() && legacy["forProvider"].get("warmPoolConfig").is_none());
     assert_eq!(
         adopted(entry_of(entries, "iam:role", "dev-general-node")),
         ("EKSNodeGroup/dev-general", "spec.nodeRole")
@@ -594,12 +655,12 @@ fn managed_node_groups_become_their_own_xrs() {
             "externalName": "gpu",
             "capacityType": "ON_DEMAND",
             "scaling": { "minSize": 2, "desiredSize": 3, "maxSize": 6 },
-            "updateConfig": { "maxUnavailable": 1 },
             "releaseVersion": "1.33.0-20250519",
             "forProvider": {
                 "tags": {},
                 "version": "1.31",
                 "launchTemplate": { "id": "lt-0d3v9pu0000000001", "version": "4" },
+                "updateConfig": { "maxUnavailable": 1, "updateStrategy": "DEFAULT" },
             },
         })
     );
@@ -640,7 +701,15 @@ fn a_pod_identity_association_becomes_a_podidentity() {
                         })
                     ),
                 },
-                "association": { "externalName": "a-0storefront1checkout" },
+                "association": {
+                    "externalName": "a-0storefront1checkout",
+                    "forProvider": {
+                        "tags": { "team": "storefront" },
+                        "disableSessionTags": true,
+                        "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"dynamodb:*\",\"sts:AssumeRole\"],\"Resource\":\"*\"}]}",
+                        "targetRoleArn": "arn:aws:iam::777777777777:role/orders-reader",
+                    },
+                },
                 "managedPolicyArns": ["arn:aws:iam::aws:policy/AmazonSQSFullAccess"],
                 "inlinePolicy": [{
                     "name": "orders-table",
@@ -756,6 +825,49 @@ fn a_recorded_demo_replays_to_the_same_result() {
     };
     assert_eq!(documents(&replayed), documents(&live));
     assert_eq!(documents(&live).len(), 9);
+}
+
+/// A recording made before the scan asked for a key's rotation has no answer
+/// to it. That is one more read without an answer, not a key without
+/// rotation: the manifest does not say, and the plan check says so.
+#[test]
+fn a_recording_without_the_rotation_of_keys_still_replays() {
+    let dir = std::env::temp_dir().join(format!("hops-scan-eks-test-{}", uuid::Uuid::new_v4()));
+    demo_aws().dump(&dir).unwrap();
+    let now = demo_run_on(&ReplayAws::new(dir.clone()));
+    let mut removed = 0;
+    for key in &now.inventory.keys {
+        let kms = |operation: &str| AwsCall::new("kms", operation).account(&key.account).region(&key.region).arg("--key-id", &key.arn);
+        std::fs::remove_file(dir.join(kms("get-key-rotation-status").transcript_path())).unwrap();
+        assert!(dir.join(kms("describe-key").transcript_path()).exists());
+        removed += 1;
+    }
+    let old = demo_run_on(&ReplayAws::new(dir.clone()));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(removed, 2);
+    let unread = own_unread(&old.unread);
+    assert_eq!(unread.len(), 2);
+    for read in unread {
+        assert!(read.call.starts_with("kms get-key-rotation-status "), "{}", read.call);
+        assert_eq!(read.code, "NotRecorded");
+    }
+    assert_eq!(now.inventory.keys.iter().map(|key| key.rotation).collect::<Vec<_>>(), [Some(true), Some(false)]);
+    assert!(old.inventory.keys.iter().all(|key| key.rotation.is_none()));
+    // Everything is adopted as before; only the one word is missing.
+    assert_eq!(
+        serde_json::to_value(&old.out.ledger.entries).unwrap(),
+        serde_json::to_value(&now.out.ledger.entries).unwrap()
+    );
+    let storefront = "clusters/storefront-prod/us-east-1/storefront.yaml";
+    assert_eq!(now.spec(storefront)["kms"]["forProvider"]["enableKeyRotation"], true);
+    for (before, after) in now.out.manifests.iter().zip(&old.out.manifests) {
+        let mut expected = before.document.clone();
+        if before.path == storefront {
+            expected["spec"]["kms"]["forProvider"].as_object_mut().unwrap().remove("enableKeyRotation");
+        }
+        assert_eq!(after.document, expected, "{}", before.path);
+    }
 }
 
 // ---- one account without an organization, through collect and map ----
@@ -1461,7 +1573,7 @@ fn what_hops_did_not_make_is_stated_as_it_is() {
                 "path": "/nodes/",
                 "permissionsBoundary": boundary,
             },
-            "accessEntry": { "forProvider": { "type": "EC2_LINUX" } },
+            "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
         })
     );
     // Nothing is said once for every resource.
@@ -1715,7 +1827,7 @@ fn an_auto_mode_cluster_states_what_the_package_would_fix() {
     let stated = &spec["forProvider"];
     assert_eq!(stated["computeConfig"]["nodePools"], json!(["general-purpose", "system"]));
     assert_eq!(stated["accessConfig"]["authenticationMode"], "API_AND_CONFIG_MAP");
-    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "forProvider": { "type": "EC2_LINUX" } }));
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "forProvider": { "type": "EC2_LINUX", "tags": {} } }));
     // The template reads privateAccess with `| default true`, which turns a
     // stated false back on: the whole block is stated instead.
     assert_eq!(spec["privateAccess"], false);
@@ -1872,6 +1984,181 @@ fn the_secrets_key_is_imported_with_one_of_its_aliases() {
         .contains("its KMS key abc is already imported by another cluster"));
 }
 
+/// What the packages have no word for on a key, a cluster, a role and an
+/// add-on is stated when it is not what the provider plans on its own.
+#[test]
+fn settings_the_packages_have_no_word_for_are_stated() {
+    let xks = || {
+        json!({
+            "Enabled": false,
+            "KeySpec": "HMAC_256",
+            "KeyUsage": "GENERATE_VERIFY_MAC",
+            "Origin": "EXTERNAL_KEY_STORE",
+            "CustomKeyStoreId": "cks-1234567890abcdef0",
+            "XksKeyConfiguration": { "Id": "bb8562717f809024" },
+        })
+    };
+    let run = run(|fake| {
+        let key = fake.key_with((ACCOUNT, REGION, KEY_ID), "eks", &["alias/eks"], &[], xks(), true);
+        standard(fake, REGION, "app", |cluster, _| {
+            encrypt(cluster, &key);
+            cluster["logging"] = json!({ "clusterLogging": [
+                { "types": ["audit"], "enabled": true },
+                { "types": ["api", "authenticator", "controllerManager", "scheduler"], "enabled": false },
+            ]});
+            cluster["outpostConfig"] = json!({
+                "outpostArns": [format!("arn:aws:outposts:{REGION}:{ACCOUNT}:outpost/op-1")],
+                "controlPlaneInstanceType": "m5.large",
+                "controlPlanePlacement": { "groupName": "eks", "spreadLevel": "host" },
+                // EKS may say more than the provider has a field for.
+                "unheardOf": "x",
+            });
+            // A half that is there and empty, and one that is not there.
+            cluster["remoteNetworkConfig"] = json!({ "remoteNodeNetworks": [{ "cidrs": ["10.80.0.0/16"] }], "remotePodNetworks": [] });
+            cluster["resourcesVpcConfig"]["securityGroupIds"] = json!(["sg-0123456789abcdef0"]);
+        });
+        let mut role = role_tags(&hops_tags("app-node", "EKSCluster", "app", &[]));
+        role["Description"] = json!("Nodes: of app");
+        role["MaxSessionDuration"] = json!(14400);
+        fake.role(ACCOUNT, "app-node", node_trust(), &standard_node_policies(), role);
+    });
+    // The rotation of a key KMS did not make the material of is not asked
+    // for: there is no answer to it here, and nothing is unread.
+    run.clean();
+    let spec = run.spec(&cluster_path("app"));
+    assert_eq!(
+        spec["kms"]["forProvider"],
+        json!({
+            "description": "eks",
+            "tags": {},
+            "isEnabled": false,
+            "customerMasterKeySpec": "HMAC_256",
+            "keyUsage": "GENERATE_VERIFY_MAC",
+            "customKeyStoreId": "cks-1234567890abcdef0",
+            "xksKeyId": "bb8562717f809024",
+        })
+    );
+    let stated = &spec["forProvider"];
+    assert_eq!(stated["enabledClusterLogTypes"], json!(["audit"]));
+    assert_eq!(
+        stated["outpostConfig"],
+        json!({
+            "outpostArns": [format!("arn:aws:outposts:{REGION}:{ACCOUNT}:outpost/op-1")],
+            "controlPlaneInstanceType": "m5.large",
+            "controlPlanePlacement": { "groupName": "eks", "spreadLevel": "host" },
+        })
+    );
+    assert_eq!(stated["remoteNetworkConfig"], json!({ "remoteNodeNetworks": { "cidrs": ["10.80.0.0/16"] } }));
+    assert_eq!(
+        stated["vpcConfig"],
+        json!({
+            "endpointPrivateAccess": true,
+            "endpointPublicAccess": true,
+            "subnetIds": spec["subnetIds"],
+            "securityGroupIds": ["sg-0123456789abcdef0"],
+        })
+    );
+    let node = &spec["iam"]["nodeRole"]["forProvider"];
+    assert_eq!((&node["description"], &node["maxSessionDuration"]), (&json!("Nodes: of app"), &json!(14400)));
+}
+
+/// At the values the provider plans when a field is left out, a manifest is
+/// what it was before the scan read them: none of them is mentioned.
+#[test]
+fn settings_at_their_defaults_are_not_stated() {
+    let run = run(|fake| {
+        auto(fake, REGION, "auto", |cluster, parts| {
+            cluster["logging"] = json!({ "clusterLogging": [
+                { "types": ["api", "audit", "authenticator", "controllerManager", "scheduler"], "enabled": false },
+            ]});
+            cluster["resourcesVpcConfig"]["securityGroupIds"] = json!([]);
+            let mut plain = hops_nodegroup("ng", "auto-ng", "auto-node");
+            plain["updateConfig"] = json!({ "maxUnavailable": 1 });
+            parts.nodegroups.push(plain);
+            parts.associations.push(association("a-1", "team", "app", &role_arn(ACCOUNT, "pod")));
+        });
+        let mut role = role_tags(&hops_tags("pod", "PodIdentity", "app-pod", &[]));
+        role["Description"] = json!("");
+        role["MaxSessionDuration"] = json!(3600);
+        fake.role(ACCOUNT, "pod", pod_identity_trust(), &[], role);
+    });
+    run.clean();
+    let keys = |value: &Value| -> Vec<String> { value.as_object().expect("an object").keys().cloned().collect() };
+    let spec = run.spec(&cluster_path("auto"));
+    assert_eq!(
+        keys(&spec["forProvider"]),
+        ["accessConfig", "computeConfig", "encryptionConfig", "kubernetesNetworkConfig", "storageConfig", "tags"]
+    );
+    assert_eq!(keys(&spec["kms"]["forProvider"]), ["description", "tags"]);
+    for role in ["controlPlaneRole", "nodeRole"] {
+        assert_eq!(keys(&spec["iam"][role]["forProvider"]), ["assumeRolePolicy", "tags"]);
+    }
+    assert_eq!(keys(&spec["iam"]["resourceTaggingPolicy"]["forProvider"]), ["policy", "tags"]);
+    let group = &run.spec(&format!("clusters/{ACCOUNT}/{REGION}/auto/node-groups/ng.yaml"))["nodeGroup"];
+    assert_eq!(group["updateConfig"], json!({ "maxUnavailable": 1 }));
+    assert_eq!(keys(&group["forProvider"]), ["tags", "version"]);
+    let pod = run.spec(&format!("clusters/{ACCOUNT}/{REGION}/auto/pod-identities/team.app.yaml"));
+    assert_eq!(keys(&pod["role"]["forProvider"]), ["assumeRolePolicy", "tags"]);
+    // Tags are the exception: silent, the provider would leave its own alone.
+    assert_eq!(pod["association"]["forProvider"], json!({ "tags": {} }));
+}
+
+/// A denied rotation is not "off", and an answer without the word is noted.
+#[test]
+fn an_unknown_key_rotation_is_not_stated() {
+    let arn = format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/{KEY_ID}");
+    let status = || AwsCall::new("kms", "get-key-rotation-status").account(ACCOUNT).region(REGION).arg("--key-id", &arn);
+    let spoiled = |spoil: &dyn Fn(&mut MemoryAws)| run_with(|fake| auto(fake, REGION, "auto", |_, _| {}), spoil);
+    let denied = spoiled(&|aws| aws.fail(status(), "AccessDeniedException", "no"));
+    let odd = spoiled(&|aws| aws.answer(status(), json!({ "KeyId": arn })));
+    for (run, code) in [(&denied, "AccessDeniedException"), (&odd, "UnexpectedAnswer")] {
+        assert_eq!(run.unread.len(), 1);
+        assert_eq!(run.unread[0].code, code);
+        assert_eq!(run.inventory.keys[0].rotation, None);
+        let kms = &run.spec(&cluster_path("auto"))["kms"];
+        assert!(kms["forProvider"].get("enableKeyRotation").is_none());
+    }
+}
+
+/// An add-on names the associations it owns by ARN. What each is for comes
+/// from the cluster's; one that is not among them is left out, not guessed.
+#[test]
+fn an_addon_states_the_associations_it_owns() {
+    let owner = format!("arn:aws:eks:{REGION}:{ACCOUNT}:addon/app/vpc-cni/1");
+    let arn = |id: &str| format!("arn:aws:eks:{REGION}:{ACCOUNT}:podidentityassociation/app/{id}");
+    let build = |fake: &mut Fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            let mut cni = addon("vpc-cni", "v1.19.5-eksbuild.1");
+            cni["podIdentityAssociations"] = json!([arn("a-1"), arn("a-2")]);
+            parts.addons = vec![cni, addon("kube-proxy", "v1.32.3-eksbuild.7")];
+            for (id, account) in [("a-1", "aws-node"), ("a-2", "aws-node-canary")] {
+                let mut owned = association(id, "kube-system", account, &role_arn(ACCOUNT, "cni"));
+                owned["ownerArn"] = json!(owner);
+                parts.associations.push(owned);
+            }
+        });
+        fake.role(ACCOUNT, "cni", pod_identity_trust(), &[aws_policy("AmazonEKS_CNI_Policy")], json!({}));
+    };
+    let stated = |run: &Run, addon: &str| run.spec(&cluster_path("app"))["addons"][addon]["forProvider"].clone();
+    let read = run(build);
+    read.clean();
+    assert_eq!(
+        stated(&read, "vpcCni")["podIdentityAssociation"],
+        json!([
+            { "roleArn": role_arn(ACCOUNT, "cni"), "serviceAccount": "aws-node" },
+            { "roleArn": role_arn(ACCOUNT, "cni"), "serviceAccount": "aws-node-canary" },
+        ])
+    );
+    assert!(stated(&read, "kubeProxy").get("podIdentityAssociation").is_none());
+    // The add-on's to import, not a PodIdentity's.
+    assert_eq!(read.paths(), [cluster_path("app")]);
+
+    let describe = eks_call("describe-pod-identity-association", REGION).arg("--cluster-name", "app").arg("--association-id", "a-2");
+    let half = run_with(build, |aws| aws.fail(describe, "AccessDeniedException", "no"));
+    assert_eq!(half.unread.len(), 1);
+    assert!(stated(&half, "vpcCni").get("podIdentityAssociation").is_none());
+}
+
 #[test]
 fn access_entries_the_package_cannot_write_are_left_out_alone() {
     let run = run(|fake| {
@@ -1892,10 +2179,15 @@ fn access_entries_the_package_cannot_write_are_left_out_alone() {
     assert_eq!(
         run.spec(&cluster_path("app"))["accessEntries"],
         json!([
-            { "principalArn": "arn:aws:iam::123456789012:role/fargate", "type": "FARGATE_LINUX" },
+            {
+                "principalArn": "arn:aws:iam::123456789012:role/fargate",
+                "type": "FARGATE_LINUX",
+                "forProvider": { "tags": {} },
+            },
             {
                 "principalArn": "arn:aws:iam::123456789012:user/alice",
                 "type": "STANDARD",
+                "forProvider": { "tags": {} },
                 "kubernetesGroups": ["viewers"],
                 "accessPolicies": [
                     {
@@ -2191,6 +2483,44 @@ fn node_groups_the_package_cannot_express_are_misfits() {
     assert!(matches!(creating.state("eks:nodegroup", "app/ng"), Disposition::OutOfScope { .. }));
 }
 
+/// The template writes `nodeGroup.updateConfig` from a spec that has no
+/// update strategy, and no warm pool at all.
+#[test]
+fn a_node_group_states_its_update_strategy_and_warm_pool() {
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            let group = |name: &str, update: Value, pool: Value| {
+                let mut group = hops_nodegroup(name, &format!("app-{name}"), "app-node");
+                group["updateConfig"] = update;
+                group["warmPoolConfig"] = pool;
+                group
+            };
+            parts.nodegroups = vec![
+                group("minimal", json!({ "maxUnavailablePercentage": 50, "updateStrategy": "MINIMAL" }), Value::Null),
+                group("empty", json!({}), Value::Null),
+                group("cold", json!({ "maxUnavailable": 2 }), json!({ "enabled": false })),
+                group("warm", json!({ "maxUnavailable": 2 }), json!({ "enabled": true, "minSize": 0, "poolState": "HIBERNATED" })),
+            ];
+        })
+    });
+    run.clean();
+    let group = |name: &str| &run.spec(&format!("clusters/{ACCOUNT}/{REGION}/app/node-groups/{name}.yaml"))["nodeGroup"];
+    let minimal = group("minimal");
+    assert_eq!(
+        minimal["forProvider"]["updateConfig"],
+        json!({ "maxUnavailablePercentage": 50, "updateStrategy": "MINIMAL" })
+    );
+    // Said once: the spec's own field cannot say it.
+    assert!(minimal.get("updateConfig").is_none() && minimal["forProvider"].get("warmPoolConfig").is_none());
+    let empty = group("empty");
+    assert!(empty.get("updateConfig").is_none() && empty["forProvider"].get("updateConfig").is_none());
+    // The provider holds a block for a warm pool that is switched off.
+    let off = group("cold");
+    assert_eq!(off["updateConfig"], json!({ "maxUnavailable": 2 }));
+    assert_eq!(off["forProvider"]["warmPoolConfig"], json!({}));
+    assert_eq!(group("warm")["forProvider"]["warmPoolConfig"], json!({ "minSize": 0, "poolState": "HIBERNATED" }));
+}
+
 #[test]
 fn a_node_group_spec_carries_what_is_live() {
     let boundary = "arn:aws:iam::123456789012:policy/boundary";
@@ -2270,6 +2600,7 @@ fn a_node_group_spec_carries_what_is_live() {
                 "team": "a",
             },
             "version": "1.33",
+            "updateConfig": { "maxUnavailable": 1, "updateStrategy": "DEFAULT" },
         })
     );
     assert_eq!(full["nodeGroup"]["capacityType"], "SPOT");
@@ -2315,6 +2646,7 @@ fn a_node_group_spec_carries_what_is_live() {
             "capacityType": "CAPACITY_BLOCK",
             "taint": [{ "key": "gpu", "value": "true", "effect": "NO_SCHEDULE" }],
             "releaseVersion": "20250519",
+            "updateConfig": { "maxUnavailable": 1, "updateStrategy": "DEFAULT" },
         })
     );
     for key in ["capacityType", "taints", "releaseVersion"] {
@@ -2409,7 +2741,7 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
                         "permissionsBoundary": boundary,
                     },
                 },
-                "association": { "externalName": "a-6" },
+                "association": { "externalName": "a-6", "forProvider": { "tags": {} } },
             },
         })
     );
@@ -2526,6 +2858,17 @@ fn only_registered_operations_are_called_each_in_its_account_and_region() {
     let mut seen = std::collections::BTreeSet::new();
     for call in &mine {
         assert!(seen.insert(call.transcript_path()), "{call} was made twice");
+    }
+}
+
+/// The rotation of a key is one read, allowed by its name; nothing that
+/// changes it is.
+#[test]
+fn only_the_read_of_a_keys_rotation_is_allowed() {
+    use crate::commands::scan::aws::ensure_read_only;
+    assert_eq!(ensure_read_only("kms", "get-key-rotation-status"), Ok(()));
+    for operation in ["enable-key-rotation", "disable-key-rotation", "rotate-key-on-demand", "get-key-policy", "get-parameters-for-import"] {
+        assert_eq!(ensure_read_only("kms", operation).unwrap_err().code, "NotReadOnly", "{operation}");
     }
 }
 
