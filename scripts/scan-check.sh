@@ -19,7 +19,8 @@
 #          them observe, checks the cluster, stops them, and asks CloudTrail
 #          for writes since TIME (default: the moment `run` began; pass the
 #          time the scan began, as YYYY-MM-DDTHH:MM:SSZ, to cover the scan too).
-# down     deletes the cluster and FILE. Nothing else.
+# down     deletes the cluster and FILE. Nothing else. When it cannot, it
+#          says so, keeps FILE, and fails: run it again.
 #
 # A write is the scan's or the check's by who made it: the scan's caller,
 # the scan's and the check's session names, the role in --member-role, and
@@ -56,6 +57,21 @@
 #   handed to `hops` by path and never printed. When `run` ends, however
 #   it ends, the providers are stopped and the Secret made from that file
 #   is deleted from the cluster.
+# - A connection to the API server may drop on a loaded machine. `hops scan
+#   check` makes such a call again for up to 2 minutes, and `up` runs helm
+#   up to 3 times (see install_crossplane). Making the cluster is not tried
+#   again: kind removes what it could not finish, so run `up` again. `up`
+#   with the FILE and --suffix of a cluster that is there goes on with it.
+# - Docker may go away in the middle of a run, and then nothing here can
+#   stop a provider or delete anything. The cluster comes back when Docker
+#   does, with its providers running and the credentials Secret in it. So
+#   give it credentials of a session, which end by themselves (`start`
+#   warns about keys that do not), and run `down` as soon as Docker is back.
+# - Docker has the memory for it. HOW MUCH THAT IS WITH EVERY AWS PROVIDER
+#   RUNNING HAS NOT BEEN MEASURED (the scan's demo needs 14 providers). Known:
+#   about a hundred activated kinds take 0.5 GB of the API server's memory,
+#   and each provider's image is some 240 MB of disk. Look at `docker stats`
+#   for the node while the providers start, before trusting a small VM.
 set -euo pipefail
 
 CROSSPLANE_CHART_VERSION=2.5.0
@@ -63,6 +79,37 @@ PREFIX=hops-scan-check
 HOPS=${HOPS:-hops}
 
 die() { echo "scan-check: $*" >&2; exit 1; }
+
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+
+# The last word when a cluster may be left with credentials in it.
+# $1: what could not be done.
+left_behind() {
+  {
+    echo "scan-check: $1"
+    echo "scan-check: ASSUME THE CLUSTER STILL HOLDS THE AWS CREDENTIALS IT WAS GIVEN, if any, and that its providers use them whenever it runs. It comes back when Docker does."
+    echo "scan-check: as soon as \`docker ps\` answers, run:"
+    printf '  %q down --kubeconfig %q\n' "$self" "$kubeconfig"
+  } >&2
+}
+
+# within SECONDS COMMAND...: ends the command when it takes longer, and fails.
+# Docker that is going away does not always refuse; it may never answer.
+within() {
+  local left=$1 limit=$1 pid; shift
+  "$@" & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$left" -le 0 ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo "scan-check: \`$1\` had not ended after ${limit}s" >&2
+      return 1
+    fi
+    sleep 1
+    left=$((left - 1))
+  done
+  wait "$pid"
+}
 
 kubeconfig="" suffix="" output="" credentials="" member_role="" since="" settle_minutes=""
 packages=() regions=() mutation_flags=()
@@ -110,6 +157,37 @@ own_context() {
 
 need_output() { [ -f "$output/report/report.json" ] || die "--output SCAN_DIR is required: a directory \`hops scan\` wrote"; }
 
+# How helm says that its connection dropped, or that the API server could
+# not answer just then. Not "context deadline exceeded": that is its own
+# --timeout, and another ten minutes would not help.
+DROPPED='connection reset by peer|connection refused|: EOF|unexpected EOF|TLS handshake timeout|i/o timeout|client connection lost|unable to handle the request|etcdserver: request timed out'
+
+# `upgrade --install` may be repeated: it installs a release that is not
+# there and upgrades one that is, a failed one too. One that helm could not
+# even mark as failed stays "in progress", which it refuses: that ends here.
+# At most 3 attempts, none begun later than 10 minutes after the first.
+install_crossplane() {
+  local context=$1 attempt errors="$kubeconfig.helm/errors" began=$SECONDS
+  mkdir -p "$kubeconfig.helm"
+  for attempt in 1 2 3; do
+    # No default activation: `hops scan check install` activates only the
+    # managed resource kinds the packages write.
+    if helm upgrade --install crossplane crossplane \
+      --repo https://charts.crossplane.io/stable --version "$CROSSPLANE_CHART_VERSION" \
+      --kubeconfig "$kubeconfig" --kube-context "$context" \
+      --namespace crossplane-system --create-namespace \
+      --set-json 'provider.defaultActivations=[]' --wait --timeout 10m 2>"$errors"; then
+      cat "$errors" >&2
+      return 0
+    fi
+    cat "$errors" >&2
+    grep -qE "$DROPPED" "$errors" || return 1
+    if [ "$attempt" = 3 ] || [ $((SECONDS - began)) -ge 600 ]; then return 1; fi
+    echo "scan-check: helm lost its connection (attempt $attempt of 3); trying again in 10s" >&2
+    sleep 10
+  done
+}
+
 up() {
   need_output
   suffix=${suffix:-$(date +%H%M%S)}
@@ -124,13 +202,7 @@ up() {
   [ "$(own_context)" = "$context" ] || die "kind did not write $context into $kubeconfig"
   # Helm's own files stay beside the kubeconfig, not in the user's home.
   export HELM_CACHE_HOME="$kubeconfig.helm/cache" HELM_CONFIG_HOME="$kubeconfig.helm/config" HELM_DATA_HOME="$kubeconfig.helm/data"
-  # No default activation: `hops scan check install` activates only the
-  # managed resource kinds the packages write.
-  helm upgrade --install crossplane crossplane \
-    --repo https://charts.crossplane.io/stable --version "$CROSSPLANE_CHART_VERSION" \
-    --kubeconfig "$kubeconfig" --kube-context "$context" \
-    --namespace crossplane-system --create-namespace \
-    --set-json 'provider.defaultActivations=[]' --wait --timeout 10m
+  install_crossplane "$context" || die "could not install Crossplane"
   # ${a[@]+...}: an empty array is unbound to bash 3.2 under `set -u`.
   "$HOPS" scan check install --kubeconfig "$kubeconfig" --context "$context" --output "$output" ${packages[@]+"${packages[@]}"}
   echo "scan-check: $context is ready; kubeconfig $kubeconfig"
@@ -147,6 +219,13 @@ offline() {
   return "$status"
 }
 
+# Fails unless the providers are stopped and the Secret is gone.
+stop() {
+  "$HOPS" scan check stop --kubeconfig "$kubeconfig" --context "$context" && return 0
+  left_behind "COULD NOT CONFIRM THAT THE PROVIDERS ARE STOPPED AND THE CREDENTIALS SECRET IS GONE from the cluster ${context#kind-} (the reason is above)."
+  return 1
+}
+
 run() {
   need_output
   # Not local: the EXIT trap below reads it after this function is gone.
@@ -157,7 +236,7 @@ run() {
   local status=0
   "$HOPS" scan check apply "${target[@]}" --output "$output" || status=$?
   # Whatever happens from here, the providers do not stay up.
-  trap '"$HOPS" scan check stop --kubeconfig "$kubeconfig" --context "$context" || echo "scan-check: COULD NOT STOP THE PROVIDERS; run: scan-check.sh down --kubeconfig $kubeconfig" >&2' EXIT
+  trap stop EXIT
   local start=("$HOPS" scan check start "${target[@]}" --output "$output" --credentials "$credentials")
   local principals=()
   if [ -n "$member_role" ]; then
@@ -167,7 +246,8 @@ run() {
   "${start[@]}"
   "$HOPS" scan check cluster "${target[@]}" --output "$output" --settle-minutes "${settle_minutes:-30}" || status=$?
   # Stopped before the window closes: nothing the providers do is after it.
-  "$HOPS" scan check stop "${target[@]}"
+  # Once: it has tried for minutes by itself when it fails.
+  stop || { trap - EXIT; exit 1; }
   trap - EXIT
   local ended; ended=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   "$HOPS" scan check mutations --output "$output" --start "$started" --end "$ended" --wait \
@@ -176,10 +256,21 @@ run() {
   return "$status"
 }
 
+# Deleting the cluster takes the providers and the Secret with it and needs
+# only Docker. Stopping them first would need the API server, which is back
+# later than Docker is: the credentials would be in use for longer.
 down() {
   if [ -s "$kubeconfig" ]; then
-    local context; context=$(own_context)
-    kind delete cluster --name "${context#kind-}" --kubeconfig "$kubeconfig"
+    local context copy="$kubeconfig.down"; context=$(own_context)
+    # kind takes the context out of the file it is given, and may then fail
+    # to delete the node. FILE stays whole until that is done: `down` needs it.
+    cp -p "$kubeconfig" "$copy"
+    if ! within 300 kind delete cluster --name "${context#kind-}" --kubeconfig "$copy"; then
+      rm -f "$copy" "$copy.lock"
+      left_behind "THE CLUSTER ${context#kind-} COULD NOT BE DELETED."
+      exit 1
+    fi
+    rm -f "$copy" "$copy.lock"
   fi
   rm -rf "$kubeconfig" "$kubeconfig.helm" "$kubeconfig.lock"
 }

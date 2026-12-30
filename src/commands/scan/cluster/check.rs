@@ -89,7 +89,7 @@
 //!   Foundation's own provider config is the management account's.
 
 use super::install::{provider_pods, AWS_CONFIG_API_VERSION};
-use super::kube::Cluster;
+use super::kube::{Cluster, Unread};
 use super::ScanOutput;
 use crate::commands::scan::core::Resource;
 use crate::commands::scan::verify::compare::{differences_observed, same_reading, Difference, Disputed, Why, WriteOnly, OPENID_URL_ASSUMED};
@@ -360,41 +360,48 @@ struct Composed {
     resource: Value,
 }
 
-/// Reads kinds from the cluster once each.
+/// Reads kinds from the cluster once each. A kind that could not be read
+/// ends the check: nothing can be said of what composes it or is of it. One
+/// the cluster does not serve was read, and has no objects.
 struct Reader<'a> {
     cluster: &'a dyn Cluster,
+    /// The objects, or the API server's answer that it has no such kind.
     lists: BTreeMap<(String, String, String), Result<Vec<Value>, String>>,
     xr_kinds: BTreeSet<(String, String)>,
 }
 
 impl Reader<'_> {
-    fn get(&mut self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<Option<Value>, String> {
+    /// The object, or why there is none.
+    fn get(&mut self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<Result<Option<Value>, String>, String> {
         let key = (api_version.to_string(), kind.to_string(), namespace.to_string());
-        let cluster = self.cluster;
-        let listed = self
-            .lists
-            .entry(key)
-            .or_insert_with(|| cluster.list(api_version, kind, Some(namespace).filter(|namespace| !namespace.is_empty())));
-        match listed {
+        if !self.lists.contains_key(&key) {
+            let listed = match self.cluster.list(api_version, kind, Some(namespace).filter(|namespace| !namespace.is_empty())) {
+                Ok(objects) => Ok(objects),
+                Err(Unread::NotServed(error)) => Err(error),
+                Err(Unread::Failed(error)) => return Err(format!("cannot read {kind} in the cluster: {error}")),
+            };
+            self.lists.insert(key.clone(), listed);
+        }
+        Ok(match &self.lists[&key] {
             Ok(objects) => Ok(objects.iter().find(|object| object["metadata"]["name"] == name).cloned()),
             Err(error) => Err(error.clone()),
-        }
+        })
     }
 
     /// Everything `xr` composes, at any depth.
-    fn walk(&mut self, xr: &Value, owner: &str, depth: usize, into: &mut Vec<Composed>, finding: &mut XrFinding) {
+    fn walk(&mut self, xr: &Value, owner: &str, depth: usize, into: &mut Vec<Composed>, finding: &mut XrFinding) -> Result<(), String> {
         finding.xrs += 1;
         // Far deeper than any package nests; stops a composition composing itself.
         if depth > 8 {
             finding.problems.push(format!("{owner}: XRs are nested too deep to follow"));
-            return;
+            return Ok(());
         }
         let namespace = xr["metadata"]["namespace"].as_str().unwrap_or_default();
         for reference in xr["spec"]["crossplane"]["resourceRefs"].as_array().into_iter().flatten() {
             let text = |key: &str| reference[key].as_str().unwrap_or_default();
             let (api_version, kind, name) = (text("apiVersion"), text("kind"), text("name"));
             let namespace = reference["namespace"].as_str().unwrap_or(namespace);
-            let object = match self.get(api_version, kind, namespace, name) {
+            let object = match self.get(api_version, kind, namespace, name)? {
                 Ok(Some(object)) => object,
                 Ok(None) => {
                     finding.problems.push(format!("{owner}: composes {kind}/{name}, which is not in the cluster"));
@@ -415,7 +422,7 @@ impl Reader<'_> {
                         finding.problems.push(format!("{below}: {which} is False: {}", status.message));
                     }
                 }
-                self.walk(&object, &below, depth + 1, into, finding);
+                self.walk(&object, &below, depth + 1, into, finding)?;
             } else {
                 match object["spec"]["forProvider"].is_object() {
                     true => finding.managed_resources += 1,
@@ -424,6 +431,7 @@ impl Reader<'_> {
                 into.push(Composed { owner: owner.to_string(), resource: object });
             }
         }
+        Ok(())
     }
 }
 
@@ -944,6 +952,8 @@ fn compare_with_plan(plan: &Value, findings: &[Finding], xrs: &[XrFinding]) -> P
     comparison
 }
 
+/// An error means something could not be read, and that nothing is known:
+/// there is no report of the rest, which could pass for all there is.
 pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, String> {
     let mut reader = Reader { cluster, lists: BTreeMap::new(), xr_kinds: BTreeSet::new() };
     for definition in cluster.list(XRD_API_VERSION, "CompositeResourceDefinition", None)? {
@@ -962,7 +972,7 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         let (api_version, kind) = (text(&manifest["apiVersion"]), text(&manifest["kind"]));
         let (namespace, name) = (text(&manifest["metadata"]["namespace"]), text(&manifest["metadata"]["name"]));
-        match reader.get(&api_version, &kind, &namespace, &name) {
+        match reader.get(&api_version, &kind, &namespace, &name)? {
             Ok(Some(xr)) => {
                 finding.synced = condition(&xr, "Synced");
                 finding.ready = condition(&xr, "Ready");
@@ -976,7 +986,7 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
                     finding.problems.push(format!("{}: Synced is False: {}", finding.xr, synced.message));
                 }
                 let owner = finding.xr.clone();
-                reader.walk(&xr, &owner, 0, &mut composed, &mut finding);
+                reader.walk(&xr, &owner, 0, &mut composed, &mut finding)?;
             }
             Ok(None) => finding.problems.push(format!("{}: not in the cluster; apply {path} first", finding.xr)),
             Err(error) => finding.problems.push(format!("{}: cannot read it: {error}", finding.xr)),
@@ -1007,8 +1017,13 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
         .unwrap_or("default");
     let mut configs = ProviderConfigs::new();
     for kind in ["ProviderConfig", "ClusterProviderConfig"] {
-        // A cluster that does not serve the kind has none.
-        for config in cluster.list(AWS_CONFIG_API_VERSION, kind, None).unwrap_or_default() {
+        let listed = match cluster.list(AWS_CONFIG_API_VERSION, kind, None) {
+            Ok(listed) => listed,
+            // A cluster that does not serve the kind has none.
+            Err(Unread::NotServed(_)) => Vec::new(),
+            Err(Unread::Failed(error)) => return Err(format!("cannot read {kind} in the cluster: {error}")),
+        };
+        for config in listed {
             // One a later `start` removed stays, marked, while it is in use.
             if !config["metadata"]["deletionTimestamp"].is_null() {
                 continue;
@@ -1739,6 +1754,34 @@ mod tests {
         }
         let markdown = report.markdown();
         assert!(markdown.contains("### Problems\n\n- Foundation/acme > Organization/acme: Synced is False: cannot compose resources"), "{markdown}");
+    }
+
+    #[test]
+    fn what_could_not_be_read_ends_the_check_and_is_never_nothing_to_report() {
+        let result = demo();
+        let good = cluster_with(&result, every_outcome());
+        let complete = check(&good, &output(&result)).unwrap();
+        let read = good.listed.lock().unwrap().clone();
+        for kind in ["CompositeResourceDefinition", "Pod", "Foundation", "Organization", "OrganizationalUnit", "ProviderConfig", "ClusterProviderConfig"] {
+            assert!(read.contains(kind), "{kind} is not in {read:?}");
+        }
+        let without = |kind: &str, unread: Unread| {
+            let mut cluster = cluster_with(&result, every_outcome());
+            cluster.unreadable.insert(kind.to_string(), unread);
+            check(&cluster, &output(&result))
+        };
+        // Whichever read it is, there is no report to mistake for a whole one.
+        for kind in &read {
+            let error = without(kind, Unread::Failed("connection reset by peer".to_string())).err().unwrap_or_else(|| panic!("{kind} was not read, and the check passed"));
+            assert!(error.contains("connection reset by peer"), "{kind}: {error}");
+        }
+        // That the cluster has no such kind is an answer: no provider
+        // configs, and what is composed of it is missing.
+        let none = without("ClusterProviderConfig", Unread::NotServed("no such kind".to_string())).unwrap();
+        assert_eq!(none.outcomes, complete.outcomes);
+        let missing = without("OrganizationalUnit", Unread::NotServed("no such kind".to_string())).unwrap();
+        assert!(missing.xrs[0].problems.iter().any(|problem| problem.contains("cannot read OrganizationalUnit/ou-security: no such kind")), "{:?}", missing.xrs[0].problems);
+        assert!(missing.headline.observed_exact < complete.headline.observed_exact);
     }
 
     #[test]

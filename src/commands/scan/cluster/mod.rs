@@ -22,8 +22,10 @@
 //!   whether anything it sets differs or anything it leaves out would
 //!   change, and where that is not what the scan read. Writes
 //!   `report/cluster.md` and `report/cluster.json`; fails when a resource of
-//!   an AWS provider is not observe-only.
-//! - `stop`: the controllers, off again.
+//!   an AWS provider is not observe-only, and, with no report, when a kind
+//!   could not be read.
+//! - `stop`: the controllers, off again, and the credentials Secret deleted.
+//!   Fails unless it then looked for both and found neither.
 //! - `mutations`: CloudTrail's write events for the window, by the
 //!   identities the scan and the check used (`mutations`): principals,
 //!   session names and the access keys `start` recorded. Writes
@@ -37,6 +39,9 @@
 //!   `kind-hops-scan-check...`, the default kubeconfig, an API server that
 //!   is not on this machine), and every step names its kubeconfig and
 //!   context explicitly.
+//! - A connection to that cluster may drop at any call: a call that got no
+//!   answer is made again for a bounded time (`kube`), and what could not
+//!   be read by then fails the step.
 //! - `--output` is a directory `hops scan` wrote and nobody edited: the
 //!   manifests it lists in `report/report.json`, and `report/inventory.json`.
 //! - Only `mutations` talks to AWS from this process, through the scan's
@@ -252,7 +257,13 @@ fn cluster_step(target: &Target, output: &Path, settle_minutes: u64) -> Result<(
     let scan = ScanOutput::load(output)?;
     let cluster = Kubectl::new(&target.kubeconfig, &target.context)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(settle_minutes * 60);
-    let mut report = check::check(&cluster, &scan)?;
+    let written = output.join("report").join("cluster.md");
+    let read = || {
+        check::check(&cluster, &scan).map_err(|error| {
+            format!("the cluster was not read in full, so nothing was checked, and {} is not from this run if it is there: {error}", written.display())
+        })
+    };
+    let mut report = read()?;
     // Compositions compose in passes (Crossplane looks at an XR again when
     // something it composed changes, and every minute), and providers
     // observe as they go: the outcome is read once it has not moved for
@@ -270,7 +281,7 @@ fn cluster_step(target: &Target, output: &Path, settle_minutes: u64) -> Result<(
             SETTLE_INTERVAL.as_secs()
         );
         std::thread::sleep(SETTLE_INTERVAL);
-        let next = check::check(&cluster, &scan)?;
+        let next = read()?;
         let same = next.outcomes == report.outcomes && next.resources.len() == report.resources.len();
         unchanged = if same { unchanged + 1 } else { 0 };
         report = next;
@@ -401,7 +412,7 @@ pub fn run(args: &CheckArgs) -> Result<(), Box<dyn Error>> {
                 .map(|file| format!("{}: {}", file.file, file.refused.as_deref().unwrap_or_default()))
                 .collect();
             if !refused.is_empty() {
-                return Err(format!("the API server refused {} of {} manifests:\n  {}", refused.len(), report.files.len(), refused.join("\n  ")).into());
+                return Err(format!("{} of {} manifests were not applied:\n  {}", refused.len(), report.files.len(), refused.join("\n  ")).into());
             }
             log::info!("Applied {} manifests to {}", report.files.len(), cluster.context());
         }

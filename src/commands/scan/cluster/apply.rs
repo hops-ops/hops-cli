@@ -7,7 +7,9 @@
 //! soon things settle; no XR is refused for coming early.
 //!
 //! A manifest the API server refuses is reported with its file and the
-//! server's reason, and the others are still applied.
+//! server's reason, and the others are still applied. One it did not answer
+//! for in time (see `kube`) counts as refused, with that as the reason: it
+//! may be there all the same, and applying again does no harm.
 //!
 //! Why server-side: a client-side apply stores the whole manifest again in
 //! the `kubectl.kubernetes.io/last-applied-configuration` annotation, and
@@ -44,7 +46,8 @@ pub struct Applied {
     pub xr: String,
     /// Size of the object as sent, in bytes of JSON.
     pub bytes: usize,
-    /// The API server's reason, when it refused the object.
+    /// The API server's reason, when it refused the object, or that it
+    /// did not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -89,7 +92,7 @@ pub fn apply(cluster: &dyn Cluster, scan: &ScanOutput) -> ApplyReport {
         }
         match &applied.refused {
             None => log::info!("Applied {file} ({} bytes)", applied.bytes),
-            Some(reason) => log::error!("{file} was refused: {reason}"),
+            Some(reason) => log::error!("{file} was not applied: {reason}"),
         }
         report.files.push(applied);
     }

@@ -86,7 +86,7 @@
 //!   expression. A kind written any other way is not activated, and the XR
 //!   that composes it reports the missing kind.
 
-use super::kube::Cluster;
+use super::kube::{Cluster, Unread};
 use super::mutations::{record_start, AccessKey, Started};
 use super::ScanOutput;
 use crate::commands::scan::verify::packages::{group_of, is_expression, read_yaml, Package, Packages};
@@ -378,13 +378,18 @@ fn not_true(cluster: &dyn Cluster, api_version: &str, kind: &str, names: &[Strin
         .collect())
 }
 
-/// Kinds of `kinds` the API server does not serve yet.
+/// Kinds of `kinds` the API server does not serve yet. One that could not be
+/// asked about is an error: waiting longer would not name what is wrong.
 fn not_served(cluster: &dyn Cluster, kinds: &BTreeSet<(String, String)>) -> Result<Vec<String>, String> {
-    Ok(kinds
-        .iter()
-        .filter(|(api_version, kind)| cluster.list(api_version, kind, None).is_err())
-        .map(|(api_version, kind)| format!("{kind}.{}", group_of(api_version)))
-        .collect())
+    let mut left = Vec::new();
+    for (api_version, kind) in kinds {
+        match cluster.list(api_version, kind, None) {
+            Ok(_) => {}
+            Err(Unread::NotServed(_)) => left.push(format!("{kind}.{}", group_of(api_version))),
+            Err(Unread::Failed(error)) => return Err(error),
+        }
+    }
+    Ok(left)
 }
 
 /// Pods of provider controllers, by the label the package manager gives them.
@@ -731,6 +736,12 @@ pub fn access_key_ids(sections: &BTreeMap<String, String>) -> Vec<AccessKey> {
         .collect()
 }
 
+/// The sections whose keys do not expire: they have no session token.
+fn lasting(sections: &BTreeMap<String, String>) -> Vec<&str> {
+    let token = |body: &str| body.lines().any(|line| line.strip_prefix("aws_session_token = ").is_some_and(|token| !token.is_empty()));
+    sections.iter().filter(|(_, body)| !token(body)).map(|(section, _)| section.as_str()).collect()
+}
+
 /// `starts` is where what the providers were given is recorded for the
 /// mutation check (never a secret); `now` is in seconds since 1970.
 pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, member_role: Option<&str>, starts: &Path, now: u64) -> Result<(), String> {
@@ -766,6 +777,23 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
             going.join(", ")
         ));
     }
+    // A cluster that cannot be deleted (Docker went away) keeps the Secret.
+    let lasting = lasting(&sections);
+    if !lasting.is_empty() {
+        log::warn!(
+            "The credentials in these sections have no session token, so they do not expire, in this cluster or anywhere: {}. Use credentials of a session",
+            lasting.join(", ")
+        );
+    }
+    // Whatever fails from here on, the Secret may be in the cluster (a write
+    // that was not answered may still have been made) and, at the end, the
+    // providers may be running.
+    write_access(cluster, &access)
+        .and_then(|()| run_providers(cluster, &access, &sections, member_role, starts, now))
+        .map_err(|error| format!("{error}\nThe credentials Secret may be in the cluster and the providers may be running: run `hops scan check stop`, or delete the cluster"))
+}
+
+fn write_access(cluster: &dyn Cluster, access: &Access) -> Result<(), String> {
     for (namespace, name) in &access.absent {
         cluster.delete(AWS_CONFIG_API_VERSION, "ProviderConfig", namespace, name)?;
     }
@@ -781,6 +809,17 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
         "Wrote the credentials Secret and {} provider configs",
         access.objects.iter().filter(|object| object["kind"] == "ProviderConfig").count()
     );
+    Ok(())
+}
+
+fn run_providers(
+    cluster: &dyn Cluster,
+    access: &Access,
+    sections: &BTreeMap<String, String>,
+    member_role: Option<&str>,
+    starts: &Path,
+    now: u64,
+) -> Result<(), String> {
     if !access.by_role.is_empty() {
         log::warn!(
             "These accounts are reached by assuming a role, with everything that role allows; they are read-only only if the role is: {}",
@@ -802,44 +841,82 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
     // Before a provider runs: the mutation check must know these whatever
     // happens next.
     let roles = member_role.filter(|_| !access.by_role.is_empty()).map(str::to_string).into_iter().collect();
-    record_start(starts, &Started { at: now, access_keys: access_key_ids(&sections), accounts: access.accounts.clone(), roles })?;
+    record_start(starts, &Started { at: now, access_keys: access_key_ids(sections), accounts: access.accounts.clone(), roles })?;
     set_replicas(cluster, 1)?;
     log::info!("The AWS provider controllers are running: {}", provider_pods(cluster)?.join(", "));
     Ok(())
 }
 
 /// Stops the providers and takes the credentials back out of the cluster.
-/// The Secret goes whether or not the providers stopped in time: what is
-/// reported then is that they did not.
+/// The Secret goes whether or not the providers stopped in time, and what is
+/// reported is everything that did not work. `Ok` means both were read back
+/// from the cluster: no provider pod, and no Secret of that name.
 pub fn stop(cluster: &dyn Cluster) -> Result<(), String> {
     // A pod whose image was still being pulled goes only when the pull ends.
     let stopped =
         set_replicas(cluster, 0).and_then(|()| wait("provider pods to stop", Duration::from_secs(900), || provider_pods(cluster)));
     let removed = remove_credentials(cluster);
-    stopped?;
-    removed?;
-    log::info!("No provider controller is running, and the credentials Secret is deleted");
+    let failed: Vec<String> = [
+        stopped.err().map(|error| format!("the providers may still be running: {error}")),
+        removed.err(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !failed.is_empty() {
+        return Err(failed.join("\n"));
+    }
+    log::info!("No provider controller is running, and the credentials Secret is in no namespace");
     Ok(())
 }
 
 /// Deletes the Secret [`start`] wrote, from every namespace: `stop` is not
-/// told which ones the scan used.
+/// told which ones the scan used. Then looks for it: a delete that was asked
+/// for is no proof (kubectl reports any 404 as done, and a finalizer keeps
+/// the object), only not finding it is. So what is returned is what that
+/// last read says; what went wrong before it is told as well.
 fn remove_credentials(cluster: &dyn Cluster) -> Result<(), String> {
-    for namespace in cluster.list("v1", "Namespace", None)? {
-        let namespace = namespace["metadata"]["name"].as_str().unwrap_or_default();
-        cluster
-            .delete("v1", "Secret", namespace, SECRET)
-            .map_err(|error| format!("could not delete the credentials Secret {SECRET} in namespace {namespace}: {error}"))?;
+    let mut failed = Vec::new();
+    match cluster.list("v1", "Namespace", None) {
+        Err(error) => failed.push(format!("could not list the namespaces: {error}")),
+        Ok(namespaces) => {
+            for namespace in namespaces {
+                let namespace = namespace["metadata"]["name"].as_str().unwrap_or_default();
+                if let Err(error) = cluster.delete("v1", "Secret", namespace, SECRET) {
+                    failed.push(format!("could not delete it in namespace {namespace}: {error}"));
+                }
+            }
+        }
     }
-    Ok(())
+    let found = match cluster.list("v1", "Secret", None) {
+        Err(error) => format!("THE CREDENTIALS SECRET {SECRET} MAY STILL BE IN THE CLUSTER: could not look for it: {error}"),
+        Ok(secrets) => {
+            let left: Vec<&str> = secrets
+                .iter()
+                .filter(|secret| secret["metadata"]["name"] == SECRET)
+                .map(|secret| secret["metadata"]["namespace"].as_str().unwrap_or_default())
+                .collect();
+            if left.is_empty() {
+                for problem in failed {
+                    log::warn!("Removing the credentials Secret: {problem}; it is in no namespace all the same");
+                }
+                return Ok(());
+            }
+            format!("THE CREDENTIALS SECRET {SECRET} IS STILL IN THE CLUSTER, in namespace {}", left.join(", "))
+        }
+    };
+    failed.insert(0, found);
+    Err(failed.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::kube::tests::MemoryCluster;
+    use super::super::kube::tests::{scripted, Asked, MemoryCluster, RESET};
+    use super::super::kube::Kubectl;
     use super::*;
     use crate::commands::scan::verify::packages::tests::{temp_dir, write_package};
     use crate::commands::scan::verify::testing::demo;
+    use std::rc::Rc;
 
     fn output() -> ScanOutput {
         let result = demo();
@@ -1167,6 +1244,149 @@ mod tests {
         assert_eq!(applied[0]["metadata"]["name"], AWS_RUNTIME);
         assert_eq!(applied[0]["spec"]["deploymentTemplate"]["spec"]["replicas"], 0);
         assert_eq!(*cluster.deleted.lock().unwrap(), ["Secret/default/hops-scan-check-aws", "Secret/network/hops-scan-check-aws"]);
+    }
+
+    /// A cluster behind the real kubectl wrapper that holds the credentials
+    /// Secret in `default`, with every provider stopped. `answer` decides
+    /// first, given the call and whether the Secret is there; what it leaves
+    /// is answered as a cluster would.
+    fn holding_the_secret(mut answer: impl FnMut(&str, &mut bool) -> Option<Result<String, String>> + 'static) -> (Kubectl, Rc<Asked>) {
+        let mut there = true;
+        scripted(move |call| {
+            if let Some(answered) = answer(call, &mut there) {
+                return answered;
+            }
+            if call == DELETE_SECRET {
+                there = false;
+            }
+            let items = match call {
+                "get Namespace -o json --all-namespaces" => json!([{ "metadata": { "name": "default" } }]),
+                LIST_SECRETS if there => json!([
+                    { "metadata": { "name": SECRET, "namespace": "default" } },
+                    { "metadata": { "name": "crossplane-root-ca", "namespace": "crossplane-system" } },
+                ]),
+                _ => json!([]),
+            };
+            Ok(json!({ "items": items }).to_string())
+        })
+    }
+
+    const DELETE_SECRET: &str = "delete Secret hops-scan-check-aws --namespace default --ignore-not-found --wait=false";
+    const LIST_SECRETS: &str = "get Secret -o json --all-namespaces";
+
+    fn count(asked: &Asked, call: &str) -> usize {
+        asked.calls.borrow().iter().filter(|asked| *asked == call).count()
+    }
+
+    #[test]
+    fn stop_rides_out_a_dropped_delete_whether_or_not_it_landed() {
+        for landed in [false, true] {
+            let mut dropped = false;
+            let (cluster, asked) = holding_the_secret(move |call, there| {
+                if dropped || call != DELETE_SECRET {
+                    return None;
+                }
+                dropped = true;
+                *there = !landed;
+                Some(Err(RESET.to_string()))
+            });
+            assert_eq!(stop(&cluster), Ok(()), "landed: {landed}");
+            assert_eq!(count(&asked, DELETE_SECRET), 2);
+            assert_eq!(asked.calls.borrow().last().unwrap(), LIST_SECRETS, "it is looked for after the last delete");
+        }
+    }
+
+    #[test]
+    fn stop_fails_unless_the_secret_was_looked_for_and_is_gone() {
+        // kubectl says it is deleted, and it is not.
+        let (cluster, _) = holding_the_secret(|call, _| (call == DELETE_SECRET).then(|| Ok(String::new())));
+        assert_eq!(stop(&cluster), Err("THE CREDENTIALS SECRET hops-scan-check-aws IS STILL IN THE CLUSTER, in namespace default".to_string()));
+
+        // Deleted, and then nobody answers the question whether it is gone.
+        let (cluster, _) = holding_the_secret(|call, _| (call == LIST_SECRETS).then(|| Err(RESET.to_string())));
+        let error = stop(&cluster).unwrap_err();
+        assert!(error.starts_with("THE CREDENTIALS SECRET hops-scan-check-aws MAY STILL BE IN THE CLUSTER: could not look for it: ") && error.contains("no answer from the API server"), "{error}");
+
+        // It was never asked to go: the namespaces could not be read.
+        let (cluster, _) = holding_the_secret(|call, _| call.starts_with("get Namespace").then(|| Err(RESET.to_string())));
+        let error = stop(&cluster).unwrap_err();
+        assert!(error.contains("IS STILL IN THE CLUSTER, in namespace default; could not list the namespaces: "), "{error}");
+
+        // No answer to any delete, but the last one landed: it is gone.
+        let (cluster, _) = holding_the_secret(|call, there| {
+            (call == DELETE_SECRET).then(|| {
+                *there = false;
+                Err(RESET.to_string())
+            })
+        });
+        assert_eq!(stop(&cluster), Ok(()));
+    }
+
+    #[test]
+    fn stop_reports_the_secret_as_well_as_providers_that_did_not_stop() {
+        // Nobody answers anything.
+        let (cluster, asked) = holding_the_secret(|_, _| Some(Err(RESET.to_string())));
+        let error = stop(&cluster).unwrap_err();
+        assert!(error.starts_with("the providers may still be running: "), "{error}");
+        assert!(error.contains("\nTHE CREDENTIALS SECRET hops-scan-check-aws MAY STILL BE IN THE CLUSTER"), "{error}");
+        assert!(count(&asked, LIST_SECRETS) > 1, "the Secret is looked for all the same");
+
+        // The runtime could not be written; the Secret still goes.
+        let (cluster, asked) = holding_the_secret(|call, _| call.starts_with("apply").then(|| Err("Error from server (Forbidden): no".to_string())));
+        assert_eq!(stop(&cluster), Err("the providers may still be running: Error from server (Forbidden): no".to_string()));
+        assert_eq!((count(&asked, DELETE_SECRET), count(&asked, LIST_SECRETS)), (1, 1));
+    }
+
+    #[test]
+    fn keys_that_do_not_expire_are_named_by_section() {
+        let text = "[default]\naws_access_key_id = a\naws_secret_access_key = b\naws_session_token=c\n[444444444444]\naws_access_key_id = a\naws_secret_access_key = aws_session_token\n[555555555555]\naws_access_key_id = a\naws_secret_access_key = b\naws_session_token =\n";
+        assert_eq!(lasting(&credential_sections(text).unwrap()), ["444444444444", "555555555555"]);
+    }
+
+    #[test]
+    fn a_start_that_fails_after_its_first_write_says_the_secret_may_be_there() {
+        let dir = std::env::temp_dir().join(format!("hops-scan-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("credentials");
+        fs::write(&file, "[default]\naws_access_key_id = AKIAMADEUP\naws_secret_access_key = made-up-secret\n").unwrap();
+        let starts = dir.join("check-starts.json");
+        let told = "The credentials Secret may be in the cluster and the providers may be running: run `hops scan check stop`, or delete the cluster";
+        // Each write in turn is never answered: the Secret, a provider
+        // config, the runtime that starts the providers.
+        for refused in [format!("Secret/{SECRET}"), "ProviderConfig/default".to_string(), format!("DeploymentRuntimeConfig/{AWS_RUNTIME}")] {
+            let cluster = MemoryCluster { refuses: BTreeMap::from([(refused.clone(), RESET.to_string())]), ..MemoryCluster::default() };
+            let error = start(&cluster, &output(), &file, None, &starts, 100).unwrap_err();
+            assert!(error.contains(RESET) && error.ends_with(told), "{refused}: {error}");
+            assert!(!error.contains("made-up-secret"), "{error}");
+        }
+        // Before the first write there is nothing to stop.
+        let cluster = MemoryCluster { unreadable: BTreeMap::from([("ProviderConfig".to_string(), Unread::Failed(RESET.to_string()))]), ..MemoryCluster::default() };
+        assert_eq!(start(&cluster, &output(), &file, None, &starts, 100), Err(RESET.to_string()));
+        assert!(cluster.applied.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wait_rides_out_a_dropped_read_and_is_not_told_that_anything_is_there() {
+        // The read that ended an install, dropped twice; then the provider is there.
+        let mut drops = 2;
+        let (cluster, asked) = scripted(move |_| {
+            drops -= 1;
+            if drops >= 0 {
+                return Err(RESET.to_string());
+            }
+            Ok(json!({ "items": [{ "metadata": { "name": "p" }, "status": { "conditions": [{ "type": "Installed", "status": "True" }] } }] }).to_string())
+        });
+        let names = ["p".to_string()];
+        assert_eq!(wait("providers to install", Duration::ZERO, || not_true(&cluster, "pkg.crossplane.io/v1", "Provider", &names, "Installed")), Ok(()));
+        assert_eq!(asked.calls.borrow().len(), 3);
+
+        let kinds = BTreeSet::from([("ec2.aws.m.upbound.io/v1beta1".to_string(), "VPC".to_string())]);
+        let unreadable = |unread: Unread| MemoryCluster { unreadable: BTreeMap::from([("VPC".to_string(), unread)]), ..MemoryCluster::default() };
+        assert_eq!(not_served(&MemoryCluster::default(), &kinds), Ok(Vec::new()));
+        // Not there yet: waited for. Not known: neither served nor waited for.
+        assert_eq!(not_served(&unreadable(Unread::NotServed("no such kind".to_string())), &kinds), Ok(vec!["VPC.ec2.aws.m.upbound.io".to_string()]));
+        assert_eq!(not_served(&unreadable(Unread::Failed(RESET.to_string())), &kinds), Err(RESET.to_string()));
     }
 
     #[test]

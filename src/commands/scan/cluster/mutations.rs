@@ -930,6 +930,18 @@ mod tests {
     }
 
     #[test]
+    fn one_dropped_connection_among_clean_answers_is_not_proof() {
+        let clean = || vec![(MANAGEMENT, "us-east-1", json!({ "Events": [] })), (MEMBER, "us-east-1", json!({ "Events": [] }))];
+        assert!(lookup(&aws(clean()), &query(&["us-east-1"]), later()).unwrap().proven());
+        let mut dropped = aws(clean());
+        dropped.fail(call(MEMBER, "us-east-1"), "CliError", "Connection was closed before we received a valid response from endpoint URL");
+        let report = lookup(&dropped, &query(&["us-east-1"]), later()).unwrap();
+        assert!(!report.proven());
+        assert_eq!(report.unread().map(|lookup| lookup.account.as_str()).collect::<Vec<_>>(), [MEMBER]);
+        assert!(report.markdown().contains("**Result:** NOT PROVEN"));
+    }
+
+    #[test]
     fn a_window_read_before_its_events_can_have_arrived_is_not_proof() {
         let aws = aws(vec![(MANAGEMENT, "us-east-1", json!({ "Events": [] })), (MEMBER, "us-east-1", json!({ "Events": [] }))]);
         let end = parse_time(END).unwrap();
