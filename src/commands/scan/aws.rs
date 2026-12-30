@@ -489,7 +489,11 @@ pub struct ReplayAws {
 
 impl ReplayAws {
     pub fn new(root: PathBuf) -> Self {
-        let member_role = fs::read_to_string(root.join(MEMBER_ROLE_FILE)).ok().filter(|role| !role.is_empty());
+        // Trimmed: a file written by hand ends in a newline, and a role name has no blanks.
+        let member_role = fs::read_to_string(root.join(MEMBER_ROLE_FILE))
+            .ok()
+            .map(|role| role.trim().to_owned())
+            .filter(|role| !role.is_empty());
         Self { root, member_role }
     }
 }

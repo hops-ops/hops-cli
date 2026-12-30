@@ -135,6 +135,7 @@ pub struct Source<'a> {
 pub struct Pools<'a> {
     /// False when the scan did not read IPAM at all.
     pub scanned: bool,
+    pub ipam: &'a ipam::Inventory,
     known: BTreeMap<&'a str, Source<'a>>,
     read: &'a [PoolAllocations],
     /// Pool id -> its name in `Foundation.spec.ipam.pools`, for adopted pools.
@@ -157,7 +158,7 @@ impl<'a> Pools<'a> {
                 known.insert(pool.id.as_str(), Source { pool, public });
             }
         }
-        Self { scanned, known, read, names }
+        Self { scanned, ipam, known, read, names }
     }
 
     /// The pool that gave `holder` its range, when a pool the scan read lists it.

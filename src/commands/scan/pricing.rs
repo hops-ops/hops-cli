@@ -25,7 +25,7 @@
 //! [`UNITS`] is the whole list. Each is something the ledger counts and that
 //! a move to managed mode has to deal with one at a time: an account (its
 //! provider config has to be able to write), a network, a cluster, a node
-//! group (its own file), Identity Center and IPAM (one each, however large),
+//! group (its own file), Identity Center and an IPAM (one each, however large),
 //! and every resource that did not fit (somebody has to decide what becomes
 //! of it). Every other adopted resource (a subnet, a role, a permission set)
 //! adds nothing to the price.

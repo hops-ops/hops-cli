@@ -561,6 +561,11 @@ const ZONES: &[&str] = &["a", "b", "c"];
 const PLATFORM: &str = "0a440002";
 /// The demo VPC with a public IPv6 range from the demo IPAM.
 const EDGE: &str = "0a440003";
+/// Two demo VPCs whose subnets take their ranges from planning pools: one in
+/// Storefront Staging with a private IPv6 range, one in the Network account
+/// with a public one.
+const CHECKOUT: &str = "0a880001";
+const BILLING: &str = "0a440004";
 
 /// What a pool of the demo IPAM (`ipam::demo`) gave out, as
 /// `ec2 get-ipam-pool-allocations` lists it. The IPAM demo answers that read
@@ -581,18 +586,53 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
         allocation
     };
     let vpc = |cidr: &str, tag: &str| allocation(cidr, "vpc", &format!("vpc-{tag}"));
+    let subnet = |cidr: &str, tag: &str| allocation(cidr, "subnet", &format!("subnet-{tag}"));
+    // To Storefront Staging, or in another region.
+    let with = |mut allocation: Value, key: &str, value: &str| {
+        allocation[key] = json!(value);
+        allocation
+    };
+    let staging = |allocation: Value| with(allocation, "ResourceOwner", "888888888888");
     match pool {
-        // use1: its child pool, and the platform VPC.
+        // use1: its child pool, and the VPCs in it.
         "ipam-pool-0a1b2c3d4e5f6a7bb" => vec![
             allocation("10.0.0.0/16", "ipam-pool", "ipam-pool-0a1b2c3d4e5f6a7bd"),
             vpc("10.4.0.0/16", PLATFORM),
+            staging(vpc("10.5.0.0/16", CHECKOUT)),
+            vpc("10.6.0.0/16", BILLING),
         ],
+        // euw1
+        "ipam-pool-0a1b2c3d4e5f6a7bc" => vec![with(vpc("10.41.0.0/16", "0e440001"), "ResourceRegion", "eu-west-1")],
         // ula-use1
-        "ipam-pool-0a1b2c3d4e5f6a7bf" => vec![vpc("fd7a:c3e0:1210:1200::/56", PLATFORM)],
+        "ipam-pool-0a1b2c3d4e5f6a7bf" => vec![
+            vpc("fd7a:c3e0:1210:1200::/56", PLATFORM),
+            staging(vpc("fd7a:c3e0:1210:1300::/56", CHECKOUT)),
+        ],
         // public-v6
-        "ipam-pool-0a1b2c3d4e5f6a7b4" => vec![vpc("2600:1f28:3d:c100::/56", EDGE)],
+        "ipam-pool-0a1b2c3d4e5f6a7b4" => vec![vpc("2600:1f28:3d:c100::/56", EDGE), vpc("2600:1f28:3d:c200::/56", BILLING)],
+        // The planning pools of the two VPCs, IPv4 and IPv6.
+        "ipam-pool-0a1b2c3d4e5f6a7b6" => vec![
+            staging(subnet("10.5.0.0/20", "0a880001pria")),
+            staging(subnet("10.5.16.0/20", "0a880001prib")),
+        ],
+        "ipam-pool-0a1b2c3d4e5f6a7b7" => vec![
+            staging(subnet("fd7a:c3e0:1210:1300::/64", "0a880001pria")),
+            staging(subnet("fd7a:c3e0:1210:1301::/64", "0a880001prib")),
+        ],
+        "ipam-pool-0a1b2c3d4e5f6a7b8" => vec![subnet("10.6.0.0/24", "0a440004pria")],
+        "ipam-pool-0a1b2c3d4e5f6a7b9" => vec![subnet("2600:1f28:3d:c200::/64", "0a440004pria")],
         _ => Vec::new(),
     }
+}
+
+/// Says that the IPv6 range [`Site::listed_ipv6`] gave a VPC is from an IPAM
+/// pool, not from Amazon.
+fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
+    let vpc = item(&mut site.vpcs, "VpcId", &format!("vpc-{tag}"));
+    let range = &mut vpc["Ipv6CidrBlockAssociationSet"][0];
+    range["Ipv6Pool"] = json!("IPAM Managed");
+    range["IpSource"] = json!(source);
+    range["Ipv6AddressAttribute"] = json!(attribute);
 }
 
 /// Networks for the demo organization, in `us-east-1` and `eu-west-1`.
@@ -600,8 +640,9 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
 /// Tidy: three-zone VPCs with NAT per zone, with one NAT gateway (once not in
 /// the first zone), with none, one of them dual-stack, one with both ranges
 /// from IPAM pools, one with a public IPv6 range from one, one with private
-/// subnets only, one in the management account, two with the same name, one
-/// whose name is not Kubernetes-safe. Outside the layout, so written as
+/// subnets only, two of those with subnets from planning pools, one in the
+/// management account, two with the same name, one whose name is not
+/// Kubernetes-safe. Outside the layout, so written as
 /// Networks of their own: one with a public subnet in a single zone, one with
 /// two in one zone, one with ranges of its own choosing. Untidy: two VPCs
 /// that do not fit, each for a different reason, and adopted VPCs carrying
@@ -688,6 +729,13 @@ pub fn demo(aws: &mut MemoryAws) {
     // "edge" has a public IPv6 range from an IPAM pool (`ipam.ipv6Gua`).
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
+
+    // "billing" and "checkout" (below) hand their ranges to planning pools,
+    // and every subnet takes its own from those. They have private subnets
+    // only, at ranges the layout would not compute.
+    network.listed(BILLING, "billing", "10.6.0.0/16", &[(false, "a", "10.6.0.0/24")], false);
+    network.listed_ipv6(BILLING, "2600:1f28:3d:c2", &[("pria", 0, true)]);
+    from_ipam(&mut network, BILLING, "amazon", "public");
 
     // Two VPCs both called "core". The American one has no NAT, reaches the
     // rest through a transit gateway, carries a second IPv4 range, and shares
@@ -829,6 +877,12 @@ pub fn demo(aws: &mut MemoryAws) {
         site.add_route(&format!("rtb-0e880001pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", &gateway);
     }
     site.route_table(&vpc, "rtb-0e880001old", "old-experiment", "10.30.0.0/16");
+    done.push(site);
+
+    let mut site = at("888888888888", "us-east-1");
+    site.listed(CHECKOUT, "checkout", "10.5.0.0/16", &[(false, "a", "10.5.0.0/20"), (false, "b", "10.5.16.0/20")], false);
+    site.listed_ipv6(CHECKOUT, "fd7a:c3e0:1210:13", &[("pria", 0, true), ("prib", 1, true)]);
+    from_ipam(&mut site, CHECKOUT, "none", "private");
     done.push(site);
 
     // Dev: a second public subnet in one zone, which only a subnets list can
