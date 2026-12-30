@@ -18,10 +18,11 @@
 //!   the providers were given credentials for and the access key ids of
 //!   those credentials, never the secret parts.
 //! - `cluster`: the check itself (`check`): every composed managed
-//!   resource, whether it is observe-only, what its provider observed, and
-//!   whether anything it sets differs. Writes `report/cluster.md` and
-//!   `report/cluster.json`; fails when a resource of an AWS provider is
-//!   not observe-only.
+//!   resource, whether it is observe-only, what its provider observed,
+//!   whether anything it sets differs or anything it leaves out would
+//!   change, and where that is not what the scan read. Writes
+//!   `report/cluster.md` and `report/cluster.json`; fails when a resource of
+//!   an AWS provider is not observe-only.
 //! - `stop`: the controllers, off again.
 //! - `mutations`: CloudTrail's write events for the window, by the
 //!   identities the scan and the check used (`mutations`): principals,

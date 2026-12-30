@@ -7,13 +7,26 @@
 //! - whether the provider found the live resource: an external name and a
 //!   populated `status.atProvider`;
 //! - the differences between `spec.forProvider` (and `spec.initProvider`)
-//!   and that **observed** `status.atProvider`.
+//!   and that **observed** `status.atProvider`, the fields left out whose
+//!   silence the provider reads as a value included.
 //!
 //! The comparison is the plan check's own (`verify::compare`, with the
 //! rules each kind declares in `verify::live`): the same comparer, fed the
 //! provider's observation where the plan check feeds what the scan read. So
 //! the two can be laid side by side, and where they disagree the offline
-//! model is wrong about that resource ([`Disagreement`]).
+//! model is wrong about that resource ([`Disagreement`]). They agree on a
+//! resource only when both say the same of the same fields for the same
+//! reason: two that call it "not exact", each over something else, do not.
+//!
+//! # Fields left out
+//! For a field the spec does not state, the provider's observation is the
+//! live value, and better evidence than the scan's own reading: it is what
+//! the provider will plan from. So it answers, where it has the field. Where
+//! it has not, the scan's reading is asked, because an empty list and a field
+//! nobody read look alike there (`verify::compare`, "A field left out, in a
+//! real cluster"). A field the two read differently is reported as such
+//! ([`Finding::disputed`]) even if either reading means no change: finding
+//! those is what this check is for.
 //!
 //! Which live resource a managed resource stands for is also the plan
 //! check's answer (`verify::plan::evaluate` on the object as it is in the
@@ -58,8 +71,10 @@
 //! - Composed resources are found through `spec.crossplane.resourceRefs`
 //!   (Crossplane 2), and an object is an XR when the cluster has an XRD for
 //!   its kind. What an XR has not composed yet is not seen.
-//! - `status.atProvider` uses the same field names as `spec.forProvider`
-//!   (upjet generates both from one Terraform schema).
+//! - `status.atProvider` has every field of `spec.forProvider` by the same
+//!   name, except sensitive ones (upjet generates both from one Terraform
+//!   schema, the one to be a superset of the other: 4f0ed97a93f0
+//!   `pkg/types/field.go:372-387`).
 //! - An observe-only resource is not late-initialized, so its
 //!   `spec.forProvider` holds what its composition set plus what Crossplane
 //!   resolved from references.
@@ -77,7 +92,7 @@ use super::install::{provider_pods, AWS_CONFIG_API_VERSION};
 use super::kube::Cluster;
 use super::ScanOutput;
 use crate::commands::scan::core::Resource;
-use crate::commands::scan::verify::compare::{differences_at, Difference, WriteOnly, OPENID_URL_ASSUMED};
+use crate::commands::scan::verify::compare::{differences_observed, same_reading, Difference, Disputed, Why, WriteOnly, OPENID_URL_ASSUMED};
 use crate::commands::scan::verify::expand::label;
 use crate::commands::scan::verify::live::{ambiguous_provider_config, kind_of, Live};
 use crate::commands::scan::verify::packages::{group_of, Packages};
@@ -97,10 +112,11 @@ const XRD_API_VERSION: &str = "apiextensions.crossplane.io/v2";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
-    /// Observe-only, found by its provider, and nothing it sets differs
-    /// from what the provider observed.
+    /// Observe-only, found by its provider, nothing it sets differs from
+    /// what the provider observed, and nothing it leaves out would change.
     ObservedExact,
-    /// Observe-only and found, but a field it sets differs from the observation.
+    /// Observe-only and found, but a field it sets differs from the
+    /// observation, or one it leaves out would change or is not known not to.
     ObservedWithDifferences,
     /// Observe-only and found, but of a kind the plan check has no rules
     /// for: compared without them, and not counted.
@@ -168,6 +184,9 @@ pub struct Finding {
     pub differences: Vec<Difference>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_only: Vec<WriteOnly>,
+    /// Fields it leaves out that the scan and its provider read differently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disputed: Vec<Disputed>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -233,7 +252,13 @@ pub struct Disagreement {
 pub struct PlanComparison {
     /// Managed resources both have, and the cluster has a verdict on.
     pub compared: usize,
+    /// Of `compared`: the same verdict, and the same reasons for it.
     pub agree: usize,
+    /// Of `agree`: both say nothing differs.
+    pub agree_exact: usize,
+    /// Of `agree`: both report the same fields, each for the same reason and
+    /// with the same live value.
+    pub agree_with_differences: usize,
     /// Both have it, but no provider observed it, so there is nothing to compare.
     pub not_observed: usize,
     /// Both have it, but the run had no credentials for its account.
@@ -244,8 +269,9 @@ pub struct PlanComparison {
     /// What the plan check rendered and the cluster has not composed, where
     /// the cause is visible.
     pub waiting: Vec<Waiting>,
-    /// Where the two verdicts differ, or one side has a managed resource
-    /// the other has not and nothing in the cluster says why.
+    /// Where the two verdicts differ, or are the same for other reasons, or
+    /// one side has a managed resource the other has not and nothing in the
+    /// cluster says why.
     pub disagreements: Vec<Disagreement>,
 }
 
@@ -509,9 +535,27 @@ fn writes(resource: &Value, policies: &[String], plan_says: &str) -> String {
     plan_says.to_string()
 }
 
+/// What is wrong with an observed resource, by kind of finding: a field it
+/// sets is one thing, a field it leaves out another.
+fn summary(differences: &[Difference]) -> String {
+    let count = |of: fn(Why) -> bool| differences.iter().filter(|difference| of(difference.why)).count();
+    [
+        (count(|why| matches!(why, Why::Differs | Why::NoLiveValue)), "of the fields it sets differ from what the provider observed"),
+        (count(|why| why == Why::Reference), "of the fields it sets are references Crossplane has not resolved"),
+        (count(|why| why == Why::Unstated), "of the fields it leaves out are not what the provider would then plan"),
+        (count(|why| why == Why::NotRead), "of the fields it leaves out were not reported by the provider, so what is live is not known"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
 /// Judges one composed resource as the cluster holds it. `offline` is the
-/// plan check's reading of the same object, for what it stands for.
-pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &ResourcePlan) -> Finding {
+/// plan check's reading of the same object, for what it stands for;
+/// `scanned` what the scan read of the live resource, if it has it.
+fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &ResourcePlan, scanned: Option<&Live>) -> Finding {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let metadata = &resource["metadata"];
     let api_version = text(&resource["apiVersion"]);
@@ -542,6 +586,7 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
         live: offline.stands_for().cloned(),
         differences: Vec::new(),
         write_only: Vec::new(),
+        disputed: Vec::new(),
         management_policies,
         api_version: api_version.clone(),
         kind: kind.clone(),
@@ -558,14 +603,18 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
             // Only the observation is used by the comparison.
             resource: Resource::new("", ""),
             at_provider: at_provider.clone(),
+            // Nothing says which fields a provider did not read: the
+            // comparison tells by what is missing.
             unread: &[],
         };
         for root in ["forProvider", "initProvider"] {
             let parameters = &resolved["spec"][root];
             if parameters.is_object() {
-                let compared = differences_at(&format!("spec.{root}"), parameters, &observed, known.map_or(&[], |known| known.sets));
+                let sets = known.map_or(&[][..], |known| known.sets);
+                let compared = differences_observed(&format!("spec.{root}"), parameters, &observed, scanned, sets);
                 finding.differences.extend(compared.differences);
                 finding.write_only.extend(compared.write_only);
+                finding.disputed.extend(compared.disputed);
             }
         }
         finding.outcome = match (known, finding.differences.is_empty()) {
@@ -578,9 +627,7 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
                 "no plan check is registered for {kind}.{group}: compared without its rules ({} differences), and not counted",
                 finding.differences.len()
             ),
-            Outcome::ObservedWithDifferences => {
-                format!("{} of the fields it sets differ from what the provider observed", finding.differences.len())
-            }
+            Outcome::ObservedWithDifferences => summary(&finding.differences),
             _ => String::new(),
         };
         if finding.live.is_none() && known.is_some() {
@@ -615,7 +662,6 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
     }
     finding
 }
-
 
 /// The AWS provider configs in the cluster: kind, namespace and name.
 type ProviderConfigs = BTreeSet<(String, String, String)>;
@@ -710,6 +756,89 @@ fn verdicts(planned: &Value, outcome: Outcome) -> Option<(&'static str, &'static
     Some((plan, cluster))
 }
 
+/// Fields as the report names them.
+fn fields<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
+    paths.into_iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ")
+}
+
+/// Where the plan check's differences and the cluster's part for a resource
+/// both call exact or not, or `None` when they say the same of the same
+/// fields. Both lists as the reports hold them. Values are not repeated here,
+/// so that a report can group by the sentence.
+fn parted(planned: &Value, finding: &Finding, plan_says: &str, cluster_says: &str) -> Option<String> {
+    let observed = serde_json::to_value(&finding.differences).unwrap_or_default();
+    let by_path = |differences: &Value| -> BTreeMap<String, Value> {
+        let path = |difference: &Value| difference["path"].as_str().map(str::to_string);
+        differences.as_array().into_iter().flatten().filter_map(|difference| Some((path(difference)?, difference.clone()))).collect()
+    };
+    let (plan, cluster) = (by_path(&planned["differences"]), by_path(&observed));
+    // What one side has and the other has not: the paths known to differ, the
+    // ones nobody read and the unresolved references, each with its sentence.
+    let one_sided = |side: &BTreeMap<String, Value>, sentences: [&str; 3]| {
+        let class = |difference: &Value| match difference["why"].as_str() {
+            Some("not-read") => 1,
+            Some("reference") => 2,
+            _ => 0,
+        };
+        let of = |wanted: usize| fields(side.iter().filter(|(_, difference)| class(difference) == wanted).map(|(path, _)| path.as_str()));
+        let said: Vec<String> =
+            (0..3).map(|class| (of(class), sentences[class])).filter(|(paths, _)| !paths.is_empty()).map(|(paths, said)| said.replace("{}", &paths)).collect();
+        said.join("; ")
+    };
+    let disputed = fields(finding.disputed.iter().map(|disputed| disputed.path.as_str()));
+    match (plan_says, cluster_says) {
+        ("exact", "exact") if disputed.is_empty() => None,
+        ("exact", "exact") => Some(format!("both call it exact, but the scan and the provider read other values for {disputed}, which it leaves out")),
+        ("exact", _) => Some(format!(
+            "the plan check proved it exact; {}",
+            one_sided(&cluster, ["the provider observed other values for {}", "the provider did not report {}", "Crossplane has not resolved {}"])
+        )),
+        (_, "exact") => Some(one_sided(&plan, [
+            "the plan check reported differences at {}; the provider observed none",
+            "the scan did not read {}; the provider observed what it would plan",
+            "the plan check could not resolve {}; in the cluster nothing differs",
+        ])),
+        _ if !plan.keys().eq(cluster.keys()) => {
+            let only = |a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>| fields(a.keys().filter(|path| !b.contains_key(*path)).map(String::as_str));
+            Some(format!(
+                "both report differences, at other fields: only the plan check at [{}], only the cluster at [{}]",
+                only(&plan, &cluster),
+                only(&cluster, &plan)
+            ))
+        }
+        _ => {
+            let sets = kind_of(group_of(&finding.api_version), &finding.kind).map_or(&[][..], |known| known.sets);
+            let shared = || plan.iter().map(|(path, planned)| (path.as_str(), planned, &cluster[path]));
+            let reasons: Vec<String> = shared()
+                .filter(|(_, planned, observed)| planned["why"] != observed["why"])
+                .map(|(path, planned, observed)| format!("`{path}` is {} to the plan check and {} to the cluster", reason(planned), reason(observed)))
+                .collect();
+            let values = fields(shared().filter(|(path, planned, observed)| {
+                planned["why"] == observed["why"] && !same_reading(path, planned.get("live"), observed.get("live"), sets)
+            }).map(|(path, _, _)| path));
+            let values = (!values.is_empty()).then(|| format!("the scan and the provider read other live values for {values}"));
+            let said: Vec<String> = reasons.into_iter().chain(values).collect();
+            match (said.is_empty(), disputed.is_empty()) {
+                (false, _) => Some(format!("both report the same fields, for other reasons: {}", said.join("; "))),
+                (true, false) => Some(format!("both report the same differences, but the scan and the provider read other values for {disputed}, which it leaves out")),
+                (true, true) => None,
+            }
+        }
+    }
+}
+
+/// Why a field is reported, in words.
+fn reason(difference: &Value) -> &'static str {
+    match difference["why"].as_str().unwrap_or_default() {
+        "differs" => "set to another value than the live one",
+        "no-live-value" => "set where live has no value",
+        "not-read" => "not read",
+        "reference" => "an unresolved reference",
+        "unstated" => "left out and would change",
+        _ => "reported for no stated reason",
+    }
+}
+
 /// Lays the cluster's findings beside the plan check's, resource by
 /// resource. They are matched by the XRs that compose them, their kind and
 /// their composition resource name, which both sides carry.
@@ -733,6 +862,7 @@ fn compare_with_plan(plan: &Value, findings: &[Finding], xrs: &[XrFinding]) -> P
     };
     let mut seen = BTreeSet::new();
     let (mut compared, mut agree, mut not_observed, mut not_checked) = (0, 0, 0, 0);
+    let (mut agree_exact, mut agree_with_differences) = (0, 0);
     let mut not_managed: BTreeMap<String, usize> = BTreeMap::new();
     for finding in findings {
         let key = (finding.owner.clone(), finding.kind.clone(), finding.resource_name.clone());
@@ -754,27 +884,22 @@ fn compare_with_plan(plan: &Value, findings: &[Finding], xrs: &[XrFinding]) -> P
             continue;
         };
         compared += 1;
-        let paths = |differences: Vec<&str>| differences.into_iter().map(str::to_string).collect::<BTreeSet<String>>();
-        let plan_paths = paths(resource["differences"].as_array().into_iter().flatten().filter_map(|d| d["path"].as_str()).collect());
-        let cluster_paths = paths(finding.differences.iter().map(|d| d.path.as_str()).collect());
-        if plan_says != cluster_says {
-            let fields = |paths: &BTreeSet<String>| paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ");
-            let what = match (plan_says, cluster_says) {
-                ("exact", "differences") => format!("the plan check proved it exact; the provider observed other values for {}", fields(&cluster_paths)),
-                ("differences", "exact") => format!("the plan check reported differences at {}; the provider observed none", fields(&plan_paths)),
-                _ => format!("the plan check says {plan_says}, the cluster says {cluster_says}: {}", finding.detail),
-            };
-            disagree(&key, status, &outcome, what);
-        } else if plan_paths != cluster_paths {
-            let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ");
-            disagree(&key, status, &outcome, format!(
-                "both report differences, at other fields: only the plan check at [{}], only the cluster at [{}]",
-                only(&plan_paths, &cluster_paths),
-                only(&cluster_paths, &plan_paths)
-            ));
-        } else {
-            agree += 1;
+        let judged = |says: &str| matches!(says, "exact" | "differences");
+        let parted = match judged(plan_says) && judged(cluster_says) {
+            true => parted(resource, finding, plan_says, cluster_says),
+            false if plan_says == cluster_says => None,
+            false => Some(format!("the plan check says {plan_says}, the cluster says {cluster_says}: {}", finding.detail)),
+        };
+        match (parted, cluster_says) {
+            (Some(what), _) => {
+                disagree(&key, status, &outcome, what);
+                continue;
+            }
+            (None, "exact") => agree_exact += 1,
+            (None, "differences") => agree_with_differences += 1,
+            (None, _) => {}
         }
+        agree += 1;
     }
     // What an XR that is not Ready still waits for, of all it composes at any depth.
     let not_ready: BTreeSet<&str> = xrs.iter().flat_map(|xr| &xr.not_ready).map(String::as_str).collect();
@@ -812,6 +937,8 @@ fn compare_with_plan(plan: &Value, findings: &[Finding], xrs: &[XrFinding]) -> P
     comparison.waiting = waiting.into_values().collect();
     comparison.compared = compared;
     comparison.agree = agree;
+    comparison.agree_exact = agree_exact;
+    comparison.agree_with_differences = agree_with_differences;
     comparison.not_observed = not_observed;
     comparison.not_checked = not_checked;
     comparison
@@ -902,9 +1029,16 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
             drop_resolved(&mut fields["spec"][root]);
         }
         let resolved = resolver.resolve(&fields, &composed.owner);
-        let mut finding = judge(&composed.owner, &composed.resource, &resolved.resource, &offline);
+        // What the scan read of the live resource this imports.
+        let scanned = offline.live.as_ref().and_then(|_| {
+            let known = kind_of(group_of(&offline.api_version), &offline.kind)?;
+            (known.live)(&scan.inventory, offline.external_name.as_deref()?, &resolved.resource)
+        });
+        let mut finding = judge(&composed.owner, &composed.resource, &resolved.resource, &offline, scanned.as_ref());
         for difference in &mut finding.differences {
-            difference.note = resolved.unresolved.get(&difference.path).cloned();
+            if let Some(unresolved) = resolved.unresolved.get(&difference.path) {
+                difference.note = Some(unresolved.clone());
+            }
         }
         // Not a failure to observe, and not "not found": nobody could look.
         if finding.aws && !finding.found && finding.outcome != Outcome::NotObserveOnly {
@@ -1068,31 +1202,56 @@ impl ClusterReport {
         self.list(&mut md, "Not found by its provider", "The provider looked for the live resource and did not find it.", self.with(Outcome::NotFound));
         self.list(&mut md, "Its provider could not observe it", "The provider's own message says why.", self.with(Outcome::ObserveFailed));
 
-        // One row per kind and field, as the plan check prints them.
-        let mut fields: BTreeMap<(&str, &str), (usize, &Finding, &Difference)> = BTreeMap::new();
+        // One row per kind, field and reason, as the plan check prints them.
+        let mut found: BTreeMap<(&str, &str, &str), (usize, &Finding, &Difference)> = BTreeMap::new();
         for finding in &self.resources {
             for difference in &finding.differences {
-                fields.entry((finding.kind.as_str(), difference.path.as_str())).or_insert((0, finding, difference)).0 += 1;
+                let observed = match difference.why {
+                    Why::Differs => "",
+                    Why::NoLiveValue | Why::Unstated => "nothing",
+                    Why::NotRead => "not reported by the provider",
+                    Why::Reference => "a reference; not resolved",
+                };
+                found.entry((finding.kind.as_str(), difference.path.as_str(), observed)).or_insert((0, finding, difference)).0 += 1;
             }
         }
-        if !fields.is_empty() {
+        if !found.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Differences\n\nFields a managed resource sets that differ from what its provider observed, by kind and field, each with the first resource it was found on.\n"
+                "\n### Differences\n\nBy kind and field, each with the first resource it was found on: fields a managed resource sets that differ from what its provider observed, and fields it leaves out that the provider would then change, or did not report.\n"
             );
             let _ = writeln!(md, "| Kind | Field | Managed resources | For example | Set | Observed |\n|---|---|---:|---|---|---|");
-            for ((kind, path), (count, finding, difference)) in fields {
-                let observed = difference.live.as_ref().map_or_else(|| "nothing".to_string(), code);
-                let set = match &difference.rendered {
-                    Value::Null => "not set".to_string(),
-                    set => code(set),
+            for ((kind, path, observed), (count, finding, difference)) in found {
+                let observed = difference.live.as_ref().map_or_else(|| observed.to_string(), code);
+                let set = match (&difference.rendered, &difference.note) {
+                    (Value::Null, Some(note)) => note.replace('|', "\\|"),
+                    (Value::Null, None) => "not set".to_string(),
+                    (set, _) => code(set),
                 };
                 let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {set} | {observed} |", finding.name);
             }
         }
+        let mut disputed: BTreeMap<(&str, &str), (usize, &Finding, &Disputed)> = BTreeMap::new();
+        for finding in &self.resources {
+            for dispute in &finding.disputed {
+                disputed.entry((finding.kind.as_str(), dispute.path.as_str())).or_insert((0, finding, dispute)).0 += 1;
+            }
+        }
+        if !disputed.is_empty() {
+            let _ = writeln!(
+                md,
+                "\n### Read differently by the scan and the provider\n\nFields a managed resource leaves out, for which the scan read one live value and its provider observed another. The verdicts above go by the provider. Each of these is an error in how the scan reads that field, or a change made to the live resource since the scan.\n"
+            );
+            let _ = writeln!(md, "| Kind | Field | Managed resources | For example | The scan read | The provider observed |\n|---|---|---:|---|---|---|");
+            for ((kind, path), (count, finding, dispute)) in disputed {
+                let scan = dispute.scan.as_ref().map_or_else(|| "nothing".to_string(), code);
+                let provider = dispute.provider.as_ref().map_or_else(|| "not reported".to_string(), code);
+                let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {scan} | {provider} |", finding.name);
+            }
+        }
         let _ = writeln!(
             md,
-            "\n### What was assumed\n\nFields are compared by the offline plan check's rules, which its report states under the same heading. Among them:\n\n- {OPENID_URL_ASSUMED}"
+            "\n### What was assumed\n\nFields are compared by the offline plan check's rules, which its report states under the same heading. Among them:\n\n- {OPENID_URL_ASSUMED}\n- **Fields left out** are judged by what the provider observed. It leaves an empty list or block out of what it reports, so a field that is missing there counts as having no value only if the scan read it and found none; otherwise it is not known, and counts as a difference."
         );
         self.list(
             &mut md,
@@ -1126,6 +1285,16 @@ impl ClusterReport {
                     count => format!(" {count} were not checked: the run had no credentials for their account."),
                 },
             );
+            if plan.agree > 0 {
+                let _ = writeln!(
+                    md,
+                    "\nOf the {} they agree on, both find {} with nothing differing and {} with the same fields differing for the same reasons; {} are not found, not observe-only, outside AWS or of a kind with no rules to both.",
+                    plan.agree,
+                    plan.agree_exact,
+                    plan.agree_with_differences,
+                    plan.agree - plan.agree_exact - plan.agree_with_differences
+                );
+            }
             if !plan.not_managed.is_empty() {
                 let kinds: Vec<String> = plan.not_managed.iter().map(|(kind, count)| format!("{count} `{kind}`")).collect();
                 let _ = writeln!(
@@ -1158,20 +1327,22 @@ impl ClusterReport {
                 "\n{}\n",
                 match plan.disagreements.len() {
                     0 => "The two disagree on nothing else.".to_string(),
-                    count => format!("They disagree on {count}: the verdicts differ, or one has a managed resource the other has not and nothing in the cluster says why."),
+                    count => format!("They disagree on {count}: the verdicts differ, or are the same for other reasons, or one has a managed resource the other has not and nothing in the cluster says why."),
                 }
             );
-            let mut groups: BTreeMap<(&str, &str, &str), Vec<&Disagreement>> = BTreeMap::new();
+            // By the sentence too where it says which fields, so that no other
+            // field hides behind the example. Any other holds a message of
+            // the provider's for that one resource.
+            let mut groups: BTreeMap<(&str, &str, &str, &str), Vec<&Disagreement>> = BTreeMap::new();
             for disagreement in &plan.disagreements {
-                groups
-                    .entry((disagreement.kind.as_str(), disagreement.plan.as_str(), disagreement.cluster.as_str()))
-                    .or_default()
-                    .push(disagreement);
+                let by_field = disagreement.plan.starts_with("adopted-") && disagreement.cluster.starts_with("observed-");
+                let what = if by_field { disagreement.what.as_str() } else { "" };
+                groups.entry((disagreement.kind.as_str(), disagreement.plan.as_str(), disagreement.cluster.as_str(), what)).or_default().push(disagreement);
             }
             if !groups.is_empty() {
                 let _ = writeln!(md, "| Kind | Plan check | Cluster | Managed resources | For example | What |\n|---|---|---|---:|---|---|");
             }
-            for ((kind, plan, cluster), found) in groups {
+            for ((kind, plan, cluster, _), found) in groups {
                 let first = found[0];
                 let _ = writeln!(
                     md,
@@ -1199,6 +1370,7 @@ impl ClusterReport {
 mod tests {
     use super::super::kube::tests::MemoryCluster;
     use super::*;
+    use crate::commands::scan::domains::Inventory;
     use crate::commands::scan::verify::testing::demo;
     use crate::commands::scan::{report, ScanResult};
     use serde_json::json;
@@ -1240,6 +1412,19 @@ mod tests {
             resource["status"] = json!({ "atProvider": observed, "conditions": synced() });
         }
         resource
+    }
+
+    /// `resource` stating the tags its provider observed, as the scan writes
+    /// an import of a tagged live resource.
+    fn tagged(mut resource: Value, tags: Value) -> Value {
+        resource["spec"]["forProvider"]["tags"] = tags.clone();
+        resource["status"]["atProvider"]["tags"] = tags;
+        resource
+    }
+
+    /// The demo's tags of its Workloads unit and its audit account.
+    fn workloads_tags() -> Value {
+        json!({ "Owner": "Team: Platform" })
     }
 
     fn definition(group: &str, kind: &str) -> Value {
@@ -1292,7 +1477,7 @@ mod tests {
             // Found, and what it sets is what the provider observed.
             unit("ou-security", "ou-demo-security", "Security", Some(json!({ "id": "ou-demo-security", "name": "Security", "parentId": "r-demo", "arn": "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security" }))),
             // Found, with a difference the scan could not have known.
-            unit("ou-workloads", "ou-demo-workloads", "Workloads", Some(json!({ "id": "ou-demo-workloads", "name": "workloads", "parentId": "r-demo" }))),
+            tagged(unit("ou-workloads", "ou-demo-workloads", "Workloads", Some(json!({ "id": "ou-demo-workloads", "name": "workloads", "parentId": "r-demo" }))), workloads_tags()),
             // Its provider looked and found nothing.
             {
                 let mut gone = unit("ou-gone", "ou-demo-gone", "Gone", None);
@@ -1308,7 +1493,7 @@ mod tests {
             // No provider ran.
             unit("ou-prod", "ou-demo-prod", "Prod", None),
             // Could write to AWS, whatever the provider observed.
-            managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["Observe", "Update"]), json!({ "name": "Audit" }), Some(json!({ "id": "333333333333", "name": "Audit" }))),
+            tagged(managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["Observe", "Update"]), json!({ "name": "Audit" }), Some(json!({ "id": "333333333333", "name": "Audit" }))), json!({ "Compliance": "SOC 2" })),
             // A kind the plan check has no rules for.
             managed(ORGANIZATIONS, "ResourcePolicy", "delegation", Some("rp-demo"), observe.clone(), json!({ "content": "{}" }), Some(json!({ "id": "rp-demo", "content": "{}" }))),
             // Other providers' resources: a member account's provider config
@@ -1456,7 +1641,7 @@ mod tests {
         // provider's schema demands; the observation is IAM's answer, which
         // has no scheme (provider-aws-iam on a real OIDC provider).
         let oidc = |name: &str, url: String| {
-            managed("iam.aws.m.upbound.io/v1beta1", "OpenIDConnectProvider", name, Some(&provider.arn), json!(["Observe"]), json!({
+            let resource = managed("iam.aws.m.upbound.io/v1beta1", "OpenIDConnectProvider", name, Some(&provider.arn), json!(["Observe"]), json!({
                 "clientIdList": ["sts.amazonaws.com"],
                 "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
                 "url": url,
@@ -1466,7 +1651,8 @@ mod tests {
                 "clientIdList": ["sts.amazonaws.com"],
                 "thumbprintList": ["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"],
                 "url": provider.url,
-            })))
+            })));
+            tagged(resource, json!(provider.tags))
         };
         let same = oidc("data-oidc", format!("https://{}", provider.url));
         // Only the scheme is forgiven: another issuer is a difference.
@@ -1589,7 +1775,8 @@ mod tests {
                 // configs the Foundation composes may write.
                 "managementPolicies": if name == "acme-pc-audit" { json!(["*"]) } else { json!(["Observe"]) },
                 "status": status,
-                "differences": paths.into_iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+                // Each as if the scan had read what the provider observes of `ou-workloads`.
+                "differences": paths.into_iter().map(|path| json!({ "path": path, "rendered": "Workloads", "live": "workloads", "why": "differs" })).collect::<Vec<_>>(),
             }))
             .collect();
         json!({ "xrs": [{ "xr": "Foundation/acme", "resources": resources }] })
@@ -1634,7 +1821,7 @@ mod tests {
         assert_eq!(plan.disagreements[3].what, "the plan check rendered it; the cluster composed no such resource");
         let markdown = report.markdown();
         assert!(markdown.contains("the cluster has a verdict on 6 and the two agree on 4. 2 were not observed, so there is nothing to compare.\n"), "{markdown}");
-        assert!(markdown.contains("\nThey disagree on 4: the verdicts differ, or one has a managed resource the other has not and nothing in the cluster says why.\n"), "{markdown}");
+        assert!(markdown.contains("\nThey disagree on 4: the verdicts differ, or are the same for other reasons, or one has a managed resource the other has not and nothing in the cluster says why.\n"), "{markdown}");
         assert!(markdown.contains("| `OrganizationalUnit` | adopted-exact | observed-with-differences | 1 | `ou-workloads` under Foundation/acme > Organization/acme |"), "{markdown}");
     }
 
@@ -1711,6 +1898,269 @@ mod tests {
             report.plan.unwrap().disagreements[0].what,
             "both report differences, at other fields: only the plan check at [`spec.forProvider.tags.team`], only the cluster at [`spec.forProvider.name`]"
         );
+    }
+
+    /// The demo's Organization, which states nothing, as its provider reports
+    /// it, and the scan's reading of it as `scan` leaves that.
+    fn silent_organization(observed: Value, scan: impl Fn(&mut Inventory)) -> (ScanOutput, ClusterReport) {
+        let result = demo();
+        let mut output = output(&result);
+        let organization = &mut output.inventory.organization;
+        assert_eq!(organization.id, "o-acme0demo1");
+        // As a new organization is: what silence plans, and nothing more.
+        organization.feature_set = "ALL".to_string();
+        organization.service_principals = Vec::new();
+        organization.roots.iter_mut().for_each(|root| root.policy_types = Vec::new());
+        scan(&mut output.inventory);
+        let mut at_provider = json!({ "id": "o-acme0demo1", "arn": "arn:aws:organizations::111111111111:organization/o-acme0demo1" });
+        at_provider.as_object_mut().unwrap().extend(observed.as_object().unwrap().clone());
+        let organization = managed(ORGANIZATIONS, "Organization", "acme-org", Some("o-acme0demo1"), json!(["Observe"]), json!({}), Some(at_provider));
+        let report = check(&cluster_with(&result, vec![organization]), &output).unwrap();
+        (output, report)
+    }
+
+    const PRINCIPALS: &str = "spec.forProvider.awsServiceAccessPrincipals";
+    const FEATURES: &str = "spec.forProvider.featureSet";
+
+    /// The one finding of [`silent_organization`]: the outcome, its
+    /// differences, and the readings that are not the same.
+    fn silence(observed: Value, scan: impl Fn(&mut Inventory)) -> (Outcome, Vec<(String, Why, Option<Value>, Option<String>)>, Vec<Disputed>) {
+        let (_, report) = silent_organization(observed, scan);
+        let finding = named(&report, "acme-org").clone();
+        assert_eq!(finding.live.as_ref().map(|live| live.id.as_str()), Some("o-acme0demo1"));
+        assert!(finding.differences.iter().all(|difference| difference.rendered.is_null()));
+        let found = finding.differences.into_iter().map(|difference| (difference.path, difference.why, difference.live, difference.note)).collect();
+        (finding.outcome, found, finding.disputed)
+    }
+
+    fn disputed(path: &str, scan: Option<Value>, provider: Option<Value>) -> Disputed {
+        Disputed { path: path.to_string(), scan, provider }
+    }
+
+    #[test]
+    fn a_field_left_out_is_judged_by_what_the_provider_observed() {
+        let as_scanned = |_: &mut Inventory| {};
+        // Live is what silence plans. The empty lists are not in `atProvider`,
+        // as a provider leaves them, and the scan read that there are none.
+        assert_eq!(silence(json!({ "featureSet": "ALL" }), as_scanned), (Outcome::ObservedExact, vec![], vec![]));
+
+        // Live is something else, to both.
+        let billing = |inventory: &mut Inventory| inventory.organization.feature_set = "CONSOLIDATED_BILLING".to_string();
+        let would_change = |live: &str| (FEATURES.to_string(), Why::Unstated, Some(json!(live)), Some("not set: the provider would plan `ALL`".to_string()));
+        assert_eq!(
+            silence(json!({ "featureSet": "CONSOLIDATED_BILLING" }), billing),
+            (Outcome::ObservedWithDifferences, vec![would_change("CONSOLIDATED_BILLING")], vec![])
+        );
+        // The same list in another order is the same list where the kind says so.
+        let shared = |inventory: &mut Inventory| inventory.organization.service_principals = vec!["ram.amazonaws.com".to_string(), "sso.amazonaws.com".to_string()];
+        let (outcome, found, read_differently) = silence(json!({ "featureSet": "ALL", "awsServiceAccessPrincipals": ["sso.amazonaws.com", "ram.amazonaws.com"] }), shared);
+        assert_eq!((outcome, found.len(), read_differently), (Outcome::ObservedWithDifferences, 1, vec![]));
+        assert_eq!((found[0].0.as_str(), found[0].1, found[0].3.as_deref()), (PRINCIPALS, Why::Unstated, Some("not set: the provider would plan no value")));
+    }
+
+    #[test]
+    fn a_field_left_out_that_the_provider_does_not_report_is_not_read_unless_the_scan_saw_none() {
+        let not_read = |note: &str| vec![(PRINCIPALS.to_string(), Why::NotRead, None, Some(note.to_string()))];
+        let unread = |inventory: &mut Inventory| inventory.organization.service_principals_unread = true;
+        // Nobody read it. Not "no value", which a bare rule would let pass.
+        assert_eq!(
+            silence(json!({ "featureSet": "ALL" }), unread),
+            (Outcome::ObservedWithDifferences, not_read("not set: the provider would plan no value"), vec![])
+        );
+        // The provider alone read it, and that is enough.
+        assert_eq!(silence(json!({ "featureSet": "ALL", "awsServiceAccessPrincipals": [] }), unread), (Outcome::ObservedExact, vec![], vec![]));
+        // The scan read a value the provider says nothing about.
+        let shared = |inventory: &mut Inventory| inventory.organization.service_principals = vec!["sso.amazonaws.com".to_string()];
+        assert_eq!(
+            silence(json!({ "featureSet": "ALL" }), shared),
+            (
+                Outcome::ObservedWithDifferences,
+                not_read("not set: the provider would plan no value"),
+                vec![disputed(PRINCIPALS, Some(json!(["sso.amazonaws.com"])), None)]
+            )
+        );
+        // Also when what the scan read is what silence plans.
+        let (outcome, found, read_differently) = silence(json!({}), |_| {});
+        assert_eq!((outcome, found[0].0.as_str(), found[0].1), (Outcome::ObservedWithDifferences, FEATURES, Why::NotRead));
+        assert_eq!(read_differently, [disputed(FEATURES, Some(json!("ALL")), None)]);
+    }
+
+    #[test]
+    fn a_field_left_out_that_the_scan_and_the_provider_read_differently_is_said_to_be() {
+        // Exact by the provider, whose word counts; the scan would have it change.
+        let billing = |inventory: &mut Inventory| inventory.organization.feature_set = "CONSOLIDATED_BILLING".to_string();
+        assert_eq!(
+            silence(json!({ "featureSet": "ALL" }), billing),
+            (Outcome::ObservedExact, vec![], vec![disputed(FEATURES, Some(json!("CONSOLIDATED_BILLING")), Some(json!("ALL")))])
+        );
+        // The other way round: what only the provider saw.
+        let (_, report) = silent_organization(json!({ "featureSet": "ALL", "awsServiceAccessPrincipals": ["sso.amazonaws.com"] }), |_| {});
+        let finding = named(&report, "acme-org");
+        assert_eq!(finding.detail, "1 of the fields it leaves out are not what the provider would then plan");
+        assert_eq!(finding.disputed, [disputed(PRINCIPALS, Some(json!([])), Some(json!(["sso.amazonaws.com"])))]);
+        let markdown = report.markdown();
+        for expected in [
+            "| `Organization` | `spec.forProvider.awsServiceAccessPrincipals` | 1 | `acme-org` | not set: the provider would plan no value | `[\"sso.amazonaws.com\"]` |",
+            "### Read differently by the scan and the provider",
+            "| `Organization` | `spec.forProvider.awsServiceAccessPrincipals` | 1 | `acme-org` | `[]` | `[\"sso.amazonaws.com\"]` |",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
+        assert_eq!(serde_json::to_value(finding).unwrap()["disputed"], json!([{ "path": PRINCIPALS, "scan": [], "provider": ["sso.amazonaws.com"] }]));
+    }
+
+    #[test]
+    fn every_kind_of_finding_about_one_resource_is_told_apart() {
+        let (_, report) = silent_organization(json!({ "featureSet": "CONSOLIDATED_BILLING" }), |inventory| inventory.organization.service_principals_unread = true);
+        let finding = named(&report, "acme-org");
+        assert_eq!(
+            finding.detail,
+            "1 of the fields it leaves out are not what the provider would then plan; 1 of the fields it leaves out were not reported by the provider, so what is live is not known"
+        );
+        let markdown = report.markdown();
+        for expected in [
+            "| `Organization` | `spec.forProvider.awsServiceAccessPrincipals` | 1 | `acme-org` | not set: the provider would plan no value | not reported by the provider |",
+            "| `Organization` | `spec.forProvider.featureSet` | 1 | `acme-org` | not set: the provider would plan `ALL` | `\"CONSOLIDATED_BILLING\"` |",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
+
+        // A field it sets and a reference are neither.
+        let result = demo();
+        let account = tagged(managed(ORGANIZATIONS, "Account", "log-archive", Some("222222222222"), json!(["Observe"]), json!({
+            "name": "log archive",
+            "parentIdRef": { "name": "nowhere" },
+        }), Some(json!({ "id": "222222222222", "name": "Log Archive", "parentId": "ou-demo-security" }))), json!({}));
+        let report = check(&cluster_with(&result, vec![account]), &output(&result)).unwrap();
+        let account = named(&report, "log-archive");
+        assert_eq!(account.detail, "1 of the fields it sets differ from what the provider observed; 1 of the fields it sets are references Crossplane has not resolved");
+        // The reference says why, and nothing else is given a reason it has not.
+        assert_eq!(account.differences.iter().map(|difference| (difference.path.as_str(), difference.note.is_some())).collect::<Vec<_>>(), [
+            ("spec.forProvider.name", false),
+            ("spec.forProvider.parentIdRef", true),
+        ]);
+    }
+
+    #[test]
+    fn tags_left_out_are_judged_by_the_live_tags_the_provider_observed() {
+        let result = demo();
+        let unit = |name: &str, id: &str, observed: Option<Value>| {
+            let mut at_provider = json!({ "id": id, "name": "Security", "parentId": "r-demo" });
+            if let Some(tags) = observed {
+                at_provider["tags"] = tags;
+            }
+            managed(ORGANIZATIONS, "OrganizationalUnit", name, Some(id), json!(["Observe"]), json!({ "name": "Security", "parentId": "r-demo" }), Some(at_provider))
+        };
+        let of = |observed: Option<Value>, scanned: Value| {
+            let mut scan = output(&result);
+            let known = scan.inventory.organization.units.iter_mut().find(|unit| unit.id == "ou-demo-security").unwrap();
+            known.tags = serde_json::from_value(scanned).unwrap();
+            let report = check(&cluster_with(&result, vec![unit("ou-security", "ou-demo-security", observed)]), &scan).unwrap();
+            let finding = named(&report, "ou-security").clone();
+            let found: Vec<(Why, Option<Value>)> = finding.differences.iter().map(|difference| {
+                assert_eq!((difference.path.as_str(), difference.note.as_deref()), ("spec.forProvider.tags", Some("not set: the provider would plan its own tags alone")));
+                (difference.why, difference.live.clone())
+            }).collect();
+            (found, finding.disputed)
+        };
+        let team = json!({ "team": "data" });
+        // Live tags would go. AWS's own and the provider's are nobody's
+        // difference, and not a disagreement: the provider drops the first.
+        assert_eq!(
+            of(Some(json!({ "team": "data", "crossplane-name": "x" })), json!({ "team": "data", "aws:cloudformation:stack-name": "s" })),
+            (vec![(Why::Unstated, Some(team.clone()))], vec![])
+        );
+        // An untagged resource has no `tags` in `atProvider`.
+        assert_eq!(of(None, json!({})), (vec![], vec![]));
+        assert_eq!(of(None, json!({ "aws:cloudformation:stack-name": "s" })), (vec![], vec![]));
+        // Nobody knows.
+        assert_eq!(of(None, json!(null)), (vec![(Why::NotRead, None)], vec![]));
+        // One of the two is wrong.
+        let path = "spec.forProvider.tags";
+        assert_eq!(of(None, team.clone()), (vec![(Why::NotRead, None)], vec![disputed(path, Some(team.clone()), None)]));
+        assert_eq!(of(Some(team.clone()), json!({})), (vec![(Why::Unstated, Some(team.clone()))], vec![disputed(path, Some(json!({})), Some(team.clone()))]));
+        assert_eq!(
+            of(Some(team.clone()), json!({ "team": "web" })),
+            (vec![(Why::Unstated, Some(team.clone()))], vec![disputed(path, Some(json!({ "team": "web" })), Some(team))])
+        );
+
+        // One the scan has not: whether the kind has tags is not known here.
+        let report = check(&cluster_with(&result, vec![unit("ou-new", "ou-demo-new", None)]), &output(&result)).unwrap();
+        let new = named(&report, "ou-new");
+        assert_eq!((new.differences.len(), new.disputed.len(), new.live.is_none()), (0, 0, true), "{:?}", new.differences);
+    }
+
+    #[test]
+    fn two_that_are_not_exact_for_other_reasons_do_not_agree() {
+        let planned = |status: &str, differences: Value| {
+            json!({ "xrs": [{ "xr": "Foundation/acme", "resources": [{
+                "owner": "Foundation/acme > Organization/acme", "kind": "Organization", "name": "acme-org", "resourceName": "acme-org",
+                "managementPolicies": ["Observe"], "status": status, "differences": differences,
+            }] }] })
+        };
+        let compared = |observed: Value, scan: &dyn Fn(&mut Inventory), status: &str, differences: Value| {
+            let (mut output, _) = silent_organization(observed.clone(), scan);
+            output.report["plan"] = planned(status, differences);
+            let result = demo();
+            let mut at_provider = observed;
+            at_provider["id"] = json!("o-acme0demo1");
+            let organization = managed(ORGANIZATIONS, "Organization", "acme-org", Some("o-acme0demo1"), json!(["Observe"]), json!({}), Some(at_provider));
+            let report = check(&cluster_with(&result, vec![organization]), &output).unwrap();
+            let markdown = report.markdown();
+            let plan = report.plan.unwrap();
+            assert_eq!((plan.compared, plan.agree + plan.disagreements.len()), (1, 1));
+            let what = plan.disagreements.first().map(|disagreement| disagreement.what.clone());
+            // Whatever they disagree on is in the report, in full.
+            assert!(what.iter().all(|what| markdown.contains(what.as_str())), "{markdown}");
+            (plan.agree_exact, plan.agree_with_differences, what, markdown)
+        };
+        let shared = |principals: &'static [&'static str]| {
+            move |inventory: &mut Inventory| inventory.organization.service_principals = principals.iter().map(|principal| principal.to_string()).collect()
+        };
+        let difference = |why: &str, live: Value| json!([{ "path": PRINCIPALS, "rendered": null, "live": live, "why": why, "note": "not set: the provider would plan no value" }]);
+        let observed = json!({ "featureSet": "ALL", "awsServiceAccessPrincipals": ["b.amazonaws.com", "a.amazonaws.com"] });
+
+        // The same field, for the same reason, with the same live value.
+        let (exact, differ, what, markdown) =
+            compared(observed.clone(), &shared(&["a.amazonaws.com", "b.amazonaws.com"]), "adopted-with-differences", difference("unstated", json!(["a.amazonaws.com", "b.amazonaws.com"])));
+        assert_eq!((exact, differ, what), (0, 1, None));
+        assert!(markdown.contains("Of the 1 they agree on, both find 0 with nothing differing and 1 with the same fields differing for the same reasons; 0 are not found"), "{markdown}");
+
+        // The same field: the scan did not read it, the provider did.
+        let unread = |inventory: &mut Inventory| inventory.organization.service_principals_unread = true;
+        let (exact, differ, what, _) = compared(observed.clone(), &unread, "adopted-with-differences", json!([{ "path": PRINCIPALS, "rendered": null, "why": "not-read" }]));
+        assert_eq!((exact, differ), (0, 0));
+        assert_eq!(what.unwrap(), format!("both report the same fields, for other reasons: `{PRINCIPALS}` is not read to the plan check and left out and would change to the cluster"));
+
+        // The same field and reason, but another live value.
+        let (_, differ, what, markdown) = compared(observed.clone(), &shared(&["a.amazonaws.com"]), "adopted-with-differences", difference("unstated", json!(["a.amazonaws.com"])));
+        assert_eq!(differ, 0);
+        assert_eq!(what.unwrap(), format!("both report the same fields, for other reasons: the scan and the provider read other live values for `{PRINCIPALS}`"));
+        assert!(markdown.contains("| `[\"a.amazonaws.com\"]` | `[\"b.amazonaws.com\",\"a.amazonaws.com\"]` |"), "{markdown}");
+
+        // The same difference, beside a field that is one to neither and that
+        // the two read differently.
+        let mislabelled = |inventory: &mut Inventory| {
+            shared(&["a.amazonaws.com", "b.amazonaws.com"])(inventory);
+            inventory.organization.feature_set = "CONSOLIDATED_BILLING".to_string();
+        };
+        let (_, differ, what, _) = compared(observed.clone(), &mislabelled, "adopted-with-differences", difference("unstated", json!(["a.amazonaws.com", "b.amazonaws.com"])));
+        assert_eq!((differ, what.unwrap()), (0, format!("both report the same differences, but the scan and the provider read other values for `{FEATURES}`, which it leaves out")));
+
+        // What the scan did not read, the provider observed as harmless.
+        let (_, _, what, _) = compared(json!({ "featureSet": "ALL", "awsServiceAccessPrincipals": [] }), &unread, "adopted-with-differences", json!([{ "path": PRINCIPALS, "rendered": null, "why": "not-read" }]));
+        assert_eq!(what.unwrap(), format!("the scan did not read `{PRINCIPALS}`; the provider observed what it would plan"));
+        // Proven offline, and not reported in the cluster.
+        let (_, _, what, _) = compared(json!({ "awsServiceAccessPrincipals": [] }), &shared(&[]), "adopted-exact", json!([]));
+        assert_eq!(what.unwrap(), format!("the plan check proved it exact; the provider did not report `{FEATURES}`"));
+
+        // Both exact, by the same reading and by another.
+        let nothing = json!({ "featureSet": "ALL" });
+        let (exact, _, what, _) = compared(nothing.clone(), &shared(&[]), "adopted-exact", json!([]));
+        assert_eq!((exact, what), (1, None));
+        let billing = |inventory: &mut Inventory| inventory.organization.feature_set = "CONSOLIDATED_BILLING".to_string();
+        let (exact, _, what, _) = compared(nothing, &billing, "adopted-exact", json!([]));
+        assert_eq!((exact, what.unwrap()), (0, format!("both call it exact, but the scan and the provider read other values for `{FEATURES}`, which it leaves out")));
     }
 
     /// Tier 1 of the final check, without AWS: what real Crossplane composes
@@ -1851,7 +2301,7 @@ mod tests {
             // Could write to AWS: a failure with or without credentials.
             managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["*"]), json!({ "name": "Audit" }), None),
             // A member account the run had credentials for: found, exact.
-            managed(ORGANIZATIONS, "OrganizationalUnit", "ou-workloads", Some("ou-demo-workloads"), observe.clone(), json!({ "name": "Workloads", "parentId": "r-demo" }), Some(json!({ "id": "ou-demo-workloads", "name": "Workloads", "parentId": "r-demo" }))),
+            tagged(managed(ORGANIZATIONS, "OrganizationalUnit", "ou-workloads", Some("ou-demo-workloads"), observe.clone(), json!({ "name": "Workloads", "parentId": "r-demo" }), Some(json!({ "id": "ou-demo-workloads", "name": "Workloads", "parentId": "r-demo" }))), workloads_tags()),
             // And another account that had none.
             unit("ou-infrastructure", "ou-demo-infra", "Infrastructure"),
         ];

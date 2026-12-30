@@ -411,7 +411,7 @@ pub fn ambiguous_provider_config(inventory: &Inventory, own: &str) -> Option<Str
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::compare::{differences, Why, UNSTATED};
+    use crate::commands::scan::verify::compare::{differences, differences_observed, Difference, Why, UNSTATED};
     use crate::commands::scan::verify::testing::demo;
     use std::collections::BTreeSet;
 
@@ -626,6 +626,43 @@ mod tests {
                 "ssoadmin PermissionsBoundaryAttachment",
             ]
         );
+    }
+
+    /// A provider that observes exactly what the scan read, written as a
+    /// provider writes it (no `null`, no empty list, map or block), finds the
+    /// same left-out fields as the plan check, for the same reasons, and no
+    /// reading to dispute. Over every kind the demo has, with nothing stated.
+    #[test]
+    fn a_provider_that_observes_what_the_scan_read_agrees_about_silence() {
+        fn as_reported(value: &Value) -> Value {
+            let kept = |value: &Value| !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()) && value.as_object().is_none_or(|fields| !fields.is_empty());
+            match value {
+                Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), as_reported(value))).filter(|(_, value)| kept(value)).collect(),
+                Value::Array(items) => items.iter().map(as_reported).collect(),
+                other => other.clone(),
+            }
+        }
+        let result = demo();
+        let silent = serde_json::json!({ "nothing": null });
+        let mut tried = BTreeSet::new();
+        for known in kinds() {
+            for entry in result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger) {
+                let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
+                let id = entry.resource.id.as_str();
+                let last = id.rsplit(['/', ':']).next().unwrap_or_default();
+                let Some(scanned) = [id, last].into_iter().find_map(|name| (known.live)(&result.inventory, name, &rendered)) else {
+                    continue;
+                };
+                tried.insert((known.group, known.kind));
+                let observed = Live { at_provider: as_reported(&scanned.at_provider), unread: &[], ..scanned.clone() };
+                let said = |found: Vec<Difference>| found.into_iter().map(|difference| (difference.path, difference.why)).collect::<Vec<_>>();
+                let offline = said(differences(&silent, &scanned, known.sets));
+                let cluster = differences_observed("spec.forProvider", &silent, &observed, Some(&scanned), known.sets);
+                assert_eq!(cluster.disputed, [], "{} {id}", known.kind);
+                assert_eq!(said(cluster.differences), offline, "{} {id}", known.kind);
+            }
+        }
+        assert!(tried.len() > 25, "{}: {tried:?}", tried.len());
     }
 
     #[test]

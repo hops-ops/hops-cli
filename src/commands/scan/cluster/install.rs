@@ -25,11 +25,13 @@
 //! # Credentials
 //! The provider configs the Foundation composes cannot be used for a
 //! read-only check, so [`start`] writes its own under the same names:
-//! - the Foundation's assume `OrganizationAccountAccessRole` unless told
-//!   another name, an administrator role, from `credentials.source:
-//!   PodIdentity`, which is fixed in its template
-//!   (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:51`)
-//!   and which a kind cluster has not;
+//! - the Foundation's assume the role its `memberAccountsProviderConfigs`
+//!   names, by default `OrganizationAccountAccessRole`, an administrator
+//!   role, starting from the `credentials` stated there, by default
+//!   `{source: PodIdentity}`, which a kind cluster has not
+//!   (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:50-52`,
+//!   `000-state-init.yaml.gotmpl:146`). A scan never states `credentials`,
+//!   because nothing in AWS says where the control plane will run;
 //! - the provider's assume-role chain takes a role ARN, an external id and
 //!   session tags, and no session policy (provider-upjet-aws v2.11.0
 //!   `apis/namespaced/v1beta1/types.go:53-74`,
@@ -58,9 +60,12 @@
 //! - Provider versions are pinned here: the AWS family at the version the
 //!   plan check's identity and reference tables were read from.
 //! - A template writes a managed resource's `apiVersion:` and `kind:` as
-//!   literal lines next to each other (every package under `xrs/aws` does).
-//!   A kind written any other way is not activated, and the XR that
-//!   composes it reports the missing kind.
+//!   literal lines next to each other. A kind written elsewhere is not
+//!   activated, and the XR that composes it reports the missing kind. A
+//!   template expression on that line (`kind: {{ $association.kind }}`, the
+//!   VPC endpoint associations of the network package) is taken for a kind
+//!   of that name, which nothing serves: [`install`] then gives up waiting
+//!   for it, and a scan with a Network cannot be checked.
 
 use super::kube::Cluster;
 use super::mutations::{record_start, AccessKey, Started};

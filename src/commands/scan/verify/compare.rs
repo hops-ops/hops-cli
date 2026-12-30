@@ -182,6 +182,35 @@
 //! one that is live zero, inside a stated block or excluded stays wrong.
 //! This check reports the first plan, not where it settles.
 //!
+//! # A field left out, in a real cluster
+//! There the live value is what the provider observed, `status.atProvider`
+//! ([`differences_observed`]). It has every field `spec.forProvider` has, by
+//! the same name, except a sensitive one (upjet `pkg/types/field.go:372-387`),
+//! and no `unstated:` field is sensitive (terraform-provider-aws at
+//! 582d6d5ef287). So a value there answers the rule, whatever the scan read.
+//!
+//! A field that is **not** there says less. A scalar the provider's read sets
+//! is there even when AWS returned nothing (the SDK stores that as `""`,
+//! `helper/schema/field_writer_map.go:246-249`), so a missing one was not
+//! read. But an empty list, block or map is dropped on the way to the status
+//! (`omitempty`, `pkg/types/field.go:150`), and so is a `null` of a framework
+//! resource: there, missing is how none is written. The object does not say
+//! which it is. So the scan's reading is the second witness: when the scan
+//! looked and there is nothing, there is nothing; when it did not look, or
+//! read a value, the field is "not read".
+//!
+//! Where the scan's reading and the provider's are not the same, the pair is
+//! listed ([`Disputed`]), whether or not it makes a difference to the plan.
+//! Lists the kind declares sets, policy documents and the rest are compared by
+//! the rules above, blocks over the fields the scan reads.
+//!
+//! What `atProvider` holds is the provider's state, not always AWS's answer.
+//! `bootstrapSelfManagedAddons` and
+//! `accessConfig.bootstrapClusterCreatorAdminPermissions` of a cluster are in
+//! no answer; the provider fills in a value of its own for one left out
+//! (`internal/service/eks/cluster.go:1149-1163`, `:2329-2334`). The verdict
+//! stands all the same: that state is what the provider plans from.
+//!
 //! # Limits of the silence rules
 //! - `spec.initProvider` is not consulted: the provider drops a change to a
 //!   field stated only there (`filterInitExclusiveDiffs`, upjet
@@ -189,6 +218,9 @@
 //!   renders one.
 //! - A block the synthesizer does not report has no rules for its inside: a
 //!   composition that sets it differs already.
+//! - Own `tags` left out, in a cluster, that neither the provider reports nor
+//!   the scan can be asked about (it has no such resource): nothing is said,
+//!   because the kind may have no tags.
 
 use super::live::Live;
 use super::policy;
@@ -303,10 +335,40 @@ pub struct WriteOnly {
     pub held: Option<Value>,
 }
 
+/// A field the composition leaves out that the scan and the provider read
+/// differently. `None`: read as nothing by the scan, not reported by the
+/// provider.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Disputed {
+    /// Path from the managed resource's root, `spec.forProvider...`.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Value>,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Compared {
     pub differences: Vec<Difference>,
     pub write_only: Vec<WriteOnly>,
+    /// Only [`differences_observed`] has two readings to hold together.
+    pub disputed: Vec<Disputed>,
+    silences: Vec<Silence>,
+}
+
+/// A field the composition leaves out that was asked about, and the answer.
+#[derive(Clone, Debug, PartialEq)]
+struct Silence {
+    path: String,
+    live: Option<Value>,
+    /// False when there is no live value because nobody read it.
+    read: bool,
+    /// Live is nothing, or the default a rule says may be written as nothing.
+    none: bool,
+    /// Live is what the provider would make of the silence.
+    keeps: bool,
+    note: String,
 }
 
 /// What a managed resource's `spec.forProvider` sets that is not known to
@@ -320,22 +382,89 @@ pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Diff
 /// `root` is where `parameters` sits in the managed resource:
 /// `spec.forProvider` or `spec.initProvider`.
 pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Compared {
-    let rule = |prefix: &str| sets.iter().filter_map(|entry| entry.strip_prefix(prefix)).collect();
-    let rules = Rules {
-        sets: sets.iter().copied().filter(|entry| !entry.contains(':')).collect(),
-        policies: rule(POLICY),
-        write_only: rule(WRITE_ONLY),
-        openid_urls: rule(OPENID_URL),
-        jsons: rule(JSON),
-        // Asked once, of what the managed resource states for good.
-        unstated: (root == "spec.forProvider").then(|| rule(UNSTATED).into_iter().map(Unstated::parse).collect()),
-    };
+    // Asked once, of what the managed resource states for good.
+    let rules = Rules::of(sets, root == "spec.forProvider");
     let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
     walk.found.differences.sort_by(|a, b| a.path.cmp(&b.path));
     walk.found.write_only.sort_by(|a, b| a.path.cmp(&b.path));
     walk.found
+}
+
+/// [`differences_at`] for a resource its provider observed: `observed` holds
+/// `status.atProvider`, `scanned` what the scan read of the same live
+/// resource, if it has it. See "A field left out, in a real cluster".
+pub fn differences_observed(root: &str, parameters: &Value, observed: &Live, scanned: Option<&Live>, sets: &[&str]) -> Compared {
+    let mut found = differences_at(root, parameters, observed, sets);
+    let scan = scanned.map(|scanned| differences_at(root, parameters, scanned, sets).silences).unwrap_or_default();
+    for silence in std::mem::take(&mut found.silences) {
+        let scan = scan.iter().find(|scan| scan.path == silence.path && scan.read);
+        if let Some(scan) = scan {
+            if !(scan.none && silence.none) && !same_reading(&silence.path, scan.live.as_ref(), silence.live.as_ref(), sets) {
+                found.disputed.push(Disputed { path: silence.path.clone(), scan: scan.live.clone(), provider: silence.live.clone() });
+            }
+        }
+        let nothing_there = scan.is_some_and(|scan| scan.none);
+        // The kind may have no tags: only the scan can say it has.
+        let no_tags = scanned.is_none() && silence.path == format!("{root}.tags");
+        if silence.live.is_some() || nothing_there || no_tags {
+            continue;
+        }
+        found.differences.retain(|difference| difference.path != silence.path);
+        found.differences.push(Difference {
+            path: silence.path,
+            rendered: Value::Null,
+            live: None,
+            why: Why::NotRead,
+            note: Some(silence.note),
+        });
+    }
+    found.differences.sort_by(|a, b| a.path.cmp(&b.path));
+    found.disputed.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// True when two readings of the live value at `path`, the scan's and the
+/// provider's, are the same by the rules of the kind's `sets`. A block is
+/// compared over the fields the scan has.
+pub fn same_reading(path: &str, scan: Option<&Value>, provider: Option<&Value>, sets: &[&str]) -> bool {
+    let (Some(scan), Some(provider)) = (scan, provider) else {
+        return is_nothing(scan) && is_nothing(provider);
+    };
+    let rules = Rules::of(sets, false);
+    let schema = schema_of(path);
+    if rules.policies.contains(&schema.as_str()) && scan.is_object() && provider.is_object() {
+        // What a policy difference holds: documents, parsed.
+        return policy::equivalent(&scan.to_string(), &provider.to_string());
+    }
+    // One block is written as an object or as a list of one.
+    let (scan, provider) = match (scan, provider) {
+        (Value::Array(items), Value::Object(_)) if items.len() == 1 => (&items[0], provider),
+        (Value::Object(_), Value::Array(items)) if items.len() == 1 => (scan, &items[0]),
+        both => both,
+    };
+    let mut walk = Walk { rules: &rules, unread: &[], found: Compared::default() };
+    walk.value("", &schema, scan, Some(provider));
+    // Terraform cannot tell a zero from nothing inside a block either.
+    walk.found.differences.iter().all(|difference| is_nothing(Some(&difference.rendered)) && is_nothing(difference.live.as_ref()))
+}
+
+/// The dotted path below `forProvider`, without list indexes and map keys in
+/// brackets: `spec.forProvider.rule[1].port` is `rule.port`.
+fn schema_of(path: &str) -> String {
+    let below = path.strip_prefix("spec.forProvider.").or_else(|| path.strip_prefix("spec.initProvider.")).unwrap_or(path);
+    let mut schema = String::new();
+    let mut inside = false;
+    for ch in below.chars() {
+        match ch {
+            '[' => inside = true,
+            ']' => inside = false,
+            ch if !inside => schema.push(ch),
+            _ => {}
+        }
+    }
+    schema
 }
 
 /// `Kind.sets`, by what each entry says.
@@ -347,6 +476,20 @@ struct Rules<'a> {
     jsons: Vec<&'a str>,
     /// `None` where silence is not asked about.
     unstated: Option<Vec<Unstated<'a>>>,
+}
+
+impl<'a> Rules<'a> {
+    fn of(sets: &[&'a str], silence: bool) -> Self {
+        let rule = |prefix: &str| sets.iter().filter_map(|entry| entry.strip_prefix(prefix)).collect::<Vec<&'a str>>();
+        Self {
+            sets: sets.iter().copied().filter(|entry| !entry.contains(':')).collect(),
+            policies: rule(POLICY),
+            write_only: rule(WRITE_ONLY),
+            openid_urls: rule(OPENID_URL),
+            jsons: rule(JSON),
+            unstated: silence.then(|| rule(UNSTATED).into_iter().map(Unstated::parse).collect()),
+        }
+    }
 }
 
 /// A field whose silence the provider reads as a value.
@@ -369,13 +512,18 @@ impl<'a> Unstated<'a> {
     fn keeps(&self, live: Option<&Value>) -> bool {
         let live = live.filter(|live| !is_empty(live));
         match (self.keeps, live) {
-            (None, None | Some(Value::Bool(false))) => true,
-            (None, Some(live)) => live.as_f64() == Some(0.0),
+            (None, live) => is_nothing(live),
             (Some(values), None) => values.split('|').any(str::is_empty),
-            (Some(values), Some(live)) => {
-                values.split('|').any(|value| scalar_text(live).as_deref() == Some(value) || is_block_of(live, value))
-            }
+            (Some(values), Some(live)) => values.split('|').any(|value| is_value(live, value)),
         }
+    }
+
+    /// True when `live` is nothing, or the default where the rule lists
+    /// nothing beside it: `None` of `locale=None|`, which the scan may leave
+    /// out and the provider states.
+    fn none(&self, live: Option<&Value>) -> bool {
+        let planned = self.keeps.filter(|values| values.split('|').any(str::is_empty)).and_then(|values| values.split('|').next());
+        is_nothing(live) || live.zip(planned).is_some_and(|(live, planned)| is_value(live, planned))
     }
 
     /// What the provider takes the silence to be, for the report.
@@ -385,6 +533,11 @@ impl<'a> Unstated<'a> {
             None => "not set: the provider would plan no value".to_string(),
         }
     }
+}
+
+/// True when `live` is the scalar or the block a rule writes as `value`.
+fn is_value(live: &Value, value: &str) -> bool {
+    scalar_text(live).as_deref() == Some(value) || is_block_of(live, value)
 }
 
 /// True when `live` is one block that has every field of the JSON object
@@ -414,6 +567,12 @@ fn is_empty(value: &Value) -> bool {
         Value::Object(fields) => fields.is_empty(),
         Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// No value, an empty one, `false` or zero: the same to the provider for a
+/// field with no default.
+fn is_nothing(live: Option<&Value>) -> bool {
+    live.is_none_or(|live| is_empty(live) || *live == Value::Bool(false) || live.as_f64() == Some(0.0))
 }
 
 fn is_reference(key: &str) -> bool {
@@ -579,17 +738,28 @@ impl Walk<'_> {
             if stated || fields.keys().any(referred) {
                 continue;
             }
-            let unread = observed.is_none() && self.missing(&child_schema(schema, rule.key)) == Why::NotRead;
-            if unread || !rule.keeps(observed) {
-                self.found.differences.push(Difference {
-                    path: child_path(path, rule.key),
-                    rendered: Value::Null,
-                    live: observed.cloned(),
-                    why: if unread { Why::NotRead } else { Why::Unstated },
-                    note: Some(rule.note()),
-                });
-            }
+            self.silence(Silence {
+                path: child_path(path, rule.key),
+                live: observed.cloned(),
+                read: observed.is_some() || self.missing(&child_schema(schema, rule.key)) != Why::NotRead,
+                none: rule.none(observed),
+                keeps: rule.keeps(observed),
+                note: rule.note(),
+            });
         }
+    }
+
+    fn silence(&mut self, silence: Silence) {
+        if !silence.read || !silence.keeps {
+            self.found.differences.push(Difference {
+                path: silence.path.clone(),
+                rendered: Value::Null,
+                live: silence.live.clone(),
+                why: if silence.read { Why::Unstated } else { Why::NotRead },
+                note: Some(silence.note.clone()),
+            });
+        }
+        self.found.silences.push(silence);
     }
 
     /// The resource's own `tags`, left out: the provider would then plan its
@@ -603,17 +773,14 @@ impl Walk<'_> {
             let theirs = |key: &str| key.starts_with("aws:") || PROVIDER_TAGS.contains(&key);
             tags.iter().filter(|(key, _)| !theirs(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
         });
-        let why = match &removed {
-            Some(removed) if !removed.is_empty() => Why::Unstated,
-            None if self.missing("tags") == Why::NotRead => Why::NotRead,
-            _ => return,
-        };
-        self.found.differences.push(Difference {
+        let none = removed.as_ref().is_none_or(Map::is_empty);
+        self.silence(Silence {
             path: child_path(path, "tags"),
-            rendered: Value::Null,
+            read: removed.is_some() || self.missing("tags") != Why::NotRead,
             live: removed.map(Value::Object),
-            why,
-            note: Some("not set: the provider would plan its own tags alone".to_string()),
+            none,
+            keeps: none,
+            note: "not set: the provider would plan its own tags alone".to_string(),
         });
     }
 
@@ -1229,6 +1396,100 @@ mod tests {
         assert_eq!(paths(&differences(&json!({ "tags": {} }), &tagged, &[])), vec![("spec.forProvider.tags.team", Why::Differs)]);
         assert_eq!(differences(&json!({ "tags": { "team": "data" } }), &tagged, &[]), Vec::new());
         assert_eq!(differences_at("spec.initProvider", &json!({}), &tagged, &[]), Compared::default());
+    }
+
+    /// What a cluster shows for `rule` left out: the differences, and whether
+    /// the two readings part. `None` is a field `atProvider` has not, or the
+    /// scan did not read.
+    fn observed(rule: &str, provider: Option<Value>, scan: Option<Value>) -> (Vec<Why>, bool) {
+        let holding = |value: Option<Value>| live(value.map_or_else(|| json!({ "id": "a" }), |value| json!({ "id": "a", "field": value })));
+        let mut scanned = holding(scan.clone());
+        if scan.is_none() {
+            scanned.unread = &["field"];
+        }
+        let found = differences_observed("spec.forProvider", &json!({}), &holding(provider), Some(&scanned), &[rule]);
+        assert!(found.differences.iter().all(|difference| difference.note.as_deref().is_some_and(|note| note.starts_with("not set: "))));
+        (found.differences.into_iter().map(|difference| difference.why).collect(), !found.disputed.is_empty())
+    }
+
+    #[test]
+    fn in_a_cluster_the_provider_answers_for_a_field_left_out_and_the_scan_for_what_it_omits() {
+        let rule = "unstated:field=600";
+        // The provider's value decides, whatever the scan has.
+        assert_eq!(observed(rule, Some(json!(600)), Some(json!(600))), (vec![], false));
+        assert_eq!(observed(rule, Some(json!(600)), None), (vec![], false));
+        assert_eq!(observed(rule, Some(json!(600)), Some(json!(60))), (vec![], true));
+        assert_eq!(observed(rule, Some(json!(60)), Some(json!("60"))), (vec![Why::Unstated], false));
+        assert_eq!(observed(rule, Some(json!(60)), Some(json!(600))), (vec![Why::Unstated], true));
+        // It has none. The scan knows, or nobody does.
+        assert_eq!(observed(rule, None, None), (vec![Why::NotRead], false));
+        assert_eq!(observed(rule, None, Some(json!(600))), (vec![Why::NotRead], true));
+        // Both say there is nothing, and the provider would plan a default.
+        assert_eq!(observed(rule, None, Some(json!(null))), (vec![Why::Unstated], false));
+
+        // Nothing, zero and empty are one thing to a rule with no default.
+        let bare = "unstated:field";
+        for provider in [None, Some(json!("")), Some(json!(false)), Some(json!(0)), Some(json!([]))] {
+            for scan in [json!(null), json!(""), json!(false), json!(0), json!([])] {
+                assert_eq!(observed(bare, provider.clone(), Some(scan.clone())), (vec![], false), "{provider:?} {scan}");
+            }
+        }
+        assert_eq!(observed(bare, None, None), (vec![Why::NotRead], false));
+        assert_eq!(observed(bare, Some(json!("")), Some(json!("x"))), (vec![], true));
+
+        // A default the scan writes as nothing and the provider in full is
+        // one reading; a value the provider lets pass is not nothing.
+        assert_eq!(observed("unstated:field=None|", Some(json!("None")), Some(json!(null))), (vec![], false));
+        assert_eq!(observed("unstated:field=None|", None, Some(json!(null))), (vec![], false));
+        assert_eq!(observed("unstated:field=|byoip", Some(json!("byoip")), Some(json!(null))), (vec![], true));
+
+        // The scan has no such live resource: only the provider can say.
+        let alone = |provider: Value| paths(&differences_observed("spec.forProvider", &json!({}), &live(provider), None, &[bare]).differences).len();
+        assert_eq!((alone(json!({ "field": "" })), alone(json!({ "field": "x" })), alone(json!({ "id": "a" }))), (0, 1, 1));
+        // And what is stated is compared with the provider alone.
+        let stated = differences_observed("spec.forProvider", &json!({ "field": "x" }), &live(json!({ "field": "x" })), Some(&live(json!({ "field": "y" }))), &[bare]);
+        assert_eq!((stated.differences.len(), stated.disputed.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_field_left_out_of_a_block_is_held_against_the_same_block_the_scan_read() {
+        let sets = ["block.groups", "unstated:block.groups", "unstated:rule.port=80"];
+        let rendered = json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
+        let provider = live(json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }));
+        let rules = |second: u16| json!([{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": second }]);
+        let found = |scan: Value| {
+            let found = differences_observed("spec.forProvider", &rendered, &provider, Some(&live(scan)), &sets);
+            let disputed: Vec<String> = found.disputed.iter().map(|disputed| disputed.path.clone()).collect();
+            (found.differences.into_iter().map(|difference| (difference.path, difference.why)).collect::<Vec<_>>(), disputed)
+        };
+        let port = ("spec.forProvider.rule[1].port".to_string(), Why::Unstated);
+        assert_eq!(found(json!({ "block": { "id": "a", "groups": [] }, "rule": rules(443) })), (vec![port.clone()], vec![]));
+        assert_eq!(found(json!({ "block": { "id": "a" }, "rule": rules(8080) })), (vec![port.clone()], vec!["spec.forProvider.rule[1].port".to_string()]));
+        // The scan has no such block, so it did not look inside.
+        let groups = ("spec.forProvider.block.groups".to_string(), Why::NotRead);
+        assert_eq!(found(json!({ "rule": rules(443) })), (vec![groups, port], vec![]));
+    }
+
+    #[test]
+    fn two_readings_are_the_same_by_the_rules_of_the_kind() {
+        let same = |path: &str, scan: Value, provider: Value, sets: &[&str]| same_reading(&format!("spec.forProvider.{path}"), Some(&scan), Some(&provider), sets);
+        assert!(same("groups", json!(["a", "b"]), json!(["b", "a"]), &["groups"]));
+        assert!(!same("groups", json!(["a", "b"]), json!(["b", "a"]), &[]));
+        assert!(!same("groups", json!(["a"]), json!(["b", "a"]), &["groups"]));
+        // The path of an item is its list's, and a map's key is not in it.
+        assert!(same("rule[3].groups", json!(["a", "b"]), json!(["b", "a"]), &["rule.groups"]));
+        assert_eq!(schema_of("spec.forProvider.rule[3].tags[hops.ops.com.ai/managed]"), "rule.tags");
+        // One block, as an object and as a list; a zero and nothing inside it.
+        assert!(same("options", json!([{ "format": "text", "hive": false, "key": null }]), json!({ "format": "text" }), &[]));
+        assert!(same("options", json!({ "format": "text" }), json!([{ "format": "text", "id": "x" }]), &[]));
+        assert!(!same("options", json!({ "format": "text" }), json!([{ "format": "parquet" }]), &[]));
+        // Policy documents, whole and as a difference holds them.
+        let (one, list) = (json!({ "Statement": [{ "Effect": "Allow", "Action": "a:B" }] }), json!({ "Statement": [{ "Effect": "Allow", "Action": ["a:B"] }] }));
+        assert!(same("policy", json!(one.to_string()), json!(list.to_string()), &["policy:policy"]));
+        assert!(same("policy", one.clone(), list.clone(), &["policy:policy"]) && !same("policy", one, list, &[]));
+        // Tags are one value, both ways.
+        assert!(!same("tags", json!({}), json!({ "team": "data" }), &[]) && !same("tags", json!({ "team": "data" }), json!({}), &[]));
+        assert!(same_reading("spec.forProvider.a", None, Some(&json!([])), &[]) && !same_reading("spec.forProvider.a", None, Some(&json!("x")), &[]));
     }
 
     #[test]
