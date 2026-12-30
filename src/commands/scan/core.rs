@@ -267,6 +267,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The role the scan reads member accounts through, when it was given
+    /// one (`--member-role`).
+    pub fn member_role(&self) -> Option<&str> {
+        self.aws.member_role()
+    }
+
     /// Reads and returns the answer, or records the failure and returns `None`.
     pub fn read(&self, call: AwsCall) -> Option<Value> {
         match self.call(&call) {

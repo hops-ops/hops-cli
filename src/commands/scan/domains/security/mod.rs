@@ -325,8 +325,8 @@ mod tests {
             assert!(unread.call.contains("[account 131313131313]"), "{unread:?}");
             assert!(unread.code.starts_with("AccessDenied"), "{unread:?}");
         }
-        assert_eq!(result.inventory.security.accounts.len(), 11);
-        assert_eq!(result.inventory.security.reads, 243);
+        assert_eq!(result.inventory.security.accounts.len(), 12);
+        assert_eq!(result.inventory.security.reads, 267);
     }
 
     #[test]
@@ -351,10 +351,10 @@ mod tests {
         let result = demo_scan();
         let score = score(&result.inventory);
         assert_eq!(score.checks.len(), 20);
-        // 2 organization results + 18 checks x 11 accounts.
-        assert_eq!(score.passed + score.failed + score.unknown, 200);
-        assert_eq!((score.passed, score.failed, score.unknown), (175, 18, 7));
-        assert_eq!(score.percent, Some(175.0 * 100.0 / 193.0));
+        // 2 organization results + 18 checks x 12 accounts.
+        assert_eq!(score.passed + score.failed + score.unknown, 218);
+        assert_eq!((score.passed, score.failed, score.unknown), (193, 18, 7));
+        assert_eq!(score.percent, Some(193.0 * 100.0 / 211.0));
 
         let (management, staging, dev, sandbox, legacy) =
             ("111111111111", "888888888888", "999999999999", "121212121212", "131313131313");
@@ -404,7 +404,7 @@ mod tests {
         assert!(outcomes(&score, "access-analyzer", Outcome::Pass).contains(&legacy));
 
         let md = score.markdown();
-        assert!(md.contains("**90.7%**: 175 of 193 results passed, 18 failed."), "{md}");
+        assert!(md.contains("**91.5%**: 193 of 211 results passed, 18 failed."), "{md}");
         assert!(md.contains("- `999999999999` (Dev): active access key older than 90 days: ci-deploy"), "{md}");
         assert!(md.contains("- `999999999999` (Dev): console password without MFA: alice"), "{md}");
         assert!(

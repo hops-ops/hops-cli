@@ -1,23 +1,36 @@
 //! Networks: VPCs and what hangs off them, mapped onto `Foundation.spec.networks`
-//! or, where that cannot hold them, onto `Network` XRs of their own.
+//! or onto `Network` XRs of their own.
 //!
-//! A Foundation network renders one `Network` XR (`xrs/aws/network`), and the
-//! Foundation only passes the *layout* form of that package down (`vpc`,
-//! `subnetLayout`, `nat`, `internetGateway`, `egressOnlyInternetGateway`,
-//! `routeTables`, `transitGateway`, `flowLogs`, and of `ipam` only `ipv4` and
-//! `ipv6Ula`), never an explicit `subnets` list. So a live VPC becomes a Foundation network when the layout
-//! explains it and the Foundation can say it. When not, but a Network can
-//! state it exactly (with an explicit `subnets` list, or with the layout and
-//! an IPv6 range from a public IPAM pool), it is written as a `Network` of its
-//! own at `networks/<account>/<region>/<name>.yaml`, reached through the
-//! account's ProviderConfig. A VPC is written one way or the other, never
-//! both. `layout.rs` holds the rules of both forms.
+//! Where a VPC is written. One rule: the form decides. The Network package
+//! (`xrs/aws/network`) either lays a VPC's subnets out itself (`subnetLayout`)
+//! or takes them one by one (`subnets`). A VPC the layout explains is one of
+//! the Foundation's networks, for each of which it renders one `Network` XR. A
+//! VPC whose subnets have to be listed is a `Network` of its own, at
+//! `networks/<account>/<region>/<name>.yaml`. A VPC is written one way or the
+//! other, never both. `layout.rs` holds the rules of both forms.
+//!
+//! This is a choice, not a limit: the Foundation passes `subnets` and all of
+//! `ipam` on (its 500-networks), and rendered everything here exactly when it
+//! was given the listed VPCs too. They stay apart because the Foundation's
+//! networks say how the organization lays its networks out, which a VPC laid
+//! out by hand does not, and because a file of its own can be reviewed, moved
+//! and brought under management without touching the one that holds the
+//! accounts. What does not decide:
+//! - IPAM. Either form can have ranges from a pool. Naming a pool of the
+//!   Foundation by name takes a Foundation network, but only a layout can take
+//!   its IPv4 range from a pool, so whatever would gain by it is there.
+//! - The account. Both kinds reach it through the ProviderConfig the
+//!   Foundation makes for it and names after it; the Foundation holds its own
+//!   network back until the account is ready. A VPC in an account the
+//!   Foundation does not hold has no ProviderConfig, and fits neither.
 //!
 //! Package versions. What is written is exact for the Network package on its
-//! branch `feat/scan-import-network` (head 9f0997b; not released when this
-//! was written) and the Foundation package on `feat/scan-import`. The
-//! released Network package (`origin/main` 83f4e72) renders these differently,
-//! so under it they plan changes or import nothing:
+//! branch `feat/scan-import-network` (head 9f0997b) and the Foundation package
+//! on `feat/scan-import-all` (head 682c812), neither released when this was
+//! written. An older Foundation drops `ipam.ipv6Gua` from a network: that VPC
+//! would be stated without its IPv6 range. The released Network package
+//! (`origin/main` 83f4e72) renders these differently, so under it they plan
+//! changes or import nothing:
 //! - Every `forProvider` and `eipForProvider` written next to an external
 //!   name (see "What each resource states for itself"), and the external
 //!   names of the transit gateway attachment and the flow log: not read, so
@@ -55,6 +68,8 @@
 //!   `assignIpv6AddressOnCreation` for a subnet with an IPv6 range.
 //! - `nat.forProvider.<zone>`: `connectivityType`. `nat.eipForProvider.<zone>`:
 //!   `domain`.
+//! - `flowLogs.forProvider`: what `flowLogs.config` has no word for
+//!   (`layout.rs`, rule 14).
 //!
 //! A resource the scan could not read states nothing: an elastic IP when
 //! `describe-addresses` failed or does not list it gets no `eipForProvider`
@@ -82,10 +97,10 @@
 //! - Subnets that all took their range from one pool are written with
 //!   `subnetLayout.ipv4PoolId` (and `ipv6PoolId`, `ipv6NetmaskLength`), by
 //!   id: the layout has no reference by name for these.
-//! - A public IPv6 range from a pool cannot be a Foundation network: the
-//!   Foundation does not pass `ipam.ipv6Gua` on. Such a VPC is always a
-//!   Network of its own, in the layout form when it fits that and with listed
-//!   subnets otherwise. An IPv6 range from a pool the scan cannot name stays
+//! - A VPC whose IPv6 range is a public one from a pool is written with
+//!   `ipam.ipv6Gua`, always by the pool's id: the Foundation looks up no name
+//!   there, it passes the block on as it is.
+//! - An IPv6 range from a pool the scan cannot name stays
 //!   a misfit in either form: IPAM was not scanned, the allocations could not
 //!   be read, or no pool of a scanned IPAM lists the range (its IPAM is
 //!   outside the scan: owned by an account, or homed in a region, that was
@@ -114,8 +129,8 @@
 //!   ranges as they are, also when they came from an IPAM pool (see
 //!   `layout.rs`). A subnet's IPv6 /64 is written as EC2 reports it, with
 //!   whether the subnet assigns addresses from it.
-//! - Names an IPAM pool by its id (`ipam.ipv6Ula`, `ipam.ipv6Gua`, and in the
-//!   layout form `ipam.ipv4`): a Network has no reference to a pool by name.
+//! - Names an IPAM pool by its id (`ipam.ipv6Ula`, `ipam.ipv6Gua`): a Network
+//!   has no reference to a pool by name.
 //!
 //! In either kind of network:
 //! - A VPC with subnets of one tier only, where the layout puts them, is a
@@ -134,10 +149,10 @@
 //!   lowest id that is available and whose subnets are all subnets of this
 //!   network is taken, and any other is a misfit that says so.
 //! - Its flow log is adopted as `flowLogs`, with where it delivers and what
-//!   it records. A Network renders one flow log, for the whole VPC, to
-//!   CloudWatch Logs or S3: the one with the lowest id that is such a flow
-//!   log is taken. Others are misfits, each for its own reason: another
-//!   destination (Firehose), a second one, or one of a single subnet. A flow
+//!   it records. A Network renders one flow log, for the whole VPC: the one
+//!   with the lowest id that the scan can state is taken. Others are misfits,
+//!   each for its own reason: a second one, one of a single subnet, or one the
+//!   answers say too little about. A flow
 //!   log made by log group name, for which AWS lists no destination ARN, is
 //!   written with the ARN of that log group, which is what the provider
 //!   reports for it (`flow_log_destination`).
@@ -180,11 +195,9 @@
 //!   Answer shape, from the CLI reference: `Addresses[]`, each with
 //!   `AllocationId`, `Domain` and `Tags`.
 //! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
-//!   would be merged into every network this writes. In particular a
-//!   `networkDefaults.subnetLayout.public` or `.private` (which the XRD then
-//!   defaults to `enabled: true`) is merged under a network's own
-//!   `enabled: false` with sprig `merge`, which may put `true` back; with no
-//!   `networkDefaults` there is nothing to merge and `false` is passed on.
+//!   would complete every network this writes: what a network states wins,
+//!   `false`, `""` and `{}` included (its 010, `foundation.fillDefaults`), but
+//!   what it leaves out would be filled in, a flow log for one.
 //! - The Network XR is named `<foundation>-<network>` and that name is also a
 //!   label value, so both together must stay within 63 characters. Names are
 //!   cut to leave room for a Foundation name; a very long one can still
@@ -196,22 +209,30 @@
 //!   tenancy is stated. Other settings of a VPC or subnet that the package's
 //!   templates do not set are not read and so not stated or checked: a VPC's
 //!   network address usage metrics, a subnet's DNS64, resource-name DNS
-//!   records and private DNS hostname type, a flow log's aggregation interval
-//!   and log format.
+//!   records and private DNS hostname type, a flow log's log format and the
+//!   file options of one to S3 (the provider plans nothing for these two when
+//!   they are not stated: `vpc_flow_log.go`, `log_format` is computed and
+//!   `destination_options` suppresses a missing block).
 //! - `describe-transit-gateway-vpc-attachments` gives `SubnetIds` and
 //!   `State`, and
 //!   `describe-flow-logs` gives `TrafficType`, `LogDestinationType`,
-//!   `LogDestination`, `LogGroupName` and `DeliverLogsPermissionArn` (CLI
-//!   reference). An attachment without `SubnetIds` or `State`, or a flow log
-//!   without a destination type, is a misfit: nothing is guessed for it.
+//!   `LogDestination`, `LogGroupName`, `DeliverLogsPermissionArn`,
+//!   `DeliverCrossAccountRole` and `MaxAggregationInterval` (CLI reference;
+//!   `types.FlowLog` of aws-sdk-go-v2 `service/ec2` v1.316.1). An attachment
+//!   without `SubnetIds` or `State`, or a flow log without a destination type,
+//!   is a misfit: nothing is guessed for it. Which roles a flow log to Data
+//!   Firehose carries in a real answer was not seen: each is stated when it is
+//!   there.
 //! - The partition of a log group ARN built from a log group name is taken
 //!   from the region's prefix (`cn-`, `us-gov-`, else `aws`); other
 //!   partitions are not known here.
 //!
 //! Resource planning pools (IPAM pools made from one VPC, for its subnets) are
-//! written with the network, as `ipam.resourcePlanning`, where the package
-//! renders them as they are; `planning.rs` has the rules. The IPAM domain owns
-//! every other pool, and leaves out the ones [`planning_pools`] names.
+//! written with the network, as `ipam.resourcePlanning`, where the Network
+//! package renders them as they are; the Foundation passes the block on.
+//! `planning.rs` has the rules. The IPAM domain, which reads what each pool
+//! was made from, owns every other pool, and leaves out the ones
+//! [`planning_pools`] names.
 
 mod demo;
 mod layout;
@@ -441,9 +462,17 @@ pub struct FlowLog {
     /// The log group's name, where the answer gave one.
     #[serde(default)]
     pub log_group: String,
-    /// The role that writes to CloudWatch Logs (`DeliverLogsPermissionArn`).
+    /// The role that delivers it (`DeliverLogsPermissionArn`).
     #[serde(default)]
     pub role_arn: String,
+    /// The role of the account it delivers to, when that is another account
+    /// (`DeliverCrossAccountRole`).
+    #[serde(default)]
+    pub cross_account_role_arn: String,
+    /// Seconds it gathers records for before it writes them: 60 or 600.
+    /// `None` when the answer did not say.
+    #[serde(default)]
+    pub aggregation_interval: Option<u64>,
     pub tags: Tags,
 }
 
@@ -811,6 +840,8 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
             destination: text(flow_log, "LogDestination"),
             log_group: text(flow_log, "LogGroupName"),
             role_arn: text(flow_log, "DeliverLogsPermissionArn"),
+            cross_account_role_arn: text(flow_log, "DeliverCrossAccountRole"),
+            aggregation_interval: flow_log["MaxAggregationInterval"].as_u64(),
             tags: tags(flow_log),
         })
         .collect();
@@ -1273,11 +1304,12 @@ fn adopt<'a>(
         vpc_spec["forProvider"]["instanceTenancy"] = json!(vpc.tenancy);
     }
     // A range from a pool is stated as the pool and its length, never as the
-    // range. A Foundation network may name one of the Foundation's own pools;
-    // a Network of its own gives the pool's id and has to say `enabled`.
+    // range. A Network gives the pool's id and has to say `enabled`; the
+    // Foundation finds one of its own IPv4 or private IPv6 pools by name.
+    let by_id = |pool: &str, netmask: u8| json!({ "enabled": true, "poolId": pool, "netmaskLength": netmask });
     let from_pool = |pool: &str, netmask: u8| {
         if own {
-            json!({ "enabled": true, "poolId": pool, "netmaskLength": netmask })
+            by_id(pool, netmask)
         } else {
             let (key, value) = pools.reference(pool);
             json!({ key: value, "netmaskLength": netmask })
@@ -1294,10 +1326,12 @@ fn adopt<'a>(
     match &plan.ipv6 {
         Ipv6::None => {}
         Ipv6::Amazon => vpc_spec["ipv6"] = json!({ "amazonProvided": { "enabled": true } }),
-        // A public pool is only ever written in a Network of its own.
-        Ipv6::Pool { pool, netmask, public } => {
-            let kind = if *public { "ipv6Gua" } else { "ipv6Ula" };
-            ipam_spec.insert(kind.to_string(), from_pool(pool, *netmask));
+        // The Foundation passes this one on as it is, to the Network.
+        Ipv6::Pool { pool, netmask, public: true } => {
+            ipam_spec.insert("ipv6Gua".to_string(), by_id(pool, *netmask));
+        }
+        Ipv6::Pool { pool, netmask, public: false } => {
+            ipam_spec.insert("ipv6Ula".to_string(), from_pool(pool, *netmask));
         }
     }
     if let Some(planning) = Planning::of(books.out, scan, vpc, plan, pools) {
@@ -1453,7 +1487,8 @@ fn adopt<'a>(
                     nat_gateway(books, scan, gateway, &reason);
                 }
             }
-            // `strategy: None` keeps NAT off even if Foundation defaults turn `enabled` on.
+            // Off twice over: the released Foundation can put a default's
+            // `enabled: true` back over a `false`, and then this still holds.
             json!({ "enabled": false, "strategy": "None" })
         }
     };
@@ -1525,16 +1560,17 @@ fn adopt<'a>(
         let piece = Piece::new(scan, "ec2:flow-log", &flow_log.id).tagged(&flow_log.tags);
         // What the flow log itself cannot be comes first: that reason holds
         // whether or not the VPC has another one.
-        let config = layout::flow_log_config(scan, flow_log).and_then(|config| match logged {
-            false => Ok(config),
+        let stated = layout::flow_log_config(scan, flow_log).and_then(|stated| match logged {
+            false => Ok(stated),
             true => Err(format!(
                 "a second flow log of VPC {}; a Network renders one flow log (91-flow-logs)",
                 vpc.id
             )),
         });
-        match config {
-            Ok(config) => {
+        match stated {
+            Ok((config, mut for_provider)) => {
                 logged = true;
+                for_provider.insert("tags".to_string(), stated_tags(&flow_log.tags));
                 network.insert(
                     "flowLogs".to_string(),
                     json!({
@@ -1542,7 +1578,7 @@ fn adopt<'a>(
                         "externalName": flow_log.id,
                         "managementPolicies": observe_only(),
                         "config": config,
-                        "forProvider": { "tags": stated_tags(&flow_log.tags) },
+                        "forProvider": for_provider,
                     }),
                 );
                 books.adopted(piece, &xr, at("flowLogs.externalName"));

@@ -581,7 +581,7 @@ mod tests {
             [2, 1, 17, 17, 3, 5, 6]
         );
         let below = |xr: &str| rendered.iter().filter(|resource| resource.owner.starts_with(xr)).count();
-        assert_eq!((below("IPAM/ipam-c0d0e0"), below("Network/partners")), (7, 4));
+        assert_eq!((below("IPAM/ipam-c0d0e0"), below("Foundation/acme > Network/acme-billing")), (7, 4));
 
         for resource in &rendered {
             println!("{}/{}: {:?} {}", resource.kind, resource.name, resource.status, resource.detail);
@@ -636,6 +636,9 @@ mod tests {
                         let planning = &mut network["ipam"]["resourcePlanning"];
                         planning["ipv6"]["cidrExternalName"] = json!(format!("fd7a:c3e0:1210:1300::/56_{}", pool_id("f")));
                     });
+                    named(&mut spec["networks"], "billing", &|network| {
+                        network["ipam"]["resourcePlanning"]["ipv6"]["publicIpSource"] = json!("byoip");
+                    });
                     named(&mut spec["ipam"]["pools"]["ipv4"], "core-eu-ipv4", &|pool| {
                         pool["forProvider"]["sourceResource"]["resourceId"] = json!("vpc-0a440001");
                     });
@@ -650,9 +653,6 @@ mod tests {
                 "IPAM/ipam-c0d0e0" => {
                     spec["forProvider"]["tier"] = json!("advanced");
                     named(&mut spec["pools"]["ipv4"], "ci-runners", &|pool| pool["sourcePoolRef"] = json!("dev"));
-                }
-                "Network/partners" => {
-                    spec["ipam"]["resourcePlanning"]["ipv6"]["publicIpSource"] = json!("byoip");
                 }
                 _ => {}
             }

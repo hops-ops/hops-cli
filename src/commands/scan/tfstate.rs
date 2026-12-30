@@ -2382,8 +2382,6 @@ mod tests {
             ("ec2:route", "the ledger has a route of its own only when it does not fit, and nothing imports those"),
             ("ec2:vpc-endpoint", "no package imports one, so the registry has no kind for it"),
             ("ec2:vpc-cidr-block-association", "no package imports one, so the registry has no kind for it"),
-            ("organizations:policy", "no package imports one, so the registry has no kind for it"),
-            ("organizations:policy-attachment", "no generated XR imports one, so the registry has no kind for it"),
         ];
         let result = demo();
         let mut vouched: BTreeMap<&str, usize> = BTreeMap::new();

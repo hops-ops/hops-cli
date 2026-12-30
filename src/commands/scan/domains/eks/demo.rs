@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// The accounts of `synth::acme()` a scan looks inside (the suspended
 /// 141414141414 is not one of them).
-const DEMO_ACCOUNTS: [&str; 11] = [
+const DEMO_ACCOUNTS: [&str; 12] = [
     "111111111111",
     "222222222222",
     "333333333333",
@@ -26,6 +26,7 @@ const DEMO_ACCOUNTS: [&str; 11] = [
     "999999999999",
     "121212121212",
     "131313131313",
+    "151515151515",
 ];
 
 /// The children of one cluster, as their `describe-*` answers.
@@ -1232,8 +1233,8 @@ fn dev(fake: &mut Fake) {
     );
 }
 
-/// Legacy App, us-east-1: an account that sits directly under the root, so it
-/// is not in the Foundation and nothing generated can reach its cluster.
+/// Legacy App, us-east-1: a cluster from before access entries. EKSCluster
+/// cannot take it, but its node group is one like any other.
 fn legacy(fake: &mut Fake) {
     let (account, region, name) = ("131313131313", "us-east-1", "legacy");
     let node_role = role_arn(account, "legacy-nodes");

@@ -236,7 +236,7 @@ mod tests {
                 "featureSet": "ALL",
                 // Another order than the inventory holds: AWS treats these as a set.
                 "awsServiceAccessPrincipals": ["sso.amazonaws.com", "ram.amazonaws.com", "ipam.amazonaws.com", "cloudtrail.amazonaws.com"],
-                "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY"],
+                "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY", "TAG_POLICY"],
             })),
             managed("OrganizationalUnit", "ou-security", Some("ou-demo-security"), observe.clone(), json!({
                 "name": "Security", "parentId": "r-demo",
@@ -252,7 +252,7 @@ mod tests {
             managed("DelegatedAdministrator", "delegated-admin-0", None, observe.clone(), json!({
                 "servicePrincipal": "ipam.amazonaws.com",
             })),
-            managed("Policy", "scp", Some("p-demo"), observe.clone(), json!({ "name": "scp" })),
+            managed("ResourcePolicy", "delegation", Some("rp-demo"), observe.clone(), json!({ "content": "{}" })),
             composed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", "account-pc-audit", json!({
                 "managementPolicies": ["*"],
                 "forProvider": { "manifest": { "kind": "ProviderConfig" } },
@@ -301,7 +301,7 @@ mod tests {
             ("audit", Status::NotObserveOnly),
             ("ghost", Status::WouldCreate),
             ("delegated-admin-0", Status::CouldNotCheck),
-            ("scp", Status::CouldNotCheck),
+            ("delegation", Status::CouldNotCheck),
             ("acme-pc-audit", Status::OutsideAws),
             ("management", Status::AdoptedExact),
         ] {
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 2, 1));
         assert_eq!(
             report.unchecked_kinds,
-            BTreeMap::from([("Policy.organizations.aws.m.upbound.io".to_string(), 1)])
+            BTreeMap::from([("ResourcePolicy.organizations.aws.m.upbound.io".to_string(), 1)])
         );
     }
 
@@ -363,7 +363,7 @@ mod tests {
 
         assert!(named("ghost").detail.contains("no live Account with the id `000000000000`"));
         assert!(named("delegated-admin-0").detail.contains("`accountId` is not set"));
-        assert!(named("scp").detail.contains("no plan check is registered for Policy.organizations.aws.m.upbound.io"));
+        assert!(named("delegation").detail.contains("no plan check is registered for ResourcePolicy.organizations.aws.m.upbound.io"));
     }
 
     #[test]
@@ -436,20 +436,20 @@ mod tests {
         let report = check_fixed(&demo_scan(), every_outcome());
         let markdown = report.markdown();
         for expected in [
-            "Of 28 live resources of kinds Hops models, the scan adopted 23 (wrote an import), and 2 of those are proven to plan no change once rendered: 7.1% of the 28.",
+            "Of 43 live resources of kinds Hops models, the scan adopted 42 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.7% of the 43.",
             "| Adopted, but its rendered import is not exact | 2 |",
-            "| Adopted, but nothing rendered is known to import it | 19 |",
+            "| Adopted, but nothing rendered is known to import it | 38 |",
             "| Adopted, with differences | 1 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
             "### Not observe-only",
             "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
             "### Imports nothing the scan saw",
             "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: its identifier is not known: the provider derives the identifier of a DelegatedAdministrator from its fields, and `accountId` is not set",
-            "| organizations:account | `Foundation/acme` | 7 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none known to be this one: 4 with another id |",
+            "| organizations:account | `Foundation/acme` | 8 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none known to be this one: 4 with another id |",
 "| organizations:delegated-administrator | `Foundation/acme` | 3 | `141414141414/cloudtrail.amazonaws.com` at `spec.delegatedAdministrators` | Foundation/acme rendered 1 DelegatedAdministrator.organizations.aws.m.upbound.io, none known to be this one: 1 whose identifier could not be worked out |",
             "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
             "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | no live value |",
-            "- `Policy.organizations.aws.m.upbound.io`: 1",
+            "- `ResourcePolicy.organizations.aws.m.upbound.io`: 1",
             "- 1 `Object` (`acme-pc-audit`): managementPolicies is [*]; it writes to a cluster, not to AWS",
             "### Adopted by the scan, imported by nothing",
             "| organizations:account | `Foundation/acme` | 1 | `111111111111` (Management), by `Account/management` | out of scope |",
@@ -462,6 +462,52 @@ mod tests {
         assert_eq!(json["xrs"][0]["resources"][2]["status"], "adopted-with-differences");
         assert_eq!(json["xrs"][0]["resources"][2]["differences"][0]["why"], "differs");
         assert_eq!(json["xrs"][0]["resources"][2]["live"]["id"], "222222222222");
+    }
+
+    #[test]
+    fn a_policy_import_is_exact_only_with_its_own_id_its_meaning_and_its_target() {
+        let result = demo_scan();
+        let observe = || json!(["Observe"]);
+        let policy = |name: &str, id: Option<&str>, content: Value| {
+            managed("Policy", name, id, observe(), json!({
+                "name": "deny-leaving-the-organization", "type": "SERVICE_CONTROL_POLICY", "content": content, "tags": {},
+            }))
+        };
+        // The external name is what the package wrote; the provider goes by the fields.
+        let attachment = |name: &str, target: &str, policy: &str| {
+            managed("PolicyAttachment", name, Some("r-demo:p-demo0001"), observe(), json!({ "targetId": target, "policyId": policy }))
+        };
+        let leaving = "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    { \"Sid\": \"DenyLeaving\", \"Effect\": \"Deny\", \"Action\": \"organizations:LeaveOrganization\", \"Resource\": \"*\" }\n  ]\n}\n";
+        let report = check_fixed(&result, vec![
+            policy("written-another-way", Some("p-demo0001"), json!(leaving)),
+            policy("another-action", Some("p-demo0001"), json!(leaving.replace("LeaveOrganization", "CreateAccount"))),
+            policy("another-policy", Some("p-demo0002"), json!(leaving)),
+            policy("no-such-policy", Some("p-demo9999"), json!(leaving)),
+            policy("no-id", None, json!(leaving)),
+            policy("aws-own", Some("p-FullAWSAccess"), json!(leaving)),
+            attachment("on-the-root", "r-demo", "p-demo0001"),
+            attachment("on-another-unit", "ou-demo-prod", "p-demo0001"),
+            attachment("of-another-policy", "r-demo", "p-demo0002"),
+        ]);
+        for (name, status) in [
+            ("written-another-way", Status::AdoptedExact),
+            ("another-action", Status::AdoptedWithDifferences),
+            ("another-policy", Status::AdoptedWithDifferences),
+            ("no-such-policy", Status::WouldCreate),
+            ("no-id", Status::WouldNotFind),
+            ("aws-own", Status::AdoptedWithDifferences),
+            ("on-the-root", Status::AdoptedExact),
+            ("on-another-unit", Status::WouldCreate),
+            ("of-another-policy", Status::WouldCreate),
+        ] {
+            assert_eq!(status_of(&report, name), status, "{name}");
+        }
+        let differences = |name: &str| {
+            let resource = report.xrs[0].resources.iter().find(|resource| resource.name == name).unwrap();
+            resource.differences.iter().map(|found| (found.path.as_str(), found.why)).collect::<Vec<_>>()
+        };
+        assert_eq!(differences("another-action"), [("spec.forProvider.content", Why::Differs)]);
+        assert_eq!(differences("another-policy"), [("spec.forProvider.content", Why::Differs), ("spec.forProvider.name", Why::Differs)]);
     }
 
     #[test]
@@ -774,7 +820,7 @@ mod tests {
     fn the_three_figures_add_up() {
         let report = check_fixed(&demo_scan(), every_outcome());
         let headline = &report.headline;
-        assert_eq!((headline.modeled, headline.adopted, headline.exact), (28, 23, 2));
+        assert_eq!((headline.modeled, headline.adopted, headline.exact), (43, 42, 2));
         assert_eq!(headline.adopted, headline.exact + headline.not_exact + headline.not_imported);
         assert_eq!(headline.not_imported, report.adopted_but_not_imported.len());
     }
@@ -829,7 +875,7 @@ mod tests {
         result.plan = Some(check_fixed(&result, every_outcome()));
         let markdown = report::markdown(&result);
         assert!(!markdown.contains("Not yet checked"));
-        assert!(markdown.contains("### Plan check\n\nOf 28 live resources of kinds Hops models, the scan adopted 23"), "{markdown}");
+        assert!(markdown.contains("### Plan check\n\nOf 43 live resources of kinds Hops models, the scan adopted 42"), "{markdown}");
         assert!(markdown.contains("| Proven: its rendered import plans no change | 2 |"));
         // The findings are in plan.md, not repeated here.
         assert!(!markdown.contains("### Differences"));

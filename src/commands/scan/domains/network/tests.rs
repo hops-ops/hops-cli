@@ -1031,6 +1031,45 @@ fn the_flow_log_of_a_vpc_is_imported_with_where_it_delivers() {
         "arn:aws:logs:us-east-1:100000000001:log-group:/vpc/main"
     );
 
+    // To a delivery stream of another account. `config` has no word for that
+    // destination, for the roles such a flow log delivers with, or for how
+    // often it records: `forProvider` states them, and no destination is
+    // named that is not the live one.
+    let to_stream = json!({
+        "FlowLogId": "fl-stream", "ResourceId": "vpc-1", "TrafficType": "ALL", "LogDestinationType": "kinesis-data-firehose",
+        "LogDestination": "arn:aws:firehose:us-east-1:100000000009:deliverystream/flow-logs",
+        "DeliverLogsPermissionArn": "arn:aws:iam::100000000001:role/flow-logs-out",
+        "DeliverCrossAccountRole": "arn:aws:iam::100000000009:role/flow-logs-in",
+        "MaxAggregationInterval": 60, "Tags": [],
+    });
+    let result = flow_logs(vec![to_stream.clone()]);
+    assert_eq!(
+        network(&result, "main")["flowLogs"],
+        json!({
+            "enabled": true,
+            "externalName": "fl-stream",
+            "managementPolicies": ["Observe"],
+            "config": {
+                "logDestinationArn": "arn:aws:firehose:us-east-1:100000000009:deliverystream/flow-logs",
+                "trafficType": "ALL",
+            },
+            "forProvider": {
+                "logDestinationType": "kinesis-data-firehose",
+                "iamRoleArn": "arn:aws:iam::100000000001:role/flow-logs-out",
+                "deliverCrossAccountRole": "arn:aws:iam::100000000009:role/flow-logs-in",
+                "maxAggregationInterval": 60,
+                "tags": {},
+            },
+        })
+    );
+    assert_eq!(adopted_at(&result, "fl-stream"), "spec.networks[main].flowLogs.externalName");
+    assert_eq!(counts(&result), (21, 0, 1));
+    // The interval is stated for every destination: unstated, the provider
+    // takes 600 seconds and plans to replace a flow log that has 60.
+    let mut often = to_logs.clone();
+    often["MaxAggregationInterval"] = json!(60);
+    assert_eq!(stated(often)["forProvider"], json!({ "maxAggregationInterval": 60, "tags": {} }));
+
     // What a Network's flow log cannot be, each with its reason; the VPC is
     // adopted all the same.
     let odd = |change: &dyn Fn(&mut Value)| {
@@ -1042,8 +1081,8 @@ fn the_flow_log_of_a_vpc_is_imported_with_where_it_delivers() {
         assert!(reason.ends_with("VPC vpc-1 is adopted without it."), "{reason}");
         reason
     };
-    let stream = odd(&|log| log["LogDestinationType"] = json!("kinesis-data-firehose"));
-    assert!(stream.contains("delivers to \"kinesis-data-firehose\"; a Network renders a flow log to CloudWatch Logs or to S3"), "{stream}");
+    let elsewhere = odd(&|log| log["LogDestinationType"] = json!("carrier-pigeon"));
+    assert!(elsewhere.contains("delivers to \"carrier-pigeon\", which is not a destination the scan knows"), "{elsewhere}");
     let nowhere = odd(&|log| {
         log.as_object_mut().unwrap().remove("LogDestination");
     });
@@ -1053,17 +1092,19 @@ fn the_flow_log_of_a_vpc_is_imported_with_where_it_delivers() {
 
     // A Network holds one: the first it can state, by id. The others are
     // reported, each for what it is.
-    let mut stream = to_s3.clone();
-    stream["FlowLogId"] = json!("fl-a-stream");
-    stream["LogDestinationType"] = json!("kinesis-data-firehose");
-    let result = flow_logs(vec![to_s3, to_logs, stream]);
+    let mut unknown = to_s3.clone();
+    unknown["FlowLogId"] = json!("fl-a-pigeon");
+    unknown["LogDestinationType"] = json!("carrier-pigeon");
+    let result = flow_logs(vec![to_stream, to_s3, to_logs, unknown]);
     assert_eq!(network(&result, "main")["flowLogs"]["externalName"], "fl-logs");
-    assert!(misfit(&result, "fl-a-stream").contains("kinesis-data-firehose"));
-    assert_eq!(
-        misfit(&result, "fl-s3"),
-        "a second flow log of VPC vpc-1; a Network renders one flow log (91-flow-logs). VPC vpc-1 is adopted without it."
-    );
-    assert_eq!(counts(&result), (21, 2, 1));
+    assert!(misfit(&result, "fl-a-pigeon").contains("carrier-pigeon"));
+    for second in ["fl-s3", "fl-stream"] {
+        assert_eq!(
+            misfit(&result, second),
+            "a second flow log of VPC vpc-1; a Network renders one flow log (91-flow-logs). VPC vpc-1 is adopted without it."
+        );
+    }
+    assert_eq!(counts(&result), (21, 3, 1));
 }
 
 #[test]
@@ -1131,17 +1172,17 @@ fn a_region_without_vpcs_reads_nothing_more_and_reports_nothing() {
     }
 }
 
-/// Management account 100000000001; `owner` and `guest` in one unit; `stray`
-/// directly under the root, so it is not a Foundation account.
+/// Management account 100000000001; `owner` and `guest` in one unit; `stray`,
+/// which is not a Foundation account.
 fn small_org() -> MemoryAws {
     let mut org = OrgBuilder::new("o-test", ACCOUNT);
     let root = org.root();
     let unit = org.unit(&root, "ou-work", "Workloads");
     org.account(&unit, "200000000002", "Owner", "owner@example.com", "ACTIVE");
     org.account(&unit, "300000000003", "Guest", "guest@example.com", "ACTIVE");
-    // A unit nested too deep to name keeps Stray outside the Foundation.
-    let deep = org.unit_too_deep_to_name();
-    org.account(&deep, "400000000004", "Stray", "stray@example.com", "ACTIVE");
+    // Without an e-mail address, which AWS did not give, Stray cannot be in
+    // the Foundation.
+    org.account(&root, "400000000004", "Stray", "", "ACTIVE");
     org.build()
 }
 
@@ -1449,12 +1490,12 @@ const USE1_CHILD: &str = "ipam-pool-0a1b2c3d4e5f6a7bd";
 const ULA_USE1: &str = "ipam-pool-0a1b2c3d4e5f6a7bf";
 const PUBLIC_V6: &str = "ipam-pool-0a1b2c3d4e5f6a7b4";
 /// Its resource planning pools in us-east-1, for the VPCs "checkout" and
-/// "partners".
+/// "billing".
 const CHECKOUT_V4: &str = "ipam-pool-0a1b2c3d4e5f6a7b6";
 const CHECKOUT_V6: &str = "ipam-pool-0a1b2c3d4e5f6a7b7";
-const PARTNERS_V4: &str = "ipam-pool-0a1b2c3d4e5f6a7b8";
-const PARTNERS_V6: &str = "ipam-pool-0a1b2c3d4e5f6a7b9";
-const PLANNING: [&str; 4] = [CHECKOUT_V4, CHECKOUT_V6, PARTNERS_V4, PARTNERS_V6];
+const BILLING_V4: &str = "ipam-pool-0a1b2c3d4e5f6a7b8";
+const BILLING_V6: &str = "ipam-pool-0a1b2c3d4e5f6a7b9";
+const PLANNING: [&str; 4] = [CHECKOUT_V4, CHECKOUT_V6, BILLING_V4, BILLING_V6];
 
 /// An organization whose Network account owns the demo IPAM. Calls nobody
 /// answered fail, so a read made in the wrong place shows.
@@ -1711,9 +1752,10 @@ fn an_ipam_ipv6_range_the_scan_cannot_place_is_a_misfit() {
 }
 
 #[test]
-fn a_layout_with_a_public_ipv6_pool_is_a_network_of_its_own() {
-    // The Foundation passes only ipam.ipv4 and ipam.ipv6Ula on, so the layout
-    // this VPC fits is written where ipam.ipv6Gua can be said.
+fn a_layout_with_a_public_ipv6_pool_is_a_network_of_the_foundation() {
+    // Only the form decides where a VPC is written. The Foundation passes
+    // ipam.ipv6Gua on as it is: by id, and with `enabled`, since it finds no
+    // public pool by name. The IPv4 pool beside it is named.
     let mut site = Site::new(NETWORK, REGION);
     site.layout("1", "main", "10.0.0.0/16", &["a", "b"], NatGateways::Single);
     site.ipv6("1", "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
@@ -1723,18 +1765,16 @@ fn a_layout_with_a_public_ipv6_pool_is_a_network_of_its_own() {
     ];
     let result = scan_pooled(&site, &gave);
     clean(&result);
-    assert!(networks(&result).is_empty());
-    let manifest = own_network(&result, "main");
-    assert_eq!(manifest.path, "networks/network/us-east-1/main.yaml");
+    assert!(standalone(&result).is_empty());
     assert_eq!(
-        shape(&manifest.document["spec"]),
+        shape(&network(&result, "main")),
         json!({
+            "name": "main",
+            "account": "network",
             "region": "us-east-1",
-            "providerConfigRef": { "name": "network", "kind": "ProviderConfig" },
             "managementPolicies": ["Observe"],
-            // By id: a Network has no reference to a pool by name.
             "ipam": {
-                "ipv4": { "enabled": true, "poolId": USE1, "netmaskLength": 16 },
+                "ipv4": { "poolRef": "use1", "netmaskLength": 16 },
                 "ipv6Gua": { "enabled": true, "poolId": PUBLIC_V6, "netmaskLength": 56 },
             },
             "vpc": { "externalName": "vpc-1", "managementPolicies": ["Observe"] },
@@ -1770,17 +1810,18 @@ fn a_layout_with_a_public_ipv6_pool_is_a_network_of_its_own() {
     // 1 VPC, 4 subnets, 3 route tables, 4 associations, 2 gateways, NAT, elastic IP.
     assert_eq!(counts(&result), (16, 0, 1));
     for (id, path) in [
-        ("vpc-1", "spec.vpc.externalName"),
-        ("subnet-1prib", "spec.subnetLayout.externalNames.private-b"),
-        ("rtbassoc-1puba", "spec.routeTables.associationExternalNames.public-a"),
-        ("eigw-1", "spec.egressOnlyInternetGateway.externalName"),
+        ("vpc-1", "spec.networks[main].vpc.externalName"),
+        ("subnet-1prib", "spec.networks[main].subnetLayout.externalNames.private-b"),
+        ("rtbassoc-1puba", "spec.networks[main].routeTables.associationExternalNames.public-a"),
+        ("eigw-1", "spec.networks[main].egressOnlyInternetGateway.externalName"),
     ] {
-        assert_eq!(adopted_by(&result, id), "Network/main", "{id}");
+        assert_eq!(adopted_by(&result, id), "Foundation/acme", "{id}");
         assert_eq!(adopted_at(&result, id), path, "{id}");
     }
 
     // The subnets are numbered as for an Amazon-provided range; numbered as
-    // for a private one, only a list can say them.
+    // for a private one, only a list can say them, and a list is a Network of
+    // its own.
     for zone in ["a", "b"] {
         let subnet = item(&mut site.subnets, "SubnetId", &format!("subnet-1pub{zone}"));
         subnet["Ipv6CidrBlockAssociationSet"] = json!([]);
@@ -1788,6 +1829,7 @@ fn a_layout_with_a_public_ipv6_pool_is_a_network_of_its_own() {
     }
     let result = scan_pooled(&site, &gave);
     clean(&result);
+    assert!(networks(&result).is_empty());
     let spec = &own_network(&result, "main").document["spec"];
     assert!(spec.get("subnetLayout").is_none());
     assert_eq!(spec["ipam"], json!({ "ipv6Gua": { "enabled": true, "poolId": PUBLIC_V6, "netmaskLength": 56 } }));
@@ -2017,19 +2059,19 @@ fn a_network_holds_the_planning_pools_of_its_vpc() {
             },
         })
     );
-    // In a Network of its own, with a public IPv6 pool.
+    // From a public IPv6 pool.
     assert_eq!(
-        own_network(&result, "partners").document["spec"]["ipam"]["resourcePlanning"]["ipv6"],
+        network(&result, "billing")["ipam"]["resourcePlanning"]["ipv6"],
         json!({
             "enabled": true,
             "scopeId": "ipam-scope-0a1b2c3d4e5f6a7b2",
-            "externalName": PARTNERS_V6,
-            "cidrExternalName": format!("2600:1f28:3d:c200::/56_{PARTNERS_V6}"),
+            "externalName": BILLING_V6,
+            "cidrExternalName": format!("2600:1f28:3d:c200::/56_{BILLING_V6}"),
             "publicIpSource": "amazon",
             "forProvider": { "description": "", "tags": {}, "awsService": "ec2", "publiclyAdvertisable": true },
         })
     );
-    assert_eq!(held_by(&result, PARTNERS_V4), ("Network/partners", "spec.ipam.resourcePlanning.ipv4.externalName"));
+    assert_eq!(held_by(&result, BILLING_V4), ("Foundation/acme", "spec.networks[billing].ipam.resourcePlanning.ipv4.externalName"));
 
     // The IPAM domain leaves them out, and a scan without networks does not:
     // there they are pools like any other, that say whose VPC they are for.
@@ -2055,7 +2097,7 @@ fn a_network_holds_the_planning_pools_of_its_vpc() {
 #[test]
 fn a_planning_pool_its_network_would_render_otherwise_stays_in_the_ipam() {
     type Bend = fn(&mut Value, &mut Value);
-    // What is bent: the IPv4 planning pool of "partners", or its CIDRs.
+    // What is bent: the IPv4 planning pool of "billing", or its CIDRs.
     let cases: &[(&str, Bend)] = &[
         ("made from another VPC", |pool, _| pool["SourceResource"]["ResourceId"] = json!("vpc-0a440002")),
         ("made from a VPC of another account", |pool, _| pool["SourceResource"]["ResourceOwner"] = json!("888888888888")),
@@ -2074,61 +2116,67 @@ fn a_planning_pool_its_network_would_render_otherwise_stays_in_the_ipam() {
         let at = |operation: &str| AwsCall::new("ec2", operation).account(NETWORK).region(REGION);
         let cidrs_of = |pool: &str| at("get-ipam-pool-cidrs").arg("--ipam-pool-id", pool);
         let mut pools = aws.call(&at("describe-ipam-pools")).unwrap();
-        let mut cidrs = aws.call(&cidrs_of(PARTNERS_V4)).unwrap();
+        let mut cidrs = aws.call(&cidrs_of(BILLING_V4)).unwrap();
         bend(pools["IpamPools"].as_array_mut().unwrap(), &mut cidrs["IpamPoolCidrs"]);
         aws.answer(at("describe-ipam-pools"), pools);
-        aws.answer(cidrs_of(PARTNERS_V4), cidrs);
+        aws.answer(cidrs_of(BILLING_V4), cidrs);
         let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
         clean(&result);
         assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
         result
     };
-    let planning = |result: &ScanResult| own_network(result, "partners").document["spec"]["ipam"]["resourcePlanning"].clone();
+    let planning = |result: &ScanResult| network(result, "billing")["ipam"]["resourcePlanning"].clone();
     // As it is, the network holds both.
     let whole = planning(&bent(&|_, _| {}));
     assert!(whole.get("ipv4").is_some() && whole.get("ipv6").is_some());
 
     for (what, bend) in cases {
-        let result = bent(&|pools, cidrs| bend(item(pools, "IpamPoolId", PARTNERS_V4), cidrs));
+        let result = bent(&|pools, cidrs| bend(item(pools, "IpamPoolId", BILLING_V4), cidrs));
         let left = planning(&result);
         assert!(left.get("ipv4").is_none(), "{what}: {left}");
         // The other family does not depend on it.
         assert_eq!(left["ipv6"], whole["ipv6"], "{what}");
-        assert_eq!(held_by(&result, PARTNERS_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"), "{what}");
+        assert_eq!(held_by(&result, BILLING_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"), "{what}");
     }
 
     // A pool under it could not name it as its parent.
     let result = bent(&|pools, _| {
-        item(pools, "IpamPoolId", USE1_CHILD)["SourceIpamPoolId"] = json!(PARTNERS_V4);
+        item(pools, "IpamPoolId", USE1_CHILD)["SourceIpamPoolId"] = json!(BILLING_V4);
     });
     assert!(planning(&result).get("ipv4").is_none());
     assert_eq!(held_by(&result, USE1_CHILD), ("Foundation/acme", "spec.ipam.pools.ipv4"));
 
     // What has no place in the IPAM either: a public pool without the AWS
     // service both packages give one, and a pool that is being deleted.
-    let without_service: &dyn Fn(&mut Value) = &|pool| {
-        pool.as_object_mut().unwrap().remove("AwsService");
-    };
-    for bend in [without_service, &|pool| pool["State"] = json!("delete-in-progress")] {
-        let result = bent(&|pools, _| bend(item(pools, "IpamPoolId", PARTNERS_V6)));
-        assert!(planning(&result).get("ipv6").is_none());
-        let left = result.ledger.entries.iter().find(|entry| entry.resource.id == PARTNERS_V6).unwrap();
+    let assert_misfit = |result: &ScanResult| {
+        let left = result.ledger.entries.iter().find(|entry| entry.resource.id == BILLING_V6).unwrap();
         assert!(matches!(left.disposition, Disposition::Misfit { .. }), "{left:?}");
-    }
+    };
+    let result = bent(&|pools, _| {
+        item(pools, "IpamPoolId", BILLING_V6).as_object_mut().unwrap().remove("AwsService");
+    });
+    assert!(planning(&result).get("ipv6").is_none());
+    assert_misfit(&result);
+    // What a pool on its way out gave is not read, so the network has to list
+    // its subnets, and a list names no pool.
+    let result = bent(&|pools, _| item(pools, "IpamPoolId", BILLING_V6)["State"] = json!("delete-in-progress"));
+    let billing = &own_network(&result, "billing").document["spec"];
+    assert!(billing["subnets"].is_array() && billing["ipam"].get("resourcePlanning").is_none(), "{billing}");
+    assert_misfit(&result);
 }
 
 #[test]
 fn planning_pools_stay_in_the_ipam_when_not_every_subnet_is_from_them() {
     let mut aws = synth::acme();
-    // Nothing says the one subnet of "partners" got its range from the pool,
+    // Nothing says the one subnet of "billing" got its range from the pool,
     // so its network lists it, and a list names no pool.
-    aws.answer(allocations_of(PARTNERS_V4), json!({ "IpamPoolAllocations": [] }));
+    aws.answer(allocations_of(BILLING_V4), json!({ "IpamPoolAllocations": [] }));
     let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
     clean(&result);
-    let partners = &own_network(&result, "partners").document["spec"];
-    assert!(partners["subnets"].is_array() && partners["ipam"].get("resourcePlanning").is_none(), "{partners}");
-    assert_eq!(held_by(&result, PARTNERS_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"));
-    assert_eq!(held_by(&result, PARTNERS_V6), ("Foundation/acme", "spec.ipam.pools.ipv6.gua"));
+    let billing = &own_network(&result, "billing").document["spec"];
+    assert!(billing["subnets"].is_array() && billing["ipam"].get("resourcePlanning").is_none(), "{billing}");
+    assert_eq!(held_by(&result, BILLING_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"));
+    assert_eq!(held_by(&result, BILLING_V6), ("Foundation/acme", "spec.ipam.pools.ipv6.gua"));
 
     // From the pool the VPC's own range is from: a layout says so, and a
     // planning pool next to it would take that pool's place.
@@ -2137,30 +2185,30 @@ fn planning_pools_stay_in_the_ipam_when_not_every_subnet_is_from_them() {
     aws.answer(allocations_of(USE1), gave);
     let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
     clean(&result);
-    let partners = &own_network(&result, "partners").document["spec"];
-    assert_eq!(partners["subnetLayout"]["ipv4PoolId"], USE1);
-    let planning = &partners["ipam"]["resourcePlanning"];
+    let billing = network(&result, "billing");
+    assert_eq!(billing["subnetLayout"]["ipv4PoolId"], USE1);
+    let planning = &billing["ipam"]["resourcePlanning"];
     assert!(planning.get("ipv4").is_none() && planning.get("ipv6").is_some(), "{planning}");
-    assert_eq!(held_by(&result, PARTNERS_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"));
+    assert_eq!(held_by(&result, BILLING_V4), ("Foundation/acme", "spec.ipam.pools.ipv4"));
 }
 
 #[test]
 fn a_vpc_with_no_subnets_yet_holds_its_planning_pool_unless_that_is_going() {
     let mut site = Site::new(NETWORK, REGION);
-    site.listed("0a440004", "partners", "10.6.0.0/16", &[], false);
+    site.listed("0a440004", "billing", "10.6.0.0/16", &[], false);
     let mut aws = synth::acme();
     site.install(&mut aws);
     let at = AwsCall::new("ec2", "describe-ipam-pools").account(NETWORK).region(REGION);
     let mut pools = aws.call(&at).unwrap();
     for (state, held) in [("create-complete", true), ("delete-in-progress", false)] {
-        item(pools["IpamPools"].as_array_mut().unwrap(), "IpamPoolId", PARTNERS_V4)["State"] = json!(state);
+        item(pools["IpamPools"].as_array_mut().unwrap(), "IpamPoolId", BILLING_V4)["State"] = json!(state);
         aws.answer(at.clone(), pools.clone());
         let result = scan(&aws, &only(&["ipam", "network"], &[REGION])).unwrap();
         clean(&result);
-        let partners = network(&result, "partners");
-        assert_eq!(partners["ipam"]["ipv4"], json!({ "poolRef": "use1", "netmaskLength": 16 }));
-        let planning = partners["ipam"].get("resourcePlanning");
-        assert_eq!(planning.is_some_and(|planning| planning["ipv4"]["externalName"] == PARTNERS_V4), held, "{state}");
+        let billing = network(&result, "billing");
+        assert_eq!(billing["ipam"]["ipv4"], json!({ "poolRef": "use1", "netmaskLength": 16 }));
+        let planning = billing["ipam"].get("resourcePlanning");
+        assert_eq!(planning.is_some_and(|planning| planning["ipv4"]["externalName"] == BILLING_V4), held, "{state}");
     }
 }
 
@@ -3080,9 +3128,12 @@ fn demo_networks_are_adopted_or_explained() {
         row("core", Some("network"), "us-east-1", "None"),
         row("core-440001", Some("network"), "eu-west-1", "SingleAz"),
         row("checkout", Some("storefront-staging"), "us-east-1", "None"),
+        row("edge", Some("network"), "us-east-1", "None"),
+        row("billing", Some("network"), "us-east-1", "None"),
         row("storefront-prod", Some("storefront-prod"), "us-east-1", "HighlyAvailable"),
         row("data-prod", Some("data-prod"), "us-east-1", "SingleAz"),
         row("storefront-staging-eu", Some("storefront-staging"), "eu-west-1", "SingleAz"),
+        row("legacy-app", Some("legacy-app"), "us-east-1", "SingleAz"),
     ];
     let mut found = summary.clone();
     found.sort();
@@ -3218,7 +3269,7 @@ fn demo_networks_are_adopted_or_explained() {
     let data = network(&result, "data-prod");
     assert_eq!(data["subnetLayout"]["forProvider"]["public-a"]["assignIpv6AddressOnCreation"], false);
     assert_eq!(data["subnetLayout"]["forProvider"]["public-b"]["assignIpv6AddressOnCreation"], true);
-    // Its flow log was made by log group name; the stream one is left out.
+    // Its flow log was made by log group name; the other one is left out.
     assert_eq!(
         data["flowLogs"]["config"],
         json!({
@@ -3229,6 +3280,26 @@ fn demo_networks_are_adopted_or_explained() {
         })
     );
     assert_eq!(data["flowLogs"]["forProvider"], json!({ "tags": { "Name": "data-prod-flow-logs" } }));
+    // One to a delivery stream in the Log Archive account.
+    assert_eq!(
+        network(&result, "core-440001")["flowLogs"],
+        json!({
+            "enabled": true,
+            "externalName": "fl-0e440001",
+            "managementPolicies": ["Observe"],
+            "config": {
+                "logDestinationArn": "arn:aws:firehose:eu-west-1:222222222222:deliverystream/flow-logs",
+                "trafficType": "ALL",
+            },
+            "forProvider": {
+                "logDestinationType": "kinesis-data-firehose",
+                "iamRoleArn": "arn:aws:iam::444444444444:role/flow-logs-out",
+                "deliverCrossAccountRole": "arn:aws:iam::222222222222:role/flow-logs-in",
+                "maxAggregationInterval": 60,
+                "tags": { "Name": "core-to-log-archive" },
+            },
+        })
+    );
     // The attachment to the transit gateway, in the three private subnets.
     assert_eq!(
         network(&result, "core")["transitGateway"],
@@ -3247,11 +3318,11 @@ fn demo_networks_are_adopted_or_explained() {
             },
         })
     );
-    for id in ["tgw-attach-0a440001", "fl-0a770001", "fl-0e330001"] {
+    for id in ["tgw-attach-0a440001", "fl-0a770001", "fl-0e330001", "fl-0e440001"] {
         assert_eq!(adopted_by(&result, id), "Foundation/acme", "{id}");
     }
 
-    // What only a Network of its own can say.
+    // What only a list of subnets says is a Network of its own.
     let mut own: Vec<(&str, &str)> = standalone(&result)
         .into_iter()
         .map(|manifest| {
@@ -3264,8 +3335,6 @@ fn demo_networks_are_adopted_or_explained() {
         [
             ("networks/data-prod/eu-west-1/analytics.yaml", "data-prod"),
             ("networks/dev/us-east-1/dev.yaml", "dev"),
-            ("networks/network/us-east-1/edge.yaml", "network"),
-            ("networks/network/us-east-1/partners.yaml", "network"),
             ("networks/shared-services/us-east-1/shared.yaml", "shared-services"),
         ]
     );
@@ -3336,9 +3405,8 @@ fn demo_networks_are_adopted_or_explained() {
             other => panic!("{} is {other:?}", entry.resource.id),
         }
     }
-    // The layout, with an IPv6 range from a public pool, which the Foundation
-    // has no way to ask for.
-    let edge = &own_network(&result, "edge").document["spec"];
+    // The layout, with an IPv6 range from a public pool.
+    let edge = network(&result, "edge");
     assert_eq!(
         edge["ipam"],
         json!({ "ipv6Gua": { "enabled": true, "poolId": "ipam-pool-0a1b2c3d4e5f6a7b4", "netmaskLength": 56 } })
@@ -3350,7 +3418,7 @@ fn demo_networks_are_adopted_or_explained() {
     assert_eq!(edge["subnetLayout"]["availabilityZones"], json!(["a", "b"]));
     assert_eq!(edge["subnetLayout"]["externalNames"]["private-b"], "subnet-0a440003prib");
     assert!(edge.get("subnets").is_none());
-    assert_eq!(adopted_at(&result, "eigw-0a440003"), "spec.egressOnlyInternetGateway.externalName");
+    assert_eq!(adopted_at(&result, "eigw-0a440003"), "spec.networks[edge].egressOnlyInternetGateway.externalName");
     // A second public subnet in zone a, which the attachment is in: named as
     // the list names it.
     let dev = &own_network(&result, "dev").document["spec"];
@@ -3403,14 +3471,14 @@ fn demo_networks_are_adopted_or_explained() {
                 .map(|manifest| manifest.document["spec"]["vpc"]["externalName"].as_str().unwrap().to_string()),
         )
         .collect();
-    assert_eq!(written.len(), 15);
+    assert_eq!(written.len(), 16);
     written.sort();
     written.dedup();
-    assert_eq!(written.len(), 15);
+    assert_eq!(written.len(), 16);
 
     for (vpc, wanted) in [
         ("vpc-0e990001", "share route table rtb-0e990001pria"),
-        ("vpc-0a130001", "is in account 131313131313, which is not one of the Foundation's accounts"),
+        ("vpc-0a150001", "is in account 151515151515, which is not one of the Foundation's accounts"),
     ] {
         let reason = misfit(&result, vpc);
         assert!(reason.contains(wanted), "{vpc}: {reason}");
@@ -3418,7 +3486,7 @@ fn demo_networks_are_adopted_or_explained() {
     for (id, wanted) in [
         ("rtb-0e880001old", "no subnet uses this route table"),
         ("vpce-0a770001s3", "has no VPC endpoints"),
-        ("fl-0a770001stream", "delivers to \"kinesis-data-firehose\""),
+        ("fl-0a770001stream", "a second flow log of VPC vpc-0a770001"),
         ("vpc-cidr-assoc-0a440001second", "a second IPv4 range (100.64.0.0/16)"),
         ("rtb-0a440001prib/10.0.0.0/8", "sends 10.0.0.0/8 to tgw-0a440001"),
     ] {
@@ -3435,10 +3503,10 @@ fn demo_networks_are_adopted_or_explained() {
     );
 
     // Adopted: tools 20, log-archive 18, audit-private 8, platform 21, core 19,
-    // core (eu) 15, storefront-prod 24, data-prod 22, staging 15, checkout 8;
-    // and on their own analytics 14, dev 23, edge 14, shared 21, partners 5.
-    // Planning pools are the IPAM domain's to count.
-    assert_eq!(counts(&result), (247, 41, 31));
+    // core (eu) 16, storefront-prod 24, data-prod 22, staging 15, edge 14,
+    // legacy-app 20, checkout 8, billing 5; and on their own analytics 14,
+    // dev 23, shared 21. Planning pools are the IPAM domain's to count.
+    assert_eq!(counts(&result), (268, 22, 32));
 }
 
 #[test]
@@ -3454,8 +3522,8 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     assert!(networks(&result).iter().all(|network| network.get("ipam").is_none()));
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
     // "platform" with its 20 pieces, "edge" with its 13, "checkout" with its
-    // 7 and "partners" with its 4 are misfits now.
-    assert_eq!(counts(&result), (199, 89, 31));
+    // 7 and "billing" with its 4 are misfits now.
+    assert_eq!(counts(&result), (220, 70, 32));
 }
 
 #[test]
@@ -3470,8 +3538,8 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (247, 41, 31));
-    assert_eq!(standalone(&replayed).len(), 5);
+    assert_eq!(counts(&replayed), (268, 22, 32));
+    assert_eq!(standalone(&replayed).len(), 3);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();
     assert!(inventory["network"]["regions"].is_array());

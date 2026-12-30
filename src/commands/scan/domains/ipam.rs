@@ -1518,6 +1518,7 @@ pub fn demo(aws: &mut MemoryAws) {
     const SHARED: &str = "555555555555";
     const DEV: &str = "999999999999";
     const LEGACY: &str = "131313131313";
+    const PARTNER: &str = "151515151515";
     for account in [
         "111111111111",
         "222222222222",
@@ -1530,6 +1531,7 @@ pub fn demo(aws: &mut MemoryAws) {
         DEV,
         "121212121212",
         LEGACY,
+        PARTNER,
     ] {
         for region in DEMO_REGIONS {
             quiet(aws, account, region);
@@ -1709,7 +1711,7 @@ pub fn demo(aws: &mut MemoryAws) {
                 Vec::new(),
             ),
             // Planning pools of a VPC in another account (checkout), of one
-            // whose IPv6 range is public (partners), and of one outside the
+            // whose IPv6 range is public (billing), and of one outside the
             // IPAM's home region, whose subnets are not from it (core).
             planning(
                 "6",
@@ -1834,13 +1836,13 @@ pub fn demo(aws: &mut MemoryAws) {
     );
     install_shares(
         aws,
-        LEGACY,
+        PARTNER,
         "us-east-1",
         &[DemoShare {
-            name: "legacy-subnets",
+            name: "partner-subnets",
             id: "9f8e7d6c-5b4a-4f3e-9d2c-1b0a9f8e7d6c",
             status: "ACTIVE",
-            resources: &["arn:aws:ec2:us-east-1:131313131313:subnet/subnet-0f1e2d3c4b5a69788"],
+            resources: &["arn:aws:ec2:us-east-1:151515151515:subnet/subnet-0f1e2d3c4b5a69788"],
             principals: &["666666666666"],
             ..Default::default()
         }],
@@ -2300,7 +2302,7 @@ mod tests {
         );
         assert_eq!(
             adopted_by(&result, "ipam-pool-0a1b2c3d4e5f6a7b9"),
-            ("Network/partners", "spec.ipam.resourcePlanning.ipv6.externalName")
+            ("Foundation/acme", "spec.networks[billing].ipam.resourcePlanning.ipv6.externalName")
         );
 
         // The pool the package cannot hold, and the share of it that it can.
@@ -2335,14 +2337,14 @@ mod tests {
         assert_misfit(&result, &format!("{ca},arn:aws:iam::777777777777:role/cert-issuer"), "Its share is adopted without it");
 
         // In an account the Foundation does not hold, with what is in it.
-        let legacy = "arn:aws:ram:us-east-1:131313131313:resource-share/9f8e7d6c-5b4a-4f3e-9d2c-1b0a9f8e7d6c";
-        assert_misfit(&result, legacy, "not one of the Foundation's accounts");
+        let partner = "arn:aws:ram:us-east-1:151515151515:resource-share/9f8e7d6c-5b4a-4f3e-9d2c-1b0a9f8e7d6c";
+        assert_misfit(&result, partner, "not one of the Foundation's accounts");
         assert_misfit(
             &result,
-            &format!("{legacy},arn:aws:ec2:us-east-1:131313131313:subnet/subnet-0f1e2d3c4b5a69788"),
-            "its share legacy-subnets is not adopted",
+            &format!("{partner},arn:aws:ec2:us-east-1:151515151515:subnet/subnet-0f1e2d3c4b5a69788"),
+            "its share partner-subnets is not adopted",
         );
-        assert_misfit(&result, &format!("{legacy},666666666666"), "its share legacy-subnets is not adopted");
+        assert_misfit(&result, &format!("{partner},666666666666"), "its share partner-subnets is not adopted");
         assert_out_of_scope(
             &result,
             "arn:aws:ram:eu-west-1:444444444444:resource-share/1c2d3e4f-0a1b-4c2d-8e3f-4a5b6c7d8e9f",
@@ -2522,9 +2524,9 @@ mod tests {
     #[test]
     fn an_ipam_in_an_account_outside_the_foundation_is_a_misfit() {
         let mut org = OrgBuilder::new("o-test", MANAGEMENT);
-        // In a unit nested too deep to name: the organization domain leaves it out.
-        let deep = org.unit_too_deep_to_name();
-        org.account(&deep, NETWORK, "Network", "network@example.com", "ACTIVE");
+        // AWS gave no e-mail address for it: the organization domain leaves it out.
+        let root = org.root();
+        org.account(&root, NETWORK, "Network", "", "ACTIVE");
         let mut aws = org.build();
         quiet(&mut aws, MANAGEMENT, "us-east-1");
         install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);

@@ -242,6 +242,9 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`"))?;
             account_profiles.insert(account.to_string(), profile.to_string());
         }
+        if let Some(root) = &args.record {
+            aws::record_member_role(root, args.member_role.as_deref())?;
+        }
         let live = LiveAws::new(LiveAwsConfig {
             profile: args.profile.clone(),
             account_profiles,
@@ -250,11 +253,6 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         });
         scan_with(&live, &options, concurrency)?
     };
-
-    // Only a live scan has a role it read the member accounts through.
-    if let Some(note) = domains::organization::member_role_note(args.member_role.as_deref(), &result.inventory.organization) {
-        result.notes.insert(0, note);
-    }
 
     if let Some(checker) = &checker {
         log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
@@ -405,7 +403,9 @@ pub(crate) fn scan_with(
     }
     manifests.extend(out.manifests);
 
-    let mut notes: Vec<String> = domains::organization::access_role_note(&inventory.organization).into_iter().collect();
+    let mut notes: Vec<String> = domains::organization::member_role_note(&inventory.organization).into_iter().collect();
+    notes.extend(domains::organization::own_role_note(&inventory.organization));
+    notes.extend(domains::organization::access_role_note(&inventory.organization));
     notes.extend(cluster::limits::notes(&out.ledger));
     Ok(ScanResult {
         inventory,

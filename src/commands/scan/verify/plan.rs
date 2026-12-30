@@ -912,6 +912,7 @@ impl PlanReport {
 - **Identifiers.** How the provider finds each kind (its external name, the object's name, or its own fields) is read from {source}.\n\
 - **References.** A field set through a `*Ref` or `*Selector` is resolved within the resources this plan rendered, to what the provider's resolver would copy.\n\
 - **Policy documents** are compared by meaning, as the provider's diff suppression does (hashicorp/awspolicyequivalence v1.8.0): whitespace, key order, statement order, a single value or a list of one, the letter case of `Effect`, and an account id or that account's root ARN as a principal make no difference. Which fields are policy documents is declared per kind.\n\
+- **Other JSON documents** (an organization policy's `content`) are compared as JSON, as the provider's diff suppression does (`verify.SuppressEquivalentJSONDiffs`): whitespace and the order of an object's keys make no difference, anything else does.\n\
 - **Parameters AWS never returns** are not compared: the provider starts an import from the spec's parameters and reads back only what AWS returns, so it plans nothing for them. They are listed below with the value the package sets.\n\
 - {openid_url}\n\
 - **The provider's own tags** ({tags}) are ignored on both sides of every tag comparison: the provider writes them, no composition does. What happens to them is stated below.\n\

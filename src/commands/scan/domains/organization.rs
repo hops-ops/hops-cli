@@ -1,7 +1,7 @@
 //! AWS Organizations: the organization, its organizational units, accounts,
 //! delegated administrators and policies, mapped onto
-//! `Foundation.spec.organization`, `.organizationalUnits`, `.accounts` and
-//! `.delegatedAdministrators`.
+//! `Foundation.spec.organization`, `.organizationalUnits`, `.accounts`,
+//! `.delegatedAdministrators` and `.policies`.
 //!
 //! An import states what AWS has, so that the packages render exactly that
 //! (`xrs/aws/foundation`, `xrs/aws/organization`, `xrs/aws/account`; the
@@ -15,9 +15,52 @@
 //!   ("Sandbox Area" is `Sandbox-Area`);
 //! - an account: `name` is a key (a Kubernetes name), `forProvider.name` its
 //!   name in AWS, `forProvider.tags` its tags. With no `ou` it sits directly
-//!   under the root;
+//!   under the root. `roleName` only where it has a role of its own (below);
 //! - a delegated administrator: `account` names an account of the
-//!   Foundation, `accountId` any other.
+//!   Foundation, `accountId` any other;
+//! - a policy the organization's owner wrote, of any type enabled on the
+//!   root: `name` is a key, `forProvider.name` its name in AWS, `type` its
+//!   type, `content` its document as AWS returned it (the provider compares
+//!   it as JSON, so nothing is gained by rewriting it), `forProvider.
+//!   description` when it has one, `forProvider.tags` its tags. Under
+//!   `attachments`, each thing it is attached to, once: the root, a unit of
+//!   the Foundation by its path, an account of the Foundation by its key,
+//!   and anything else by its id (`targetIds`: the management account, an
+//!   account or unit the Foundation does not hold). The Organization
+//!   package fails as a whole on an attachment that names a unit or an
+//!   account it does not declare, so only declared ones are named, and an
+//!   id is written only in the form the package takes. Nothing is written
+//!   under an account's `policyAttachments` (the Account package's own way
+//!   to attach a policy, which the Foundation does not pass on): a pair is
+//!   never stated twice.
+//!
+//! A unit nested too deep to be written under its path. The Organization
+//! package names a unit `ou-<path, lowercased, "/" as "-">`, and the Usage
+//! that orders its deletion `delete-<unit>-before-<parent>`; a Kubernetes
+//! name holds 253 characters. A unit for which even its id as the last key
+//! gives a longer name is written as if it sat directly under the root:
+//! - its `path` is its id alone, and `forProvider.name` and
+//!   `forProvider.parentId` state what the package would read from a path.
+//!   It lets `forProvider` overwrite both
+//!   (`organization/functions/render/200-organizational-units.yaml.gotmpl:33-36`);
+//! - all else that refers to a unit does so by its path, so by this one: the
+//!   units below it (`<id>/<name>`; the package looks their parent up by
+//!   path and takes the id it observed), `accounts[].ou`,
+//!   `policies[].attachments.organizationalUnits`, and the package's own
+//!   `status.organizationalUnits`. Delegated administrators name accounts,
+//!   never units;
+//! - only such a unit. One that fits under its parent's path stays there;
+//! - the key is the same in every scan: AWS never changes a unit's id.
+//!   Whether it is needed depends on the names above the unit and on the
+//!   Foundation's, so renaming one of those can move the unit to or from its
+//!   own key, as it changes the path of every unit below the renamed one;
+//! - no two units get one path: AWS gives an id once. Should another unit be
+//!   *named* like this one's id, that one keeps the path, and this one is
+//!   written with its name in front of its id;
+//! - to the package the unit is under the root. So its Usage holds back the
+//!   deletion of the Organization, and nothing in the cluster holds back that
+//!   of the unit it is really in. AWS does: it deletes no unit that still
+//!   has one in it.
 //!
 //! What is never written:
 //! - a value the scan did not read. Tags that could not be read are left
@@ -29,14 +72,24 @@
 //!   [`PROVIDER_TAGS`] to the provider.
 //!
 //! What does not fit:
-//! - a unit nested so deep, under names so long, that the Organization
-//!   package would give a Kubernetes object a name of more than 253
-//!   characters: it names a unit `ou-<path, lowercased, "/" as "-">`, and
-//!   the Usage that orders its deletion `delete-<unit>-before-<parent>`.
-//!   And everything below such a unit;
-//! - an organization with no unit, member account or delegated
-//!   administrator: the Foundation renders an Organization only to hold one;
-//! - policies and what they are attached to: Hops has no resource for them.
+//! - an account AWS lists without an e-mail address, which the package
+//!   requires;
+//! - a unit, when the Foundation's own name is so long that no Usage can be
+//!   named after both, and the accounts in it;
+//! - a policy whose content could not be read (a policy cannot be written
+//!   without it), and with it what it is attached to;
+//! - an attachment the Organization package could not name: it names each
+//!   `attach-<policy key>-to-<target>` and a Usage after both, and two may
+//!   not share a name nor one be longer than 253 characters.
+//!
+//! What is out of scope:
+//! - a policy AWS manages (`FullAWSAccess`): AWS makes it with the policy
+//!   type and attaches it to everything by default, nobody can change it,
+//!   and Terraform refuses to import it
+//!   (`internal/service/organizations/policy.go:217-219`). Where it is
+//!   attached is not read;
+//! - policies of a type that is not enabled on the root are not read: they
+//!   can be attached to nothing.
 //!
 //! The management account is not an `Account`: the Foundation reaches it
 //! through its own provider config.
@@ -48,10 +101,38 @@
 //! config only in its own namespace, so `memberAccountsProviderConfigs`
 //! states the namespace of the generated files (the package's own choice is
 //! `default`), and `kubernetesProviderConfigRef` the provider config they
-//! are made through. Not stated: `memberAccountsProviderConfigs.
-//! managementPolicies`, which the package sets to `["*"]`: the Foundation
-//! has to create these provider configs, and that writes to the cluster,
-//! not to AWS.
+//! are made through. `memberAccountsProviderConfigs.roleName` states the
+//! role each of them assumes in its account, always: a stated value cannot
+//! drift from a default that changes. It is the role the scan itself read
+//! the member accounts through (`--member-role`), because that is the only
+//! evidence there is: nothing in AWS says which role a control plane is
+//! meant to use, and that this one could be assumed and could read shows
+//! neither that it trusts the control plane nor that it can change
+//! anything. A scan that was given no role states [`ACCESS_ROLE`]. The scan
+//! asks each member account whether it has the role, and the report notes
+//! the ones that do not.
+//!
+//! An account can be read another way: through a profile of its own
+//! (`--account-profile`). A profile's name says nothing of a role, but AWS
+//! says who it signs in as (`sts get-caller-identity` in that account). Where
+//! that is a session of a role, the account does not have the role stated for
+//! all, and the role is one a provider config could assume, the scan states
+//! it in `accounts[].roleName`, with its path, which only IAM knows. That is
+//! the same evidence as above, and as weak. In every other case nothing is
+//! stated for the account, and its provider config tries the role stated for
+//! all: when that role is there too, when the scan signed in as a user or
+//! through IAM Identity Center (whose roles let in nobody else), and when IAM
+//! could not be asked. The README names each account for which no role is
+//! known.
+//!
+//! Not stated:
+//! - `memberAccountsProviderConfigs.managementPolicies`, which the package
+//!   sets to `["*"]`: the Foundation has to create these provider configs,
+//!   and that writes to the cluster, not to AWS;
+//! - `memberAccountsProviderConfigs.credentials`, which the package sets to
+//!   `{source: PodIdentity}`: where the control plane will run, and so
+//!   where its credentials come from, is nothing a scan of AWS can see. The
+//!   README says so.
 //!
 //! Assumptions:
 //! - an organization has one root (AWS allows no more);
@@ -64,7 +145,7 @@
 //!   after the account's key.
 
 use crate::commands::scan::aws::{AwsCall, AwsError};
-use crate::commands::scan::core::{dns_label, observe_only, Ctx, MapCtx, Resource};
+use crate::commands::scan::core::{dns_label, observe_only, Ctx, MapCtx, Names, Resource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,13 +162,15 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("organizations", "list-delegated-administrators"),
     ("organizations", "list-delegated-services-for-account"),
     ("organizations", "list-policies"),
+    ("organizations", "describe-policy"),
     ("organizations", "list-targets-for-policy"),
     ("iam", "get-role"),
 ];
 
-/// The role the Foundation's provider config for a member account assumes.
-/// The package has no other choice
-/// (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:45`).
+/// The role the Foundation's provider config for a member account assumes
+/// unless `memberAccountsProviderConfigs.roleName` names another
+/// (`foundation/functions/render/000-state-init.yaml.gotmpl:145`): the one
+/// AWS makes in an account it creates.
 pub const ACCESS_ROLE: &str = "OrganizationAccountAccessRole";
 
 /// The Kubernetes provider config the Foundation makes the member accounts'
@@ -135,6 +218,10 @@ pub struct Inventory {
     pub delegated_admins: Vec<DelegatedAdmin>,
     /// Policies of every type enabled on the root, sorted by type and id.
     pub policies: Vec<Policy>,
+    /// The role the scan read the member accounts through, when it was
+    /// given one (`--member-role`).
+    #[serde(default)]
+    pub member_role: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,9 +254,15 @@ pub struct Account {
     /// Every tag, as AWS has them. `None` when they could not be read, and
     /// for an account no import is written for (they are not read).
     pub tags: Option<Tags>,
-    /// Whether the account has the role [`ACCESS_ROLE`]. `None` when that
-    /// could not be read, and for an account no import is written for.
+    /// Whether the account has the role its provider config will assume
+    /// ([`Inventory::assumed_role`]). `None` when that could not be read,
+    /// and for an account no import is written for.
     pub access_role: Option<bool>,
+    /// The role to state for this account alone, with its path: the one the
+    /// scan read it through, where it does not have the role stated for all.
+    /// `None` for every other account, and when no such role is known.
+    #[serde(default)]
+    pub own_role: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -185,6 +278,18 @@ pub struct Policy {
     /// `SERVICE_CONTROL_POLICY`, `TAG_POLICY`, ...
     pub kind: String,
     pub aws_managed: bool,
+    #[serde(default)]
+    pub arn: String,
+    /// Empty when it has none.
+    #[serde(default)]
+    pub description: String,
+    /// The document, as AWS returned it. `None` when it could not be read,
+    /// and for an AWS-managed policy, which the scan does not ask about.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Every tag, as AWS has them. `None` like `content`.
+    #[serde(default)]
+    pub tags: Option<Tags>,
     /// What it is attached to, sorted by id. `None` when that could not be
     /// read, and for an AWS-managed policy: AWS attaches `FullAWSAccess` to
     /// the root, every unit and every account, and the scan does not ask.
@@ -209,6 +314,13 @@ impl Inventory {
     /// management account.
     fn is_member(&self, account: &Account) -> bool {
         account.status == "ACTIVE" && account.id != self.management_account_id
+    }
+
+    /// The role the generated provider config of a member account assumes:
+    /// the one the scan read the member accounts through, or the one AWS
+    /// makes in an account it creates.
+    pub fn assumed_role(&self) -> &str {
+        self.member_role.as_deref().unwrap_or(ACCESS_ROLE)
     }
 }
 
@@ -241,14 +353,20 @@ fn read_tags(ctx: &Ctx, resource_id: &str) -> Option<Tags> {
     tags
 }
 
-/// Whether `account` has the role [`ACCESS_ROLE`].
-fn read_access_role(ctx: &Ctx, account: &str) -> Option<bool> {
-    let call = AwsCall::new("iam", "get-role").account(account).arg("--role-name", ACCESS_ROLE);
+/// The role called `name` in `account`, as its ARN ends: with its path, if
+/// it has one. `Some(None)` when there is no such role, `None` when that
+/// could not be read.
+fn read_role(ctx: &Ctx, account: &str, name: &str) -> Option<Option<String>> {
+    let call = AwsCall::new("iam", "get-role").account(account).arg("--role-name", name);
     match ctx.try_read(&call) {
         // An answer without a role is no answer AWS gives: not known.
-        Ok(answer) => answer["Role"].is_object().then_some(true),
+        Ok(answer) => {
+            let role = &answer["Role"];
+            let (path, name) = (role["Path"].as_str().unwrap_or_default(), role["RoleName"].as_str()?);
+            Some(Some(format!("{path}{name}").trim_start_matches('/').to_string()))
+        }
         // "There is no such role" is an answer, not a failed read.
-        Err(error) if error.code == "NoSuchEntity" => Some(false),
+        Err(error) if error.code == "NoSuchEntity" => Some(None),
         Err(error) => {
             ctx.note_unread(&call, &error);
             None
@@ -256,7 +374,47 @@ fn read_access_role(ctx: &Ctx, account: &str) -> Option<bool> {
     }
 }
 
-/// The policies of one type, each with what it is attached to.
+/// Whether `account` has the role `stated` (given as its ARN ends, with its
+/// path if it has one), and the role to state for this account instead:
+/// `Account::access_role` and `Account::own_role`.
+fn read_way_in(ctx: &Ctx, account: &str, stated: &str) -> (Option<bool>, Option<String>) {
+    let stated = stated.rsplit('/').next().unwrap_or(stated);
+    // Who the scan is in the account: a session of the member role, or
+    // whatever the account's own profile signs in as. Not noted when it
+    // fails: that the account cannot be read, every other read there says.
+    let call = AwsCall::new("sts", "get-caller-identity").account(account);
+    let identity = ctx.try_read(&call).unwrap_or_default();
+    if let Some(other) = identity["Account"].as_str().filter(|other| *other != account) {
+        let error = AwsError::new(
+            "UnexpectedAnswer",
+            format!("the credentials given for account {account} are for account {other}: all that was read as {account}'s is {other}'s"),
+        );
+        ctx.note_unread(&call, &error);
+        return (None, None);
+    }
+    // arn:aws:sts::<account>:assumed-role/<name, without the path>/<session>
+    let session_of = identity["Arn"]
+        .as_str()
+        .and_then(|arn| arn.split_once(":assumed-role/"))
+        .and_then(|(_, session)| session.split('/').next());
+    if session_of == Some(stated) {
+        return (Some(true), None);
+    }
+    let Some(found) = read_role(ctx, account, stated) else {
+        return (None, None);
+    };
+    let own = match session_of {
+        // A role IAM Identity Center made lets in only the people it signs in.
+        Some(name) if found.is_none() => {
+            read_role(ctx, account, name).flatten().filter(|role| !role.starts_with("aws-reserved/"))
+        }
+        _ => None,
+    };
+    (Some(found.is_some()), own)
+}
+
+/// The policies of one type. Each one that is not AWS's own with its
+/// document, its tags and what it is attached to.
 fn read_policies(ctx: &Ctx, kind: String) -> Vec<Policy> {
     let listed = ctx.read(AwsCall::new("organizations", "list-policies").arg("--filter", &kind));
     let listed: Vec<Policy> = items(&listed, "Policies")
@@ -266,11 +424,24 @@ fn read_policies(ctx: &Ctx, kind: String) -> Vec<Policy> {
             name: text(policy, "Name"),
             kind: kind.clone(),
             aws_managed: policy["AwsManaged"].as_bool().unwrap_or(false),
+            arn: text(policy, "Arn"),
+            description: text(policy, "Description"),
+            content: None,
+            tags: None,
             targets: None,
         })
         .collect();
     ctx.for_each_parallel(listed, |ctx, mut policy| {
         if !policy.aws_managed {
+            let describe = AwsCall::new("organizations", "describe-policy").arg("--policy-id", &policy.id);
+            if let Some(answer) = ctx.read(describe.clone()) {
+                policy.content = answer["Policy"]["Content"].as_str().map(str::to_string);
+                if policy.content.is_none() {
+                    let error = AwsError::new("UnexpectedAnswer", "the answer has no Policy with its Content");
+                    ctx.note_unread(&describe, &error);
+                }
+            }
+            policy.tags = read_tags(ctx, &policy.id);
             let call = AwsCall::new("organizations", "list-targets-for-policy").arg("--policy-id", &policy.id);
             policy.targets = ctx.read(call).map(|answer| {
                 let mut targets: Vec<Target> = items(&Some(answer), "Targets")
@@ -303,6 +474,7 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         }
     };
     inventory.present = true;
+    inventory.member_role = ctx.member_role().map(str::to_string);
     inventory.id = text(&organization, "Id");
     inventory.feature_set = text(&organization, "FeatureSet");
     inventory.management_account_id = text(&organization, "MasterAccountId");
@@ -359,6 +531,7 @@ pub fn collect(ctx: &Ctx) -> Inventory {
                     parent_id: parent_id.clone(),
                     tags: None,
                     access_role: None,
+                    own_role: None,
                 });
             }
             for unit in items(&units, "OrganizationalUnits") {
@@ -391,10 +564,11 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         .filter(|&index| inventory.is_member(&inventory.accounts[index]))
         .collect();
     let member_ids: Vec<String> = members.iter().map(|&index| inventory.accounts[index].id.clone()).collect();
-    let read = ctx.for_each_parallel(member_ids, |ctx, id| (read_tags(ctx, &id), read_access_role(ctx, &id)));
-    for (index, (tags, access_role)) in members.into_iter().zip(read) {
-        inventory.accounts[index].tags = tags;
-        inventory.accounts[index].access_role = access_role;
+    let role = inventory.assumed_role().to_string();
+    let read = ctx.for_each_parallel(member_ids, |ctx, id| (read_tags(ctx, &id), read_way_in(ctx, &id, &role)));
+    for (index, (tags, (access_role, own_role))) in members.into_iter().zip(read) {
+        let account = &mut inventory.accounts[index];
+        (account.tags, account.access_role, account.own_role) = (tags, access_role, own_role);
     }
 
     let access = ctx.read(AwsCall::new(
@@ -441,31 +615,51 @@ pub fn collect(ctx: &Ctx) -> Inventory {
 }
 
 /// What to tell the owner when the scan read the member accounts through
-/// another role (`--member-role`) than the one the generated provider
-/// configs assume. For the report's Notes.
-pub fn member_role_note(member_role: Option<&str>, org: &Inventory) -> Option<String> {
-    let role = member_role.filter(|role| *role != ACCESS_ROLE)?;
+/// another role (`--member-role`) than the one AWS makes: the generated
+/// provider configs assume it too. For the report's Notes.
+pub fn member_role_note(org: &Inventory) -> Option<String> {
+    let role = org.member_role.as_deref().filter(|role| *role != ACCESS_ROLE)?;
     org.accounts.iter().any(|account| org.is_member(account)).then(|| {
         format!(
-            "The scan read the member accounts through the role `{role}`. The ProviderConfig the Foundation creates for a member account assumes the role `{ACCESS_ROLE}` and no other, so that the scan could read an account does not show that its ProviderConfig will work."
+            "The scan read the member accounts through the role `{role}`, so the Foundation names it in `spec.memberAccountsProviderConfigs.roleName`: the ProviderConfig it creates for each member account assumes that role. That the scan could read through it does not show that it trusts the control plane, or that it can change anything. If the control plane should use another role, name that one there, or for one account in `accounts[].roleName`."
+        )
+    })
+}
+
+/// What to tell the owner about the accounts whose provider config assumes
+/// a role of its own. For the report's Notes.
+pub fn own_role_note(org: &Inventory) -> Option<String> {
+    let own: Vec<String> = org
+        .accounts
+        .iter()
+        .filter_map(|account| Some(format!("{} ({}) through `{}`", account.id, account.name, account.own_role.as_ref()?)))
+        .collect();
+    (!own.is_empty()).then(|| {
+        format!(
+            "The scan read {} of the member accounts through a role of the account's own, and found no role named `{}` there: {}. The Foundation names that role in `accounts[].roleName`, so the ProviderConfig it creates for the account assumes it. That the scan could read through it does not show that it trusts the control plane, or that it can change anything.",
+            own.len(),
+            org.assumed_role(),
+            own.join(", ")
         )
     })
 }
 
 /// What to tell the owner about the role the generated provider configs
-/// assume, when the scan saw accounts without it. For the report's Notes.
+/// assume, when the scan saw accounts without it and knows of no other
+/// there. For the report's Notes.
 pub fn access_role_note(org: &Inventory) -> Option<String> {
     let without: Vec<String> = org
         .accounts
         .iter()
-        .filter(|account| account.access_role == Some(false))
+        .filter(|account| account.access_role == Some(false) && account.own_role.is_none())
         .map(|account| format!("{} ({})", account.id, account.name))
         .collect();
     (!without.is_empty()).then(|| {
         format!(
-            "{} of the member accounts {} no role named `{ACCESS_ROLE}`: {}. The ProviderConfig the Foundation creates for a member account assumes that role and no other, so the ones for these accounts cannot work until the role exists there and trusts the management account.",
+            "{} of the member accounts {} no role named `{}`: {}. The ProviderConfig the Foundation creates for a member account assumes that role (`spec.memberAccountsProviderConfigs.roleName`), so the ones for these accounts cannot work until the role exists there and trusts the management account, or `accounts[].roleName` names a role that does.",
             without.len(),
             if without.len() == 1 { "has" } else { "have" },
+            org.assumed_role(),
             without.join(", ")
         )
     })
@@ -528,6 +722,11 @@ fn as_key(text: &str) -> String {
 /// ([`longest_object_name`]). Where the key is not the name, the name is
 /// stated in `forProvider.name`.
 ///
+/// A unit with no such key under its parent's path is written as if it sat
+/// directly under the root: its path is its id as a key, alone (or with the
+/// name in front, should that be another unit's). The map then states its
+/// parent. What is below it is written below that path.
+///
 /// Keys are given out to units whose whole path is plain names first, then
 /// nearer the root first, then in id order. So which of two units keeps a
 /// contested key depends on the units alone, and a unit with a plain path
@@ -555,33 +754,31 @@ fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, R
     let mut taken = BTreeSet::new();
     let mut paths: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     for (_, unit) in order {
-        // (the parent's path with its `/`, what this unit is deleted before)
-        let (parent, before) = match paths.get(unit.parent_id.as_str()) {
-            _ if is_root(&unit.parent_id) => (String::new(), organization.to_string()),
-            Some(Ok(parent)) => (format!("{parent}/"), unit_resource_name(parent)),
-            _ => {
-                paths.insert(&unit.id, Err("its parent organizational unit does not fit".to_string()));
-                continue;
-            }
-        };
         let (name, id) = (as_key(&unit.name), as_key(&unit.id));
         let both = if name.is_empty() || id.is_empty() { String::new() } else { format!("{name}-{id}") };
-        let candidates: Vec<String> = [name, both, id]
-            .into_iter()
-            .filter(|key| !key.is_empty())
-            .map(|key| format!("{parent}{key}"))
-            .collect();
-        let length = |path: &String| longest_object_name(&unit_resource_name(path), &before);
+        // (path, what the package deletes the unit before), best first.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some(Ok(parent)) = paths.get(unit.parent_id.as_str()) {
+            let before = unit_resource_name(parent);
+            candidates.extend([&name, &both, &id].map(|key| (format!("{parent}/{key}"), before.clone())));
+        } else if is_root(&unit.parent_id) {
+            candidates.push((name.clone(), organization.to_string()));
+            candidates.push((both.clone(), organization.to_string()));
+        }
+        candidates.extend([id, both].map(|key| (key, organization.to_string())));
+        candidates.retain(|(path, _)| !path.is_empty() && !path.ends_with('/'));
+
+        let length = |(path, before): &(String, String)| longest_object_name(&unit_resource_name(path), before);
         let found = candidates
             .iter()
-            .find(|path| length(path) <= LONGEST_NAME && !taken.contains(&unit_resource_name(path)));
+            .find(|one| length(one) <= LONGEST_NAME && !taken.contains(&unit_resource_name(&one.0)));
         let found = match (found, candidates.iter().map(length).min()) {
-            (Some(path), _) => {
+            (Some((path, _)), _) => {
                 taken.insert(unit_resource_name(path));
                 Ok(path.clone())
             }
             (None, Some(shortest)) if shortest > LONGEST_NAME => Err(format!(
-                "it is nested too deep, under names too long, to be written: even with its id for a key, the Organization package would give a Kubernetes object for it a name of {shortest} characters, and a name holds {LONGEST_NAME}"
+                "the Foundation's name is too long for it: even with its id for a path, the Organization package would give a Kubernetes object for it a name of {shortest} characters, and a name holds {LONGEST_NAME}"
             )),
             (None, _) => Err("every key there is for it gives a resource name another organizational unit already has".to_string()),
         };
@@ -613,6 +810,37 @@ fn is_account_id(id: &str) -> bool {
     id.len() == 12 && id.chars().all(|ch| ch.is_ascii_digit())
 }
 
+/// Whether the Organization package takes `id` for a target it does not
+/// declare: `policies[].attachments.targetIds[]` of its XRD, which is
+/// `^(r-[0-9a-z]{4,32}|ou-[0-9a-z]{4,32}-[0-9a-z]{8,32}|[0-9]{12})$`.
+fn can_be_target_id(id: &str) -> bool {
+    let plain = |text: &str, least: usize| {
+        (least..=32).contains(&text.len()) && text.chars().all(|ch| ch.is_ascii_digit() || ch.is_ascii_lowercase())
+    };
+    if let Some(root) = id.strip_prefix("r-") {
+        plain(root, 4)
+    } else if let Some(unit) = id.strip_prefix("ou-") {
+        unit.split_once('-').is_some_and(|(root, own)| plain(root, 4) && plain(own, 8))
+    } else {
+        is_account_id(id)
+    }
+}
+
+/// The resource name the Organization package gives the attachment of the
+/// policy with this key to a target: `root`, a unit's resource name,
+/// `account-<key>`, or the id of a target it does not declare, lowercased
+/// (`organization/functions/render/009-state-organization-policies.yaml.gotmpl:62-86`).
+fn attachment_resource_name(policy_key: &str, target_key: &str) -> String {
+    format!("attach-{policy_key}-to-{target_key}")
+}
+
+/// The longest name the package gives an object for that attachment: the
+/// Usage that orders its deletion before its policy's
+/// (`organization/functions/render/350-policies.yaml.gotmpl:68`).
+fn longest_attachment_name(policy_key: &str, attachment: &str) -> usize {
+    format!("delete-{attachment}-before-policy-{policy_key}").len()
+}
+
 /// Where an account goes.
 enum Fate<'a> {
     OutOfScope(String),
@@ -631,11 +859,12 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
 
     // Everything that is in a member account names the provider config the
     // Foundation makes for that account, and looks for it in its own
-    // namespace, which is the Foundation's. Stated even where it is the
+    // namespace, which is the Foundation's. Each assumes the role the scan
+    // read the member accounts through. Stated even where it is the
     // package's default: a stated value does not move when a default does.
     out.foundation.insert(
         "memberAccountsProviderConfigs".to_string(),
-        json!({ "enabled": true, "namespace": out.namespace }),
+        json!({ "enabled": true, "namespace": out.namespace, "roleName": org.assumed_role() }),
     );
     // The Foundation makes those provider configs through this one.
     out.foundation.insert(
@@ -704,9 +933,6 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     } else {
         organization["awsServiceAccessPrincipals"] = json!(org.service_principals);
     }
-    let holds_something = paths.values().any(Result::is_ok)
-        || fates.iter().any(|(_, fate)| matches!(fate, Fate::Adopted(_)))
-        || org.delegated_admins.iter().any(|admin| is_account_id(&admin.account_id));
     let resource = Resource::new("organizations:organization", &org.id);
     if !unread.is_empty() {
         out.ledger.misfit(
@@ -716,12 +942,10 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 unread.join(" and ")
             ),
         );
-    } else if !holds_something {
-        out.ledger.misfit(
-            resource,
-            "it has no organizational unit, member account or delegated administrator that fits, and the Foundation renders an Organization only to hold one",
-        );
     } else {
+        // Also when it holds nothing but its management account: the
+        // Foundation renders the Organization its `externalName` states
+        // (`foundation/functions/render/000-state-init.yaml.gotmpl:94`).
         out.ledger.adopted(resource, &foundation, "spec.organization");
     }
     out.foundation.insert("organization".to_string(), organization);
@@ -736,6 +960,10 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 // The package takes the last part of the path for the name.
                 if path.rsplit('/').next() != Some(unit.name.as_str()) {
                     for_provider.insert("name".to_string(), json!(unit.name));
+                }
+                // And the root for the parent of a unit with one key for a path.
+                if !path.contains('/') && !is_root(&unit.parent_id) {
+                    for_provider.insert("parentId".to_string(), json!(unit.parent_id));
                 }
                 if let Some(tags) = &unit.tags {
                     for_provider.insert("tags".to_string(), stated_tags(tags));
@@ -775,6 +1003,9 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 if let Some(path) = unit {
                     entry["ou"] = json!(path);
                 }
+                if let Some(role) = &account.own_role {
+                    entry["roleName"] = json!(role);
+                }
                 accounts.push(entry);
                 out.ledger.adopted(resource, &foundation, "spec.accounts");
             }
@@ -812,31 +1043,100 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             .insert("delegatedAdministrators".to_string(), Value::Array(admins));
     }
 
+    // Policies. Keys in policy id order, like the accounts'.
+    let mut keys = Names::default();
+    let mut written: Vec<&Policy> = org.policies.iter().filter(|policy| !policy.aws_managed && policy.content.is_some()).collect();
+    written.sort_by(|a, b| a.id.cmp(&b.id));
+    for policy in written {
+        keys.assign(&policy.id, &policy.name, "policy");
+    }
+    let root_id = org.roots.first().map(|root| root.id.as_str());
+    // The attachment names given out, over all policies: the package
+    // refuses a name twice (`009-state-organization-policies.yaml.gotmpl:87`).
+    let mut named = BTreeSet::new();
+    let mut policies = Vec::new();
     for policy in &org.policies {
         let resource = Resource::new("organizations:policy", &policy.id).named(&policy.name);
+        // The provider's identifier of a PolicyAttachment.
+        let attachment = |target: &Target| {
+            Resource::new("organizations:policy-attachment", &format!("{}:{}", target.id, policy.id))
+                .named(&format!("{} on {}", policy.name, target.name))
+        };
         if policy.aws_managed {
             out.ledger.out_of_scope(
                 resource,
-                "AWS-managed policy: AWS creates it with the policy type and nobody can change it",
+                "AWS's own policy: AWS makes it with the policy type and attaches it by default, and nobody can change it",
             );
             continue;
         }
-        out.ledger.misfit(
-            resource,
-            "Hops has no resource for an organization policy; it stays as it is, outside the generated manifests",
-        );
-        for target in policy.targets.iter().flatten() {
-            // The provider's identifier of a PolicyAttachment.
-            let attachment = Resource::new(
-                "organizations:policy-attachment",
-                &format!("{}:{}", target.id, policy.id),
-            )
-            .named(&format!("{} on {}", policy.name, target.name));
-            let reason = match target.kind.as_str() {
-                "ACCOUNT" => "the Foundation has nowhere to state a policy attached to an account: the Account package takes policyAttachments, the Foundation and the Organization package do not pass them on",
-                _ => "Hops has no resource for a policy attached to the root or to an organizational unit",
-            };
-            out.ledger.misfit(attachment, reason);
+        let (Some(key), Some(content)) = (keys.get(&policy.id), &policy.content) else {
+            out.ledger
+                .misfit(resource, "the scan could not read its content, and a policy cannot be written without it");
+            for target in policy.targets.iter().flatten() {
+                out.ledger.misfit(attachment(target), "its policy does not fit");
+            }
+            continue;
+        };
+        let mut for_provider = json!({ "name": policy.name });
+        if !policy.description.is_empty() {
+            for_provider["description"] = json!(policy.description);
         }
+        if let Some(tags) = &policy.tags {
+            for_provider["tags"] = stated_tags(tags);
+        }
+        let mut entry = json!({
+            "name": key,
+            "externalName": policy.id,
+            "type": policy.kind,
+            "content": content,
+            "forProvider": for_provider,
+        });
+
+        let mut attachments = Map::new();
+        for target in policy.targets.iter().flatten() {
+            // By what the Foundation declares, where it declares the
+            // target, and else (or where that name will not do) by its id.
+            let declared = if root_id == Some(target.id.as_str()) {
+                Some(("root".to_string(), "root", json!(true)))
+            } else if let Some(Ok(path)) = paths.get(target.id.as_str()) {
+                Some((unit_resource_name(path), "organizationalUnits", json!(path)))
+            } else {
+                out.accounts
+                    .get(&target.id)
+                    .map(|account| (format!("account-{account}"), "accounts", json!(account)))
+            };
+            let by_id = can_be_target_id(&target.id).then(|| (target.id.to_lowercase(), "targetIds", json!(target.id)));
+            let stated = declared.into_iter().chain(by_id).find_map(|(target_key, field, value)| {
+                let name = attachment_resource_name(key, &target_key);
+                (longest_attachment_name(key, &name) <= LONGEST_NAME && named.insert(name)).then_some((field, value))
+            });
+            match stated {
+                Some(("root", value)) => {
+                    attachments.insert("root".to_string(), value);
+                    out.ledger.adopted(attachment(target), &foundation, "spec.policies");
+                }
+                Some((field, value)) => {
+                    if let Value::Array(list) = attachments.entry(field).or_insert_with(|| json!([])) {
+                        list.push(value);
+                    }
+                    out.ledger.adopted(attachment(target), &foundation, "spec.policies");
+                }
+                None => out.ledger.misfit(
+                    attachment(target),
+                    format!(
+                        "the Organization package could not name it: it names an attachment after its policy and its target, and for this one that is a name another attachment has or one of more than {LONGEST_NAME} characters, or its target is not one of the Foundation's and has an id (`{}`) the package does not take",
+                        target.id
+                    ),
+                ),
+            }
+        }
+        if !attachments.is_empty() {
+            entry["attachments"] = Value::Object(attachments);
+        }
+        policies.push(entry);
+        out.ledger.adopted(resource, &foundation, "spec.policies");
+    }
+    if !policies.is_empty() {
+        out.foundation.insert("policies".to_string(), Value::Array(policies));
     }
 }

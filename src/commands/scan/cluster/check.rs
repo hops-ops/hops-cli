@@ -1310,7 +1310,7 @@ mod tests {
             // Could write to AWS, whatever the provider observed.
             managed(ORGANIZATIONS, "Account", "audit", Some("333333333333"), json!(["Observe", "Update"]), json!({ "name": "Audit" }), Some(json!({ "id": "333333333333", "name": "Audit" }))),
             // A kind the plan check has no rules for.
-            managed(ORGANIZATIONS, "Policy", "scp", Some("p-demo"), observe.clone(), json!({ "name": "scp" }), Some(json!({ "id": "p-demo", "name": "scp" }))),
+            managed(ORGANIZATIONS, "ResourcePolicy", "delegation", Some("rp-demo"), observe.clone(), json!({ "content": "{}" }), Some(json!({ "id": "rp-demo", "content": "{}" }))),
             // Other providers' resources: a member account's provider config
             // as the Foundation composes it, and one that only reads.
             managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", None, json!(["*"]), json!({ "manifest": {
@@ -1337,7 +1337,7 @@ mod tests {
             ("ou-infrastructure", Outcome::ObserveFailed),
             ("ou-prod", Outcome::NotObserved),
             ("audit", Outcome::NotObserveOnly),
-            ("scp", Outcome::UnknownKind),
+            ("delegation", Outcome::UnknownKind),
             // Not of an AWS provider: outside AWS, whatever its policies.
             ("acme-pc-audit", Outcome::OutsideAws),
             ("acme-watch", Outcome::OutsideAws),
@@ -1387,8 +1387,8 @@ mod tests {
         let names: Vec<&str> = report.not_observe_only().map(|finding| finding.name.as_str()).collect();
         assert_eq!(names, ["audit"]);
 
-        let unknown = named(&report, "scp");
-        assert!(unknown.detail.starts_with("no plan check is registered for Policy.organizations.aws.m.upbound.io"), "{}", unknown.detail);
+        let unknown = named(&report, "delegation");
+        assert!(unknown.detail.starts_with("no plan check is registered for ResourcePolicy.organizations.aws.m.upbound.io"), "{}", unknown.detail);
         assert_eq!(unknown.live, None);
     }
 
@@ -1627,7 +1627,7 @@ mod tests {
         assert_eq!(found, [
             ("ou-workloads", "adopted-exact", "observed-with-differences"),
             ("ou-gone", "adopted-exact", "not-found"),
-            ("scp", "absent", "unknown-kind"),
+            ("delegation", "absent", "unknown-kind"),
             ("network", "adopted-exact", "absent"),
         ]);
         assert_eq!(plan.disagreements[0].what, "the plan check proved it exact; the provider observed other values for `spec.forProvider.name`");

@@ -384,9 +384,9 @@ pub fn demo(aws: &mut MemoryAws) {
     store.member("e4f8b4a8-3007-70c4-9d2e-7a9b1c3d5e07", ON_CALL, ALICE);
     store.member("e4f8b4a8-3008-70c4-9d2e-7a9b1c3d5e08", DEVELOPERS, FRANK);
 
-    // One group in four accounts, two of them outside the Foundation (the
-    // management account and Legacy App), tags, and an assignment left
-    // behind by a deleted group.
+    // One group in four accounts, one of them outside the Foundation (the
+    // management account), tags, and an assignment left behind by a deleted
+    // group.
     store
         .set("AdministratorAccess", "Full administrator access")
         .session("PT4H")

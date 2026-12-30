@@ -768,7 +768,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 42);
+        assert_eq!(adopted, 44);
     }
 
     #[test]
@@ -1100,6 +1100,11 @@ mod tests {
             key.arn = moved(&key.arn);
             eks.keys.push(key);
         }
+        // A cluster in Partner Lab, which is not in the Foundation.
+        let mut lab = eks.clusters[0].clone();
+        (lab.account, lab.name) = ("151515151515".to_string(), "lab".to_string());
+        let lab_region = lab.region.clone();
+        eks.clusters.push(lab);
         let inventory = &result.inventory;
         let account = |live: Option<Live>| live.and_then(|live| live.resource.account);
         let key_id = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
@@ -1128,9 +1133,11 @@ mod tests {
         assert!(role(inventory, "storefront-node", &Value::Null).is_none());
         // and a name one account has names that one.
         assert_eq!(account(role(inventory, "data-node", &Value::Null)).as_deref(), Some(DATA));
-        // Legacy App is not in the Foundation: no provider config reaches its cluster.
-        assert!(cluster(inventory, "legacy", &rendered("us-east-1", "legacy-app")).is_none());
-        assert!(cluster(inventory, "legacy", &rendered("us-east-1", "default")).is_none());
+        // Legacy App is in the Foundation, whether or not its cluster fits.
+        assert_eq!(account(cluster(inventory, "legacy", &rendered("us-east-1", "legacy-app"))).as_deref(), Some("131313131313"));
+        // Partner Lab is not: no provider config reaches its cluster.
+        assert!(cluster(inventory, "lab", &rendered(&lab_region, "partner-lab")).is_none());
+        assert!(cluster(inventory, "lab", &rendered(&lab_region, "default")).is_none());
     }
 
     #[test]
@@ -1451,12 +1458,13 @@ mod tests {
         let report = plan_of(&result, &XRS);
         let resources = all_exact(&report);
         let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
-        // Three clusters with everything they own, a pod identity and four
-        // node groups. No ClusterAuth, and so no provider config for the
+        // Three clusters with everything they own, a pod identity and five
+        // node groups, one of them with its own role and on a cluster that
+        // does not fit. No ClusterAuth, and so no provider config for the
         // cluster itself: the specs switch it off.
         let rendered = [
             ("Cluster", 3),
-            ("Role", 11),
+            ("Role", 12),
             ("Policy", 3),
             ("RolePolicyAttachment", 18),
             ("Key", 2),
@@ -1465,7 +1473,7 @@ mod tests {
             ("Addon", 8),
             ("AccessEntry", 8),
             ("AccessPolicyAssociation", 4),
-            ("NodeGroup", 4),
+            ("NodeGroup", 5),
             ("PodIdentityAssociation", 1),
         ];
         for (kind, expected) in rendered {

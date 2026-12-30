@@ -24,6 +24,19 @@ pub struct OrgBuilder {
     tags: BTreeMap<String, Vec<(String, String)>>,
     /// Accounts that do not have the role `OrganizationAccountAccessRole`.
     without_access_role: Vec<String>,
+    /// The policies the organization's owner wrote, in the order made.
+    policies: Vec<DemoPolicy>,
+}
+
+/// A policy that is not one of AWS's own.
+struct DemoPolicy {
+    id: String,
+    name: String,
+    kind: &'static str,
+    description: String,
+    content: String,
+    /// Ids of what it is attached to: the root, units and accounts.
+    targets: Vec<String>,
 }
 
 impl OrgBuilder {
@@ -41,6 +54,7 @@ impl OrgBuilder {
             delegations: BTreeMap::new(),
             tags: BTreeMap::new(),
             without_access_role: Vec::new(),
+            policies: Vec::new(),
         };
         let root = builder.root_id.clone();
         builder.account(&root, management_account, "Management", "aws@acme.example", "ACTIVE");
@@ -84,12 +98,11 @@ impl OrgBuilder {
             .push(principal.to_string());
     }
 
-    /// A unit the Foundation cannot hold, so an active account in it stays
-    /// outside the Foundation: five units down (as deep as AWS lets units
-    /// nest), under names so long that the Organization package would have
-    /// to give a Kubernetes object a name of more than 253 characters, even
-    /// with the unit's id for a key. The four units above it fit. Returns
-    /// its id.
+    /// A unit that cannot be written under its parent's path: five units
+    /// down (as deep as AWS lets units nest), under names so long that the
+    /// Organization package would have to give a Kubernetes object a name of
+    /// more than 253 characters, even with the unit's id for a key. The four
+    /// units above it fit. Returns its id.
     pub fn unit_too_deep_to_name(&mut self) -> String {
         let mut parent = self.root();
         for (id, name) in [
@@ -114,9 +127,50 @@ impl OrgBuilder {
 
     /// The policy types enabled on the root. Service control policies only,
     /// unless this says otherwise.
-    #[cfg(test)]
     pub fn policy_types(&mut self, types: &[&'static str]) {
         self.policy_types = types.to_vec();
+    }
+
+    /// A policy the owner wrote, attached to nothing yet. `content` is the
+    /// document as AWS holds it, which is as it was written. Tag it with
+    /// [`OrgBuilder::tag`]. Returns its id.
+    pub fn policy(&mut self, id: &str, name: &str, kind: &'static str, description: &str, content: &str) -> String {
+        self.policies.push(DemoPolicy {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind,
+            description: description.to_string(),
+            content: content.to_string(),
+            targets: Vec::new(),
+        });
+        id.to_string()
+    }
+
+    /// Attaches a policy to the root, a unit or an account, by its id.
+    pub fn attach(&mut self, policy: &str, target: &str) {
+        if let Some(policy) = self.policies.iter_mut().find(|known| known.id == policy) {
+            policy.targets.push(target.to_string());
+        }
+    }
+
+    /// A target as `list-targets-for-policy` lists it.
+    fn target(&self, id: &str) -> Value {
+        let named = |listed: &BTreeMap<String, Vec<Value>>| {
+            listed.values().flatten().find(|one| one["Id"] == id).map(|one| one["Name"].clone())
+        };
+        let (kind, path, name) = if id == self.root_id {
+            ("ROOT", "root", Some(json!("Root")))
+        } else if id.starts_with("ou-") {
+            ("ORGANIZATIONAL_UNIT", "ou", named(&self.units))
+        } else {
+            ("ACCOUNT", "account", named(&self.accounts))
+        };
+        json!({
+            "TargetId": id,
+            "Arn": format!("arn:aws:organizations::{}:{path}/{}/{id}", self.management_account, self.org_id),
+            "Name": name.unwrap_or_default(),
+            "Type": kind,
+        })
     }
 
     /// An account that joined by invitation: AWS made no
@@ -178,7 +232,13 @@ impl OrgBuilder {
                 "Id": id, "Status": "ACTIVE",
             })).collect::<Vec<_>>() }),
         );
-        // Each policy type has the policy AWS makes with it, where it makes one.
+        let tags_of = |id: &str| {
+            let tags = self.tags.get(id).map(Vec::as_slice).unwrap_or_default();
+            let tags: Vec<Value> = tags.iter().map(|(key, value)| json!({ "Key": key, "Value": value })).collect();
+            json!({ "Tags": tags })
+        };
+        // Each policy type has the policy AWS makes with it, where it makes
+        // one, and then the owner's.
         for kind in &self.policy_types {
             let full_access = json!({
                 "Id": "p-FullAWSAccess",
@@ -188,17 +248,38 @@ impl OrgBuilder {
                 "Type": "SERVICE_CONTROL_POLICY",
                 "AwsManaged": true,
             });
-            let policies = if *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
+            let mut policies = if *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
+            for policy in self.policies.iter().filter(|policy| policy.kind == *kind) {
+                let summary = json!({
+                    "Id": policy.id,
+                    "Arn": format!(
+                        "arn:aws:organizations::{}:policy/{}/{}/{}",
+                        self.management_account, self.org_id, kind.to_lowercase(), policy.id
+                    ),
+                    "Name": policy.name,
+                    "Description": policy.description,
+                    "Type": kind,
+                    "AwsManaged": false,
+                });
+                aws.answer(
+                    AwsCall::new("organizations", "describe-policy").arg("--policy-id", &policy.id),
+                    json!({ "Policy": { "PolicySummary": summary, "Content": policy.content } }),
+                );
+                aws.answer(
+                    AwsCall::new("organizations", "list-targets-for-policy").arg("--policy-id", &policy.id),
+                    json!({ "Targets": policy.targets.iter().map(|target| self.target(target)).collect::<Vec<_>>() }),
+                );
+                aws.answer(
+                    AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", &policy.id),
+                    tags_of(&policy.id),
+                );
+                policies.push(summary);
+            }
             aws.answer(
                 AwsCall::new("organizations", "list-policies").arg("--filter", kind),
                 json!({ "Policies": policies }),
             );
         }
-        let tags_of = |id: &str| {
-            let tags = self.tags.get(id).map(Vec::as_slice).unwrap_or_default();
-            let tags: Vec<Value> = tags.iter().map(|(key, value)| json!({ "Key": key, "Value": value })).collect();
-            json!({ "Tags": tags })
-        };
         // Every unit answers what tags it has (so does the root, which is not asked).
         for unit in &self.parents {
             aws.answer(
@@ -267,10 +348,11 @@ impl OrgBuilder {
 
 /// The `--demo` organization: mostly tidy, with the untidy corners real
 /// organizations have (an account under the root, an OU name with a space,
-/// units nested too deep to name, a closed account, tags on some units and
+/// a unit nested too deep to be written under its path, a closed account, an
+/// account AWS lists without an e-mail address, tags on some units and
 /// accounts and none on others, an account that joined by invitation, a
 /// service still delegated to the closed account, which is not in the
-/// Foundation).
+/// Foundation, and policies named and attached every way there is).
 pub fn acme() -> MemoryAws {
     let mut org = OrgBuilder::new("o-acme0demo1", "111111111111");
     let root = org.root();
@@ -295,14 +377,19 @@ pub fn acme() -> MemoryAws {
     // under a key of its own, with its name stated.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
     org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
-    // Legacy App stays outside the Foundation: it came with a company that
-    // was bought, at the bottom of a tree of units too deep to name. So every
-    // domain has a case of "an account nothing generated can reach".
+    // Legacy App came with a company that was bought, at the bottom of a tree
+    // of units, the last of them too deep to be written under its path.
     let awaiting = org.unit_too_deep_to_name();
     org.account(&awaiting, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
     // It was invited into the organization, so AWS made no access role in it.
     org.without_access_role("131313131313");
+    // Partner Lab stays outside the Foundation, which cannot hold an account
+    // without its e-mail address, and AWS gave none. It is what the domains
+    // have for "an active account nothing generated can reach": neither a
+    // closed account nor one the scan was denied in would do, because the
+    // scan reads no resource in those.
+    org.account(&nonprod, "151515151515", "Partner Lab", "", "ACTIVE");
 
     // Tags as people write them. Most units and accounts have none.
     org.tag(&workloads, "Owner", "Team: Platform");
@@ -325,7 +412,94 @@ pub fn acme() -> MemoryAws {
     // Closed while it was still registered: the delegation is still there.
     org.delegate("141414141414", "cloudtrail.amazonaws.com");
 
+    // Policies, as an organization a few years old has them.
+    org.policy_types(&["SERVICE_CONTROL_POLICY", "TAG_POLICY"]);
+    let statement = |sid: &str, action: Value, more: Value| {
+        let mut statement = json!({ "Sid": sid, "Effect": "Deny", "Action": action, "Resource": "*" });
+        if let (Some(statement), Value::Object(more)) = (statement.as_object_mut(), more) {
+            statement.extend(more);
+        }
+        json!({ "Version": "2012-10-17", "Statement": [statement] }).to_string()
+    };
+    // On the root alone, written on one line.
+    let leaving = org.policy(
+        "p-demo0001",
+        "deny-leaving-the-organization",
+        "SERVICE_CONTROL_POLICY",
+        "",
+        &statement("DenyLeaving", json!("organizations:LeaveOrganization"), json!({})),
+    );
+    org.attach(&leaving, &root);
+    // Written and never attached.
+    org.policy(
+        "p-demo0002",
+        "region-guardrail-draft",
+        "SERVICE_CONTROL_POLICY",
+        "Draft: not attached anywhere yet",
+        &statement("DenyOtherRegions", json!("*"), json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1"] } } })),
+    );
+    // A name that is no key, a description, tags, and one of each kind of
+    // target: the root, a unit and an account.
+    let root_user = org.policy(
+        "p-demo0003",
+        "Deny Root User",
+        "SERVICE_CONTROL_POLICY",
+        "Nobody signs in as root in a member account",
+        &statement("DenyRoot", json!("*"), json!({ "Condition": { "StringLike": { "aws:PrincipalArn": "arn:aws:iam::*:root" } } })),
+    );
+    org.tag(&root_user, "Owner", "Team: Security");
+    for target in [root.as_str(), prod.as_str(), "999999999999"] {
+        org.attach(&root_user, target);
+    }
+    // Two names that make the same key. The first is on the unit nested too
+    // deep and the account in it, and on what the Foundation does not hold:
+    // Partner Lab, the closed account and the management account.
+    let guardrail = org.policy(
+        "p-demo0004",
+        "Region Guardrail",
+        "SERVICE_CONTROL_POLICY",
+        "",
+        &statement("DenyOtherRegions", json!("*"), json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "eu-west-1"] } } })),
+    );
+    for target in [awaiting.as_str(), "131313131313", "141414141414", "151515151515", "111111111111"] {
+        org.attach(&guardrail, target);
+    }
+    // The second as an editor left it: indented with tabs, keys in no
+    // order, a line break at the end.
+    let by_hand = "{\n\t\"Statement\": [\n\t\t{\n\t\t\t\"Resource\": \"*\",\n\t\t\t\"Action\": [\n\t\t\t\t\"ec2:RunInstances\"\n\t\t\t],\n\t\t\t\"Effect\": \"Deny\",\n\t\t\t\"Sid\": \"DenyLargeInstances\",\n\t\t\t\"Condition\": {\n\t\t\t\t\"StringLike\": {\n\t\t\t\t\t\"ec2:InstanceType\": \"*.metal\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t],\n\t\"Version\": \"2012-10-17\"\n}\n";
+    let by_hand = org.policy("p-demo0005", "region_guardrail", "SERVICE_CONTROL_POLICY", "", by_hand);
+    org.attach(&by_hand, &sandbox);
+    // Another type of policy than a service control policy.
+    let cost_center = org.policy(
+        "p-demo0006",
+        "require-cost-center",
+        "TAG_POLICY",
+        "The CostCenter tag is spelled one way",
+        &json!({ "tags": { "CostCenter": { "tag_key": { "@@assign": "CostCenter" } } } }).to_string(),
+    );
+    org.attach(&cost_center, &root);
+
     let mut aws = org.build();
+    // Legacy App is read through a profile of its own, which is a session of
+    // a role somebody made there by hand.
+    aws.answer(
+        AwsCall::new("sts", "get-caller-identity").account("131313131313"),
+        json!({
+            "UserId": "AROADEMOLEGACY:hops-scan",
+            "Account": "131313131313",
+            "Arn": "arn:aws:sts::131313131313:assumed-role/LegacyReadOnly/hops-scan",
+        }),
+    );
+    aws.answer(
+        AwsCall::new("iam", "get-role").account("131313131313").arg("--role-name", "LegacyReadOnly"),
+        json!({ "Role": {
+            "Path": "/",
+            "RoleName": "LegacyReadOnly",
+            "RoleId": "AROADEMOLEGACY",
+            "Arn": "arn:aws:iam::131313131313:role/LegacyReadOnly",
+            "CreateDate": "2023-09-12T09:00:00+00:00",
+        }}),
+    );
     // Each scanned domain adds its own made-up resources.
     super::domains::ecr::demo(&mut aws);
     super::domains::ipam::demo(&mut aws);

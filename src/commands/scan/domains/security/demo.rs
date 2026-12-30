@@ -29,6 +29,7 @@ const ACCOUNTS: &[&str] = &[
     DEV,
     SANDBOX,
     LEGACY,
+    "151515151515",
 ];
 
 pub fn demo(aws: &mut MemoryAws) {
@@ -42,24 +43,8 @@ pub fn demo(aws: &mut MemoryAws) {
         tidy_account(aws, account, DEMO_REGIONS, json!([trail]));
     }
 
-    aws.answer(
-        calls::policies(),
-        json!({ "Policies": [
-            policy("p-FullAWSAccess", "FullAWSAccess", true),
-            policy("p-demo0001", "deny-leaving-the-organization", false),
-            policy("p-demo0002", "region-guardrail-draft", false),
-        ]}),
-    );
-    aws.answer(
-        calls::policy_targets("p-demo0001"),
-        json!({ "Targets": [{
-            "TargetId": "r-demo",
-            "Arn": format!("arn:aws:organizations::{MANAGEMENT}:root/o-acme0demo1/r-demo"),
-            "Name": "Root",
-            "Type": "ROOT",
-        }]}),
-    );
-    aws.answer(calls::policy_targets("p-demo0002"), json!({ "Targets": [] }));
+    // The organization's policies, which the service control policy checks
+    // read, are the demo organization's own: `synth::acme()` makes them.
 
     // Management: the root user keeps its password, with MFA. One
     // break-glass IAM user with MFA. Passwords may be reused too soon.
@@ -345,18 +330,6 @@ pub(super) fn users(account: &str, names: &[&str]) -> Value {
         "Arn": format!("arn:aws:iam::{account}:user/{name}"),
         "CreateDate": "2023-02-10T16:00:00+00:00",
     })).collect::<Vec<_>>() })
-}
-
-fn policy(id: &str, name: &str, aws_managed: bool) -> Value {
-    let owner = if aws_managed { "aws" } else { MANAGEMENT };
-    json!({
-        "Id": id,
-        "Arn": format!("arn:aws:organizations::{owner}:policy/service_control_policy/{id}"),
-        "Name": name,
-        "Description": "",
-        "Type": "SERVICE_CONTROL_POLICY",
-        "AwsManaged": aws_managed,
-    })
 }
 
 fn default_vpc(account: &str, id: &str) -> Value {

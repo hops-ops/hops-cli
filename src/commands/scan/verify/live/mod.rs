@@ -173,6 +173,12 @@
 //!     provider's URL, which the provider stores without `https://` and
 //!     compares as if it had it (`suppressOpenIDURL`). Report it as AWS
 //!     returned it.
+//!   - `json:<path>` (`json:content` of `Policy.organizations`): the field
+//!     holds JSON text that is not an IAM policy, or that the provider does
+//!     not compare as one: its Terraform schema has `DiffSuppressFunc:
+//!     verify.SuppressEquivalentJSONDiffs`. Whitespace and key order make
+//!     no difference; everything else does. Report the live text as AWS
+//!     returned it.
 //!   Any other prefix fails the registry's test.
 //!
 //! ## References
@@ -262,8 +268,9 @@ pub struct Kind {
     /// provider replaces whole (every other object is a block, compared
     /// over the rendered keys only). `tags` is always a map.
     /// Also, by prefix: `policy:<path>`, an IAM policy document compared by
-    /// meaning, `write-only:<path>`, a parameter AWS never returns, and
-    /// `openid-url:<path>`, an IAM OIDC provider's URL.
+    /// meaning, `write-only:<path>`, a parameter AWS never returns,
+    /// `openid-url:<path>`, an IAM OIDC provider's URL, and `json:<path>`,
+    /// JSON text compared as JSON.
     pub sets: &'static [&'static str],
     /// The live resource the provider would find under this external name,
     /// if the inventory has it.
@@ -373,12 +380,12 @@ mod tests {
         assert!(kind_of("organizations.aws.m.upbound.io", "Account").is_some());
         // The Hops XR of the same kind is not a managed resource.
         assert!(kind_of("aws.hops.ops.com.ai", "Account").is_none());
-        assert!(kind_of("organizations.aws.m.upbound.io", "Policy").is_none());
+        assert!(kind_of("organizations.aws.m.upbound.io", "ResourcePolicy").is_none());
         assert_eq!(
             importers_of("organizations:account"),
             ["Account.organizations.aws.m.upbound.io"]
         );
-        assert!(importers_of("organizations:policy").is_empty());
+        assert!(importers_of("organizations:resource-policy").is_empty());
     }
 
     #[test]
@@ -393,7 +400,7 @@ mod tests {
         // Any other name is the Foundation's own, which reaches the management account.
         assert_eq!(named("default").as_deref(), Some("111111111111"));
         // An account outside the Foundation has no provider config: its name is just another name.
-        assert_eq!(named("legacy-app").as_deref(), Some("111111111111"));
+        assert_eq!(named("partner-lab").as_deref(), Some("111111111111"));
         // Without a kind it is a ProviderConfig; a ClusterProviderConfig is nobody's member config.
         let account = account_of(inventory, &resource(serde_json::json!({ "name": "network" })));
         assert_eq!(account.as_deref(), Some("444444444444"));

@@ -571,6 +571,7 @@ const DEMO_ACCOUNTS: &[&str] = &[
     "999999999999",
     "121212121212",
     "131313131313",
+    "151515151515",
 ];
 
 fn answer(aws: &mut MemoryAws, account: &str, region: &str, operation: &str, response: Value) {
@@ -775,16 +776,16 @@ pub fn demo(aws: &mut MemoryAws) {
         json!({ "scanType": "ENHANCED", "rules": [] }),
     );
 
-    // Legacy App sits directly under the root, so it is not in the Foundation.
+    // Partner Lab is not in the Foundation (see `synth::acme`).
     demo_registry(
         aws,
-        "131313131313",
+        "151515151515",
         "us-east-1",
         json!([{
             "ecrRepositoryPrefix": "quay",
             "upstreamRegistryUrl": "quay.io",
             "upstreamRegistry": "quay",
-            "registryId": "131313131313",
+            "registryId": "151515151515",
             "createdAt": "2022-08-15T07:45:00+00:00",
             "updatedAt": "2022-08-15T07:45:00+00:00",
         }]),
@@ -1114,7 +1115,7 @@ mod tests {
         assert_misfit(&entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
         for (kind, id, fragment) in [
             (TEMPLATE, "apps", "applies to CREATE_ON_PUSH, not to pull-through caches"),
-            (SCANNING, "131313131313", "scan type is BASIC"),
+            (SCANNING, "151515151515", "scan type is BASIC"),
         ] {
             match entry(&entries, kind, id, "us-east-1") {
                 Disposition::OutOfScope { reason } => assert!(reason.contains(fragment), "{reason}"),

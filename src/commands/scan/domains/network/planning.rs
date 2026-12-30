@@ -20,7 +20,9 @@
 //! - One CIDR, the whole range of the VPC (`21:29`, `:76`).
 //! - Every subnet the layout has takes its range from the planning pool
 //!   (`007-state-network-subnets.yaml.gotmpl:111-116`). The listed form
-//!   states no pool for its subnets, and is left out here.
+//!   states no pool for its subnets, and is left out here. So planning pools
+//!   are only ever written in the Foundation's networks: a VPC in the layout
+//!   form is one of those (`mod.rs`, "the form decides").
 //! - A public IPv6 pool is given an AWS service and a public IP source
 //!   (`20:95-98`), so it must have both.
 //!
