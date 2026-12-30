@@ -15,9 +15,11 @@
 //! - **Whether the files fit a package.** Every field a generated XR sets,
 //!   and every field the packages' templates pass down to the XRs they
 //!   compose, is looked up in the XRD of the package that defines the kind
-//!   ([`undefined`]). A field the XRD does not define would be dropped (or
+//!   ([`look_up`]). A field the XRD does not define would be dropped (or
 //!   refused) by a control plane that has that package, and the composition
-//!   would then render something else than was checked.
+//!   would then render something else than was checked. That is `undefined`.
+//! - **Whether a package knows what it keeps.** See the next section. That
+//!   is `unnamed`.
 //! - **Which version that package directory is.** From git, when the
 //!   directory is a checkout: the tag its HEAD is at, or its commit and
 //!   that it is at no tag, and whether its package files are modified
@@ -29,13 +31,38 @@
 //!   the newer checkout has, which is how "these files need a version that
 //!   is not the one you have" is told, package by package.
 //!
+//! # Fields a package keeps without naming them
+//! An object of an XRD that lists `properties` and also keeps unknown fields
+//! accepts a field that only a newer version of the package reads. An older
+//! one refuses nothing, drops nothing and renders as if the field were not
+//! there. The schema cannot tell that from a field the templates read all the
+//! same, or one in an object they hand on whole, so the templates are asked:
+//! - A field whose name they use is taken to be read. So is one named like
+//!   something else they use: that one goes unreported. A comment does not
+//!   count, a line that starts with `#`.
+//! - A field that an XR this one composes states too, anywhere in it with
+//!   the same value, was handed on, and is looked up there. The Foundation names one field of
+//!   an IPAM pool and hands on all of them.
+//! - The copy a `--package` replaced was not rendered, so what the newer one
+//!   hands on says little of it. There the field counts as handed on only if
+//!   the copy's templates also write out whole an object the field is in
+//!   ([`writes_whole`]): the released Foundation does so with a pool, and
+//!   not with a permission set, which it writes field by field.
+//!
+//! What is left is reported as not named, not as ignored: whether a template
+//! reaches a field without its name is more than its text says. Not looked at:
+//! - What is in a `forProvider` (or `eipForProvider`): a package hands that to
+//!   the provider as it is, and only the provider's schema knows its fields.
+//! - An object that lists no properties, and a map: their keys are data.
+//!
 //! # Assumptions, and what breaks them
 //! - An XRD is a structural schema, as Crossplane requires: a field is
 //!   defined when its parent lists it under `properties`, allows it through
 //!   `additionalProperties`, or keeps unknown fields
-//!   (`x-kubernetes-preserve-unknown-fields`). Only that, and `enum`, is
-//!   checked. Types, `required`, patterns and CEL rules are not: a file can
-//!   pass here and still be refused by the API server.
+//!   (`x-kubernetes-preserve-unknown-fields`). That, `enum` and the names
+//!   in the templates are all that is checked. Types, `required`, patterns
+//!   and CEL rules are not: a file can pass here and still be refused by the
+//!   API server.
 //! - "At a tag" means a tag of the local checkout. A checkout whose tags
 //!   were never fetched reads as "at no tag" even on a released commit.
 //! - `git` is run in the package directory, read-only: with file-system
@@ -45,7 +72,7 @@
 
 use super::cluster::install;
 use super::core::Manifest;
-use super::verify::packages::{read_yaml, Package, Packages};
+use super::verify::packages::{read_yaml, templates, Package, Packages};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +141,7 @@ pub fn version(root: &Path) -> Version {
     }
 }
 
-/// Something an XR states that an XRD has no place for.
+/// Something an XR states that an XRD has no place for, or no name for.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Undefined {
@@ -128,17 +155,42 @@ pub struct Undefined {
     pub files: BTreeSet<String>,
 }
 
-fn walk(value: &Value, schema: &Value, path: &str, found: &mut BTreeSet<(String, Option<String>)>) {
+/// What an XRD says to the fields of an XR.
+#[derive(Default)]
+struct LookedUp<'x> {
+    /// Fields it does not define, and values an `enum` of it does not list:
+    /// `(path, value)`, the value set for the second.
+    undefined: BTreeSet<(String, Option<String>)>,
+    /// Fields it keeps without naming them, next to some it names.
+    unnamed: Vec<(String, &'x Value)>,
+}
+
+/// Whether what is in an object of this name is the provider's to know.
+fn is_the_providers(object: &str) -> bool {
+    object == "forProvider" || object.ends_with("ForProvider")
+}
+
+/// The names of the objects on the way to the field at `path`.
+fn objects(path: &str) -> impl Iterator<Item = &str> {
+    let within = path.rsplit_once('.').map_or("", |(within, _)| within);
+    within.split('.').skip(1).map(|name| name.trim_end_matches("[]"))
+}
+
+fn walk<'x>(value: &'x Value, schema: &Value, path: &str, found: &mut LookedUp<'x>) {
     match value {
         Value::Object(fields) => {
             let keeps_unknown = schema["x-kubernetes-preserve-unknown-fields"] == true || schema["additionalProperties"] == true;
+            let names_some = schema["properties"].as_object().is_some_and(|properties| !properties.is_empty());
             for (key, field) in fields {
+                let at = format!("{path}.{key}");
                 if let Some(defined) = schema["properties"].get(key) {
-                    walk(field, defined, &format!("{path}.{key}"), found);
+                    walk(field, defined, &at, found);
                 } else if schema["additionalProperties"].is_object() {
                     walk(field, &schema["additionalProperties"], &format!("{path}.*"), found);
                 } else if !keeps_unknown {
-                    found.insert((format!("{path}.{key}"), None));
+                    found.undefined.insert((at, None));
+                } else if names_some && !objects(&at).any(is_the_providers) {
+                    found.unnamed.push((at, field));
                 }
             }
         }
@@ -153,18 +205,16 @@ fn walk(value: &Value, schema: &Value, path: &str, found: &mut BTreeSet<(String,
         scalar => {
             if let Some(allowed) = schema["enum"].as_array() {
                 if !allowed.contains(scalar) {
-                    found.insert((path.to_string(), Some(scalar.to_string())));
+                    found.undefined.insert((path.to_string(), Some(scalar.to_string())));
                 }
             }
         }
     }
 }
 
-/// Every field under `spec` that `xr` states and `xrd` does not define, and
-/// every value an `enum` of `xrd` does not list: `(path, value)`, the value
-/// set for the second. An error when the XRD has no schema for the XR's
-/// version, which is itself a way of not fitting.
-pub fn undefined(xr: &Value, xrd: &Value) -> Result<BTreeSet<(String, Option<String>)>, String> {
+/// Looks up every field under `spec` of `xr` in `xrd`. An error when the XRD
+/// has no schema for the XR's version, which is itself a way of not fitting.
+fn look_up<'x>(xr: &'x Value, xrd: &Value) -> Result<LookedUp<'x>, String> {
     let api_version = xr["apiVersion"].as_str().unwrap_or_default();
     let wanted = api_version.rsplit('/').next().unwrap_or_default();
     let version = xrd["spec"]["versions"]
@@ -177,9 +227,57 @@ pub fn undefined(xr: &Value, xrd: &Value) -> Result<BTreeSet<(String, Option<Str
     if !schema.is_object() {
         return Err(format!("its XRD has no schema for `spec` in version `{wanted}`"));
     }
-    let mut found = BTreeSet::new();
+    let mut found = LookedUp::default();
     walk(&xr["spec"], schema, "spec", &mut found);
     Ok(found)
+}
+
+/// Whether the templates use `name`, as a word of its own outside a comment.
+fn uses(templates: &str, name: &str) -> bool {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    templates.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| line.split(|ch| !word(ch)).any(|used| used == name))
+}
+
+/// Whether `value` holds a field `key` that is `field`, at any depth.
+fn states(value: &Value, key: &str, field: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.get(key) == Some(field) || fields.values().any(|value| states(value, key, field)),
+        Value::Array(items) => items.iter().any(|item| states(item, key, field)),
+        _ => false,
+    }
+}
+
+/// Whether an XR that `xr` composes states `field` under the same name.
+fn handed_on(xr: &Value, key: &str, field: &Value, composed: &[(String, Value)]) -> bool {
+    let made_by_it = |child: &Value| {
+        let owners = child["metadata"]["ownerReferences"].as_array().into_iter().flatten();
+        owners.into_iter().any(|owner| owner["controller"] == true && owner["kind"] == xr["kind"] && owner["name"] == xr["metadata"]["name"])
+    };
+    composed.iter().any(|(_, child)| made_by_it(child) && states(&child["spec"], key, field))
+}
+
+/// Whether a line of the templates writes out the whole of something called
+/// `object`: `{{ toYaml $network.vpc }}`, `{{ toYaml $ipv4Pools }}` (a
+/// variable that has `ipv4` in its name), or `users: {{ toJson . }}`.
+fn writes_whole(templates: &str, object: &str) -> bool {
+    let object = object.to_lowercase();
+    templates.lines().any(|line| {
+        line.match_indices("{{").any(|(at, _)| {
+            let action = line[at + 2..].split("}}").next().unwrap_or_default();
+            let words = || action.trim_matches(['-', ' ']).split_whitespace();
+            let dumps = |word: &str| word == "toYaml" || word == "toJson";
+            let Some(what) = words().find(|word| !dumps(word)).filter(|_| words().any(dumps)) else { return false };
+            let what = match what {
+                "." => line[..at].trim().trim_start_matches("- ").trim_end_matches(':'),
+                what => what,
+            }
+            .to_lowercase();
+            match what.rsplit_once('.') {
+                Some((_, last)) => last == object,
+                None => what == object || (what.starts_with('$') && what.contains(&object)),
+            }
+        })
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -196,9 +294,14 @@ pub struct PackageNeed {
     /// XRs checked against it: generated, and composed by generated ones.
     pub xrs_checked: usize,
     pub undefined: Vec<Undefined>,
+    /// Fields its XRD keeps without naming them, that its templates do not
+    /// name either and that no XR it composes was handed (see the module doc).
+    pub unnamed: Vec<Undefined>,
     /// For a `--package` that replaced a copy under `--packages-dir`: what
     /// the replaced copy does not define. `None` when nothing was replaced.
     pub undefined_in_packages_dir: Option<Vec<Undefined>>,
+    /// And what the replaced copy keeps without naming it.
+    pub unnamed_in_packages_dir: Option<Vec<Undefined>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -233,11 +336,45 @@ fn without_paths(mut error: String, packages: &[&Package]) -> String {
     error
 }
 
-/// The findings of one package's XRs, by kind and path.
-type Findings = BTreeMap<(String, String, Option<String>), BTreeSet<String>>;
+/// The files each thing is stated in, by kind, path and value.
+type Stated = BTreeMap<(String, String, Option<String>), BTreeSet<String>>;
 
-fn listed(findings: Findings) -> Vec<Undefined> {
-    findings
+/// The findings of one package's XRs.
+#[derive(Default)]
+struct Findings {
+    undefined: Stated,
+    unnamed: Stated,
+}
+
+impl Findings {
+    /// Adds what `package` says to `xr`, which came from `file`. `composed`
+    /// was rendered with `package` itself, or (`rendered` is false) with the
+    /// one that took its place.
+    fn add(&mut self, file: &str, xr: &Value, package: &Package, rendered: bool, composed: &[(String, Value)]) -> Result<(), String> {
+        let found = look_up(xr, &read_yaml(&package.xrd)?)?;
+        let state = |stated: &mut Stated, path: String, value: Option<String>| {
+            stated.entry((package.kind.clone(), path, value)).or_default().insert(file.to_string());
+        };
+        for (path, value) in found.undefined {
+            state(&mut self.undefined, path, value);
+        }
+        if found.unnamed.is_empty() {
+            return Ok(());
+        }
+        let text = templates(&package.root.join("functions"))?;
+        for (path, field) in found.unnamed {
+            let key = path.rsplit('.').next().unwrap_or_default();
+            let passed = handed_on(xr, key, field, composed) && (rendered || objects(&path).any(|object| writes_whole(&text, object)));
+            if !passed && !uses(&text, key) {
+                state(&mut self.unnamed, path, None);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn listed(stated: Stated) -> Vec<Undefined> {
+    stated
         .into_iter()
         .map(|((kind, path, value), files)| Undefined { kind, path, value, files })
         .collect()
@@ -285,7 +422,7 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
                 version: version(&package.root),
                 ..PackageNeed::default()
             };
-            (need, Findings::new(), None)
+            (need, Findings::default(), None)
         });
         entry.0.kinds.push(package.kind.clone());
     }
@@ -294,13 +431,8 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
         let Ok(Some(package)) = packages.find(xr) else { continue };
         let Some((need, findings, in_packages_dir)) = by_root.get_mut(package.root.as_path()) else { continue };
         need.xrs_checked += 1;
-        let mut check = |against: &Package, into: &mut Findings| match read_yaml(&against.xrd).and_then(|xrd| undefined(xr, &xrd)) {
-            Ok(found) => {
-                for (path, value) in found {
-                    into.entry((package.kind.clone(), path, value)).or_default().insert(file.clone());
-                }
-            }
-            Err(error) => {
+        let mut check = |against: &Package, into: &mut Findings| {
+            if let Err(error) = into.add(file, xr, against, against.root == package.root, composed) {
                 let problem = format!("{}: {}", package.kind, without_paths(error, &[package, against]));
                 if !requirements.problems.contains(&problem) {
                     requirements.problems.push(problem);
@@ -312,7 +444,7 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
         if let Some(Ok(Some(replaced))) = packages_dir.map(|packages_dir| packages_dir.find(xr)) {
             if replaced.root != package.root {
                 need.replaces_packages_dir = true;
-                check(replaced, in_packages_dir.get_or_insert_with(Findings::new));
+                check(replaced, in_packages_dir.get_or_insert_with(Findings::default));
             }
         }
     }
@@ -321,8 +453,12 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
         .into_values()
         .map(|(mut need, findings, in_packages_dir)| {
             need.kinds.sort();
-            need.undefined = listed(findings);
-            need.undefined_in_packages_dir = in_packages_dir.map(listed);
+            need.undefined = listed(findings.undefined);
+            need.unnamed = listed(findings.unnamed);
+            if let Some(replaced) = in_packages_dir {
+                need.undefined_in_packages_dir = Some(listed(replaced.undefined));
+                need.unnamed_in_packages_dir = Some(listed(replaced.unnamed));
+            }
             need
         })
         .collect();
@@ -425,7 +561,7 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
         }
         let _ = writeln!(
             md,
-            "\nTo find out, scan again with `--plan --packages-dir <DIR>`, where `<DIR>` holds a checkout of each Hops package at the version your control plane has. This section then names the packages, providers and functions, and every field a file sets that a package does not define."
+            "\nTo find out, scan again with `--plan --packages-dir <DIR>`, where `<DIR>` holds a checkout of each Hops package at the version your control plane has. This section then names the packages, providers and functions, and every field a file sets that a package does not define, or keeps without knowing it."
         );
         return md;
     };
@@ -438,7 +574,7 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
     }
     let _ = writeln!(
         md,
-        "Checked against the package directories this scan was given with `--plan`. For each package: every field a file sets, and every field the packages pass down to the XRs they compose, was looked up in the package's XRD, and each value in its `enum` where it has one. Types, required fields and validation rules were not checked.\n"
+        "Checked against the package directories this scan was given with `--plan`. For each package: every field a file sets, and every field the packages pass down to the XRs they compose, was looked up in the package's XRD, and each value in its `enum` where it has one. Where an XRD keeps fields it does not name, the package's templates were searched for them, but for what is in a `forProvider`, which is the provider's to know. Types, required fields and validation rules were not checked.\n"
     );
     let _ = writeln!(md, "| Hops package | Kinds | Version checked | XRs checked | Fields it does not define |\n|---|---|---|---:|---:|");
     for package in &requirements.packages {
@@ -463,7 +599,10 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
     let _ = writeln!(md);
     match unfit.len() {
         0 => {
-            let _ = writeln!(md, "Every field the files set is defined by the package version checked.");
+            let _ = writeln!(
+                md,
+                "Every field the files set has a place in the package version checked: its XRD defines the field, or keeps any field there. A control plane with these versions drops none of them."
+            );
         }
         unfit_count => {
             let _ = writeln!(
@@ -477,6 +616,18 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
             }
         }
     }
+    let unnamed: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements.packages.iter().filter(|package| !package.unnamed.is_empty()).map(|package| (package, &package.unnamed)).collect();
+    if !unnamed.is_empty() {
+        let _ = writeln!(
+            md,
+            "\n**{} as checked {} fields that nothing in it names.** The XRD accepts any field where the files set these, so a control plane with that version refuses nothing and gives no warning. But the XRD does not name them, no template of that version does, and no XR it composed was handed them. Most likely it ignores them, as a version older than the field does. The schema alone cannot tell; the plan check rendered with that version, and `report/plan.md` shows what came of it:\n",
+            count(unnamed.len(), "package", "packages"),
+            if unnamed.len() == 1 { "keeps" } else { "keep" }
+        );
+        for (package, fields) in unnamed {
+            let _ = writeln!(md, "- `{}` ({}): {}", package.name, package.version.sentence(), some(fields));
+        }
+    }
     if !newer.is_empty() {
         let _ = writeln!(
             md,
@@ -485,6 +636,22 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
         );
         for (package, fields) in newer {
             let _ = writeln!(md, "- `{}` ({}): {}", package.name, package.version.sentence(), some(fields));
+        }
+    }
+    let unnamed_there: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements
+        .packages
+        .iter()
+        .filter_map(|package| Some((package, package.unnamed_in_packages_dir.as_ref().filter(|fields| !fields.is_empty())?)))
+        .collect();
+    if !unnamed_there.is_empty() {
+        let _ = writeln!(
+            md,
+            "\n**{} under `--packages-dir` {} names.** A control plane with that version accepts them without a warning and most likely ignores them. This is read from its XRD and its templates alone: the plan check rendered with the `--package` given in its place, and says nothing about it:\n",
+            count(unnamed_there.len(), "package", "packages"),
+            if unnamed_there.len() == 1 { "keeps fields that nothing in it" } else { "keep fields that nothing in them" }
+        );
+        for (package, fields) in unnamed_there {
+            let _ = writeln!(md, "- `{}`: {}", package.name, some(fields));
         }
     }
     if unreleased.is_empty() {
@@ -650,7 +817,7 @@ mod tests {
             // Items without a schema are not judged.
             "loose": [{ "whatever": 1 }],
         }));
-        assert_eq!(undefined(&fits, &xrd).unwrap(), BTreeSet::new());
+        assert_eq!(look_up(&fits, &xrd).unwrap().undefined, BTreeSet::new());
 
         let misfits = xr("Network", json!({
             "strategy": "PerRegion",
@@ -659,7 +826,7 @@ mod tests {
             "subnets": [{ "name": "a", "ipv6": {} }, { "name": "b", "ipv6": {} }],
             "nat": { "a": { "eip": "x" }, "b": { "eip": "y" } },
         }));
-        let found: Vec<(String, Option<String>)> = undefined(&misfits, &xrd).unwrap().into_iter().collect();
+        let found: Vec<(String, Option<String>)> = look_up(&misfits, &xrd).unwrap().undefined.into_iter().collect();
         assert_eq!(found, [
             ("spec.nat.*.eip".to_string(), None),
             ("spec.routeTables".to_string(), None),
@@ -672,10 +839,188 @@ mod tests {
         // A version the XRD does not have, and an XRD without a schema.
         let mut other = fits.clone();
         other["apiVersion"] = json!("aws.hops.ops.com.ai/v2");
-        assert_eq!(undefined(&other, &xrd).unwrap_err(), "its XRD has no version `v2`");
+        assert_eq!(look_up(&other, &xrd).err().unwrap(), "its XRD has no version `v2`");
         let bare = read_yaml(&write_package(&dir.join("bare"), "bare", "Network", "").join("apis/networks/definition.yaml")).unwrap();
-        assert_eq!(undefined(&fits, &bare).unwrap_err(), "its XRD has no version `v1alpha1`");
+        assert_eq!(look_up(&fits, &bare).err().unwrap(), "its XRD has no version `v1alpha1`");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `spec.pools` whose items keep any field and name some, as an IPAM's
+    /// (`all`) or a Foundation's do.
+    fn pools(all: bool) -> String {
+        let named = "                    cidr:
+                      type: string
+                    forProvider:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        description:
+                          type: string
+                    tags:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      additionalProperties:
+                        type: string
+                    allocations:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+";
+        format!(
+            "              pools:
+                type: array
+                items:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    name:
+                      type: string
+{}",
+            if all { named } else { "" }
+        )
+    }
+
+    fn pool() -> Value {
+        json!({
+            "name": "euw1",
+            "cidr": "10.16.0.0/12",
+            "additionalCidrs": [{ "name": "more", "cidr": "10.32.0.0/12" }],
+            "provisionCidr": false,
+            "forProvider": { "description": "Europe", "awsService": "", "tags": { "Name": "euw1" } },
+            "tags": { "team": "network" },
+            "allocations": { "netmaskLength": 20 },
+        })
+    }
+
+    fn write_template(package: &Path, template: &str) {
+        fs::write(package.join("functions/render/100-main.yaml.gotmpl"), template).unwrap();
+    }
+
+    fn paths(fields: &[Undefined]) -> Vec<&str> {
+        fields.iter().map(|field| field.path.as_str()).collect()
+    }
+
+    #[test]
+    fn a_field_a_package_keeps_but_nothing_in_it_names_is_told_apart() {
+        let dir = temp_dir();
+        let ipam = package(&dir, "ipam", "IPAM", &pools(true));
+        let packages = Packages::discover(&dir).unwrap();
+        let manifests = [manifest("ipams/a.yaml", xr("IPAM", json!({ "region": "us-east-1", "pools": [pool()] })))];
+
+        // An older version: a comment is no use of a field. What is in
+        // `forProvider`, a map or an object without properties is not its to know.
+        write_template(&ipam, "# additionalCidrs: one CIDR per pool, for now\ncidr: {{ $pool.cidr }}\nname: {{ $pool.provisionCidrs }}\n");
+        let requirements = of(&packages, None, &manifests, &[]);
+        assert_eq!(requirements.problems, Vec::<String>::new());
+        let old = &requirements.packages[0];
+        assert_eq!(old.undefined, []);
+        assert_eq!(paths(&old.unnamed), ["spec.pools[].additionalCidrs", "spec.pools[].provisionCidr"]);
+        assert_eq!(old.unnamed[0].files, BTreeSet::from(["ipams/a.yaml".to_string()]));
+        assert_eq!(old.unnamed_in_packages_dir, None);
+        let json = serde_json::to_value(&requirements).unwrap();
+        assert_eq!((&json["packages"][0]["undefined"], &json["packages"][0]["unnamed"][1]["path"]), (&json!([]), &json!("spec.pools[].provisionCidr")));
+        let md = markdown(Some(&requirements), &manifests);
+        assert!(md.contains("**1 package as checked keeps fields that nothing in it names.**"), "{md}");
+        assert!(md.contains("- `aws-ipam` (not stated by its directory): `spec.pools[].additionalCidrs`, `spec.pools[].provisionCidr`\n"), "{md}");
+        // It is not said to drop or refuse them.
+        assert!(!md.contains("not define every field"), "{md}");
+
+        // A version that reads them, by either way a template has of naming a field.
+        write_template(&ipam, "{{- range $pool.additionalCidrs }}{{- if hasKey $pool \"provisionCidr\" }}{{ end }}{{ end }}\n");
+        let requirements = of(&packages, None, &manifests, &[]);
+        assert_eq!(requirements.packages[0].unnamed, []);
+        assert!(!markdown(Some(&requirements), &manifests).contains("nothing in it names"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_field_that_is_handed_on_is_looked_up_where_it_arrives() {
+        let dir = temp_dir();
+        let have = dir.join("have");
+        let released = package(&have, "foundation", "Foundation", &pools(false));
+        write_template(&package(&have, "ipam", "IPAM", &pools(true)), "cidr: {{ $pool.cidr }}\n");
+        let newer = dir.join("newer");
+        write_template(&package(&newer, "foundation", "Foundation", &pools(false)), "{{- with $pools }}\npools: {{ toJson . }}\n{{- end }}\n");
+        let packages_dir = Packages::discover(&have).unwrap();
+        let packages = Packages::discover_with(Some(&have), &[newer]).unwrap();
+
+        let manifests = [manifest("foundation/f.yaml", xr("Foundation", json!({ "pools": [pool()] })))];
+        let child = |owner: &str, pool: Value| {
+            let mut ipam = xr("IPAM", json!({ "pools": [pool] }));
+            ipam["metadata"] = json!({ "name": "x-ipam", "ownerReferences": [{ "kind": "Foundation", "name": owner, "controller": true }] });
+            [("foundation/f.yaml".to_string(), ipam)]
+        };
+        let unnamed = |composed: &[(String, Value)]| -> Vec<(String, Vec<String>)> {
+            let requirements = of(&packages, Some(&packages_dir), &manifests, composed);
+            assert_eq!(requirements.problems, Vec::<String>::new());
+            requirements.packages.iter().map(|package| (package.name.clone(), paths(&package.unnamed).iter().map(|path| path.replace("spec.pools[].", "")).collect())).collect()
+        };
+        let found = |foundation: &[&str], ipam: &[&str]| {
+            let owned = |fields: &[&str]| fields.iter().map(|field| field.to_string()).collect::<Vec<_>>();
+            vec![("aws-foundation".to_string(), owned(foundation)), ("aws-ipam".to_string(), owned(ipam))]
+        };
+        // The Foundation knows a pool's name and hands on the rest: what the
+        // IPAM does not know is said of the IPAM, and nothing of the Foundation.
+        assert_eq!(unnamed(&child("x", pool())), found(&[], &["additionalCidrs", "provisionCidr"]));
+        // One that arrives as something else, or not at all, is not handed on.
+        let mut changed = pool();
+        changed["provisionCidr"] = json!(true);
+        changed.as_object_mut().unwrap().remove("allocations");
+        assert_eq!(unnamed(&child("x", changed)), found(&["allocations", "provisionCidr"], &["additionalCidrs", "provisionCidr"]));
+        // Nor is one that only another Foundation's IPAM has.
+        assert_eq!(unnamed(&child("y", pool()))[0].1.len(), 6);
+
+        // Of the copy that was not rendered only its templates tell.
+        let there = |template: &str| -> Vec<String> {
+            write_template(&released, template);
+            let requirements = of(&packages, Some(&packages_dir), &manifests, &child("x", pool()));
+            let foundation = &requirements.packages[0];
+            assert!(foundation.replaces_packages_dir && foundation.unnamed.is_empty());
+            let md = markdown(Some(&requirements), &manifests);
+            let fields = foundation.unnamed_in_packages_dir.as_ref().unwrap();
+            assert_eq!(md.contains("**1 package under `--packages-dir` keeps fields that nothing in it names.**"), !fields.is_empty(), "{md}");
+            paths(fields).iter().map(|path| path.replace("spec.pools[].", "")).collect()
+        };
+        // It writes a pool whole, and so hands on what it does not know.
+        assert_eq!(there("pools:\n  {{- toYaml $pools | nindent 2 }}\n"), Vec::<String>::new());
+        // It writes a pool field by field, and leaves out what it does not know.
+        let by_field = "{{- range $pools }}\n- cidr: {{ .cidr | toJson }}\n  forProvider: {{ toJson .forProvider }}\n  tags: {{ toJson .tags }}\n  allocations: {{ toJson .allocations }}\n{{- end }}\n";
+        assert_eq!(there(by_field), ["additionalCidrs", "provisionCidr"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_template_writes_out_whole_is_told_from_the_line_that_does() {
+        for (line, object, whole) in [
+            ("    {{- toYaml $network.vpc | nindent 4 }}", "vpc", true),
+            ("      {{- toYaml $ipv4Pools | nindent 6 }}", "ipv4", true),
+            ("  users: {{ toJson . }}", "users", true),
+            ("  - users: {{ toJson . }}", "users", true),
+            ("  region: {{ $ic.region | toJson }}", "region", true),
+            // A field of it, something named like it, and its name alone.
+            ("  managementPolicies: {{ toJson $ipam.managementPolicies }}", "ipam", false),
+            ("  vpcEndpoints: {{ toJson $network.vpcEndpoints }}", "vpc", false),
+            ("  users: {{ $users }}", "users", false),
+            ("users toJson", "users", false),
+        ] {
+            assert_eq!(writes_whole(line, object), whole, "{line}");
+        }
+    }
+
+    /// The packages the environment names know every field the demo states,
+    /// down to what the Foundation hands on.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn the_packages_name_every_field_of_the_demo() {
+        use crate::commands::scan::verify::testing::{demo, package_overrides, packages_dir, plan_of};
+        let result = demo();
+        let plan = plan_of(&result, &["Foundation", "IPAM", "Network", "ECRRegistryCache"]);
+        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
+        let requirements = of(&packages, None, &result.manifests, &plan.composed_xrs);
+        assert_eq!(requirements.problems, Vec::<String>::new());
+        assert!(requirements.packages.iter().any(|package| package.name == "aws-ipam" && package.xrs_checked == 2));
+        for package in &requirements.packages {
+            assert_eq!((paths(&package.undefined), paths(&package.unnamed)), (vec![], vec![]), "{}", package.name);
+        }
     }
 
     #[test]

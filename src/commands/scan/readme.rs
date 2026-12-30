@@ -647,6 +647,14 @@ pub fn markdown(result: &ScanResult) -> String {
         md,
         "The files carry no date and nothing else that differs from one run to the next. The same organization, scanned again with the same flags and the same version of `hops`, gives the same files byte for byte unless something in AWS changed. So a new scan is a diff: scan into an empty directory (the scan refuses one that is not empty), replace the files of this tree with the result, so that a file the new scan no longer writes goes too, and `git diff` shows what changed in AWS."
     );
+    // Where a VPC is written: `domains/network/mod.rs`.
+    let listed = foundation.is_some_and(|file| file.manifest.document["spec"]["networks"].as_array().is_some_and(|networks| !networks.is_empty()));
+    if listed || files.iter().any(|file| file.manifest.document["kind"] == "Network") {
+        let _ = writeln!(
+            md,
+            "\nA VPC can change places between two scans. It is written either as one of the Foundation's `spec.networks` or as a `Network` in a file of its own under `networks/`, never as both. Which one depends on its shape and on the IPAM pools it takes its ranges from, so when one of those changes, a new scan may write it in the other place. Its XR and the resources under it then usually have other names, and the old place has to go: take the new Foundation and the new `networks/` together, and remove the file the new scan no longer writes. Left next to the new one, it makes two XRs import the same VPC. Before the old place goes, make sure that everything in it is still, or again, `[Observe]`: removing an XR that is allowed to delete can delete the VPC."
+        );
+    }
     md
 }
 
@@ -887,7 +895,16 @@ mod tests {
         assert_eq!(row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml")[3], "`dev`: yours, see above");
         assert!(!readme.contains("member account") || !readme.contains("A way into each member account"), "{readme}");
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
-        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 381 |"), "{readme}");
+        // The line has what the Foundation's own row had, and makes up the
+        // adopted total with the rows that are left.
+        let count = |cell: &str| cell.parse::<usize>().unwrap_or_else(|_| panic!("no number: {cell}"));
+        let (_, line) = readme.split_once("\n| | (the ledger names an XR that is in no file) | | | ").expect("the line of what is in no file");
+        let in_no_file = count(line.split(" |").next().unwrap());
+        assert_eq!(in_no_file, count(row(&markdown(&result), "The order to apply in", "foundation/acme.yaml")[4]));
+        let left: usize = alone.manifests.iter().map(|manifest| count(row(&readme, "The order to apply in", &manifest.path)[4])).sum();
+        let adopted = alone.ledger.entries.iter().filter(|entry| matches!(entry.disposition, Disposition::Adopted { .. })).count();
+        assert!(in_no_file > 0 && left > 0);
+        assert_eq!(in_no_file + left, adopted);
 
         // The scan states where the Foundation makes them: the README says
         // where that is, and has nothing left to ask the reader to check.
@@ -903,6 +920,30 @@ mod tests {
         let readme = markdown(&empty);
         assert!(readme.contains("This scan wrote no manifest: it adopted nothing."), "{readme}");
         assert!(!readme.contains("## The order to apply in") && !readme.contains("## From observe-only to managed"), "{readme}");
+    }
+
+    #[test]
+    fn a_vpc_that_may_change_places_is_told_where_there_is_one() {
+        let said = |result: &ScanResult| {
+            let readme = markdown(result);
+            let section = readme.split("\n## Scanning again\n").nth(1).expect("the section on scanning again");
+            let said = section.contains("\nA VPC can change places between two scans.");
+            assert_eq!(said, section.contains("it makes two XRs import the same VPC."), "{section}");
+            assert_eq!(said, section.contains("removing an XR that is allowed to delete can delete the VPC."), "{section}");
+            said
+        };
+        let own = |manifest: &Manifest| manifest.document["kind"] == "Network";
+        let mut result = demo();
+        assert!(result.manifests.iter().any(own) && result.manifests[0].document["spec"]["networks"].as_array().is_some_and(|networks| !networks.is_empty()));
+        assert!(said(&result));
+        // One in either place is enough.
+        result.manifests.retain(|manifest| !own(manifest));
+        assert!(said(&result));
+        result.manifests[0].document["spec"].as_object_mut().unwrap().remove("networks");
+        assert!(!said(&result));
+        let mut result = demo();
+        result.manifests.retain(own);
+        assert!(said(&result));
     }
 
     #[test]
