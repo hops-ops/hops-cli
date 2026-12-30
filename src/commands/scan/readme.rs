@@ -345,11 +345,28 @@ pub fn markdown(result: &ScanResult) -> String {
             }
         );
     }
-    if !member_configs.is_empty() {
+    if !given.is_empty() && !namespaces.is_empty() {
         let _ = writeln!(
             md,
-            "- A way into each member account. The Foundation makes one provider config per member account, and each of those assumes the role `{}` in its account, from the credentials of the management account.",
-            super::domains::organization::ACCESS_ROLE
+            "- Each file names a `ProviderConfig`, which is namespaced, and looks for it in its own namespace: what is asked for above has to be in {}.",
+            list(&namespaces)
+        );
+    }
+    if let (Some(foundation), false) = (foundation, member_configs.is_empty()) {
+        let spec = &foundation.manifest.document["spec"];
+        // What the Foundation package takes where the file states nothing.
+        let made_in = spec["memberAccountsProviderConfigs"]["namespace"].as_str().unwrap_or("default");
+        let through = spec["kubernetesProviderConfigRef"]["name"].as_str().unwrap_or("default");
+        let _ = writeln!(
+            md,
+            "- A way into each member account. The Foundation makes one provider config per member account, and each of those assumes the role `{}` in its account, from the credentials of the management account. It makes them in the namespace `{made_in}` (`spec.memberAccountsProviderConfigs.namespace` of `{}`), where the files that name one look for it.",
+            super::domains::organization::ACCESS_ROLE,
+            foundation.manifest.path
+        );
+        let _ = writeln!(
+            md,
+            "- A Kubernetes provider config named `{through}` in the namespace `{}`, allowed to create AWS provider configs in `{made_in}`: the Foundation makes the member accounts' provider configs through it. Nothing here creates it.",
+            foundation.manifest.document["metadata"]["namespace"].as_str().unwrap_or("default")
         );
     }
     if !result.notes.is_empty() {
@@ -413,21 +430,6 @@ pub fn markdown(result: &ScanResult) -> String {
         }
         if in_no_file > 0 {
             let _ = writeln!(md, "| | (the ledger names an XR that is in no file) | | | {in_no_file} |");
-        }
-        // The Foundation makes its provider configs where the package says,
-        // and the other files look in their own namespace.
-        if let Some(foundation) = foundation {
-            let own = foundation.manifest.document["metadata"]["namespace"].as_str().unwrap_or("default");
-            let made_in = foundation.manifest.document["spec"]["memberAccountsProviderConfigs"]["namespace"].as_str();
-            if !waiting.is_empty() && own != "default" && made_in != Some(own) {
-                let _ = writeln!(
-                    md,
-                    "\n**Check before you apply:** these files are in namespace `{own}`, and each looks for its provider config there. `spec.memberAccountsProviderConfigs.namespace` of `{}` {}; the Foundation package makes the provider configs in `default` when it is not set. Set it to `{own}`, or the {} above will not find theirs.",
-                    foundation.manifest.path,
-                    made_in.map_or("is not set".to_string(), |namespace| format!("is `{namespace}`")),
-                    count(waiting.len(), "file", "files")
-                );
-            }
         }
     }
 
@@ -821,17 +823,13 @@ mod tests {
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
         assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 260 |"), "{readme}");
 
-        // In another namespace the Foundation has to be told where to make them.
-        let mut elsewhere = demo();
-        for manifest in &mut elsewhere.manifests {
-            manifest.document["metadata"]["namespace"] = json!("platform");
-        }
-        let readme = markdown(&elsewhere);
-        assert!(readme.contains("- The namespace `platform`, which the files put their XRs in."), "{readme}");
-        assert!(readme.contains("**Check before you apply:** these files are in namespace `platform`"), "{readme}");
-        assert!(readme.contains("`spec.memberAccountsProviderConfigs.namespace` of `foundation/acme.yaml` is not set;"), "{readme}");
-        elsewhere.manifests[0].document["spec"]["memberAccountsProviderConfigs"] = json!({ "namespace": "platform" });
-        assert!(!markdown(&elsewhere).contains("Check before you apply"));
+        // The scan states where the Foundation makes them: the README says
+        // where that is, and has nothing left to ask the reader to check.
+        // (`scan::tests` scans into another namespace.)
+        let readme = markdown(&result);
+        assert!(readme.contains("It makes them in the namespace `default` (`spec.memberAccountsProviderConfigs.namespace` of `foundation/acme.yaml`), where the files that name one look for it."), "{readme}");
+        assert!(readme.contains("- A Kubernetes provider config named `default` in the namespace `default`, allowed to create AWS provider configs in `default`:"), "{readme}");
+        assert!(readme.contains("what is asked for above has to be in `default`."), "{readme}");
 
         // Nothing adopted: nothing to order, nothing to move.
         let mut empty = demo();

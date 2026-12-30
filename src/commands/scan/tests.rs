@@ -184,6 +184,76 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
     assert_eq!(report::json(&result)["notes"], json!(result.notes));
 }
 
+/// Every `...ProviderConfigRef` in a document: (where, name, kind).
+fn provider_config_refs(value: &Value, at: &str, found: &mut Vec<(String, String, String)>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let at = format!("{at}.{key}");
+                if key.to_lowercase().ends_with("providerconfigref") {
+                    let text = |field: &str| value[field].as_str().unwrap_or("(not stated)").to_string();
+                    found.push((at.clone(), text("name"), text("kind")));
+                }
+                provider_config_refs(value, &at, found);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                provider_config_refs(item, &format!("{at}[{index}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_provider_config_a_file_names_is_made_in_its_namespace_or_asked_for() {
+    for namespace in ["platform", "default"] {
+        let result = scan(&synth::acme(), &ScanOptions { namespace, ..options() }).unwrap();
+        let readme = super::readme::markdown(&result);
+        let spec = &foundation(&result)["spec"];
+
+        // Stated, whatever the namespace: the package's own choice is `default`.
+        assert_eq!(spec["memberAccountsProviderConfigs"], json!({ "enabled": true, "namespace": namespace }));
+        assert_eq!(spec["kubernetesProviderConfigRef"], json!({ "name": "default", "kind": "ProviderConfig" }));
+        // What the Foundation makes: one provider config per account, named after its key.
+        let made: Vec<&str> = spec["accounts"].as_array().unwrap().iter().map(|account| account["name"].as_str().unwrap()).collect();
+        assert_eq!(made.len(), 9);
+        // What the README asks the reader for, and where.
+        let asked_aws = "- An AWS provider config named `default` with credentials for the management account `111111111111`";
+        let asked_kubernetes = format!("- A Kubernetes provider config named `default` in the namespace `{namespace}`, allowed to create AWS provider configs in `{namespace}`");
+        assert!(readme.contains(asked_aws) && readme.contains(&asked_kubernetes), "{readme}");
+        assert!(readme.contains(&format!("looks for it in its own namespace: what is asked for above has to be in `{namespace}`.")), "{readme}");
+        assert!(readme.contains(&format!("It makes them in the namespace `{namespace}` (`spec.memberAccountsProviderConfigs.namespace` of `foundation/acme.yaml`)")), "{readme}");
+        assert!(!readme.contains("Check before you apply"));
+
+        let (mut by_member, mut by_own) = (0, 0);
+        for manifest in &result.manifests {
+            // A namespaced resource finds a provider config in its own namespace only.
+            assert_eq!(manifest.document["metadata"]["namespace"], namespace, "{}", manifest.path);
+            let mut refs = Vec::new();
+            provider_config_refs(&manifest.document, "", &mut refs);
+            assert!(!refs.is_empty(), "{} names no provider config", manifest.path);
+            for (at, name, kind) in refs {
+                let place = format!("{}{at}", manifest.path);
+                // Namespaced, so the namespace above decides where it is looked for.
+                assert_eq!(kind, "ProviderConfig", "{place}");
+                if at == ".spec.kubernetesProviderConfigRef" {
+                    assert_eq!(name, "default", "{place}");
+                } else if made.contains(&name.as_str()) {
+                    by_member += 1;
+                } else {
+                    // Not one the Foundation makes: the one the README asks for.
+                    assert_eq!(name, "default", "{place}");
+                    by_own += 1;
+                }
+            }
+        }
+        // Other files and parts of the Foundation itself (IPAM, RAM shares) are in member accounts.
+        assert!(by_member > 10 && by_own >= 1, "{by_member} {by_own}");
+    }
+}
+
 #[test]
 fn a_scan_with_nothing_to_note_has_no_notes_section() {
     let result = organization_of(&one_member().build());
