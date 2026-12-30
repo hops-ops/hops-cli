@@ -63,6 +63,7 @@
 //!   composes it reports the missing kind.
 
 use super::kube::Cluster;
+use super::mutations::{record_start, AccessKey, Started};
 use super::ScanOutput;
 use crate::commands::scan::verify::packages::{group_of, read_yaml, templates, Package, Packages};
 use crate::commands::scan::verify::render::pipeline;
@@ -472,6 +473,9 @@ pub struct Access {
     pub absent: Vec<(String, String)>,
     /// Provider configs whose session has whatever the assumed role allows.
     pub by_role: Vec<String>,
+    /// The accounts a provider config was written for, by id, each with
+    /// how the providers reach it. The mutation check reports it.
+    pub accounts: BTreeMap<String, String>,
 }
 
 /// The Secret and the provider configs for a scan's XRs. `sections` is
@@ -506,19 +510,27 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
     }
     let own = foundation.and_then(|foundation| foundation["spec"]["providerConfigRef"]["name"].as_str());
     let mut result =
-        Access { objects: Vec::new(), without_default: Vec::new(), unreachable: Vec::new(), absent: Vec::new(), by_role: Vec::new() };
+        Access { objects: Vec::new(), without_default: Vec::new(), unreachable: Vec::new(), absent: Vec::new(), by_role: Vec::new(), accounts: BTreeMap::new() };
     let mut namespaces = BTreeSet::new();
     for (namespace, name) in wanted {
         let config = match members.get(&name).filter(|_| Some(name.as_str()) != own) {
-            None if has_default => provider_config(&name, &namespace, "default", None),
+            None if has_default => {
+                // Not a member's: the account the scan ran in.
+                result.accounts.insert(scan.inventory.caller.account.clone(), "its own credentials, [default]".to_string());
+                provider_config(&name, &namespace, "default", None)
+            }
             None => {
                 result.absent.push((namespace, name.clone()));
                 result.without_default.push(name);
                 continue;
             }
-            Some(id) if sections.contains_key(id) => provider_config(&name, &namespace, id, None),
+            Some(id) if sections.contains_key(id) => {
+                result.accounts.insert(id.clone(), format!("its own credentials, [{id}]"));
+                provider_config(&name, &namespace, id, None)
+            }
             Some(id) => match member_role.filter(|_| has_default) {
                 Some(role) => {
+                    result.accounts.insert(id.clone(), format!("role `{role}`, assumed from [default]"));
                     result.by_role.push(format!("{name} ({id})"));
                     provider_config(&name, &namespace, "default", Some(format!("arn:{partition}:iam::{id}:role/{role}")))
                 }
@@ -597,7 +609,21 @@ fn set_replicas(cluster: &dyn Cluster, replicas: u64) -> Result<(), String> {
     })
 }
 
-pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, member_role: Option<&str>) -> Result<(), String> {
+/// The access key id of each section of a credentials file, from
+/// [`credential_sections`]. An id is not a secret; nothing else is taken.
+pub fn access_key_ids(sections: &BTreeMap<String, String>) -> Vec<AccessKey> {
+    sections
+        .iter()
+        .filter_map(|(section, body)| {
+            let id = body.lines().find_map(|line| line.strip_prefix("aws_access_key_id = "))?;
+            Some(AccessKey { id: id.to_string(), given: format!("to `start` as [{section}]") })
+        })
+        .collect()
+}
+
+/// `starts` is where what the providers were given is recorded for the
+/// mutation check (never a secret); `now` is in seconds since 1970.
+pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, member_role: Option<&str>, starts: &Path, now: u64) -> Result<(), String> {
     // The error names the file, never what is in it.
     let text = fs::read_to_string(credentials).map_err(|error| format!("cannot read the credentials file {}: {error}", credentials.display()))?;
     let sections = credential_sections(&text)?;
@@ -663,6 +689,10 @@ pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, membe
             access.unreachable.join(", ")
         );
     }
+    // Before a provider runs: the mutation check must know these whatever
+    // happens next.
+    let roles = member_role.filter(|_| !access.by_role.is_empty()).map(str::to_string).into_iter().collect();
+    record_start(starts, &Started { at: now, access_keys: access_key_ids(&sections), accounts: access.accounts.clone(), roles })?;
     set_replicas(cluster, 1)?;
     log::info!("The AWS provider controllers are running: {}", provider_pods(cluster)?.join(", "));
     Ok(())
@@ -843,6 +873,10 @@ mod tests {
         assert_eq!(logs["spec"]["credentials"]["secretRef"]["key"], "default");
         assert_eq!(logs["spec"]["assumeRoleChain"], json!([{ "roleARN": "arn:aws:iam::222222222222:role/HopsReadOnly" }]));
         assert!(access.by_role.contains(&"log-archive (222222222222)".to_string()));
+        // And each account is recorded with how the providers reach it.
+        assert_eq!(access.accounts["111111111111"], "its own credentials, [default]");
+        assert_eq!(access.accounts["444444444444"], "its own credentials, [444444444444]");
+        assert_eq!(access.accounts["222222222222"], "role `HopsReadOnly`, assumed from [default]");
         assert!(!access.by_role.iter().any(|account| account.starts_with("network ")));
 
         // The Secret comes first and holds every section.
@@ -864,19 +898,30 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("credentials");
         let write = |sections: &[&str]| {
-            let text: String = sections.iter().map(|name| format!("[{name}]\naws_access_key_id = k\naws_secret_access_key = s\n")).collect();
+            let text: String = sections.iter().map(|name| format!("[{name}]\naws_access_key_id = AKIAMADEUP{name}\naws_secret_access_key = made-up-secret\naws_session_token = made-up-token\n")).collect();
             fs::write(&file, text).unwrap();
         };
         let cluster = MemoryCluster::default();
 
         // Credentials for no account the scan uses: nothing is written.
         write(&["000000000000"]);
-        let error = start(&cluster, &output(), &file, None).unwrap_err();
+        let starts = dir.join("check-starts.json");
+        let error = start(&cluster, &output(), &file, None, &starts, 100).unwrap_err();
         assert!(error.contains("credentials for none of the accounts"), "{error}");
         assert!(cluster.applied.lock().unwrap().is_empty() && cluster.deleted.lock().unwrap().is_empty());
+        assert!(!starts.exists(), "nothing was started, nothing is recorded");
 
         write(&["444444444444"]);
-        assert_eq!(start(&cluster, &output(), &file, None), Ok(()));
+        assert_eq!(start(&cluster, &output(), &file, None, &starts, 200), Ok(()));
+        // What the mutation check will look for: the key id and the account, and no secret.
+        let recorded = fs::read_to_string(&starts).unwrap();
+        assert_eq!(crate::commands::scan::cluster::mutations::starts(&starts).unwrap(), [Started {
+            at: 200,
+            access_keys: vec![AccessKey { id: "AKIAMADEUP444444444444".to_string(), given: "to `start` as [444444444444]".to_string() }],
+            accounts: BTreeMap::from([("444444444444".to_string(), "its own credentials, [444444444444]".to_string())]),
+            roles: Vec::new(),
+        }]);
+        assert!(!recorded.contains("made-up-secret") && !recorded.contains("made-up-token"), "{recorded}");
         let deleted = cluster.deleted.lock().unwrap().clone();
         assert!(deleted.contains(&"ProviderConfig/default/default".to_string()), "{deleted:?}");
         assert!(deleted.contains(&"Secret/default/hops-scan-check-aws".to_string()), "{deleted:?}");
@@ -888,7 +933,7 @@ mod tests {
         let mut going = provider_config("default", "default", "default", None);
         going["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
         cluster.objects.push(going);
-        let error = start(&cluster, &output(), &file, None).unwrap_err();
+        let error = start(&cluster, &output(), &file, None, &starts, 300).unwrap_err();
         assert!(error.starts_with("provider configs default are being deleted"), "{error}");
         assert!(cluster.applied.lock().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
@@ -937,6 +982,7 @@ mod tests {
         assert_eq!(written, ["network"]);
         assert_eq!(config(&access, "network")["spec"]["credentials"]["secretRef"]["key"], "444444444444");
         assert_eq!(access.without_default, ["default"]);
+        assert_eq!(access.accounts.keys().collect::<Vec<_>>(), ["444444444444"]);
         assert_eq!(access.by_role, Vec::<String>::new());
         assert!(access.unreachable.contains(&"log-archive (222222222222)".to_string()), "{:?}", access.unreachable);
         // Every one of those is removed if an earlier run left it.
