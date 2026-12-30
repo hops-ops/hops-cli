@@ -63,21 +63,36 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "VPCIpam",
         ledger: "ec2:ipam",
         // A set in the provider's schema; AWS lists the regions in its own order.
-        sets: &["operatingRegions"],
+        // Silence: `internal/service/ec2/vpc_ipam.go:197-209`.
+        sets: &["operatingRegions", "unstated:description", "unstated:enablePrivateGua", "unstated:tier=advanced"],
         live: vpc_ipam,
     },
     Kind {
         group: EC2,
         kind: "VPCIpamScope",
         ledger: "ec2:ipam-scope",
-        sets: &[],
+        sets: &["unstated:description"],
         live: vpc_ipam_scope,
     },
     Kind {
         group: EC2,
         kind: "VPCIpamPool",
         ledger: "ec2:ipam-pool",
-        sets: &[],
+        // `internal/service/ec2/vpc_ipam_pool.go:34-215`, read back at `:311-338`.
+        sets: &[
+            "unstated:allocationDefaultNetmaskLength",
+            "unstated:allocationMaxNetmaskLength",
+            "unstated:allocationMinNetmaskLength",
+            "unstated:autoImport",
+            "unstated:awsService",
+            "unstated:description",
+            // AWS says `None` for a pool with no locale; the scan leaves it out.
+            "unstated:locale=None|",
+            "unstated:publicIpSource=|byoip",
+            "unstated:publiclyAdvertisable",
+            "unstated:sourceIpamPoolId",
+            "unstated:sourceResource",
+        ],
         live: vpc_ipam_pool,
     },
     Kind {
@@ -91,7 +106,7 @@ pub(super) const KINDS: &[Kind] = &[
         group: RAM,
         kind: "ResourceShare",
         ledger: "ram:resource-share",
-        sets: &["permissionArns"],
+        sets: &["permissionArns", "unstated:allowExternalPrincipals"],
         live: resource_share,
     },
     Kind {
@@ -316,7 +331,7 @@ fn principal_association(inventory: &Inventory, external_name: &str, rendered: &
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
+    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, Status};
     use std::collections::BTreeSet;
 
     const IPAM: &str = "ipam-0a1b2c3d4e5f6a7b0";
@@ -618,7 +633,7 @@ mod tests {
     }
 
     /// The same files with something wrong in them: what the packages render
-    /// from that is not proven, and everything else still is.
+    /// from that is not proven, and nothing else is known to differ.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn demo_imports_with_something_wrong_are_not_exact() {
@@ -662,10 +677,14 @@ mod tests {
             .xrs
             .iter()
             .flat_map(|xr| &xr.resources)
-            .filter(|resource| !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws))
+            .filter(|resource| resource.status != Status::OutsideAws)
+            .filter(|resource| {
+                let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
+                !adopted || !known_differences(resource).is_empty()
+            })
             .map(|resource| {
                 println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
-                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
+                let paths: Vec<&str> = known_differences(resource).iter().map(|difference| difference.path.as_str()).collect();
                 let id = resource.external_name.clone().unwrap_or_default();
                 (id, format!("{:?}", resource.status), paths.join(" "))
             })

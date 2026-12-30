@@ -1,9 +1,10 @@
 //! Compares what a composition sets in `spec.forProvider` with the live
 //! resource, field by field.
 //!
-//! Only fields the composition sets are compared; a live field it leaves
-//! alone is not a difference. Everything else is conservative: unless a rule
-//! below says two values are the same, they differ.
+//! The fields the composition sets are compared, and of the ones it leaves
+//! out those whose silence the provider reads as a value ("What silence
+//! means" below). Everything else is conservative: unless a rule below says
+//! two values are the same, they differ.
 //!
 //! The rules (the whole normalization; there is nothing else):
 //! - **Objects** are compared key by key, over the rendered keys only.
@@ -90,6 +91,95 @@
 //! - A rendered field with no live value is a difference. It says "not read
 //!   by the scan" when the kind's synthesizer declares the field unread, and
 //!   "no live value" otherwise.
+//! - **Fields left out**: a field the kind declares `unstated:<path>` is a
+//!   difference when the composition does not set it and live has a value; one
+//!   declared `unstated:<path>=<value>|<value>` when live is none of those:
+//!   the first is what the provider then plans, any other a live value it
+//!   leaves alone too. An empty one is no value, and a JSON object is a block
+//!   whose named fields have those values. A declared field the synthesizer
+//!   says it does not read is reported as not read. A path below a block
+//!   (`a.b`) asks only where the composition sets the block. A field no kind
+//!   declares is not looked at.
+//!
+//! # What silence means
+//! What the provider does with a field the spec does not have, once the
+//! resource goes from `["Observe"]` to `["*"]`. Read in provider-upjet-aws
+//! v2.11.0 and what it builds from: crossplane-runtime v2.5.1, upjet
+//! 4f0ed97a93f0, terraform-plugin-sdk v2.40.1, upbound/terraform-provider-aws
+//! 582d6d5ef287. Nothing here was run against AWS.
+//!
+//! **Late initialization does not protect the first pass.** The provider
+//! plans from the spec as it was read (`getResourceDataDiff`, upjet
+//! `pkg/controller/external_tfpluginsdk.go:505`, called at `:629`), and only
+//! then copies live values into the spec (`:671-673`). The pass is "up to
+//! date" by that earlier plan (`:638`, `:714`), and the reconciler that saves
+//! the filled-in spec goes on to update in the same pass (crossplane-runtime
+//! `pkg/reconciler/managed/reconciler.go:1603-1663`). While the policy is
+//! `["Observe"]` neither happens (`:628`, `:671`), so an imported resource
+//! arrives at `["*"]` with nothing filled in; one the provider created was
+//! made from the same silence and has nothing to fill.
+//!
+//! So whether silence is harmless is decided by the plan alone
+//! (terraform-plugin-sdk `helper/schema/schema.go`):
+//! - **optional and computed**: no change (`diffString:1746-1752`,
+//!   `diffList:1351`; the framework's equal is upjet
+//!   `pkg/controller/proposed_state.go:507-510`). Never declared here;
+//! - **a schema default**: the default is planned
+//!   (`field_reader_config.go:224-238`). Declared with it. A zero default
+//!   (`false`) is what a bare declaration means;
+//! - **optional, neither**: removal is planned, for a block or a map as for a
+//!   scalar (`diffList:1393-1421`). Declared bare. Live `false`, `0` and `""`
+//!   are the same as nothing (`diffString:1723-1744`);
+//! - **`ForceNew`** on either: the provider refuses the whole update, with an
+//!   error (`assertNoForceNew`, upjet `external_tfpluginsdk.go:817-835`,
+//!   called at `:850`). It never replaces the resource. The same for the
+//!   plan, so declared the same;
+//! - **a field the provider's read never sets**: with no default there is
+//!   nothing to remove, and it is not declared. With one, an update is
+//!   planned; it is declared only where that update writes to AWS or is
+//!   refused (`bootstrapSelfManagedAddons` of a cluster), not where it writes
+//!   nothing (`forceDetachPolicies` of a role,
+//!   `bypassPolicyLockoutSafetyCheck` of a key, `closeOnDeletion` and
+//!   `createGovcloud` of an account);
+//! - **a diff the schema suppresses**: declared with the live values the
+//!   suppression lets pass;
+//! - **a map of tags** (`allocationResourceTags`, `resourceTags`): no change,
+//!   though the Terraform source says optional and no more. All of them are
+//!   one schema object (`TagsSchema`, `internal/tags/tags.go:12`), and it is
+//!   computed by the time the provider runs: the bucket configuration moves
+//!   `lifecycle_rule` to the status with the tags inside it
+//!   (`config/namespaced/s3/config.go:57`, upjet
+//!   `pkg/config/common.go:109-131`), and a computed map left out is ignored
+//!   (`diffMap:1535`). Never declared here.
+//!
+//! The declarations were compared with the plan the SDK itself makes
+//! (`schemaMap.Diff`, offline, with v2.11.0's own configuration of each
+//! resource, a sample live value and an empty spec). By reading alone:
+//! `PodIdentityAssociation`, which is not an SDK resource, and
+//! `vpcConfig.endpointPublicAccess`, `taint.value` and
+//! `permissionsBoundary.customerManagedPolicyReference.path`.
+//!
+//! What late initialization changes is the pass after. It fills only a
+//! top-level field that is unset, whose live value is not zero, and that the
+//! provider's configuration does not exclude (upjet
+//! `pkg/resource/lateinit.go:119-143`, `:280`). By that (inferred, not run)
+//! a silent `ForceNew` field ends in one refused update and is then left
+//! alone, a silent mutable one is written to AWS and then written back, and
+//! one that is live zero, inside a stated block or excluded stays wrong.
+//! This check reports the first plan, not where it settles.
+//!
+//! # Limits of the silence rules
+//! - `tags` is declared by no kind. A resource the provider manages always
+//!   has some, its own (`Tagger.Initialize`, upjet
+//!   `pkg/config/resource.go`), so live tags would go where a composition
+//!   leaves `tags` out altogether, and nothing here says so (`AccessEntry`,
+//!   `PodIdentityAssociation`).
+//! - `spec.initProvider` is not consulted: the provider drops a change to a
+//!   field stated only there (`filterInitExclusiveDiffs`, upjet
+//!   `external_tfpluginsdk.go:388`), this check reports it. No package
+//!   renders one.
+//! - A block the synthesizer does not report has no rules for its inside: a
+//!   composition that sets it differs already.
 
 use super::live::Live;
 use super::policy;
@@ -107,6 +197,9 @@ pub enum Why {
     NotRead,
     /// Set through a reference the plan check could not resolve.
     Reference,
+    /// The composition does not set it, and the provider would then plan
+    /// another value than the live one.
+    Unstated,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -118,7 +211,8 @@ pub struct Difference {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Value>,
     pub why: Why,
-    /// For an unresolved reference: why it could not be resolved.
+    /// For an unresolved reference: why it could not be resolved. For a
+    /// field left out: what the provider would take it to be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -138,6 +232,8 @@ pub const POLICY: &str = "policy:";
 pub const WRITE_ONLY: &str = "write-only:";
 pub const OPENID_URL: &str = "openid-url:";
 pub const JSON: &str = "json:";
+/// `unstated:<path>` or `unstated:<path>=<value>|<value>`.
+pub const UNSTATED: &str = "unstated:";
 
 /// The OIDC provider rule, as the reports state it under "What was assumed".
 pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the same with and without `https://`: IAM returns it without the scheme, the provider stores it so, and its diff suppression gives the stored value the scheme `https` before it compares (`suppressOpenIDURL`, terraform-provider-aws `internal/service/iam/diff.go:12`). Any other difference between the two is a difference.";
@@ -146,7 +242,7 @@ pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the sa
 /// registry's test holds every kind to it.
 #[cfg(test)]
 pub fn is_unknown_rule(entry: &str) -> bool {
-    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL, JSON].iter().any(|prefix| entry.starts_with(prefix))
+    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL, JSON, UNSTATED].iter().any(|prefix| entry.starts_with(prefix))
 }
 
 /// `verify.JSONStringsEqual`: both texts are JSON, and the values they hold
@@ -222,6 +318,8 @@ pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]
         write_only: rule(WRITE_ONLY),
         openid_urls: rule(OPENID_URL),
         jsons: rule(JSON),
+        // Asked once, of what the managed resource states for good.
+        unstated: if root == "spec.forProvider" { rule(UNSTATED).into_iter().map(Unstated::parse).collect() } else { Vec::new() },
     };
     let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
@@ -238,6 +336,58 @@ struct Rules<'a> {
     write_only: Vec<&'a str>,
     openid_urls: Vec<&'a str>,
     jsons: Vec<&'a str>,
+    unstated: Vec<Unstated<'a>>,
+}
+
+/// A field whose silence the provider reads as a value.
+struct Unstated<'a> {
+    /// The path of the block it is in; empty at the top.
+    block: &'a str,
+    key: &'a str,
+    /// The live values silence leaves alone, `|` between them, the one the
+    /// provider plans first. `None`: a live value that is nothing or zero.
+    keeps: Option<&'a str>,
+}
+
+impl<'a> Unstated<'a> {
+    fn parse(entry: &'a str) -> Self {
+        let (path, keeps) = entry.split_once('=').map_or((entry, None), |(path, keeps)| (path, Some(keeps)));
+        let (block, key) = path.rsplit_once('.').unwrap_or(("", path));
+        Self { block, key, keeps }
+    }
+
+    fn keeps(&self, live: Option<&Value>) -> bool {
+        let live = live.filter(|live| !is_empty(live));
+        match (self.keeps, live) {
+            (None, None | Some(Value::Bool(false))) => true,
+            (None, Some(live)) => live.as_f64() == Some(0.0),
+            (Some(values), None) => values.split('|').any(str::is_empty),
+            (Some(values), Some(live)) => {
+                values.split('|').any(|value| scalar_text(live).as_deref() == Some(value) || is_block_of(live, value))
+            }
+        }
+    }
+
+    /// What the provider takes the silence to be, for the report.
+    fn note(&self) -> String {
+        match self.keeps.and_then(|values| values.split('|').next()).filter(|value| !value.is_empty()) {
+            Some(value) => format!("not set: the provider would plan `{value}`"),
+            None => "not set: the provider would plan no value".to_string(),
+        }
+    }
+}
+
+/// True when `live` is one block that has every field of the JSON object
+/// `wanted` with the same value.
+fn is_block_of(live: &Value, wanted: &str) -> bool {
+    let block = match live {
+        Value::Array(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    match serde_json::from_str(wanted) {
+        Ok(Value::Object(fields)) => fields.iter().all(|(key, value)| scalar_text(&block[key]) == scalar_text(value)),
+        _ => false,
+    }
 }
 
 struct Walk<'a> {
@@ -303,10 +453,11 @@ impl Walk<'_> {
         });
     }
 
-    /// `schema` is the path below `forProvider` without list indexes.
+    /// `schema` is the path below `forProvider` without list indexes. A field
+    /// is unread when it is named so, or a block it is in is.
     fn missing(&self, schema: &str) -> Why {
-        let top = schema.split('.').next().unwrap_or_default();
-        if self.unread.contains(&top) {
+        let within = |field: &str| schema.strip_prefix(field).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        if self.unread.iter().any(|field| within(field)) {
             Why::NotRead
         } else {
             Why::NoLiveValue
@@ -366,6 +517,9 @@ impl Walk<'_> {
                         self.value(&path, &schema, value, live);
                     }
                 }
+                if let Some(live) = live {
+                    self.left_out(path, schema, fields, live);
+                }
             }
             (_, None) => {
                 let why = self.missing(schema);
@@ -392,6 +546,33 @@ impl Walk<'_> {
                 if !same {
                     self.note(path, rendered, live, Why::Differs);
                 }
+            }
+        }
+    }
+
+    /// The fields of a block that `fields` leaves out and the provider would
+    /// change by it.
+    fn left_out(&mut self, path: &str, schema: &str, fields: &Map<String, Value>, live: &Value) {
+        let rules = self.rules;
+        for rule in rules.unstated.iter().filter(|rule| rule.block == schema) {
+            // A live `null` is no value: the scan may not have read it.
+            let observed = live.get(rule.key).filter(|live| !live.is_null());
+            // A `null` is a field left out; against a live value it differs already.
+            let stated = fields.get(rule.key).is_some_and(|value| !value.is_null() || observed.is_some());
+            // `subnetIdRefs` for `subnetIds`: unresolved, so reported already.
+            let referred = |key: &String| is_reference(key) && key.starts_with(rule.key.trim_end_matches('s'));
+            if stated || fields.keys().any(referred) {
+                continue;
+            }
+            let unread = observed.is_none() && self.missing(&child_schema(schema, rule.key)) == Why::NotRead;
+            if unread || !rule.keeps(observed) {
+                self.found.differences.push(Difference {
+                    path: child_path(path, rule.key),
+                    rendered: Value::Null,
+                    live: observed.cloned(),
+                    why: if unread { Why::NotRead } else { Why::Unstated },
+                    note: Some(rule.note()),
+                });
             }
         }
     }
@@ -847,6 +1028,135 @@ mod tests {
                 ("spec.forProvider.subnetIdRefs", Why::Reference),
             ]
         );
+    }
+
+    /// What leaving `field` out is, with live `observed` and the kind's `rule`.
+    fn silence(rule: &str, observed: Value) -> Vec<(Why, Option<Value>)> {
+        let found = differences(&json!({ "name": "a" }), &live(json!({ "name": "a", "field": observed })), &[rule]);
+        assert!(found.iter().all(|difference| difference.path == "spec.forProvider.field" && difference.rendered.is_null()), "{found:?}");
+        found.into_iter().map(|difference| (difference.why, difference.live)).collect()
+    }
+
+    #[test]
+    fn a_field_left_out_with_a_default_is_planned_as_the_default() {
+        let rule = "unstated:field=600";
+        assert_eq!(silence(rule, json!(60)), vec![(Why::Unstated, Some(json!(60)))]);
+        assert_eq!(silence(rule, json!(600)), vec![]);
+        // Live has none, and the provider plans one.
+        assert_eq!(silence(rule, json!(null)), vec![(Why::Unstated, None)]);
+        assert_eq!(silence("unstated:field=true", json!(false)), vec![(Why::Unstated, Some(json!(false)))]);
+        assert_eq!(silence("unstated:field=true", json!(true)), vec![]);
+        // No rule, no difference.
+        assert_eq!(silence("field", json!(60)), vec![]);
+
+        // Stated, it is compared as it always was, whatever the default is.
+        let observed = live(json!({ "field": 60 }));
+        assert_eq!(differences(&json!({ "field": 60 }), &observed, &[rule]), Vec::new());
+        assert_eq!(paths(&differences(&json!({ "field": 600 }), &observed, &[rule])), vec![("spec.forProvider.field", Why::Differs)]);
+        let nothing = live(json!({}));
+        assert_eq!(paths(&differences(&json!({ "field": 600 }), &nothing, &[rule])), vec![("spec.forProvider.field", Why::NoLiveValue)]);
+
+        let found = differences(&json!({}), &observed, &[rule]);
+        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan `600`"));
+    }
+
+    #[test]
+    fn a_field_left_out_with_no_default_is_planned_away() {
+        let rule = "unstated:field";
+        for held in [json!("x"), json!("0"), json!("false"), json!(["a"]), json!({ "a": 1 }), json!([{}]), json!(true), json!(16), json!(-0.5)] {
+            assert_eq!(silence(rule, held.clone()), vec![(Why::Unstated, Some(held))]);
+        }
+        // Nothing and zero are the same to the provider.
+        for nothing in [json!(null), json!(""), json!([]), json!({}), json!(false), json!(0), json!(0.0)] {
+            assert_eq!(silence(rule, nothing), vec![]);
+        }
+        assert_eq!(differences(&json!({}), &live(json!({})), &[rule]), Vec::new());
+        let found = differences(&json!({}), &live(json!({ "field": "x" })), &[rule]);
+        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan no value"));
+        // A map is one value here too, and `{}` states it.
+        let labels = live(json!({ "labels": { "team": "data" } }));
+        let rules = ["labels", "unstated:labels"];
+        assert_eq!(paths(&differences(&json!({}), &labels, &rules)), vec![("spec.forProvider.labels", Why::Unstated)]);
+        assert_eq!(paths(&differences(&json!({ "labels": {} }), &labels, &rules)), vec![("spec.forProvider.labels.team", Why::Differs)]);
+    }
+
+    #[test]
+    fn a_field_left_out_keeps_every_live_value_its_rule_names() {
+        // Planned as no value, with one more the provider suppresses.
+        let suppressed = "unstated:field=|byoip";
+        assert_eq!(silence(suppressed, json!("byoip")), vec![]);
+        assert_eq!(silence(suppressed, json!(null)), vec![]);
+        assert_eq!(silence(suppressed, json!("amazon")).len(), 1);
+        // A default that AWS, or the scan, may also say as nothing.
+        let none = "unstated:field=None|";
+        assert_eq!(silence(none, json!("None")), vec![]);
+        assert_eq!(silence(none, json!(null)), vec![]);
+        assert_eq!(silence(none, json!("eu-west-1")).len(), 1);
+
+        // A block is what it has in the named fields, as an object or a list of one.
+        let block = r#"unstated:field={"type":"AES256","on":false}|"#;
+        assert_eq!(silence(block, json!([{ "type": "AES256", "on": false, "key": null }])), vec![]);
+        assert_eq!(silence(block, json!({ "type": "AES256", "on": false })), vec![]);
+        assert_eq!(silence(block, json!(null)), vec![]);
+        for other in [
+            json!([{ "type": "KMS", "on": false }]),
+            json!([{ "type": "AES256", "on": true }]),
+            json!([{ "type": "AES256" }]),
+            json!([{ "type": "AES256", "on": false }, {}]),
+            json!("AES256"),
+        ] {
+            assert_eq!(silence(block, other.clone()).len(), 1, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_field_left_out_that_the_scan_does_not_read_is_not_called_unchanged() {
+        let rules = ["unstated:tier=advanced", "unstated:vpc.groups", "unstated:vpc.zones"];
+        let mut observed = live(json!({ "vpc": {} }));
+        observed.unread = &["tier", "vpc.groups"];
+        let found = differences(&json!({ "vpc": { "id": null } }), &observed, &rules);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tier", Why::NotRead), ("spec.forProvider.vpc.groups", Why::NotRead)]);
+        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan `advanced`"));
+        // A rendered `null` is a field left out, and a live one is not a value.
+        let found = differences(&json!({ "tier": null }), &observed, &rules);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tier", Why::NotRead)]);
+        observed.at_provider = json!({ "tier": null });
+        assert_eq!(paths(&differences(&json!({}), &observed, &rules)), vec![("spec.forProvider.tier", Why::NotRead)]);
+        // Known after all, so compared.
+        observed.at_provider = json!({ "tier": "advanced" });
+        assert_eq!(differences(&json!({}), &observed, &rules), Vec::new());
+    }
+
+    #[test]
+    fn a_field_inside_a_block_is_left_out_only_of_a_stated_block() {
+        let rules = ["unstated:remote.key", "unstated:rule.port=80"];
+        let observed = live(json!({ "remote": { "key": "k", "groups": ["g"] }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }));
+        assert_eq!(differences(&json!({}), &observed, &rules), Vec::new());
+        let rendered = json!({ "remote": { "groups": ["g"] }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
+        assert_eq!(
+            paths(&differences(&rendered, &observed, &rules)),
+            vec![("spec.forProvider.remote.key", Why::Unstated), ("spec.forProvider.rule[1].port", Why::Unstated)]
+        );
+        // In a set, the item whose silence is a change is not the live item.
+        let in_a_set = ["rule", "unstated:rule.port=80"];
+        assert_eq!(paths(&differences(&rendered, &observed, &in_a_set)), vec![("spec.forProvider.rule", Why::Differs)]);
+        let stated = json!({ "rule": [{ "cidr": "b", "port": 443 }, { "cidr": "a" }] });
+        assert_eq!(differences(&stated, &observed, &in_a_set), Vec::new());
+        // A block live does not have has nothing in it to change.
+        let found = differences(&json!({ "remote": { "groups": ["g"] } }), &live(json!({})), &rules);
+        assert_eq!(paths(&found), vec![("spec.forProvider.remote.groups", Why::NoLiveValue)]);
+    }
+
+    #[test]
+    fn silence_is_asked_of_for_provider_once_and_not_of_an_unresolved_reference() {
+        let observed = live(json!({ "subnetIds": ["s-1"], "roleArn": "arn:x" }));
+        let rules = ["unstated:subnetIds", "unstated:roleArn"];
+        assert_eq!(differences_at("spec.initProvider", &json!({ "x": null }), &observed, &rules), Compared::default());
+        let rendered = json!({ "subnetIdRefs": [{ "name": "a" }], "roleArnSelector": { "matchControllerRef": true } });
+        let found = differences(&rendered, &observed, &rules);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|difference| difference.why == Why::Reference));
+        assert!(!is_unknown_rule("unstated:a=b") && is_unknown_rule("unset:a"));
     }
 
     #[test]

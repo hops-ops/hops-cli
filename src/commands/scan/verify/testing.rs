@@ -29,6 +29,7 @@
 //!   cargo test --bin hops-cli scan::verify::live::network -- --ignored --nocapture
 //! ```
 
+use super::compare::{Difference, Why};
 pub use super::plan::{PlanReport, ResourcePlan, Status};
 use super::{check_with, Checker};
 use crate::commands::scan::{scan, synth, ScanOptions, ScanResult};
@@ -86,6 +87,14 @@ pub fn plan_of(result: &ScanResult, xr_kinds: &[&str]) -> PlanReport {
     check_with(result, &checker.packages, &checker.renderer, &|xr| {
         xr_kinds.contains(&xr["kind"].as_str().unwrap_or_default())
     })
+}
+
+/// What is known to differ of a resource: its differences but for the fields
+/// it leaves out that the scan does not read. Those say what the scan has
+/// yet to read; they do not say that an import is wrong.
+pub fn known_differences(resource: &ResourcePlan) -> Vec<&Difference> {
+    let unread = |difference: &&Difference| difference.why == Why::NotRead && difference.rendered.is_null();
+    resource.differences.iter().filter(|difference| !unread(difference)).collect()
 }
 
 /// The managed resources composed under XRs of `xr_kind`, at any depth:

@@ -153,7 +153,16 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "VPC",
         ledger: "ec2:vpc",
-        sets: &["write-only:ipv4IpamPoolId", "write-only:ipv4NetmaskLength"],
+        sets: &[
+            "write-only:ipv4IpamPoolId",
+            "write-only:ipv4NetmaskLength",
+            // `internal/service/ec2/vpc_.go:60-150`.
+            "unstated:assignGeneratedIpv6CidrBlock",
+            "unstated:enableDnsSupport=true",
+            "unstated:instanceTenancy=default",
+            "unstated:ipv6IpamPoolId",
+            "unstated:ipv6NetmaskLength",
+        ],
         live: vpc,
     },
     Kind {
@@ -165,6 +174,17 @@ pub(super) const KINDS: &[Kind] = &[
             "write-only:ipv4NetmaskLength",
             "write-only:ipv6IpamPoolId",
             "write-only:ipv6NetmaskLength",
+            // `vpc_subnet.go`; read back by `resourceSubnetFlatten` (`:794-833`).
+            "unstated:assignIpv6AddressOnCreation",
+            "unstated:customerOwnedIpv4Pool",
+            "unstated:enableDns64",
+            "unstated:enableLniAtDeviceIndex",
+            "unstated:enableResourceNameDnsARecordOnLaunch",
+            "unstated:enableResourceNameDnsAaaaRecordOnLaunch",
+            "unstated:ipv6Native",
+            "unstated:mapCustomerOwnedIpOnLaunch",
+            "unstated:mapPublicIpOnLaunch",
+            "unstated:outpostArn",
         ],
         live: subnet,
     },
@@ -176,34 +196,122 @@ pub(super) const KINDS: &[Kind] = &[
         sets: &[],
         live: egress_only_gateway,
     },
-    Kind { group: GROUP, kind: "EIP", ledger: "ec2:elastic-ip", sets: &[], live: elastic_ip },
-    Kind { group: GROUP, kind: "NATGateway", ledger: "ec2:nat-gateway", sets: &[], live: nat_gateway },
+    Kind {
+        group: GROUP,
+        kind: "EIP",
+        ledger: "ec2:elastic-ip",
+        // `ec2_eip.go:427`. `address` and `associateWithPrivateIp` are never read.
+        sets: &["unstated:customerOwnedIpv4Pool"],
+        live: elastic_ip,
+    },
+    Kind {
+        group: GROUP,
+        kind: "NATGateway",
+        ledger: "ec2:nat-gateway",
+        // `vpc_nat_gateway.go:369-418`.
+        sets: &[
+            "unstated:allocationId",
+            "unstated:availabilityZoneAddress",
+            "unstated:connectivityType=public",
+            "unstated:subnetId",
+        ],
+        live: nat_gateway,
+    },
     Kind { group: GROUP, kind: "RouteTable", ledger: "ec2:route-table", sets: &[], live: route_table },
     Kind {
         group: GROUP,
         kind: "RouteTableAssociation",
         ledger: "ec2:route-table-association",
-        sets: &[],
+        // `vpc_route_table_association.go:137-141`.
+        sets: &["unstated:gatewayId", "unstated:subnetId"],
         live: route_table_association,
     },
-    // Or `ec2:route-table`, for a default route.
-    Kind { group: GROUP, kind: "Route", ledger: "ec2:route", sets: &[], live: route },
+    Kind {
+        group: GROUP,
+        kind: "Route",
+        // Or `ec2:route-table`, for a default route.
+        ledger: "ec2:route",
+        // `vpc_route.go:343-376`. `networkInterfaceId` is computed; the
+        // destination is part of what the route is found by.
+        sets: &[
+            "unstated:carrierGatewayId",
+            "unstated:coreNetworkArn",
+            "unstated:egressOnlyGatewayId",
+            "unstated:gatewayId",
+            "unstated:localGatewayId",
+            "unstated:natGatewayId",
+            "unstated:odbNetworkArn",
+            "unstated:transitGatewayId",
+            "unstated:vpcEndpointId",
+            "unstated:vpcPeeringConnectionId",
+        ],
+        live: route,
+    },
     Kind {
         group: GROUP,
         kind: "TransitGatewayVPCAttachment",
         ledger: "ec2:transit-gateway-vpc-attachment",
-        sets: &["subnetIds"],
+        // `transitgateway_vpc_attachment.go:229-234`.
+        sets: &[
+            "subnetIds",
+            "unstated:applianceModeSupport=disable",
+            "unstated:dnsSupport=enable",
+            "unstated:ipv6Support=disable",
+        ],
         live: transit_gateway_attachment,
     },
-    Kind { group: GROUP, kind: "FlowLog", ledger: "ec2:flow-log", sets: &[], live: flow_log },
+    Kind {
+        group: GROUP,
+        kind: "FlowLog",
+        ledger: "ec2:flow-log",
+        // `vpc_flow_log.go`, all `ForceNew`. `destinationOptions` left out
+        // passes only with its defaults: the suppression covers the block's
+        // count and not what is in it (`internal/verify/diff.go:16`).
+        sets: &[
+            "unstated:deliverCrossAccountRole",
+            r#"unstated:destinationOptions=|{"fileFormat":"plain-text","hiveCompatiblePartitions":false,"perHourPartition":false}"#,
+            "unstated:destinationOptions.fileFormat=plain-text",
+            "unstated:destinationOptions.hiveCompatiblePartitions",
+            "unstated:destinationOptions.perHourPartition",
+            "unstated:eniId",
+            "unstated:iamRoleArn",
+            "unstated:logDestinationType=cloud-watch-logs",
+            "unstated:maxAggregationInterval=600",
+            "unstated:regionalNatGatewayId",
+            "unstated:subnetId",
+            "unstated:tagFieldSpecification",
+            "unstated:trafficType",
+            "unstated:transitGatewayAttachmentId",
+            "unstated:transitGatewayId",
+            "unstated:vpcId",
+        ],
+        live: flow_log,
+    },
     Kind {
         group: GROUP,
         kind: "VPCIPv4CidrBlockAssociation",
         ledger: "ec2:vpc-cidr-block-association",
-        sets: &[],
+        // `vpc_ipv4_cidr_block_association.go`: the read sets the range and
+        // the VPC and never these two (`:154-155`), and without a default
+        // there is nothing to plan for one left out.
+        sets: &["write-only:ipv4IpamPoolId", "write-only:ipv4NetmaskLength"],
         live: cidr_association,
     },
-    Kind { group: GROUP, kind: "VPCEndpoint", ledger: "ec2:vpc-endpoint", sets: &[], live: endpoint },
+    Kind {
+        group: GROUP,
+        kind: "VPCEndpoint",
+        ledger: "ec2:vpc-endpoint",
+        // `vpc_endpoint.go:58-270`, all `ForceNew`. `autoAccept` is never
+        // read and has no default; the blocks `dnsOptions` and
+        // `subnetConfiguration` are computed, like every other parameter.
+        sets: &[
+            "unstated:resourceConfigurationArn",
+            "unstated:serviceName",
+            "unstated:serviceNetworkArn",
+            "unstated:vpcEndpointType=Gateway",
+        ],
+        live: endpoint,
+    },
     Kind {
         group: GROUP,
         kind: "VPCEndpointRouteTableAssociation",
@@ -222,9 +330,30 @@ pub(super) const KINDS: &[Kind] = &[
         group: GROUP,
         kind: "VPCEndpointSecurityGroupAssociation",
         ledger: "ec2:vpc-endpoint",
-        sets: &[],
-        live: |inventory, name, rendered| attached(inventory, name, rendered, "securityGroupId", |of| &of.security_group_ids),
+        // `vpc_endpoint_security_group_association.go:37-42`: `false` by
+        // default and `ForceNew`. AWS has no such value and the read sets
+        // none (`:119-141`; Terraform's own import does, `:232`, which the
+        // provider does not run). So left out, it is planned from nothing to
+        // `false` and the update is refused.
+        sets: &["write-only:replaceDefaultAssociation", "unstated:replaceDefaultAssociation"],
+        live: |inventory, name, rendered| {
+            let live = attached(inventory, name, rendered, "securityGroupId", |of| &of.security_group_ids)?;
+            Some(Live { unread: &["replaceDefaultAssociation"], ..live })
+        },
     },
+];
+
+/// Fields of `KINDS` whose silence the provider would act on and that the
+/// answers the scan already gets hold, but the inventory does not keep.
+const SUBNET_UNREAD: &[&str] = &[
+    "customerOwnedIpv4Pool",
+    "enableDns64",
+    "enableLniAtDeviceIndex",
+    "enableResourceNameDnsARecordOnLaunch",
+    "enableResourceNameDnsAaaaRecordOnLaunch",
+    "ipv6Native",
+    "mapCustomerOwnedIpOnLaunch",
+    "outpostArn",
 ];
 
 /// The scans a managed resource may live in: those of the region it states.
@@ -323,7 +452,7 @@ fn vpc(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
     Some(Live {
         resource: scan.resource("ec2:vpc", &vpc.id, Some(&vpc.tags)),
         at_provider: Value::Object(fields),
-        unread: &[],
+        unread: if vpc.dns_support.is_some() { &[] } else { &["enableDnsSupport"] },
     })
 }
 
@@ -362,7 +491,7 @@ fn subnet(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     Some(Live {
         resource: scan.resource("ec2:subnet", &subnet.id, Some(&subnet.tags)),
         at_provider: Value::Object(fields),
-        unread: &[],
+        unread: SUBNET_UNREAD,
     })
 }
 
@@ -431,7 +560,7 @@ fn elastic_ip(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
         resource: scan.resource("ec2:elastic-ip", allocation, address.map(|address| &address.tags)),
         at_provider: Value::Object(fields),
         // An address the read did not list has no domain or tags to state.
-        unread: if address.is_some() { &[] } else { &["domain", "tags"] },
+        unread: if address.is_some() { &["customerOwnedIpv4Pool"] } else { &["customerOwnedIpv4Pool", "domain", "tags"] },
     })
 }
 
@@ -453,7 +582,8 @@ fn nat_gateway(inventory: &Inventory, external_name: &str, rendered: &Value) -> 
     Some(Live {
         resource: scan.resource("ec2:nat-gateway", &gateway.id, Some(&gateway.tags)),
         at_provider: Value::Object(fields),
-        unread: &[],
+        // The provider reads it for a regional gateway only.
+        unread: if gateway.regional { &["availabilityZoneAddress"] } else { &[] },
     })
 }
 
@@ -644,6 +774,14 @@ fn endpoint(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     set(&mut fields, "subnetIds", json!(endpoint.subnet_ids));
     set(&mut fields, "securityGroupIds", json!(endpoint.security_group_ids));
     set(&mut fields, "tags", tags(&endpoint.tags));
+    for (field, arn) in [
+        ("resourceConfigurationArn", &endpoint.resource_configuration_arn),
+        ("serviceNetworkArn", &endpoint.service_network_arn),
+    ] {
+        if !arn.is_empty() {
+            set(&mut fields, field, arn.as_str());
+        }
+    }
     if let Some(enabled) = endpoint.private_dns {
         set(&mut fields, "privateDnsEnabled", enabled);
     }
@@ -698,7 +836,11 @@ fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, render
         resource: scan.resource("ec2:transit-gateway-vpc-attachment", &attachment.id, Some(&attachment.tags)),
         at_provider: Value::Object(fields),
         // An attachment is in at least one subnet: none means none was read.
-        unread: if subnets_known { &[] } else { &["subnetIds"] },
+        unread: if subnets_known {
+            &["applianceModeSupport", "dnsSupport", "ipv6Support"]
+        } else {
+            &["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"]
+        },
     })
 }
 
@@ -717,6 +859,7 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
         Some("eni") => Some("eniId"),
         Some("tgw") if flow_log.resource_id.starts_with("tgw-attach-") => Some("transitGatewayAttachmentId"),
         Some("tgw") => Some("transitGatewayId"),
+        Some("nat") => Some("regionalNatGatewayId"),
         _ => None,
     };
     if let Some(field) = recorded {
@@ -741,7 +884,11 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     Some(Live {
         resource: scan.resource("ec2:flow-log", &flow_log.id, Some(&flow_log.tags)),
         at_provider: Value::Object(fields),
-        unread: &[],
+        unread: if flow_log.aggregation_interval.is_some() {
+            &["destinationOptions", "tagFieldSpecification"]
+        } else {
+            &["destinationOptions", "maxAggregationInterval", "tagFieldSpecification"]
+        },
     })
 }
 
@@ -750,7 +897,7 @@ mod tests {
     use super::*;
     use crate::commands::scan::core::{Disposition, Resource};
     use crate::commands::scan::verify::live::kind_of;
-    use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
+    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, Status};
 
     fn in_region(region: &str) -> Value {
         json!({ "spec": { "forProvider": { "region": region } } })
@@ -918,7 +1065,7 @@ mod tests {
         assert_eq!(live.at_provider["id"], "eipalloc-0a440002a");
         assert_eq!(live.at_provider["domain"], "vpc");
         assert!(live.at_provider["tags"].is_object());
-        assert!(live.unread.is_empty());
+        assert_eq!(live.unread, ["customerOwnedIpv4Pool"]);
 
         // The read failed: the address is still its NAT gateway's, and what
         // the templates set on it is reported as not read.
@@ -930,7 +1077,7 @@ mod tests {
             live.at_provider,
             json!({ "id": "eipalloc-0a440002a", "region": "us-east-1", "allocationId": "eipalloc-0a440002a" })
         );
-        assert_eq!(live.unread, ["domain", "tags"]);
+        assert_eq!(live.unread, ["customerOwnedIpv4Pool", "domain", "tags"]);
         // An address no NAT gateway holds is not in the ledger, so not found.
         assert!(elastic_ip(&result.inventory, "eipalloc-unused", &region).is_none());
     }
@@ -1050,7 +1197,8 @@ mod tests {
                 "tags": {},
             })
         );
-        assert!(live.unread.is_empty());
+        // `Options` of the answer the scan reads, which it does not keep.
+        assert_eq!(live.unread, ["applianceModeSupport", "dnsSupport", "ipv6Support"]);
 
         // An answer that named no subnet: not stated as "in none".
         for scan in &mut result.inventory.network.regions {
@@ -1060,7 +1208,7 @@ mod tests {
         }
         let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
         assert!(live.at_provider.get("subnetIds").is_none());
-        assert_eq!(live.unread, ["subnetIds"]);
+        assert_eq!(live.unread, ["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"]);
     }
 
     #[test]
@@ -1082,7 +1230,8 @@ mod tests {
                 "tags": {},
             })
         );
-        assert!(to_s3.unread.is_empty());
+        // This answer did not say the interval either.
+        assert_eq!(to_s3.unread, ["destinationOptions", "maxAggregationInterval", "tagFieldSpecification"]);
 
         // Made by log group name: AWS lists no ARN, and the provider reports
         // the ARN of that group.
@@ -1197,9 +1346,10 @@ mod tests {
             let label = format!("{} > {}/{}", resource.owner, resource.kind, resource.name);
             assert!(kind_of(GROUP, &resource.kind).is_some(), "{label} is not registered");
             assert!(resource.live.is_some(), "{label}: {:?} {}", resource.status, resource.detail);
-            if resource.status != Status::AdoptedExact {
-                let differences: Vec<String> = resource
-                    .differences
+            let differences = known_differences(resource);
+            let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
+            if !adopted || !differences.is_empty() {
+                let differences: Vec<String> = differences
                     .iter()
                     .map(|difference| {
                         format!(
@@ -1338,9 +1488,7 @@ mod tests {
 
     // The same, with one thing wrong in each of two of the Foundation's
     // networks: what is rendered then is not what is live, and the check has
-    // to say so. It compares what is rendered, so it would not notice that
-    // the interval was left out: `domains/network/tests.rs` asserts it is
-    // written.
+    // to say so.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_a_network_is_a_difference() {
@@ -1361,11 +1509,12 @@ mod tests {
         let report = plan_of(&result, &["Foundation"]);
         let mut wrong: Vec<_> = under(&report, "Network")
             .into_iter()
-            .filter(|resource| !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws))
+            .filter(|resource| resource.status != Status::OutsideAws)
             .map(|resource| {
-                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
-                (resource.external_name.as_deref().unwrap(), resource.status, paths)
+                let paths: Vec<&str> = known_differences(resource).iter().map(|difference| difference.path.as_str()).collect();
+                (resource.external_name.as_deref().unwrap_or_default(), resource.status, paths)
             })
+            .filter(|(_, status, paths)| !(paths.is_empty() && matches!(status, Status::AdoptedExact | Status::AdoptedWithDifferences)))
             .collect();
         wrong.sort_by_key(|(id, _, _)| *id);
         assert_eq!(

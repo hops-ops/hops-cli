@@ -481,6 +481,12 @@ pub struct Endpoint {
     pub subnet_ids: Vec<String>,
     #[serde(default)]
     pub security_group_ids: Vec<String>,
+    /// What an endpoint of type `Resource` or `ServiceNetwork` leads to,
+    /// where another names a service.
+    #[serde(default)]
+    pub resource_configuration_arn: String,
+    #[serde(default)]
+    pub service_network_arn: String,
     pub tags: Tags,
 }
 
@@ -776,6 +782,8 @@ fn parse_endpoint(value: &Value) -> Endpoint {
         route_table_ids: sorted(&mut list(value, "RouteTableIds").iter()),
         subnet_ids: sorted(&mut list(value, "SubnetIds").iter()),
         security_group_ids: sorted(&mut list(value, "Groups").iter().map(|group| &group["GroupId"])),
+        resource_configuration_arn: text(value, "ResourceConfigurationArn"),
+        service_network_arn: text(value, "ServiceNetworkArn"),
         tags: tags(value),
     }
 }
