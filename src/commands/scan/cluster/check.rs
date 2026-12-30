@@ -1231,19 +1231,20 @@ impl ClusterReport {
                 let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {set} | {observed} |", finding.name);
             }
         }
-        let mut disputed: BTreeMap<(&str, &str), (usize, &Finding, &Disputed)> = BTreeMap::new();
+        // A value the provider does not report is not the value of the example.
+        let mut disputed: BTreeMap<(&str, &str, bool), (usize, &Finding, &Disputed)> = BTreeMap::new();
         for finding in &self.resources {
             for dispute in &finding.disputed {
-                disputed.entry((finding.kind.as_str(), dispute.path.as_str())).or_insert((0, finding, dispute)).0 += 1;
+                disputed.entry((finding.kind.as_str(), dispute.path.as_str(), dispute.provider.is_none())).or_insert((0, finding, dispute)).0 += 1;
             }
         }
         if !disputed.is_empty() {
             let _ = writeln!(
                 md,
-                "\n### Read differently by the scan and the provider\n\nFields a managed resource leaves out, for which the scan read one live value and its provider observed another. The verdicts above go by the provider. Each of these is an error in how the scan reads that field, or a change made to the live resource since the scan.\n"
+                "\n### Read differently by the scan and the provider\n\nFields a managed resource leaves out, for which the scan read one live value and its provider observed another, or reported none; by kind and field, each with the first resource it was found on. The verdicts above go by the provider. Each of these is an error in how the scan reads that field, or a change made to the live resource since the scan.\n"
             );
             let _ = writeln!(md, "| Kind | Field | Managed resources | For example | The scan read | The provider observed |\n|---|---|---:|---|---|---|");
-            for ((kind, path), (count, finding, dispute)) in disputed {
+            for ((kind, path, _), (count, finding, dispute)) in disputed {
                 let scan = dispute.scan.as_ref().map_or_else(|| "nothing".to_string(), code);
                 let provider = dispute.provider.as_ref().map_or_else(|| "not reported".to_string(), code);
                 let _ = writeln!(md, "| `{kind}` | `{path}` | {count} | `{}` | {scan} | {provider} |", finding.name);
@@ -2007,6 +2008,29 @@ mod tests {
             assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
         }
         assert_eq!(serde_json::to_value(finding).unwrap()["disputed"], json!([{ "path": PRINCIPALS, "scan": [], "provider": ["sso.amazonaws.com"] }]));
+    }
+
+    #[test]
+    fn a_reading_the_provider_does_not_report_is_not_listed_as_the_one_it_does() {
+        let result = demo();
+        let unit = |name: &str, id: &str, title: &str, observed: Option<Value>| {
+            let mut at_provider = json!({ "id": id, "name": title, "parentId": "r-demo" });
+            if let Some(tags) = observed {
+                at_provider["tags"] = tags;
+            }
+            managed(ORGANIZATIONS, "OrganizationalUnit", name, Some(id), json!(["Observe"]), json!({ "name": title, "parentId": "r-demo" }), Some(at_provider))
+        };
+        let units = vec![
+            unit("ou-prod", "ou-demo-prod", "prod", None),
+            unit("ou-workloads", "ou-demo-workloads", "Workloads", Some(json!({ "Owner": "nobody" }))),
+        ];
+        let markdown = check(&cluster_with(&result, units), &output(&result)).unwrap().markdown();
+        for expected in [
+            "| `OrganizationalUnit` | `spec.forProvider.tags` | 1 | `ou-workloads` | `{\"Owner\":\"Team: Platform\"}` | `{\"Owner\":\"nobody\"}` |",
+            "| `OrganizationalUnit` | `spec.forProvider.tags` | 1 | `ou-prod` | `{\"Environment\":\"prod\"}` | not reported |",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
     }
 
     #[test]

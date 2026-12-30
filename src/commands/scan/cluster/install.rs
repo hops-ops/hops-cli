@@ -65,7 +65,8 @@
 //!   template expression on that line (`kind: {{ $association.kind }}`, the
 //!   VPC endpoint associations of the network package) is taken for a kind
 //!   of that name, which nothing serves: [`install`] then gives up waiting
-//!   for it, and a scan with a Network cannot be checked.
+//!   for it. The Foundation's templates write a Network, so that is every
+//!   scan with either of the two.
 
 use super::kube::Cluster;
 use super::mutations::{record_start, AccessKey, Started};
