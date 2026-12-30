@@ -15,9 +15,15 @@
 //!   set, account it is provisioned in) for assignments. The last term is the
 //!   large one; it is the smallest that still sees assignments whose user or
 //!   group has been deleted, which a per-principal listing would miss.
-//! - Not read: access control attributes, applications, trusted token
-//!   issuers, and what a user has beyond names and email addresses (title,
-//!   phone numbers, addresses, ...). The package writes none of them.
+//! - Not read: access control attributes, applications and trusted token
+//!   issuers. The package writes none of them.
+//! - Of a user, every field the provider's User has, and no other: AWS also
+//!   returns a birth date, photos, roles, a website, extensions and a status,
+//!   and none of those is kept (`User` in aws-sdk-go-v2 identitystore
+//!   v1.49.3 against `UserParameters` of provider-upjet-aws v2.11.0).
+//!   `list-users` returns whole users, so nothing is asked per user.
+//!   Assumption: the `aws` CLI knows these fields. One too old to know a
+//!   field leaves it out, and that reads as a user without it.
 //!
 //! ## Which packages this is written for
 //!
@@ -36,7 +42,12 @@
 //!   name in `displayName`, the description when there is one.
 //! - User: `displayName` and `firstName` always, `""` for none (left out, the
 //!   package would make them up). `email` for one primary work address;
-//!   any other single address whole in `forProvider.emails`.
+//!   any other single address whole in `forProvider.emails`. All else AWS
+//!   holds about the user goes in `forProvider` as it is and only when there
+//!   is some: the provider takes a field left out for one to remove
+//!   (`verify/compare.rs`, "What silence means"). `forProvider.name`
+//!   replaces the package's whole `name`, so it repeats the given and the
+//!   family name.
 //! - Permission set: `description` always, `""` for none. `forProvider.tags`
 //!   always, the live tags whole (left out, the package would add its own).
 //!   Relay state and permissions boundary when there is one.
@@ -81,7 +92,8 @@
 //!
 //! ## What still does not fit
 //!
-//! - A user with more than one email address: the provider's User holds one.
+//! - A user with more than one email address, phone number or postal
+//!   address: the provider's User holds one of each.
 //! - A group without a display name: the package writes its key as the name.
 //! - A membership whose user and group keys join to the same name as another
 //!   membership's (`a-b` in `c`, `a` in `b-c`).
@@ -210,14 +222,48 @@ pub struct User {
     pub display_name: String,
     pub given_name: String,
     pub family_name: String,
-    pub emails: Vec<Email>,
+    pub emails: Vec<Contact>,
     /// Provisioned by an external identity provider.
     pub external: bool,
+    /// `None` in an inventory written by a scan that did not read it.
+    #[serde(default)]
+    pub profile: Option<Profile>,
+}
+
+/// An email address or a phone number.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Contact {
+    pub value: String,
+    pub kind: String,
+    pub primary: bool,
+}
+
+/// What else AWS holds about a user. Empty for what it does not have.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Profile {
+    pub formatted_name: String,
+    pub middle_name: String,
+    pub honorific_prefix: String,
+    pub honorific_suffix: String,
+    pub nickname: String,
+    pub title: String,
+    pub user_type: String,
+    pub profile_url: String,
+    pub locale: String,
+    pub preferred_language: String,
+    pub timezone: String,
+    pub phone_numbers: Vec<Contact>,
+    pub addresses: Vec<Address>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Email {
-    pub value: String,
+pub struct Address {
+    pub street_address: String,
+    pub locality: String,
+    pub region: String,
+    pub postal_code: String,
+    pub country: String,
+    pub formatted: String,
     pub kind: String,
     pub primary: bool,
 }
@@ -366,6 +412,49 @@ fn items<'v>(value: &'v Option<Value>, key: &str) -> &'v [Value] {
         .unwrap_or(&[])
 }
 
+/// A user's `Emails` or `PhoneNumbers`.
+fn contacts(user: &Value, key: &str) -> Vec<Contact> {
+    let listed = user[key].as_array().into_iter().flatten();
+    listed
+        .map(|contact| Contact {
+            value: text(contact, "Value"),
+            kind: text(contact, "Type"),
+            primary: contact["Primary"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+fn profile(user: &Value) -> Profile {
+    let name = &user["Name"];
+    let addresses = user["Addresses"].as_array().into_iter().flatten();
+    Profile {
+        formatted_name: text(name, "Formatted"),
+        middle_name: text(name, "MiddleName"),
+        honorific_prefix: text(name, "HonorificPrefix"),
+        honorific_suffix: text(name, "HonorificSuffix"),
+        nickname: text(user, "NickName"),
+        title: text(user, "Title"),
+        user_type: text(user, "UserType"),
+        profile_url: text(user, "ProfileUrl"),
+        locale: text(user, "Locale"),
+        preferred_language: text(user, "PreferredLanguage"),
+        timezone: text(user, "Timezone"),
+        phone_numbers: contacts(user, "PhoneNumbers"),
+        addresses: addresses
+            .map(|address| Address {
+                street_address: text(address, "StreetAddress"),
+                locality: text(address, "Locality"),
+                region: text(address, "Region"),
+                postal_code: text(address, "PostalCode"),
+                country: text(address, "Country"),
+                formatted: text(address, "Formatted"),
+                kind: text(address, "Type"),
+                primary: address["Primary"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+    }
+}
+
 fn external(principal: &Value) -> bool {
     principal["ExternalIds"]
         .as_array()
@@ -486,17 +575,9 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
             display_name: text(user, "DisplayName"),
             given_name: text(&user["Name"], "GivenName"),
             family_name: text(&user["Name"], "FamilyName"),
-            emails: user["Emails"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|email| Email {
-                    value: text(email, "Value"),
-                    kind: text(email, "Type"),
-                    primary: email["Primary"].as_bool().unwrap_or(false),
-                })
-                .collect(),
+            emails: contacts(user, "Emails"),
             external: external(user),
+            profile: Some(profile(user)),
         });
     }
     inventory
@@ -674,11 +755,19 @@ fn user_fits(user: &User) -> Result<(), String> {
     if user.user_name.is_empty() {
         return Err("has no user name".to_string());
     }
-    if user.emails.len() > 1 {
-        return Err(format!(
-            "has {} email addresses; the provider's User resource holds one",
-            user.emails.len()
-        ));
+    let (phone_numbers, addresses) = user.profile.as_ref().map_or((0, 0), |profile| {
+        (profile.phone_numbers.len(), profile.addresses.len())
+    });
+    for (count, what) in [
+        (user.emails.len(), "email addresses"),
+        (phone_numbers, "phone numbers"),
+        (addresses, "postal addresses"),
+    ] {
+        if count > 1 {
+            return Err(format!(
+                "has {count} {what}; the provider's User resource holds one"
+            ));
+        }
     }
     Ok(())
 }
@@ -731,6 +820,78 @@ fn policy(policy: &PolicyRef) -> Value {
     }
 }
 
+/// The given fields that have a value.
+fn stated(fields: &[(&str, &String)]) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(key, text)| (key.to_string(), json!(text)))
+        .collect()
+}
+
+/// `fields`, with `primary` when it is set: left out, the provider takes it
+/// for false.
+fn with_primary(mut fields: Map<String, Value>, primary: bool) -> Value {
+    if primary {
+        fields.insert("primary".to_string(), json!(true));
+    }
+    Value::Object(fields)
+}
+
+fn contact(contact: &Contact) -> Value {
+    with_primary(
+        stated(&[("value", &contact.value), ("type", &contact.kind)]),
+        contact.primary,
+    )
+}
+
+/// The `forProvider` fields that state what else AWS holds about a user.
+fn profile_fields(user: &User, profile: &Profile) -> Map<String, Value> {
+    let mut fields = stated(&[
+        ("nickname", &profile.nickname),
+        ("title", &profile.title),
+        ("userType", &profile.user_type),
+        ("profileUrl", &profile.profile_url),
+        ("locale", &profile.locale),
+        ("preferredLanguage", &profile.preferred_language),
+        ("timezone", &profile.timezone),
+    ]);
+    let more = stated(&[
+        ("formatted", &profile.formatted_name),
+        ("middleName", &profile.middle_name),
+        ("honorificPrefix", &profile.honorific_prefix),
+        ("honorificSuffix", &profile.honorific_suffix),
+    ]);
+    if !more.is_empty() {
+        // Whole: it replaces the `name` the package writes.
+        let mut name = stated(&[
+            ("givenName", &user.given_name),
+            ("familyName", &user.family_name),
+        ]);
+        name.extend(more);
+        fields.insert("name".to_string(), Value::Object(name));
+    }
+    if let Some(phone_number) = profile.phone_numbers.first() {
+        fields.insert("phoneNumbers".to_string(), contact(phone_number));
+    }
+    if let Some(address) = profile.addresses.first() {
+        let parts = stated(&[
+            ("streetAddress", &address.street_address),
+            ("locality", &address.locality),
+            ("region", &address.region),
+            ("postalCode", &address.postal_code),
+            ("country", &address.country),
+            ("formatted", &address.formatted),
+            ("type", &address.kind),
+        ]);
+        fields.insert(
+            "addresses".to_string(),
+            with_primary(parts, address.primary),
+        );
+    }
+    fields
+}
+
 /// A user's entry, without its memberships.
 fn user_entry(user: &User, key: &str) -> Value {
     let mut entry = json!({
@@ -756,18 +917,11 @@ fn user_entry(user: &User, key: &str) -> Value {
             entry["email"] = json!(email.value);
         }
         Some(email) => {
-            let mut emails = Map::new();
-            if !email.value.is_empty() {
-                emails.insert("value".to_string(), json!(email.value));
-            }
-            if !email.kind.is_empty() {
-                emails.insert("type".to_string(), json!(email.kind));
-            }
-            if email.primary {
-                emails.insert("primary".to_string(), json!(true));
-            }
-            for_provider.insert("emails".to_string(), Value::Object(emails));
+            for_provider.insert("emails".to_string(), contact(email));
         }
+    }
+    if let Some(profile) = &user.profile {
+        for_provider.extend(profile_fields(user, profile));
     }
     if !for_provider.is_empty() {
         entry["forProvider"] = Value::Object(for_provider);

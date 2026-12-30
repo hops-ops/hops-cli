@@ -601,6 +601,18 @@ pub fn markdown(result: &ScanResult) -> String {
                 count(users, "user", "users")
             );
         }
+        // What `domains::identity_center` states of a user beyond names and an address.
+        let has_details = |user: &&Value| {
+            let mut fields = user["forProvider"].as_object().into_iter().flatten();
+            fields.any(|(field, _)| field != "userName" && field != "emails")
+        };
+        let profiled = spec["identityCenter"]["users"].as_array().into_iter().flatten().filter(has_details).count();
+        if profiled > 0 {
+            let _ = writeln!(
+                md,
+                "- For {profiled} of those users `forProvider` also holds personal details: a job title, a phone number, a postal address, whatever was entered in AWS. Left out, they would be removed there once the user is managed."
+            );
+        }
     }
     let _ = writeln!(md, "- Account ids, resource ids and ARNs are in every file. They are how an import finds its resource.");
     let _ = writeln!(
@@ -744,6 +756,10 @@ mod tests {
         assert!(readme.contains("`foundation/acme.yaml` holds 18 values that look like an e-mail address, at `spec.accounts[].email` (10),"), "{readme}");
         assert!(readme.contains("The e-mail address of each of the 10 member accounts is in `foundation/acme.yaml` by necessity"), "{readme}");
         assert!(readme.contains("So are the 6 users of IAM Identity Center, with their names"), "{readme}");
+        assert!(readme.contains("- For 2 of those users `forProvider` also holds personal details"), "{readme}");
+        for detail in ["Staff Engineer", "7946", "Example Street", "Bobby"] {
+            assert!(foundation.contains(detail) && !readme.contains(detail), "{detail}");
+        }
 
         // An address is told from what only holds an @.
         for (text, is) in [

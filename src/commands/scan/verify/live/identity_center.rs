@@ -36,6 +36,23 @@
 //! - A permission set some read of which failed is known by its ARN only.
 //!   Nothing else is stated for it, and nothing that hangs off it is found.
 //! - A live value the scan holds as empty text is the same as no value.
+//! - A user in an inventory of a scan that read only names and email
+//!   addresses (`User::profile` is `None`; `hops scan check` reads the
+//!   inventory of an earlier scan) has the rest of it named as unread.
+//!
+//! # Fields a composition leaves out
+//! The scan reads every field that has an `unstated:` rule here, with the
+//! read it already makes for the resource, and states it when AWS has a
+//! value for it. So a rule only speaks of an import that is wrong, but for
+//! two values the scan cannot make right:
+//! - a customer managed policy reference AWS reports without a path. The
+//!   package states `/`, which is also what silence plans, and looks the
+//!   policy up by it (`customer_managed_policy_attachment.go:213`);
+//! - a permission set AWS reports without a session duration. The package
+//!   states `PT1H`, which is also what silence plans.
+//!
+//! `User`'s `name` is required of a spec and has a rule all the same: left
+//! out, what AWS holds of the name would be reported by nothing.
 //!
 //! # Policy documents
 //! A `PermissionSetInlinePolicy`'s `inlinePolicy` is declared `policy:` on
@@ -54,7 +71,7 @@
 
 use super::{Kind, Live};
 use crate::commands::scan::core::Resource;
-use crate::commands::scan::domains::identity_center::{kind, Instance, PermissionSet};
+use crate::commands::scan::domains::identity_center::{kind, Address, Contact, Instance, PermissionSet};
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Map, Value};
 
@@ -76,17 +93,29 @@ pub(super) const KINDS: &[Kind] = &[
         // `internal/service/identitystore/user.go:347-373`.
         sets: &[
             "unstated:addresses",
+            "unstated:addresses.country",
+            "unstated:addresses.formatted",
+            "unstated:addresses.locality",
+            "unstated:addresses.postalCode",
+            "unstated:addresses.primary",
+            "unstated:addresses.region",
+            "unstated:addresses.streetAddress",
+            "unstated:addresses.type",
             "unstated:emails",
             "unstated:emails.primary",
             "unstated:emails.type",
             "unstated:emails.value",
             "unstated:locale",
+            "unstated:name",
             "unstated:name.formatted",
             "unstated:name.honorificPrefix",
             "unstated:name.honorificSuffix",
             "unstated:name.middleName",
             "unstated:nickname",
             "unstated:phoneNumbers",
+            "unstated:phoneNumbers.primary",
+            "unstated:phoneNumbers.type",
+            "unstated:phoneNumbers.value",
             "unstated:preferredLanguage",
             "unstated:profileUrl",
             "unstated:timezone",
@@ -151,8 +180,7 @@ pub(super) const KINDS: &[Kind] = &[
     },
 ];
 
-/// User fields the scan does not keep. The package sets none of them; one
-/// set by hand through a user's `forProvider` cannot be compared.
+/// What an inventory without `User::profile` does not hold of a user.
 const USER_UNREAD: &[&str] = &[
     "addresses",
     "locale",
@@ -216,6 +244,44 @@ impl Found<'_> {
     }
 }
 
+/// A block the provider's resource holds one of, as an object. More than
+/// one is no value an object could equal.
+fn one_block(mut blocks: Vec<Value>) -> Option<Value> {
+    match blocks.len() {
+        0 => None,
+        1 => blocks.pop(),
+        _ => Some(Value::Array(blocks)),
+    }
+}
+
+/// Email addresses or phone numbers, as the provider reports them.
+fn contacts(contacts: &[Contact]) -> Option<Value> {
+    let blocks = contacts.iter().map(|contact| {
+        let mut fields = Map::new();
+        put(&mut fields, "value", &contact.value);
+        put(&mut fields, "type", &contact.kind);
+        fields.insert("primary".to_string(), json!(contact.primary));
+        Value::Object(fields)
+    });
+    one_block(blocks.collect())
+}
+
+fn addresses(addresses: &[Address]) -> Option<Value> {
+    let blocks = addresses.iter().map(|address| {
+        let mut fields = Map::new();
+        put(&mut fields, "country", &address.country);
+        put(&mut fields, "formatted", &address.formatted);
+        put(&mut fields, "locality", &address.locality);
+        put(&mut fields, "postalCode", &address.postal_code);
+        put(&mut fields, "region", &address.region);
+        put(&mut fields, "streetAddress", &address.street_address);
+        put(&mut fields, "type", &address.kind);
+        fields.insert("primary".to_string(), json!(address.primary));
+        Value::Object(fields)
+    });
+    one_block(blocks.collect())
+}
+
 /// `text` under `key`, unless it is empty.
 fn put(fields: &mut Map<String, Value>, key: &str, text: &str) {
     if !text.is_empty() {
@@ -251,40 +317,43 @@ fn user(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
         .users
         .iter()
         .find(|user| user.id == external_name)?;
-    let mut at_provider = json!({
-        "id": found.store_id(&user.id),
-        "userId": user.id,
-        "identityStoreId": found.instance.identity_store_id,
-        "userName": user.user_name,
-        "displayName": user.display_name,
-        "region": found.instance.region,
-    });
+    let mut fields = Map::new();
     let mut name = Map::new();
     put(&mut name, "givenName", &user.given_name);
     put(&mut name, "familyName", &user.family_name);
-    if !name.is_empty() {
-        at_provider["name"] = Value::Object(name);
+    if let Some(profile) = &user.profile {
+        put(&mut name, "formatted", &profile.formatted_name);
+        put(&mut name, "honorificPrefix", &profile.honorific_prefix);
+        put(&mut name, "honorificSuffix", &profile.honorific_suffix);
+        put(&mut name, "middleName", &profile.middle_name);
+        put(&mut fields, "locale", &profile.locale);
+        put(&mut fields, "nickname", &profile.nickname);
+        put(&mut fields, "preferredLanguage", &profile.preferred_language);
+        put(&mut fields, "profileUrl", &profile.profile_url);
+        put(&mut fields, "timezone", &profile.timezone);
+        put(&mut fields, "title", &profile.title);
+        put(&mut fields, "userType", &profile.user_type);
+        fields.extend(contacts(&profile.phone_numbers).map(|block| ("phoneNumbers".to_string(), block)));
+        fields.extend(addresses(&profile.addresses).map(|block| ("addresses".to_string(), block)));
     }
-    let mut emails = user.emails.iter().map(|email| {
-        let mut fields = Map::new();
-        put(&mut fields, "value", &email.value);
-        put(&mut fields, "type", &email.kind);
-        fields.insert("primary".to_string(), json!(email.primary));
-        Value::Object(fields)
-    });
-    match (emails.next(), emails.next()) {
-        (None, _) => {}
-        // The provider's User holds one email address, as an object.
-        (Some(only), None) => at_provider["emails"] = only,
-        // More than one is no value an object could equal.
-        (Some(first), Some(second)) => {
-            at_provider["emails"] = [first, second].into_iter().chain(emails).collect();
-        }
+    if !name.is_empty() {
+        fields.insert("name".to_string(), Value::Object(name));
+    }
+    fields.extend(contacts(&user.emails).map(|block| ("emails".to_string(), block)));
+    for (key, value) in [
+        ("id", &found.store_id(&user.id)),
+        ("userId", &user.id),
+        ("identityStoreId", &found.instance.identity_store_id),
+        ("userName", &user.user_name),
+        ("displayName", &user.display_name),
+        ("region", &found.instance.region),
+    ] {
+        fields.insert(key.to_string(), json!(value));
     }
     Some(Live {
         resource: found.resource(kind::USER, &user.id),
-        at_provider,
-        unread: USER_UNREAD,
+        at_provider: Value::Object(fields),
+        unread: if user.profile.is_some() { &[] } else { USER_UNREAD },
     })
 }
 
@@ -493,11 +562,14 @@ fn assignment(inventory: &Inventory, external_name: &str, _: &Value) -> Option<L
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::testing::{demo, known_differences, plan_of, under, ResourcePlan, Status};
+    use crate::commands::scan::verify::compare::{differences, Why, UNSTATED};
+    use crate::commands::scan::verify::testing::{demo, plan_of, under, ResourcePlan, Status};
     use crate::commands::scan::ScanResult;
 
     const INSTANCE: &str = "arn:aws:sso:::instance/ssoins-7223a1b2c3d4e5f6";
     const STORE: &str = "d-9067a1b2c3";
+    const BOB: &str = "c4d8a4e8-2002-70b3-8c1d-5e7f9a0b1c02";
+    const ERIN: &str = "c4d8a4e8-2005-70b3-8c1d-5e7f9a0b1c05";
 
     fn set_arn(number: u8) -> String {
         format!("arn:aws:sso:::permissionSet/ssoins-7223a1b2c3d4e5f6/ps-{number:016x}")
@@ -577,6 +649,7 @@ mod tests {
             );
             assert_eq!(live.at_provider["region"], "us-east-1", "{name}");
             assert!(live.at_provider["id"].is_string(), "{name}");
+            assert!(live.unread.is_empty(), "{name}: {:?}", live.unread);
             found += 1;
         }
         // 3 groups, 6 users, 6 memberships, 7 permission sets with 7 managed
@@ -630,7 +703,48 @@ mod tests {
                 "region": "us-east-1",
             })
         );
-        assert!(alice.unread.contains(&"title"));
+        assert!(alice.unread.is_empty());
+        // Every field the provider's User has.
+        let bob = live_of(&result, kind::USER, BOB).expect("a user");
+        assert_eq!(
+            bob.at_provider,
+            json!({
+                "id": format!("{STORE}/{BOB}"),
+                "userId": BOB,
+                "identityStoreId": STORE,
+                "userName": "bob@acme.example",
+                "displayName": "Bob Okafor",
+                "name": {
+                    "givenName": "Bob",
+                    "familyName": "Okafor",
+                    "middleName": "Chidi",
+                    "formatted": "Dr. Bob Chidi Okafor Jr.",
+                    "honorificPrefix": "Dr.",
+                    "honorificSuffix": "Jr.",
+                },
+                "emails": { "value": "bob@acme.example", "type": "work", "primary": true },
+                "nickname": "Bobby",
+                "title": "Staff Engineer: Platform",
+                "userType": "Employee",
+                "profileUrl": "https://people.acme.example/bob",
+                "locale": "en_GB",
+                "preferredLanguage": "en-GB",
+                "timezone": "Europe/London",
+                "phoneNumbers": { "value": "+44 20 7946 0123", "type": "work", "primary": true },
+                "addresses": {
+                    "streetAddress": "1 Example Street",
+                    "locality": "London",
+                    "region": "Greater London",
+                    "postalCode": "SW1A 0ZZ",
+                    "country": "GB",
+                    "formatted": "1 Example Street\nLondon\nSW1A 0ZZ",
+                    "type": "work",
+                    "primary": true,
+                },
+                "region": "us-east-1",
+            })
+        );
+        assert!(bob.unread.is_empty());
         // An address without a type, not primary.
         let dave =
             live_of(&result, kind::USER, "c4d8a4e8-2004-70b3-8c1d-5e7f9a0b1c04").expect("a user");
@@ -676,6 +790,64 @@ mod tests {
             "e4f8b4a8-0000-70c4-9d2e-7a9b1c3d5e00"
         )
         .is_none());
+    }
+
+    /// Every field of a user, one at a time: left out of the import, or
+    /// stated with another value, it is a difference at its own path.
+    #[test]
+    fn a_user_field_an_import_leaves_out_or_gets_wrong_is_a_difference() {
+        let result = demo();
+        let bob = live_of(&result, kind::USER, BOB).expect("a user");
+        let sets = synthesizer(kind::USER).sets;
+        let found = |import: &Value| -> Vec<(String, Why)> {
+            differences(import, &bob, sets)
+                .into_iter()
+                .map(|difference| (difference.path, difference.why))
+                .collect()
+        };
+        assert_eq!(found(&bob.at_provider), []);
+
+        let mut fields = 0;
+        for rule in sets.iter().filter_map(|entry| entry.strip_prefix(UNSTATED)) {
+            fields += 1;
+            let pointer = format!("/{}", rule.replace('.', "/"));
+            let (block, key) = pointer.rsplit_once('/').expect("a pointer");
+            let mut import = bob.at_provider.clone();
+            let block = import.pointer_mut(block).and_then(Value::as_object_mut);
+            block.expect("a block").remove(key).expect("a field Bob has");
+            let path = format!("spec.forProvider.{rule}");
+            assert_eq!(found(&import), [(path.clone(), Why::Unstated)], "{rule} left out");
+
+            let mut import = bob.at_provider.clone();
+            let field = import.pointer_mut(&pointer).expect("a field Bob has");
+            if !field.is_object() {
+                *field = json!("another");
+                assert_eq!(found(&import), [(path, Why::Differs)], "{rule} wrong");
+            }
+        }
+        assert_eq!(fields, 29);
+    }
+
+    /// `hops scan check` reads the inventory an earlier scan wrote.
+    #[test]
+    fn what_an_older_inventory_does_not_hold_of_a_user_is_not_read() {
+        let mut result = demo();
+        let mut inventory = json!(result.inventory.identity_center);
+        for user in inventory["users"].as_array_mut().expect("users") {
+            user.as_object_mut().expect("a user").remove("profile").expect("a profile");
+        }
+        result.inventory.identity_center = serde_json::from_value(inventory).expect("an older inventory");
+
+        let bob = live_of(&result, kind::USER, BOB).expect("a user");
+        assert_eq!(bob.at_provider["name"], json!({ "givenName": "Bob", "familyName": "Okafor" }));
+        assert!(bob.at_provider.get("title").is_none());
+        let stated = json!({ "name": { "givenName": "Bob", "familyName": "Okafor" }, "title": "Staff Engineer: Platform" });
+        let found = differences(&stated, &bob, synthesizer(kind::USER).sets);
+        assert!(!found.is_empty());
+        for difference in found {
+            let expected = if difference.path.starts_with("spec.forProvider.emails") { Why::Unstated } else { Why::NotRead };
+            assert_eq!(difference.why, expected, "{}", difference.path);
+        }
     }
 
     #[test]
@@ -909,7 +1081,9 @@ mod tests {
         // live resource and sets nothing that differs from it. Among them:
         // a user and a permission set whose names are stated through
         // `forProvider` (`_breakglass`, `_Deprecated`), tags stated through
-        // it, an email address without a type, and every assignment by id.
+        // it, an email address without a type, every field a user can have
+        // (Bob), a postal code YAML could read as a number and a locale it
+        // could read as `false` (Erin), and every assignment by id.
         for (kind, count) in [
             ("Group", 3),
             ("User", 6),
@@ -927,12 +1101,14 @@ mod tests {
                 .collect();
             assert_eq!(of_kind.len(), count, "{kind}");
             for resource in of_kind {
-                let right = match kind {
-                    // The scan does not read all of a user that the package leaves out.
-                    "User" => resource.status == Status::AdoptedWithDifferences && known_differences(resource).is_empty(),
-                    _ => resource.status == Status::AdoptedExact,
-                };
-                assert!(right, "{kind}/{}: {} {:?}", resource.name, resource.detail, resource.differences);
+                assert_eq!(
+                    resource.status,
+                    Status::AdoptedExact,
+                    "{kind}/{}: {} {:?}",
+                    resource.name,
+                    resource.detail,
+                    resource.differences
+                );
             }
         }
         assert_eq!(resources.len(), 49, "nine kinds, and no others");
@@ -953,5 +1129,51 @@ mod tests {
             .filter(|missing| ours(&missing.live.kind))
             .collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// The same render with a user's import made wrong: one field gone, one
+    /// changed. Each is found, and no other user is touched.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_a_user_is_reported_by_the_plan_check() {
+        let mut result = demo();
+        let users = result.manifests[0].document["spec"]["identityCenter"]["users"]
+            .as_array_mut()
+            .expect("the Foundation's users");
+        let mut wronged = 0;
+        for user in users {
+            match user["externalName"].as_str() {
+                Some(BOB) => {
+                    user["forProvider"].as_object_mut().expect("fields").remove("title").expect("a title");
+                    user["forProvider"]["name"].as_object_mut().expect("a name").remove("middleName").expect("a middle name");
+                }
+                Some(ERIN) => user["forProvider"]["addresses"]["postalCode"] = json!("2139"),
+                _ => continue,
+            }
+            wronged += 1;
+        }
+        assert_eq!(wronged, 2);
+        let report = plan_of(&result, &["Foundation"]);
+        let found: Vec<(&str, Vec<(&str, Why)>)> = under(&report, "IdentityCenter")
+            .into_iter()
+            .filter(|resource| resource.status != Status::AdoptedExact)
+            .map(|resource| {
+                let differences = resource.differences.iter();
+                (resource.kind.as_str(), differences.map(|difference| (difference.path.as_str(), difference.why)).collect())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "User",
+                    vec![
+                        ("spec.forProvider.name.middleName", Why::Unstated),
+                        ("spec.forProvider.title", Why::Unstated),
+                    ]
+                ),
+                ("User", vec![("spec.forProvider.addresses.postalCode", Why::Differs)]),
+            ]
+        );
     }
 }

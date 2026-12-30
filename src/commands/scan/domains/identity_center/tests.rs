@@ -249,6 +249,15 @@ fn demo_instance_maps_to_observe_only_imports() {
         dave["forProvider"],
         json!({ "emails": { "value": "dave@acme.example" } })
     );
+    // Sent by an identity provider: only what it sent is stated.
+    assert_eq!(
+        entry(&spec["users"], "username", "erin@acme.example")["forProvider"],
+        json!({
+            "locale": "no",
+            "phoneNumbers": { "value": "5550142" },
+            "addresses": { "postalCode": "02139" },
+        })
+    );
     // A user name and nothing else.
     assert_eq!(
         entry(&spec["users"], "username", "svc-deploy"),
@@ -1121,6 +1130,122 @@ fn users_are_stated_as_aws_holds_them() {
         "two-emails",
         "2 email addresses",
     );
+}
+
+/// The entry of the one user of a store, whose answer has these fields on
+/// top of a user name, a given and a family name.
+fn user_entry_with(fields: Value) -> Value {
+    let mut store = Store::new(MANAGEMENT, REGION);
+    store.user("u-1", "solo", "So", "Lo", false);
+    store.details(fields);
+    let result = scan_store(&store);
+    assert_adopted(&result, "identitystore:user", "solo");
+    identity_center(&result)["users"][0].clone()
+}
+
+#[test]
+fn every_field_of_a_user_is_stated_under_the_providers_name_for_it() {
+    let plain = user_entry_with(json!({}));
+    assert_eq!(
+        plain,
+        json!({
+            "username": "solo",
+            "email": "solo@acme.example",
+            "displayName": "So Lo",
+            "firstName": "So",
+            "lastName": "Lo",
+            "externalName": "u-1",
+            "managementPolicies": ["Observe"],
+        })
+    );
+    let name =
+        |key: &str| json!({ "name": { "givenName": "So", "familyName": "Lo", key: "x: 1" } });
+    let named =
+        |key: &str| json!({ "Name": { "GivenName": "So", "FamilyName": "Lo", key: "x: 1" } });
+    for (answer, stated) in [
+        (json!({ "NickName": "no" }), json!({ "nickname": "no" })),
+        (json!({ "Title": "x: 1" }), json!({ "title": "x: 1" })),
+        (json!({ "UserType": "1" }), json!({ "userType": "1" })),
+        (
+            json!({ "ProfileUrl": "https://x.example/#1" }),
+            json!({ "profileUrl": "https://x.example/#1" }),
+        ),
+        (json!({ "Locale": "no" }), json!({ "locale": "no" })),
+        (
+            json!({ "PreferredLanguage": "nb" }),
+            json!({ "preferredLanguage": "nb" }),
+        ),
+        (
+            json!({ "Timezone": "Europe/Oslo" }),
+            json!({ "timezone": "Europe/Oslo" }),
+        ),
+        // One part more than the package writes: the name is stated whole.
+        (named("Formatted"), name("formatted")),
+        (named("MiddleName"), name("middleName")),
+        (named("HonorificPrefix"), name("honorificPrefix")),
+        (named("HonorificSuffix"), name("honorificSuffix")),
+        (
+            json!({ "PhoneNumbers": [{ "Value": "5550142", "Type": "work", "Primary": true }] }),
+            json!({ "phoneNumbers": { "value": "5550142", "type": "work", "primary": true } }),
+        ),
+        // `false` is what a flag left out means.
+        (
+            json!({ "PhoneNumbers": [{ "Value": "5550142", "Primary": false }] }),
+            json!({ "phoneNumbers": { "value": "5550142" } }),
+        ),
+        (
+            json!({ "Addresses": [{
+                "StreetAddress": "1 Example Street", "Locality": "London", "Region": "Greater London",
+                "PostalCode": "SW1A 0ZZ", "Country": "GB", "Formatted": "London", "Type": "home", "Primary": true,
+            }] }),
+            json!({ "addresses": {
+                "streetAddress": "1 Example Street", "locality": "London", "region": "Greater London",
+                "postalCode": "SW1A 0ZZ", "country": "GB", "formatted": "London", "type": "home", "primary": true,
+            } }),
+        ),
+        (
+            json!({ "Addresses": [{ "PostalCode": "02139", "Primary": false }] }),
+            json!({ "addresses": { "postalCode": "02139" } }),
+        ),
+    ] {
+        let mut expected = plain.clone();
+        expected["forProvider"] = stated;
+        assert_eq!(user_entry_with(answer.clone()), expected, "{answer}");
+    }
+
+    // Nothing where AWS says there is nothing, and none of what the
+    // provider's User has no field for.
+    for nothing in [
+        json!({ "Title": "", "NickName": null, "PhoneNumbers": [], "Addresses": [] }),
+        json!({ "Name": { "GivenName": "So", "FamilyName": "Lo", "MiddleName": "" } }),
+        json!({
+            "Birthdate": "1990-01-01", "Website": "https://x.example", "UserStatus": "ENABLED",
+            "Photos": [{ "Value": "https://x.example/1.png" }], "Roles": [{ "Value": "lead" }],
+        }),
+    ] {
+        assert_eq!(user_entry_with(nothing.clone()), plain, "{nothing}");
+    }
+}
+
+#[test]
+fn a_user_with_two_of_what_the_provider_holds_one_of_does_not_fit() {
+    for (fields, reason) in [
+        (
+            json!({ "PhoneNumbers": [{ "Value": "1" }, { "Value": "2" }] }),
+            "2 phone numbers",
+        ),
+        (
+            json!({ "Addresses": [{ "Country": "GB" }, { "Country": "NO" }] }),
+            "2 postal addresses",
+        ),
+    ] {
+        let mut store = Store::new(MANAGEMENT, REGION);
+        store.user("u-1", "solo", "So", "Lo", false);
+        store.details(fields);
+        let result = scan_store(&store);
+        assert_misfit(&result, "identitystore:user", "solo", reason);
+        assert!(identity_center(&result).get("users").is_none());
+    }
 }
 
 #[test]

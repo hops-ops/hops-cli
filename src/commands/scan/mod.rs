@@ -420,6 +420,38 @@ pub(crate) fn scan_with(
     })
 }
 
+/// Text kubectl takes for something else when it stands unquoted, and
+/// serde_yaml writes unquoted: kubectl reads YAML 1.1, where `no` is false
+/// and `1_000` is 1000. True as well of some text that is no number (`1_a`):
+/// quotes it did not need do no harm.
+fn misread_by_kubectl(text: &str) -> bool {
+    let word = ["y", "n", "yes", "no", "on", "off"].contains(&text.to_ascii_lowercase().as_str());
+    let number = text.trim_start_matches(['+', '-', '.', '_']).starts_with(|ch: char| ch.is_ascii_digit())
+        && text.chars().all(|ch| ch.is_ascii_hexdigit() || "oOxX_.+-".contains(ch));
+    // Another base, by its prefix alone: an id in hex can hold `0b` anywhere.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let binary = ["0b", "0B"].iter().filter_map(|prefix| unsigned.strip_prefix(prefix)).any(|rest| rest.chars().all(|ch| "01+-".contains(ch)));
+    word || (number && (text.contains('_') || binary || unsigned.starts_with("0O") || unsigned.starts_with("0X")))
+}
+
+/// `document` as YAML that kubectl reads as `document`. serde_yaml cannot be
+/// told to quote a text, so one it has to quote goes in behind a mark that
+/// makes it do so (`@` begins no plain text), and the mark is taken out again.
+fn yaml(document: &Value) -> Result<String, serde_yaml::Error> {
+    fn marked(value: &Value, mark: &str) -> Value {
+        let text = |text: &String| if misread_by_kubectl(text) { format!("{mark}{text}") } else { text.clone() };
+        match value {
+            Value::String(value) => Value::String(text(value)),
+            Value::Array(items) => items.iter().map(|item| marked(item, mark)).collect(),
+            Value::Object(fields) => fields.iter().map(|(key, value)| (text(key), marked(value, mark))).collect(),
+            other => other.clone(),
+        }
+    }
+    // Made up anew, so nothing that AWS holds can contain it.
+    let mark = format!("@{}@", uuid::Uuid::new_v4());
+    Ok(serde_yaml::to_string(&marked(document, &mark))?.replace(&mark, ""))
+}
+
 fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> {
     // Never mix a new scan into an older one: a stale manifest left behind
     // would look like part of this scan's answer.
@@ -433,7 +465,7 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
     for manifest in &result.manifests {
         let path = root.join(&manifest.path);
         fs::create_dir_all(path.parent().unwrap_or(root))?;
-        fs::write(path, serde_yaml::to_string(&manifest.document)?)?;
+        fs::write(path, yaml(&manifest.document)?)?;
     }
     // Next to the manifests, for whoever commits them. Neither is a
     // manifest: `report.json` does not list them under `files`.
