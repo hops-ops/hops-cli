@@ -1540,7 +1540,11 @@ mod tests {
                 ("rtb-0a440001pric_10.99.0.0/16", Status::WouldCreate, vec![]),
                 ("rtb-0a440002dead1_::/0", Status::AdoptedWithDifferences, vec!["egressOnlyGatewayId"]),
                 ("rtb-0a440002dead2_::/0", Status::AdoptedWithDifferences, vec!["routeTableId"]),
-                ("rtb-0a440002dead3", Status::AdoptedWithDifferences, vec!["tags"]),
+                (
+                    "rtb-0a440002dead3",
+                    Status::AdoptedWithDifferences,
+                    vec!["tags.Name", "tags[hops.ops.com.ai/network]", "tags[hops.ops.com.ai/tier]"]
+                ),
                 ("rtb-0a99", Status::WouldCreate, vec![]),
                 ("rtb-0e990001db_0.0.0.0/0", Status::WouldCreate, vec![]),
                 ("rtbassoc-0e990001prib", Status::AdoptedWithDifferences, vec!["routeTableId"]),
