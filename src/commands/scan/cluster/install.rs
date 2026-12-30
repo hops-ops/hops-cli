@@ -4,9 +4,31 @@
 //! [`install`] puts in: the composition functions; the providers the
 //! packages depend on, with their controllers **stopped** (a
 //! `DeploymentRuntimeConfig` with `replicas: 0`, so the package manager
-//! installs their CRDs and starts nothing); an activation policy for exactly
-//! the managed resource kinds the packages' templates write; and each
-//! package's XRD and Composition, read from its directory.
+//! installs their CRDs and starts nothing); an activation policy for the
+//! managed resource kinds the packages' templates write; and each package's
+//! XRD and Composition, read from its directory.
+//!
+//! # Kinds written as template expressions
+//! A template may write `kind: {{ $association.kind }}`: which kinds that is
+//! only rendering tells, and for the XRs at hand alone. What the text does
+//! say is used, and every definition that fits it is activated: with the
+//! group stated, all kinds of the group; with the kind stated, that kind in
+//! every group. That is more than the package composes, and never less than
+//! what its providers define. The largest group, `ec2.aws.m.upbound.io`, has
+//! 104: activating 97 of them took 14 s and 0.5 GB of the API server's
+//! memory on a kind cluster.
+//! Expressions that name the XR itself (`{{ $xr.kind }}`, how a template
+//! states the XR's status) stand for the package's own kind. When neither
+//! group nor kind is stated, or the group is one of XRs, so that a whole
+//! package is not known, [`install`] stops before it touches the cluster and
+//! names the line.
+//!
+//! These definitions are taken from the cluster, by name. A wildcard
+//! (`*.ec2.aws.m.upbound.io`) would activate the same ones: a policy matches
+//! names with `filepath.Match` (Crossplane 2.5.0
+//! `apis/apiextensions/v1alpha1/mrd_policy_types.go:32`). But it would not
+//! say what to wait for. All of a provider's definitions exist once it is
+//! `Healthy` (`internal/controller/pkg/revision/reconciler.go:671-710`).
 //!
 //! A package is installed from source without building it: its Composition
 //! is given the package's templates inline, for the stock
@@ -59,19 +81,15 @@
 //! # Assumptions
 //! - Provider versions are pinned here: the AWS family at the version the
 //!   plan check's identity and reference tables were read from.
-//! - A template writes a managed resource's `apiVersion:` and `kind:` as
-//!   literal lines next to each other. A kind written elsewhere is not
-//!   activated, and the XR that composes it reports the missing kind. A
-//!   template expression on that line (`kind: {{ $association.kind }}`, the
-//!   VPC endpoint associations of the network package) is taken for a kind
-//!   of that name, which nothing serves: [`install`] then gives up waiting
-//!   for it. The Foundation's templates write a Network, so that is every
-//!   scan with either of the two.
+//! - A template writes a managed resource's `apiVersion:` and `kind:` on
+//!   lines next to each other, and not indented where either is an
+//!   expression. A kind written any other way is not activated, and the XR
+//!   that composes it reports the missing kind.
 
 use super::kube::Cluster;
 use super::mutations::{record_start, AccessKey, Started};
 use super::ScanOutput;
-use crate::commands::scan::verify::packages::{group_of, read_yaml, templates, Package, Packages};
+use crate::commands::scan::verify::packages::{group_of, is_expression, read_yaml, Package, Packages};
 use crate::commands::scan::verify::render::pipeline;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,32 +196,27 @@ pub fn providers(needed: &[&Package]) -> Result<BTreeMap<String, PinnedProvider>
     Ok(providers)
 }
 
-/// Every `(apiVersion, kind)` a template text writes as two literal lines
-/// next to each other, in either order.
-pub fn written_kinds(template: &str) -> BTreeSet<(String, String)> {
-    let lines: Vec<&str> = template.lines().map(str::trim).collect();
-    let mut kinds = BTreeSet::new();
-    for (index, line) in lines.iter().enumerate() {
-        let Some(api_version) = line.strip_prefix("apiVersion: ") else { continue };
-        let near = [index.checked_sub(1), Some(index + 1)];
-        let kind = near
-            .into_iter()
-            .flatten()
-            .filter_map(|at| lines.get(at)?.strip_prefix("kind: "))
-            .next();
-        if let Some(kind) = kind {
-            kinds.insert((api_version.trim().to_string(), kind.trim().to_string()));
-        }
-    }
-    kinds
+/// The kinds the templates of some packages write.
+#[derive(Debug, Default, PartialEq)]
+pub struct Kinds {
+    /// `(apiVersion, kind)`, both stated.
+    pub stated: BTreeSet<(String, String)>,
+    /// Managed resource kinds of which only a part is stated: `(group, kind)`.
+    pub partly: BTreeSet<(Option<String>, Option<String>)>,
+    /// What cannot be told from the text at all, by file and line.
+    pub unknown: Vec<String>,
+}
+
+fn is_managed(group: &str) -> bool {
+    group.ends_with(".m.upbound.io") || group.ends_with(".m.crossplane.io")
 }
 
 /// The packages the XRs of a scan need: the ones that define their kinds,
 /// and the ones that define the XRs those compose, to any depth. Also every
 /// kind their templates write.
-pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Result<(Vec<&'p Package>, BTreeSet<(String, String)>), String> {
+pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Result<(Vec<&'p Package>, Kinds), String> {
     let mut found: Vec<&Package> = Vec::new();
-    let mut written = BTreeSet::new();
+    let mut kinds = Kinds::default();
     let mut queue: Vec<Value> = manifests.iter().map(|(_, manifest)| manifest.clone()).collect();
     while let Some(resource) = queue.pop() {
         let Some(package) = packages.find(&resource)? else {
@@ -218,14 +231,40 @@ pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Resu
             continue;
         }
         found.push(package);
-        let text = templates(&package.root.join("functions"))?;
-        for (api_version, kind) in written_kinds(&text) {
-            queue.push(json!({ "apiVersion": api_version, "kind": kind }));
-            written.insert((api_version, kind));
+        for written in package.written()? {
+            let api_version = written.api_version;
+            match (written.group, written.kind) {
+                (Some(group), Some(kind)) => {
+                    // A package is found by the group alone.
+                    queue.push(json!({ "apiVersion": format!("{group}/"), "kind": kind }));
+                    if !is_expression(&api_version) {
+                        kinds.stated.insert((api_version, kind));
+                    } else if is_managed(&group) {
+                        kinds.partly.insert((Some(group), Some(kind)));
+                    }
+                }
+                // Something a composed resource refers to, not one of them.
+                _ if !written.root => {}
+                (Some(group), None) if packages.has_group(&group) => {
+                    kinds.unknown.push(format!("{} writes a kind of {group} as a template expression: which package defines it is not known", written.at));
+                }
+                (Some(group), None) => {
+                    if is_managed(&group) {
+                        kinds.partly.insert((Some(group), None));
+                    }
+                }
+                (None, Some(kind)) => {
+                    queue.extend(packages.groups_of(&kind).map(|group| json!({ "apiVersion": format!("{group}/"), "kind": kind })));
+                    kinds.partly.insert((None, Some(kind)));
+                }
+                (None, None) => {
+                    kinds.unknown.push(format!("{} writes both the apiVersion and the kind as template expressions", written.at));
+                }
+            }
         }
     }
     found.sort_by(|a, b| a.kind.cmp(&b.kind));
-    Ok((found, written))
+    Ok((found, kinds))
 }
 
 fn object_name(package: &str) -> String {
@@ -273,20 +312,39 @@ pub fn provider(package: &str, version: &str) -> Value {
 }
 
 /// The names of the definitions to activate: those of the kinds the
-/// packages write. `definitions` is every `ManagedResourceDefinition`.
-pub fn activations(definitions: &[Value], written: &BTreeSet<(String, String)>) -> Vec<String> {
-    let wanted: BTreeSet<(&str, &str)> = written.iter().map(|(api_version, kind)| (group_of(api_version), kind.as_str())).collect();
+/// packages write, and those that may be one of the kinds they write in
+/// part. `definitions` is every `ManagedResourceDefinition`.
+pub fn activations(definitions: &[Value], kinds: &Kinds) -> Vec<String> {
+    let wanted: BTreeSet<(&str, &str)> = kinds.stated.iter().map(|(api_version, kind)| (group_of(api_version), kind.as_str())).collect();
     let mut names: Vec<String> = definitions
         .iter()
-        .filter(|definition| {
-            let group = definition["spec"]["group"].as_str().unwrap_or_default();
-            let kind = definition["spec"]["names"]["kind"].as_str().unwrap_or_default();
-            wanted.contains(&(group, kind))
-        })
+        .filter(|definition| wanted.contains(&group_kind(definition)) || fits(definition, &kinds.partly))
         .filter_map(|definition| definition["metadata"]["name"].as_str().map(str::to_string))
         .collect();
     names.sort();
     names
+}
+
+fn group_kind(definition: &Value) -> (&str, &str) {
+    let spec = &definition["spec"];
+    (spec["group"].as_str().unwrap_or_default(), spec["names"]["kind"].as_str().unwrap_or_default())
+}
+
+/// True when `definition` may be one of the kinds of which `partly` has a
+/// part. Never a cluster-scoped one: an XR in a namespace composes none.
+fn fits(definition: &Value, partly: &BTreeSet<(Option<String>, Option<String>)>) -> bool {
+    let (group, kind) = group_kind(definition);
+    let is = |part: &Option<String>, value: &str| part.as_deref().is_none_or(|part| part == value);
+    is_managed(group) && partly.iter().any(|(part_group, part_kind)| is(part_group, group) && is(part_kind, kind))
+}
+
+/// The definitions that fit `partly` whose CRD is not served yet.
+fn not_established(definitions: &[Value], partly: &BTreeSet<(Option<String>, Option<String>)>) -> Vec<String> {
+    definitions
+        .iter()
+        .filter(|definition| fits(definition, partly) && !is_true(definition, "Established"))
+        .filter_map(|definition| definition["metadata"]["name"].as_str().map(str::to_string))
+        .collect()
 }
 
 fn is_true(object: &Value, condition: &str) -> bool {
@@ -343,7 +401,10 @@ pub fn provider_pods(cluster: &dyn Cluster) -> Result<Vec<String>, String> {
 }
 
 pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) -> Result<(), String> {
-    let (needed, written) = needed(packages, &scan.manifests)?;
+    let (needed, mut kinds) = needed(packages, &scan.manifests)?;
+    if !kinds.unknown.is_empty() {
+        return Err(format!("cannot tell what to install: {}", kinds.unknown.join("; ")));
+    }
     log::info!("Installing {} packages: {}", needed.len(), needed.iter().map(|package| package.kind.as_str()).collect::<Vec<_>>().join(", "));
 
     let mut providers = BTreeMap::new();
@@ -387,14 +448,7 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
 
     // Only the kinds the packages write are activated: these providers
     // define several hundred, and each one activated is a CRD to serve.
-    let managed: BTreeSet<(String, String)> = written
-        .iter()
-        .filter(|(api_version, _)| {
-            let group = group_of(api_version);
-            group.ends_with(".m.upbound.io") || group.ends_with(".m.crossplane.io")
-        })
-        .cloned()
-        .collect();
+    kinds.stated.retain(|(api_version, _)| is_managed(group_of(api_version)));
     // A provider's definitions appear as its package is unpacked, some time
     // after it reports itself installed: the policy is written again each
     // time more of them are there, until every kind is served. A kind with
@@ -403,8 +457,14 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
     let mut activated: Vec<String> = Vec::new();
     let mut written_once = false;
     wait("managed resource kinds to be served", Duration::from_secs(900), || {
+        // For a kind stated in part, the definitions that fit are known only
+        // when all are there. Read before them: healthy now, complete then.
+        let mut left = match kinds.partly.is_empty() {
+            true => Vec::new(),
+            false => not_true(cluster, "pkg.crossplane.io/v1", "Provider", &names, "Healthy")?,
+        };
         let definitions = cluster.list(MRD_API_VERSION, "ManagedResourceDefinition", None)?;
-        let activate = activations(&definitions, &managed);
+        let activate = activations(&definitions, &kinds);
         // No definition may be there yet on the first read, and the policy's
         // schema refuses an empty list: wait for the first one.
         if !activate.is_empty() && (activate != activated || !written_once) {
@@ -418,7 +478,9 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
             activated = activate;
             written_once = true;
         }
-        not_served(cluster, &managed)
+        left.extend(not_established(&definitions, &kinds.partly));
+        left.extend(not_served(cluster, &kinds.stated)?);
+        Ok(left)
     })?;
 
     let mut xr_kinds = BTreeSet::new();
@@ -774,7 +836,9 @@ fn remove_credentials(cluster: &dyn Cluster) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::kube::tests::MemoryCluster;
     use super::*;
+    use crate::commands::scan::verify::packages::tests::{temp_dir, write_package};
     use crate::commands::scan::verify::testing::demo;
 
     fn output() -> ScanOutput {
@@ -786,15 +850,132 @@ mod tests {
         }
     }
 
+    /// The kinds of a scan of one `Network`, whose package has `template`.
+    /// A `Cluster` package is there too.
+    fn kinds_of(template: &str) -> (Vec<String>, Kinds) {
+        let dir = temp_dir();
+        write_package(&dir, "network", "Network", template);
+        write_package(&dir, "cluster", "Cluster", "---\napiVersion: eks.aws.m.upbound.io/v1beta1\nkind: Cluster\n");
+        let packages = Packages::discover(&dir).unwrap();
+        let network = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" });
+        let (found, mut kinds) = needed(&packages, &[("networks/a.yaml".to_string(), network)]).unwrap();
+        kinds.unknown.iter_mut().for_each(|unknown| *unknown = unknown.replace(&dir.display().to_string(), ""));
+        let found = found.iter().map(|package| package.kind.clone()).collect();
+        fs::remove_dir_all(&dir).unwrap();
+        (found, kinds)
+    }
+
+    fn stated(kinds: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        kinds.iter().map(|(api_version, kind)| (api_version.to_string(), kind.to_string())).collect()
+    }
+
+    fn partly(kinds: &[(Option<&str>, Option<&str>)]) -> BTreeSet<(Option<String>, Option<String>)> {
+        kinds.iter().map(|(group, kind)| (group.map(str::to_string), kind.map(str::to_string))).collect()
+    }
+
+    /// `(name, established)` of a definition.
+    fn definition(name: &str, kind: &str, established: bool) -> Value {
+        let (_, group) = name.split_once('.').unwrap();
+        json!({
+            "metadata": { "name": name },
+            "spec": { "group": group, "names": { "kind": kind } },
+            "status": { "conditions": [{ "type": "Established", "status": if established { "True" } else { "False" } }] },
+        })
+    }
+
+    fn definitions() -> Vec<Value> {
+        vec![
+            definition("vpcs.ec2.aws.m.upbound.io", "VPC", true),
+            definition("vpcs.ec2.aws.upbound.io", "VPC", true),
+            definition("vpcendpointsubnetassociations.ec2.aws.m.upbound.io", "VPCEndpointSubnetAssociation", false),
+            definition("policies.iam.aws.m.upbound.io", "Policy", true),
+            definition("policies.organizations.aws.m.upbound.io", "Policy", false),
+        ]
+    }
+
     #[test]
-    fn a_templates_kinds_are_read_from_adjacent_lines() {
-        let template = "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: VPC\nmetadata: {}\n---\n  kind: Usage\n  apiVersion: protection.crossplane.io/v1beta1\n---\napiVersion: {{ $api }}\nkind: Thing\n---\nkind: List\n";
-        let kinds: Vec<(String, String)> = written_kinds(template).into_iter().collect();
-        assert_eq!(kinds, [
-            ("ec2.aws.m.upbound.io/v1beta1".to_string(), "VPC".to_string()),
-            ("protection.crossplane.io/v1beta1".to_string(), "Usage".to_string()),
-            ("{{ $api }}".to_string(), "Thing".to_string()),
-        ]);
+    fn a_kind_both_parts_of_which_are_stated_is_activated_and_waited_for_by_name() {
+        let template = "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: VPC\nmetadata: {}\n---\n  kind: Usage\n  apiVersion: protection.crossplane.io/v1beta1\n---\nkind: \"Policy\" # by hand\napiVersion: 'iam.aws.m.upbound.io/v1beta1'\n---\nkind: List\n";
+        let (found, kinds) = kinds_of(template);
+        assert_eq!(found, ["Network"]);
+        assert_eq!(kinds, Kinds {
+            stated: stated(&[("ec2.aws.m.upbound.io/v1beta1", "VPC"), ("iam.aws.m.upbound.io/v1beta1", "Policy"), ("protection.crossplane.io/v1beta1", "Usage")]),
+            ..Kinds::default()
+        });
+        // Not the other kinds of the group, the other `Policy`, or the cluster-scoped VPC.
+        assert_eq!(activations(&definitions(), &kinds), ["policies.iam.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]);
+        assert_eq!(not_established(&definitions(), &kinds.partly), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_kind_written_as_an_expression_activates_what_the_rest_of_the_line_allows() {
+        // As the network package writes the associations of a VPC endpoint,
+        // and names them again in a `Usage`.
+        let (found, kinds) = kinds_of(
+            "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n---\napiVersion: protection.crossplane.io/v1beta1\nkind: Usage\nspec:\n  of:\n    apiVersion: iam.aws.m.upbound.io/v1beta1\n    kind: {{ $association.parent.kind }}\n",
+        );
+        assert_eq!(found, ["Network"]);
+        // The expression is nobody's kind: nothing waits for it by name.
+        assert_eq!(kinds, Kinds {
+            stated: stated(&[("protection.crossplane.io/v1beta1", "Usage")]),
+            partly: partly(&[(Some("ec2.aws.m.upbound.io"), None)]),
+            unknown: vec![],
+        });
+        assert_eq!(activations(&definitions(), &kinds), ["vpcendpointsubnetassociations.ec2.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]);
+        assert_eq!(not_established(&definitions(), &kinds.partly), ["vpcendpointsubnetassociations.ec2.aws.m.upbound.io"]);
+
+        // The kind stated, and the group or only the version not.
+        let (_, kinds) = kinds_of("---\napiVersion: {{ $group }}/v1beta1\nkind: Policy\n---\napiVersion: ec2.aws.m.upbound.io/{{ $version }}\nkind: VPC\n");
+        assert_eq!(kinds, Kinds { partly: partly(&[(None, Some("Policy")), (Some("ec2.aws.m.upbound.io"), Some("VPC"))]), ..Kinds::default() });
+        assert_eq!(
+            activations(&definitions(), &kinds),
+            ["policies.iam.aws.m.upbound.io", "policies.organizations.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]
+        );
+        assert_eq!(not_established(&definitions(), &kinds.partly), ["policies.organizations.aws.m.upbound.io"]);
+        // An XR composed so brings in its package.
+        let (found, _) = kinds_of("---\napiVersion: {{ $api }}\nkind: Cluster\n");
+        assert_eq!(found, ["Cluster", "Network"]);
+        // A kind nothing has to be activated for.
+        assert_eq!(kinds_of("---\napiVersion: v1\nkind: {{ $kind }}\n").1, Kinds::default());
+    }
+
+    #[test]
+    fn a_template_that_states_the_status_of_its_xr_writes_no_other_kind() {
+        for (xr, own) in [
+            ("{{- $xr := getCompositeResource . }}\n", "$xr"),
+            ("{{ $oxr := .observed.composite.resource }}\n", "$oxr"),
+            ("", "$.observed.composite.resource"),
+        ] {
+            let (found, kinds) = kinds_of(&format!("{xr}---\napiVersion: {{{{ {own}.apiVersion }}}}\nkind: {{{{- {own}.kind | quote -}}}}\nstatus: {{}}\n"));
+            assert_eq!((found, kinds), (vec!["Network".to_string()], Kinds::default()), "{own}");
+        }
+        // Another XR of the same group: its package is known.
+        let (found, _) = kinds_of("{{- $xr := getCompositeResource . }}\n---\napiVersion: {{ $xr.apiVersion }}\nkind: Cluster\n");
+        assert_eq!(found, ["Cluster", "Network"]);
+    }
+
+    #[test]
+    fn a_kind_nothing_is_known_of_stops_the_install_before_it_starts() {
+        let line = "/network/functions/render/100-main.yaml.gotmpl:3";
+        let (_, kinds) = kinds_of("---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n");
+        assert_eq!(kinds, Kinds { unknown: vec![format!("{line} writes both the apiVersion and the kind as template expressions")], ..Kinds::default() });
+        let (_, kinds) = kinds_of("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n");
+        assert_eq!(kinds, Kinds {
+            unknown: vec![format!("{line} writes a kind of aws.hops.ops.com.ai as a template expression: which package defines it is not known")],
+            ..Kinds::default()
+        });
+
+        let dir = temp_dir();
+        write_package(&dir, "network", "Network", "---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n");
+        let scan = ScanOutput {
+            manifests: vec![("networks/a.yaml".to_string(), json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" }))],
+            ..output()
+        };
+        let cluster = MemoryCluster::default();
+        let error = install(&cluster, &Packages::discover(&dir).unwrap(), &scan).unwrap_err();
+        assert!(error.starts_with("cannot tell what to install: ") && error.contains(line), "{error}");
+        assert!(cluster.applied.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -855,23 +1036,6 @@ mod tests {
         // A provider with no deployment yet has not started.
         assert_eq!(not_scaled(&providers, &revisions, &[], 1), ["p-ec2", "p-iam"]);
         assert_eq!(not_scaled(&providers, &revisions, &[], 0), Vec::<String>::new());
-    }
-
-    #[test]
-    fn only_the_kinds_the_packages_write_are_activated() {
-        let definition = |name: &str, group: &str, kind: &str| json!({ "metadata": { "name": name }, "spec": { "group": group, "names": { "kind": kind } } });
-        let definitions = [
-            definition("vpcs.ec2.aws.m.upbound.io", "ec2.aws.m.upbound.io", "VPC"),
-            definition("vpcs.ec2.aws.upbound.io", "ec2.aws.upbound.io", "VPC"),
-            definition("instances.ec2.aws.m.upbound.io", "ec2.aws.m.upbound.io", "Instance"),
-            definition("policies.iam.aws.m.upbound.io", "iam.aws.m.upbound.io", "Policy"),
-        ];
-        let written = BTreeSet::from([
-            ("ec2.aws.m.upbound.io/v1beta1".to_string(), "VPC".to_string()),
-            ("iam.aws.m.upbound.io/v1beta1".to_string(), "Policy".to_string()),
-            ("organizations.aws.m.upbound.io/v1beta1".to_string(), "Policy".to_string()),
-        ]);
-        assert_eq!(activations(&definitions, &written), ["policies.iam.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]);
     }
 
     #[test]

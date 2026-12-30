@@ -142,6 +142,11 @@ impl Packages {
         }
     }
 
+    /// The API groups packages define this kind in.
+    pub fn groups_of<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.by_kind.keys().filter(move |(_, known)| known == kind).map(|(group, _)| group.as_str())
+    }
+
     /// True when some package defines a kind in this API group.
     pub fn has_group(&self, group: &str) -> bool {
         self.by_kind.keys().any(|(known, _)| known == group)
@@ -151,57 +156,116 @@ impl Packages {
 impl Package {
     /// Where this package's templates write a managed resource of this
     /// kind: `<file>:<line>` of each `kind:` line that has the group's
-    /// `apiVersion:` right next to it. Empty when none is found (a kind
-    /// taken from a variable, say).
+    /// `apiVersion:` right next to it. When none states the kind, the lines
+    /// that write one of the group's kinds as an expression: any of them may
+    /// be the one.
     pub fn renders(&self, group: &str, kind: &str) -> Vec<String> {
+        let written: Vec<Written> = self.written().unwrap_or_default().into_iter().filter(|written| written.root && written.group.as_deref() == Some(group)).collect();
+        let at = |wanted: Option<&str>| -> Vec<String> {
+            written.iter().filter(|written| written.kind.as_deref() == wanted).map(|written| written.at.clone()).collect()
+        };
+        let stated = at(Some(kind));
+        if stated.is_empty() { at(None) } else { stated }
+    }
+
+    /// Every `apiVersion:` and `kind:` this package's templates write next
+    /// to each other.
+    pub fn written(&self) -> Result<Vec<Written>, String> {
+        let sources = template_sources(&self.root.join("functions"))?;
+        let all: String = sources.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        let own = composite_variables(&all);
+        Ok(sources.iter().flat_map(|(path, text)| self.written_in(path, text, &own)).collect())
+    }
+
+    fn written_in(&self, path: &Path, text: &str, own: &[&str]) -> Vec<Written> {
+        let lines: Vec<&str> = text.lines().collect();
+        let field = |at: usize, key: &str| -> Option<(usize, &str)> {
+            let line = lines.get(at)?;
+            let value = line.trim_start().strip_prefix(key)?.strip_prefix(": ")?;
+            Some((line.len() - line.trim_start().len(), scalar(value)))
+        };
         let mut found = Vec::new();
-        let mut files = Vec::new();
-        template_files(&self.root.join("functions"), &mut files);
-        for path in files {
-            let Ok(text) = fs::read_to_string(&path) else { continue };
-            let lines: Vec<&str> = text.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                if line.trim_end() != format!("kind: {kind}") {
-                    continue;
-                }
-                let near = lines[index.saturating_sub(1)..(index + 2).min(lines.len())]
-                    .iter()
-                    .any(|near| near.starts_with("apiVersion:") && near.contains(&format!(" {group}/")));
-                if near {
-                    found.push(format!("{}:{}", path.display(), index + 1));
-                }
-            }
+        for index in 0..lines.len() {
+            let Some((indent, api_version)) = field(index, "apiVersion") else { continue };
+            let near = [index.checked_sub(1), Some(index + 1)].into_iter().flatten();
+            let Some((at, kind)) = near.filter_map(|at| Some((at, field(at, "kind").filter(|(near, _)| *near == indent)?.1))).next() else { continue };
+            // The part before the first `/`; a bare version has no group.
+            let group = api_version.split_once('/').map_or(if is_expression(api_version) { api_version } else { "" }, |(group, _)| group);
+            found.push(Written {
+                at: format!("{}:{}", path.display(), at + 1),
+                root: indent == 0,
+                group: match is_expression(group) {
+                    true => is_own(api_version, "apiVersion", own).then(|| self.group.clone()),
+                    false => Some(group.to_string()),
+                },
+                kind: match is_expression(kind) {
+                    true => is_own(kind, "kind", own).then(|| self.kind.clone()),
+                    false => Some(kind.to_string()),
+                },
+                api_version: api_version.to_string(),
+            });
         }
         found
     }
 }
 
-fn template_files(dir: &Path, into: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            template_files(&path, into);
-        } else if path.extension().is_some_and(|extension| extension == "gotmpl") {
-            into.push(path);
-        }
+/// An `apiVersion:` and a `kind:` next to each other in a template, as far
+/// as the text says what they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// `<file>:<line>` of the `kind:`.
+    pub at: String,
+    /// Not indented: a resource the template composes. An indented pair may
+    /// be part of one, like the two resources a `Usage` names.
+    pub root: bool,
+    /// As written, expressions included.
+    pub api_version: String,
+    /// `None`: a template expression, and not one that names the XR itself.
+    pub group: Option<String>,
+    pub kind: Option<String>,
+}
+
+pub fn is_expression(text: &str) -> bool {
+    text.contains("{{")
+}
+
+/// The value of `key: value` without a comment after it and without quotes.
+fn scalar(value: &str) -> &str {
+    let value = value.trim();
+    if is_expression(value) {
+        return value;
     }
+    value.split(" #").next().unwrap_or_default().trim().trim_matches(['"', '\''])
+}
+
+/// True when `expression` is the XR's own `field`: `{{ $xr.kind }}`, with
+/// `$xr` one of the variables `own`. A template that states the XR's status
+/// names the XR so.
+fn is_own(expression: &str, field: &str, own: &[&str]) -> bool {
+    let inner = expression.trim_start_matches("{{").trim_end_matches("}}").trim_matches(['-', ' ']);
+    let value = inner.split('|').next().unwrap_or_default().trim();
+    value.strip_suffix(field).and_then(|value| value.strip_suffix('.')).is_some_and(|xr| {
+        xr.contains(GETTER) || xr.ends_with(OBSERVED) || xr.strip_prefix('$').is_some_and(|name| own.contains(&name))
+    })
 }
 
 /// Every non-hidden file under `dir` as one template, the way
 /// function-go-templating's filesystem source builds it: in lexical order,
 /// each file followed by `\n---\n`.
 pub fn templates(dir: &Path) -> Result<String, String> {
-    let mut template = String::new();
-    append_templates(dir, &mut template)?;
-    if template.is_empty() {
-        return Err(format!("{} holds no templates", dir.display()));
-    }
-    Ok(template)
+    Ok(template_sources(dir)?.into_iter().map(|(_, text)| text + "\n---\n").collect())
 }
 
-fn append_templates(dir: &Path, template: &mut String) -> Result<(), String> {
+fn template_sources(dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut sources = Vec::new();
+    append_templates(dir, &mut sources)?;
+    if sources.is_empty() {
+        return Err(format!("{} holds no templates", dir.display()));
+    }
+    Ok(sources)
+}
+
+fn append_templates(dir: &Path, sources: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
         .flatten()
@@ -211,12 +275,11 @@ fn append_templates(dir: &Path, template: &mut String) -> Result<(), String> {
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            append_templates(&path, template)?;
+            append_templates(&path, sources)?;
         } else {
             let text = fs::read_to_string(&path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            template.push_str(&text);
-            template.push_str("\n---\n");
+            sources.push((path, text));
         }
     }
     Ok(())
@@ -224,6 +287,23 @@ fn append_templates(dir: &Path, template: &mut String) -> Result<(), String> {
 
 fn is_identifier(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// What a template gets the XR it renders by.
+const GETTER: &str = "getCompositeResource";
+const OBSERVED: &str = ".observed.composite.resource";
+
+/// The variable what is at `at` is assigned to: `$name := ...` or `$name = ...`.
+fn assigned_to(template: &str, at: usize) -> Option<&str> {
+    let before = template[..at].trim_end();
+    let before = before.strip_suffix(":=").or_else(|| before.strip_suffix('=')).map(str::trim_end)?;
+    let name = &before[before.rfind('$')? + 1..];
+    (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
+}
+
+/// The variables a template holds the XR in.
+fn composite_variables(template: &str) -> Vec<&str> {
+    [GETTER, OBSERVED].iter().flat_map(|source| template.match_indices(source)).filter_map(|(at, _)| assigned_to(template, at)).collect()
 }
 
 /// Whether templates may read the status of the XR they render.
@@ -235,21 +315,12 @@ fn is_identifier(ch: char) -> bool {
 /// so it answers true. Wrongly true only costs render passes; it is wrongly
 /// false only for a template that reaches the XR in a way not listed here.
 pub fn reads_own_status(template: &str) -> bool {
-    const GETTER: &str = "getCompositeResource";
     if template.contains(".observed.composite") {
         return true;
     }
     let mut variables: Vec<&str> = Vec::new();
     for (at, _) in template.match_indices(GETTER) {
-        // `$name := getCompositeResource` or `$name = getCompositeResource`.
-        let before = template[..at].trim_end();
-        let before = before.strip_suffix(":=").or_else(|| before.strip_suffix('=')).map(str::trim_end);
-        let name = before.and_then(|before| {
-            let start = before.rfind('$')?;
-            let name = &before[start + 1..];
-            (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
-        });
-        match name {
+        match assigned_to(template, at) {
             Some(name) => variables.push(name),
             None => return true,
         }
@@ -350,6 +421,23 @@ pub(in crate::commands::scan) mod tests {
         assert!(packages.find(&managed).unwrap().is_none(), "same kind, other group");
         assert!(packages.has_group("aws.hops.ops.com.ai"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_kind_is_found_where_it_is_stated_or_else_where_it_may_be() {
+        let dir = temp_dir();
+        let template = "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: VPCEndpoint\n---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n---\napiVersion: protection.crossplane.io/v1beta1\nkind: Usage\nspec:\n  by:\n    apiVersion: ec2.aws.m.upbound.io/v1beta1\n    kind: {{ $association.kind }}\n";
+        write_package(&dir, "network", "Network", template);
+        let packages = Packages::discover(&dir).unwrap();
+        let package = packages.find(&json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" })).unwrap().unwrap();
+        let lines = |group: &str, kind: &str| -> Vec<String> {
+            package.renders(group, kind).iter().map(|at| at.rsplit(':').next().unwrap().to_string()).collect()
+        };
+        assert_eq!(lines("ec2.aws.m.upbound.io", "VPCEndpoint"), ["3"]);
+        // Only what composes it, not the `Usage` that names it.
+        assert_eq!(lines("ec2.aws.m.upbound.io", "VPCEndpointSubnetAssociation"), ["6"]);
+        assert_eq!(lines("iam.aws.m.upbound.io", "Role"), Vec::<String>::new());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

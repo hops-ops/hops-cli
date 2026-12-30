@@ -257,7 +257,10 @@ fn functions_of(project: &Value, into: &mut BTreeMap<String, BTreeSet<String>>) 
 pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Manifest], composed: &[(String, Value)]) -> Requirements {
     let mut requirements = Requirements::default();
     let roots: Vec<(String, Value)> = manifests.iter().map(|manifest| (manifest.path.clone(), manifest.document.clone())).collect();
-    let needed = match install::needed(packages, &roots) {
+    // With the composed XRs too, which rendering found: a template may write
+    // the kind of one as an expression, and its text then names no package.
+    let known: Vec<(String, Value)> = roots.iter().chain(composed).cloned().collect();
+    let needed = match install::needed(packages, &known) {
         Ok((needed, _)) => needed,
         Err(error) => {
             requirements.problems.push(error);
@@ -596,6 +599,38 @@ mod tests {
 
     fn manifest(path: &str, document: Value) -> Manifest {
         Manifest { path: path.to_string(), document }
+    }
+
+    #[test]
+    fn a_package_whose_kind_a_template_writes_as_an_expression_is_still_needed() {
+        let dir = temp_dir();
+        let foundation = package(&dir, "foundation", "Foundation", "");
+        package(&dir, "network", "Network", "");
+        let packages = Packages::discover(&dir).unwrap();
+        let manifests = [manifest("foundation/a.yaml", xr("Foundation", json!({ "region": "us-east-1" })))];
+        let composed = [("foundation/a.yaml".to_string(), xr("Network", json!({ "egress": true })))];
+        let needs = |template: &str| {
+            fs::write(foundation.join("functions/render/100-main.yaml.gotmpl"), template).unwrap();
+            let requirements = of(&packages, None, &manifests, &composed);
+            assert_eq!(requirements.problems, Vec::<String>::new());
+            let names: Vec<String> = requirements.packages.iter().map(|package| package.name.clone()).collect();
+            let undefined: Vec<String> = requirements.packages.iter().flat_map(|package| &package.undefined).map(|field| field.path.clone()).collect();
+            let providers: Vec<String> = requirements.providers.iter().map(|provider| provider.package.rsplit('/').next().unwrap().to_string()).collect();
+            (names, undefined, providers)
+        };
+        let expected = (
+            vec!["aws-foundation".to_string(), "aws-network".to_string()],
+            vec!["spec.egress".to_string()],
+            vec!["provider-aws-ec2".to_string(), "provider-family-aws".to_string()],
+        );
+        assert_eq!(needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Network\n"), expected);
+        assert_eq!(needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n"), expected);
+
+        // A provider is needed because a package's `upbound.yaml` says so,
+        // whatever its templates write of the provider's kinds.
+        let (_, _, providers) = needs("---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n");
+        assert_eq!(providers, expected.2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
