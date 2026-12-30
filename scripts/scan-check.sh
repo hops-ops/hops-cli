@@ -21,6 +21,13 @@
 #          time the scan began, as YYYY-MM-DDTHH:MM:SSZ, to cover the scan too).
 # down     deletes the cluster and FILE. Nothing else.
 #
+# A write is the scan's or the check's by who made it: the scan's caller,
+# the scan's and the check's session names, the role in --member-role, and
+# the access keys in the credentials file, whose ids (never the secret
+# parts) `start` adds to SCAN_DIR/report/check-starts.json with the accounts
+# it had credentials for. A write by anyone else with a provider's user
+# agent is another control plane's: listed, not counted.
+#
 # The credentials file is an AWS credentials file: `[default]` for the
 # account the scan ran in (the management account), `[<account id>]` for a
 # member account. Without `[default]` the run is without the management

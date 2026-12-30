@@ -14,7 +14,9 @@
 //!   can reach AWS.
 //! - `start`: the credentials Secret, the provider configs, and the AWS
 //!   providers' controllers (`install::start`). From here to `stop` the
-//!   cluster reads AWS.
+//!   cluster reads AWS. Adds to `report/check-starts.json` which accounts
+//!   the providers were given credentials for and the access key ids of
+//!   those credentials, never the secret parts.
 //! - `cluster`: the check itself (`check`): every composed managed
 //!   resource, whether it is observe-only, what its provider observed, and
 //!   whether anything it sets differs. Writes `report/cluster.md` and
@@ -22,8 +24,11 @@
 //!   not observe-only.
 //! - `stop`: the controllers, off again.
 //! - `mutations`: CloudTrail's write events for the window, by the
-//!   identities the scan and the providers used (`mutations`). Writes
-//!   `report/mutations.md` and `report/mutations.json`; fails on any.
+//!   identities the scan and the check used (`mutations`): principals,
+//!   session names and the access keys `start` recorded. Writes
+//!   `report/mutations.md` and `report/mutations.json`; fails on any. A
+//!   write by anyone else with the same provider software is listed, and
+//!   is not one.
 //!
 //! # Assumptions
 //! - The cluster is one this check's harness made and nobody else uses:
@@ -136,7 +141,7 @@ enum Step {
         #[arg(long, value_name = "MINUTES", default_value_t = 0)]
         settle_minutes: u64,
     },
-    /// Ask CloudTrail for writes by the scan's and the providers' identities
+    /// Ask CloudTrail for writes by the scan's and the check's identities
     Mutations(MutationArgs),
 }
 
@@ -167,7 +172,8 @@ struct MutationArgs {
     #[arg(long = "principal", value_name = "ARN_OR_NAME")]
     principals: Vec<String>,
 
-    /// An access key id to look for (repeatable)
+    /// Another access key id to look for (repeatable). Those of the
+    /// credentials given to `start` are recorded and looked for without it.
     #[arg(long = "access-key", value_name = "ID")]
     access_keys: Vec<String>,
 
@@ -303,8 +309,14 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
     regions.extend(check::ledger(&scan.report).into_iter().filter_map(|entry| entry.resource.region));
     let mut identities = mutations::Identities::of_scan(&caller.arn);
     identities.principals.extend(args.principals.iter().cloned());
-    identities.access_keys.extend(args.access_keys.iter().cloned());
+    identities.access_keys.extend(args.access_keys.iter().map(|id| mutations::AccessKey { id: id.clone(), given: "with --access-key".to_string() }));
+    // What `start` gave the providers. One made after the window cannot
+    // have written in it.
+    let end = mutations::parse_time(&args.end).ok_or_else(|| format!("--end {}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ", args.end))?;
+    let starts = mutations::starts(&args.output.join("report").join(mutations::STARTS_FILE))?;
+    let credentials = mutations::given(&starts, end, &mut identities);
     let query = mutations::Query {
+        credentials,
         accounts: scan.accounts(),
         regions: regions.into_iter().collect(),
         start: args.start.clone(),
@@ -312,7 +324,6 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
         identities,
     };
 
-    let end = mutations::parse_time(&args.end).ok_or_else(|| format!("--end {}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ", args.end))?;
     let wait = mutations::seconds_until_delivered(end, now());
     if args.wait && wait > 0 {
         log::info!(
@@ -356,8 +367,9 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
     log::info!("Wrote {}", dir.join("mutations.md").display());
     if !report.proven() {
         return Err(format!(
-            "the mutation check did not prove that nothing was changed: {} write events, {} account-regions not read in full{}; see {}",
+            "the mutation check did not prove that nothing was changed: {} write events by the scan's or the check's identities ({} by others with the same provider software do not count), {} account-regions not read in full{}; see {}",
             report.events.len(),
+            report.by_others(),
             report.unread().count(),
             if report.read_too_early_by_minutes > 0 { ", read too early" } else { "" },
             dir.join("mutations.md").display()
@@ -395,7 +407,8 @@ pub fn run(args: &CheckArgs) -> Result<(), Box<dyn Error>> {
         Step::Start { target, output, credentials, member_role } => {
             let scan = ScanOutput::load(output)?;
             let cluster = Kubectl::new(&target.kubeconfig, &target.context)?;
-            install::start(&cluster, &scan, credentials, member_role.as_deref())?;
+            let starts = output.join("report").join(mutations::STARTS_FILE);
+            install::start(&cluster, &scan, credentials, member_role.as_deref(), &starts, now())?;
         }
         Step::Stop { target } => {
             let cluster = Kubectl::new(&target.kubeconfig, &target.context)?;
