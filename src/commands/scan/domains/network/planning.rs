@@ -4,10 +4,10 @@
 //! it holds the VPC's range, for the subnets of that VPC to take theirs from.
 //! The Network package has a place for it next to the VPC,
 //! `ipam.resourcePlanning.ipv4` and `.ipv6`, and the Foundation passes that
-//! block on as it is (`010-state-foundation-networks.yaml.gotmpl:157`,
-//! `500-networks.yaml.gotmpl:55-57`, at 682c812).
+//! block on as it is (`010-state-foundation-networks.yaml.gotmpl:161`,
+//! `500-networks.yaml.gotmpl:55-57`, at df33709).
 //!
-//! What the package decides by itself there (Network package at 4b99139,
+//! What the package decides by itself there (Network package at f16b2d5,
 //! `functions/render`), and so what a pool must be like to be written there:
 //! - One pool per family, a child of the pool the VPC takes its own range
 //!   from, which has to be stated (`20-ipam-planning-pools.yaml.gotmpl:12`,

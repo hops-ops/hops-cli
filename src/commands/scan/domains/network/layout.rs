@@ -5,15 +5,15 @@
 //! as written. A VPC is tried against the layout first.
 //!
 //! The rules are read from the Network package as it is on its branch
-//! `feat/scan-import-network-tables` (`xrs/aws/network`, head 4b99139, on the
+//! `feat/scan-import-network-fixes` (`xrs/aws/network`, head f16b2d5, on the
 //! released `origin/main` 83f4e72; `functions/render`, the file each rule
 //! comes from is named with it), and what a Foundation network can say from
-//! the Foundation package on `feat/scan-import-all` (head 682c812). What the
-//! released Network
-//! package renders differently is marked "branch only": a manifest that uses
-//! it plans changes, or imports nothing, under the released package. Rules 15
-//! to 18 and L3 are branch only as a whole. Rules 15 to 17 and L3 came with
-//! 01f3a1b and rule 18 with 4b99139; an earlier head knows none of them.
+//! the Foundation package on `feat/scan-import-network-shapes` (head df33709).
+//! What the released Network package renders differently is marked "branch
+//! only": a manifest that uses it plans changes, or imports nothing, under the
+//! released package. Rules 15 to 18, L3 and L9 are branch only as a whole.
+//! Rules 15 to 17 and L3 came with 01f3a1b, rule 18 with 4b99139 and L9 with
+//! f16b2d5; an earlier head does not know them.
 //!
 //! Next to each external name the branch has a `forProvider` pass-through
 //! (branch only): each key in it is rendered after the template's own and
@@ -53,7 +53,8 @@
 //! 5. Public subnets map a public IP on launch, private ones do not, unless
 //!    the subnet's `forProvider.mapPublicIpOnLaunch` says otherwise (007, 50).
 //!    The scan states it for every subnet, so a subnet's tier is only where
-//!    its route table sends `0.0.0.0/0`.
+//!    its route table sends `0.0.0.0/0`, or `::/0` for a table that only
+//!    IPv6-only subnets use (L9).
 //! 6. The VPC's IPv6 range is Amazon-provided (`vpc.ipv6.amazonProvided`) or
 //!    comes from an IPAM pool: `ipam.ipv6Ula` for a pool in a private scope,
 //!    `ipam.ipv6Gua` for one in the public scope. Subnets:
@@ -163,11 +164,13 @@
 //! network is written with NAT off, which renders none, the gateways are
 //! reported one by one, and the routes to them are stated.
 //!
-//! What a Foundation network can say of these: all of it but
-//! `additionalFlowLogs` and `vpcEndpoints`. Its XRD has neither
-//! (`apis/foundations/definition.yaml`, `spec.networks[]`), and it passes the
-//! blocks it knows down one by one (`500-networks.yaml.gotmpl`). A VPC that
-//! needs one of the two is a Network of its own, in whichever form.
+//! What a Foundation network can say of these: all of it, in either form, but
+//! that a subnet is IPv6-only (L9). It passes `subnets` down as given
+//! (`500-networks.yaml.gotmpl`), but its XRD has no `ipv6.native`
+//! (`apis/foundations/definition.yaml:903-926`, `spec.networks[].subnets[]`),
+//! so a control plane would drop it. The layout has no such subnets, so a VPC
+//! that has one is a Network of its own anyway (`mod.rs`, "Where a VPC is
+//! written").
 //!
 //! What the listed form renders instead. It is chosen by a written-out
 //! `vpc.cidr` together with a non-empty `subnets` list; `ipam.ipv4` always
@@ -175,9 +178,10 @@
 //! and 12 to 17 hold as they are, and:
 //!
 //! - L1. One subnet per item, with the IPv4 range, zone and tier (`public`)
-//!   the item gives; an item without a range renders nothing. Zones need not
-//!   hold both tiers, a tier may be missing altogether, and a zone may hold
-//!   several subnets of a tier (007, 50).
+//!   the item gives; an item without a range renders nothing, unless it says
+//!   the subnet is IPv6-only (L9). Zones need not hold both tiers, a tier may
+//!   be missing altogether, and a zone may hold several subnets of a tier
+//!   (007, 50).
 //! - L2. A subnet has at most one IPv6 /64, rendered exactly as the item
 //!   writes it: `ipv6.ulaCidr` when set, else `ipv6.amazonProvidedCidr`.
 //!   Nothing else reads which of the two it was. With a /64 the subnet
@@ -213,7 +217,20 @@
 //!   tag, with no network name in front (007, 50). The scan writes
 //!   `<network>-<tier>-<zone>`, which is what the layout would call it, and
 //!   `<network>-<tier>-<zone>-2` and up for further subnets of a tier in one
-//!   zone.
+//!   zone. `<network>` is the name of the Network XR, for one of the
+//!   Foundation's `<foundation>-<name>`, so that no two networks name one
+//!   subnet resource.
+//!
+//! - L9. An IPv6-only subnet is an item with `ipv6.native: true`, its /64 and
+//!   no `cidr` (the XRD refuses one, and `native` without a /64). It has a
+//!   route table and an association like any other. Its table gets the default
+//!   `::/0` of its tier (rules 8 and 10), but a default `0.0.0.0/0` only if a
+//!   subnet with an IPv4 range uses that table too; one that a table has all
+//!   the same is stated (rule 15), and so is a NAT64 route (`64:ff9b::/96` to
+//!   a NAT gateway). It holds no NAT gateway: rules 11 and L6 are about the
+//!   public subnets that have an IPv4 range. Left alone the transit gateway
+//!   attachment would leave it out, but the scan names the attachment's
+//!   subnets anyway (rule 13) (007, 008, 50, 90).
 //!
 //! IPv4 ranges from an IPAM pool are written out in the listed form (it has
 //! no other way), and so is a subnet's /64 that came from a pool. That plans
@@ -224,8 +241,7 @@
 //! What neither form can say stays a misfit: a VPC with an IPv6 range and
 //! private subnets but no egress-only gateway (rule 10: the package would
 //! make one), a subnet without a route table association of its own (rules 8
-//! and 9: it would make one), and a subnet with more than one IPv6 range or
-//! without an IPv4 one.
+//! and 9: it would make one), and a subnet with more than one IPv6 range.
 
 use super::pools::{Holder, Pools, Source};
 use super::{stated_settings, Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
@@ -385,6 +401,9 @@ pub struct Plan<'a> {
     /// The route tables nothing is associated with, by id (rule 18). Not the
     /// VPC's main table, which has an association that says so.
     pub spare: Vec<&'a RouteTable>,
+    /// The ids of the route tables a subnet with an IPv4 range uses: the only
+    /// ones with a default route for IPv4 (L9).
+    pub ipv4_tables: BTreeSet<&'a str>,
     pub ipv4: Ipv4,
     pub ipv6: Ipv6,
     /// Present exactly when there is a public subnet.
@@ -459,7 +478,11 @@ impl<'a> Plan<'a> {
 
     /// The routes the package renders into a route table by itself:
     /// (destination, target).
-    fn default_routes(&self, table_key: &str) -> Vec<(&'static str, &'a str)> {
+    fn default_routes(&self, table_key: &str, table: &RouteTable) -> Vec<(&'static str, &'a str)> {
+        // A table no subnet uses gets none (rule 18).
+        if self.is_spare(&table.id) {
+            return Vec::new();
+        }
         let mut routes = Vec::new();
         match table_key.strip_prefix("private-") {
             None => {
@@ -479,6 +502,7 @@ impl<'a> Plan<'a> {
                 routes.extend(self.eigw.map(|eigw| (ANY_IPV6, eigw.id.as_str())));
             }
         }
+        routes.retain(|(destination, _)| *destination != ANY_IPV4 || self.ipv4_tables.contains(table.id.as_str()));
         routes
     }
 
@@ -500,8 +524,7 @@ impl<'a> Plan<'a> {
                 Some(why) => routes.left_out.push((route, why)),
             }
         }
-        // A table no subnet uses gets none (rule 18).
-        let defaults = if self.is_spare(&table.id) { Vec::new() } else { self.default_routes(table_key) };
+        let defaults = self.default_routes(table_key, table);
         routes.no_defaults = defaults
             .iter()
             .any(|(destination, _)| !routes.stated.iter().any(|route| route.destination == *destination));
@@ -698,7 +721,19 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
     };
 
     // Rules 3, 8, 9: put every subnet in a slot. A subnet is public when its
-    // route table sends 0.0.0.0/0 to an internet gateway.
+    // route table sends 0.0.0.0/0 to an internet gateway, or ::/0 when only
+    // IPv6-only subnets use the table (L9): the subnets that share a table are
+    // all of one tier.
+    let with_ipv4 = |id: &str| bundle.subnets.iter().any(|subnet| subnet.id == id && !subnet.ipv6_only());
+    let ipv4_tables: BTreeSet<&str> = bundle
+        .route_tables
+        .iter()
+        .filter(|table| table.associations.iter().filter_map(|of| of.subnet_id.as_deref()).any(with_ipv4))
+        .map(|table| table.id.as_str())
+        .collect();
+    let way_out = |table: &'a RouteTable| {
+        target(table, if ipv4_tables.contains(table.id.as_str()) { ANY_IPV4 } else { ANY_IPV6 }).unwrap_or_default()
+    };
     let mut public: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
     let mut private: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
     for subnet in bundle.subnets.iter().copied() {
@@ -726,7 +761,7 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
                 )
             })?;
         let slot = Slot { subnet, table, association };
-        let tier = if target(table, ANY_IPV4).is_some_and(|target| target.starts_with("igw-")) {
+        let tier = if way_out(table).starts_with("igw-") {
             &mut public
         } else {
             &mut private
@@ -755,7 +790,7 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
     // Rules 7 and 8. A public table routes to an internet gateway by definition.
     let mut igw = None;
     if let Some(slot) = public.values().next() {
-        let id = target(slot.table, ANY_IPV4).unwrap_or_default();
+        let id = way_out(slot.table);
         igw = Some(bundle.igws.iter().copied().find(|igw| igw.id == id).ok_or_else(|| {
             format!(
                 "its public route table {} routes to internet gateway {id}, which is not attached to this VPC",
@@ -789,20 +824,19 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
         private,
         more,
         spare,
+        ipv4_tables,
         ipv4,
         ipv6,
         igw,
         eigw,
         nat: Nat::Off,
     };
-    match layout_form(region, bundle, pools, &plan) {
-        Ok(form) => {
-            plan.form = form;
-            // A Foundation network passes neither of these two on.
-            let flow_logs = bundle.flow_logs.iter().filter(|flow_log| flow_log_config(scan, flow_log, false).is_ok()).count();
-            let endpoints = |endpoint: &&Endpoint| !endpoint.requester_managed && plan.refuses(endpoint).is_none();
-            plan.own = flow_logs > 1 || bundle.endpoints.iter().any(endpoints);
-        }
+    // A VPC the layout explains but for which route table a subnet uses is
+    // still one of the Foundation's networks, with its subnets listed.
+    let layout = layout_form(region, bundle, pools, &plan);
+    plan.own = layout.is_err();
+    match layout.and_then(|form| layout_tables(region, &plan).map(|()| form)) {
+        Ok(form) => plan.form = form,
         Err(layout) => listed_form(&plan).map_err(|listed| {
             format!("{layout}. A Network with an explicit subnets list cannot hold this VPC either: {listed}")
         })?,
@@ -819,6 +853,19 @@ fn of_tier<'s, 'a>(
 ) -> impl Iterator<Item = &'s Slot<'a>> {
     let more = more.iter().filter(move |(of, _, _)| *of == tier).map(|(_, _, slot)| slot);
     firsts.values().chain(more)
+}
+
+/// Rules 8 and 9: does every subnet use the route table the layout gives it?
+/// Only a listed subnet can name another (L3).
+fn layout_tables(region: &str, plan: &Plan) -> Result<(), String> {
+    let named = plan.slots().into_iter().find(|(tier, zone, _, slot)| plan.stated_table(tier, zone, slot).is_some());
+    named.map_or(Ok(()), |(tier, zone, _, slot)| {
+        Err(format!(
+            "its {tier} subnet in {region}{zone} uses route table {}, and the Network layout has {}",
+            slot.table.id,
+            if tier == "public" { "one route table for all public subnets" } else { "a route table of its own for the private subnet of each zone" }
+        ))
+    })
 }
 
 /// Rules 2, 4 and 6: do the subnets sit where the layout form puts them?
@@ -840,16 +887,6 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
                 ));
             }
         }
-    }
-    // Rules 8 and 9: only a listed subnet can name its route table.
-    if let Some((tier, zone, _, slot)) =
-        plan.slots().into_iter().find(|(tier, zone, _, slot)| plan.stated_table(tier, zone, slot).is_some())
-    {
-        return Err(format!(
-            "its {tier} subnet in {region}{zone} uses route table {}, and the Network layout has {}",
-            slot.table.id,
-            if tier == "public" { "one route table for all public subnets" } else { "a route table of its own for the private subnet of each zone" }
-        ));
     }
     let zones: Vec<&String> = if public.is_empty() { private.keys().collect() } else { public.keys().collect() };
 
@@ -980,15 +1017,21 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
     })
 }
 
-/// L1 and L2: can an explicit `subnets` list say each subnet as it is? What
+/// L1, L2 and L9: can an explicit `subnets` list say each subnet as it is? What
 /// the list does not constrain (zones, tiers, ranges) needs no check, and the
 /// rest of the listed form is what `classify` checks for both forms.
 fn listed_form(plan: &Plan) -> Result<(), String> {
     for (tier, firsts) in [("public", &plan.public), ("private", &plan.private)] {
         for subnet in of_tier(tier, firsts, &plan.more).map(|slot| slot.subnet) {
-            if subnet.cidr.is_empty() {
+            if subnet.cidr.is_empty() && !subnet.ipv6_only() {
                 return Err(format!(
-                    "{tier} subnet {} has no IPv4 range, and a Network renders nothing for a listed subnet without one",
+                    "{tier} subnet {} has no IPv4 range and the answer does not say that it is IPv6-only; a Network renders nothing for a listed subnet that is neither",
+                    subnet.id
+                ));
+            }
+            if subnet.ipv6_only() && subnet.ipv6_cidrs.is_empty() {
+                return Err(format!(
+                    "{tier} subnet {} is IPv6-only and the scan got no IPv6 range for it, and a Network states it",
                     subnet.id
                 ));
             }
@@ -1121,17 +1164,26 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
     // One gateway for every private route table, wherever it sits (with those
     // beside it as "additional" ones), or in every zone with a public subnet
     // one for the tables of that zone, and none for a table whose zone has no
-    // public subnet (only the listed form has such zones).
+    // public subnet (only the listed form has such zones). An IPv6-only subnet
+    // holds no NAT gateway and does not count (L9).
+    let slots = plan.slots();
+    let could_hold_one: BTreeSet<&str> = slots
+        .iter()
+        .filter(|(tier, .., slot)| *tier == "public" && !slot.subnet.ipv6_only())
+        .map(|(_, zone, ..)| *zone)
+        .collect();
     let mut arrangements: Vec<Option<String>> = by_zone.keys().cloned().map(Some).collect();
-    if by_zone.len() == plan.public.len() {
+    if by_zone.len() == could_hold_one.len() {
         arrangements.push(None);
     }
     // How many private tables get the NAT gateway they use, or none when they
-    // use none. The others state their own route (rule 15).
+    // use none. The others state their own route (rule 15), and a table without
+    // a default route for IPv4 has nothing to get.
     let tables = plan.used_tables();
     let right = |single: &Option<String>| {
         let private = tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("private-")?, table)));
         private
+            .filter(|(_, table)| plan.ipv4_tables.contains(table.id.as_str()))
             .filter(|(key, table)| {
                 let live = target(table, ANY_IPV4).filter(|target| target.starts_with("nat-"));
                 let zone = single.as_deref().or(key.split('-').next()).unwrap_or_default();

@@ -1,26 +1,29 @@
 //! Networks: VPCs and what hangs off them, mapped onto `Foundation.spec.networks`
 //! or onto `Network` XRs of their own.
 //!
-//! Where a VPC is written. One rule: the form decides. The Network package
-//! (`xrs/aws/network`) either lays a VPC's subnets out itself (`subnetLayout`)
-//! or takes them one by one (`subnets`). A VPC the layout explains is one of
-//! the Foundation's networks, for each of which it renders one `Network` XR. A
-//! VPC whose subnets have to be listed is a `Network` of its own, at
-//! `networks/<account>/<region>/<name>.yaml`. A VPC is written one way or the
-//! other, never both. `layout.rs` holds the rules of both forms.
+//! Where a VPC is written. One rule: whether the layout explains it. The
+//! Network package (`xrs/aws/network`) either lays a VPC's subnets out itself
+//! (`subnetLayout`) or takes them one by one (`subnets`). A VPC whose subnets
+//! are where the layout puts them is one of the Foundation's networks, for
+//! each of which it renders one `Network` XR. That includes one the layout has
+//! no word for only because of which route table a subnet uses: its subnets are
+//! listed there. A VPC with subnets the layout does not explain (ranges of its
+//! own choosing, several of a tier in a zone, a tier in some zones only, an
+//! IPv6 /64 out of place or missing, no IPv4 range) is a `Network` of its own,
+//! at `networks/<account>/<region>/<name>.yaml`. A VPC is written one way or
+//! the other, never both. `layout.rs` holds the rules of both forms.
 //!
-//! One exception: a VPC with a second flow log or with VPC endpoints is a
-//! `Network` of its own in the layout form too. The Foundation has no field for
-//! either (`additionalFlowLogs`, `vpcEndpoints`) and does not pass them on, so
-//! among its networks they would be left out. It passes everything else on.
-//!
-//! This is a choice, not a limit: the Foundation passes `subnets` and all of
-//! `ipam` on (its 500-networks), and rendered everything here exactly when it
-//! was given the listed VPCs too. They stay apart because the Foundation's
+//! This is a choice, not a limit, but for the IPv6-only subnets: the
+//! Foundation passes `subnets` and all of `ipam` on (its 500-networks), and
+//! rendered everything here exactly when it was given the listed VPCs too (its
+//! XRD has no field for the IPv6-only ones: `layout.rs`, "What a Foundation
+//! network can say of these"). They stay apart because the Foundation's
 //! networks say how the organization lays its networks out, which a VPC laid
 //! out by hand does not, and because a file of its own can be reviewed, moved
 //! and brought under management without touching the one that holds the
 //! accounts. What does not decide:
+//! - Flow logs, VPC endpoints, routes, route tables, further IPv4 ranges: the
+//!   Foundation passes them all on.
 //! - IPAM. Either form can have ranges from a pool. Naming a pool of the
 //!   Foundation by name takes a Foundation network, but only a layout can take
 //!   its IPv4 range from a pool, so whatever would gain by it is there.
@@ -30,10 +33,14 @@
 //!   Foundation does not hold has no ProviderConfig, and fits neither.
 //!
 //! Package versions. What is written is exact for the Network package on its
-//! branch `feat/scan-import-network-tables` (head 4b99139) and the Foundation package
-//! on `feat/scan-import-all` (head 682c812), neither released when this was
-//! written. An older Foundation drops `ipam.ipv6Gua` from a network: that VPC
-//! would be stated without its IPv6 range. The released Network package
+//! branch `feat/scan-import-network-fixes` (head f16b2d5) and the Foundation
+//! package on `feat/scan-import-network-shapes` (head df33709), neither
+//! released when this was written. An older Foundation drops `ipam.ipv6Gua`
+//! from a network: that VPC would be stated without its IPv6 range. One before
+//! 3a26a04 drops `additionalFlowLogs`, `vpcEndpoints` and a subnet's
+//! `routeTable`. The scan's requirements list such fields (`requirements.rs`,
+//! `undefined`); `crossplane render`, which the plan check runs, does not drop
+//! them, so the plan alone would not tell. The released Network package
 //! (`origin/main` 83f4e72) renders these differently, so under it they plan
 //! changes or import nothing:
 //! - Every `forProvider` and `eipForProvider` written next to an external
@@ -53,7 +60,8 @@
 //!   `vpc.secondaryCidrs`, `additionalFlowLogs` and `vpcEndpoints`: not known.
 //!   Nor is `routeTables.additionalKeys`, which the branch has only since
 //!   4b99139; where it is not known the tables it names are left out without a
-//!   word, and their routes are refused.
+//!   word, and their routes are refused. Nor is `subnets[].ipv6.native`, which
+//!   it has since f16b2d5: before that an IPv6-only subnet is left out.
 //! - VPC endpoints need provider-aws-ec2 v2.7.0 or later, which the package
 //!   does not ask for by itself; the scan's requirements say so when it wrote
 //!   one (`requirements.rs`).
@@ -164,9 +172,9 @@
 //! - Its attachment to a transit gateway is adopted as `transitGateway`, with
 //!   the subnets it is in named as the Subnet resources the package renders
 //!   (`forProvider.subnetIdRefs`; left alone the package would name every
-//!   private subnet). A Network renders one attachment: the one with the
-//!   lowest id that is available and whose subnets are all subnets of this
-//!   network is taken, and any other is a misfit that says so.
+//!   private subnet with an IPv4 range). A Network renders one attachment: the
+//!   one with the lowest id that is available and whose subnets are all subnets
+//!   of this network is taken, and any other is a misfit that says so.
 //! - Its flow logs are adopted, with where they deliver and what they record:
 //!   the one with the lowest id that the scan can state as `flowLogs`, any
 //!   further ones as `additionalFlowLogs`, called after their `Name` tag or
@@ -250,11 +258,13 @@
 //!   leaves them out (each is optional and computed).
 //! - Settings a template never mentions, but that the provider turns off or
 //!   resets when a spec leaves them out ([`Settings`]): a subnet's DNS64,
-//!   resource-name DNS records, IPv6-only and Outpost settings, a transit
+//!   resource-name DNS records and Outpost settings, a transit
 //!   gateway attachment's three options, a flow log's file options and tag
 //!   fields, an elastic IP's customer-owned pool. Each is stated only where it
 //!   is not what silence means anyway ([`stated_settings`]), so a resource at
-//!   its defaults is written as it was before the scan knew of them.
+//!   its defaults is written as it was before the scan knew of them. That a
+//!   subnet is IPv6-only is read with them and has a field of its own
+//!   (`subnets[].ipv6.native`; `layout.rs`, L9).
 //! - `describe-transit-gateway-vpc-attachments` gives `SubnetIds` and
 //!   `State`, and
 //!   `describe-flow-logs` gives `TrafficType`, `LogDestinationType`,
@@ -695,6 +705,14 @@ fn parse_vpc(value: &Value) -> Vpc {
         dns_hostnames: None,
         tenancy: text(value, "InstanceTenancy"),
         tags: tags(value),
+    }
+}
+
+impl Subnet {
+    /// Whether it has no IPv4 addresses at all: no range, and AWS says so
+    /// (`Ipv6Native`). A subnet whose answer has neither is not known to be.
+    pub fn ipv6_only(&self) -> bool {
+        self.cidr.is_empty() && self.settings.get("ipv6Native") == Some(&Value::Bool(true))
     }
 }
 
@@ -1412,7 +1430,7 @@ fn adopt<'a>(
         // a tier in a zone under its own name (`layout.rs`, L7).
         let mut association_key = key.clone();
         let path = if listed {
-            let item = format!("{name}-{key}");
+            let item = format!("{rendered_as}-{key}");
             if key != format!("{tier}-{zone}") {
                 association_key.clone_from(&item);
             }
@@ -1421,7 +1439,6 @@ fn adopt<'a>(
                 "name": item,
                 "externalName": subnet.id,
                 "managementPolicies": observe_only(),
-                "cidr": subnet.cidr,
                 "availabilityZone": zone,
                 "public": tier == "public",
             });
@@ -1432,6 +1449,13 @@ fn adopt<'a>(
             if let Some(cidr) = subnet.ipv6_cidrs.first() {
                 let field = plan.ipv6.listed_field();
                 listing["ipv6"] = json!({ field: cidr, "assignAddressOnCreation": subnet.assign_ipv6 });
+            }
+            // L9: an IPv6-only subnet says so where another has its IPv4 range.
+            if subnet.ipv6_only() {
+                settings.remove("ipv6Native");
+                listing["ipv6"]["native"] = json!(true);
+            } else {
+                listing["cidr"] = json!(subnet.cidr);
             }
             listing["forProvider"] = Value::Object(settings);
             subnets.push(listing);
@@ -1789,7 +1813,7 @@ fn adopt<'a>(
             books.misfit(
                 piece,
                 format!(
-                    "attaches VPC {} to transit gateway {}, but the scan cannot tell which of the VPC's subnets it is in ({} named), and a Network's attachment names its subnets; left alone it would name every private subnet (90-transit-gateway). {without}",
+                    "attaches VPC {} to transit gateway {}, but the scan cannot tell which of the VPC's subnets it is in ({} named), and a Network's attachment names its subnets; left alone it would name every private subnet with an IPv4 range (90-transit-gateway). {without}",
                     vpc.id,
                     attachment.transit_gateway_id,
                     if attachment.subnet_ids.is_empty() { "none".to_string() } else { attachment.subnet_ids.join(", ") }

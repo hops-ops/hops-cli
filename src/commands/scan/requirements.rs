@@ -383,19 +383,23 @@ fn kinds_used(manifests: &[Manifest]) -> BTreeMap<String, usize> {
 /// What the files need of a provider beyond what the packages ask for.
 ///
 /// One thing so far, from the Network package's README ("spec.vpcEndpoints[]",
-/// at 4b99139): its `upbound.yaml` asks for any v2 of provider-aws-ec2. Only a
-/// Network of its own holds endpoints, so the generated files are all there is
-/// to look at.
+/// at f16b2d5): its `upbound.yaml` asks for any v2 of provider-aws-ec2. A
+/// network states its endpoints in the generated file, be it one of the
+/// Foundation's or a Network of its own, so these are all there is to look at.
 fn provider_note(manifests: &[Manifest]) -> Option<String> {
+    let has_endpoints = |network: &Value| network["vpcEndpoints"].as_array().is_some_and(|endpoints| !endpoints.is_empty());
     let files = manifests
         .iter()
-        .filter(|manifest| manifest.document["kind"] == "Network")
-        .filter(|manifest| manifest.document["spec"]["vpcEndpoints"].as_array().is_some_and(|endpoints| !endpoints.is_empty()))
+        .filter(|manifest| match manifest.document["kind"].as_str() {
+            Some("Network") => has_endpoints(&manifest.document["spec"]),
+            Some("Foundation") => manifest.document["spec"]["networks"].as_array().is_some_and(|networks| networks.iter().any(has_endpoints)),
+            _ => false,
+        })
         .count();
     (files > 0).then(|| {
         format!(
-            "`provider-aws-ec2` has to be **v2.7.0 or later**: {} VPC endpoints (`spec.vpcEndpoints`). Up to v2.6.0 the provider changes the external name of an endpoint's route table and subnet associations on every reconcile, and once it may manage them deletes and recreates them.",
-            if files == 1 { "1 Network file imports".to_string() } else { format!("{files} Network files import") }
+            "`provider-aws-ec2` has to be **v2.7.0 or later**: {} VPC endpoints (`vpcEndpoints`). Up to v2.6.0 the provider changes the external name of an endpoint's route table and subnet associations on every reconcile, and once it may manage them deletes and recreates them.",
+            if files == 1 { "1 file imports".to_string() } else { format!("{files} files import") }
         )
     })
 }
@@ -742,21 +746,94 @@ mod tests {
     fn vpc_endpoints_ask_for_a_provider_that_leaves_their_associations_alone() {
         let dir = temp_dir();
         package(&dir, "network", "Network", "              vpcEndpoints:\n                type: array\n");
+        package(&dir, "foundation", "Foundation", "              networks:\n                type: array\n");
         let packages = Packages::discover(&dir).unwrap();
         let network = |path: &str, endpoints: Value| manifest(path, xr("Network", json!({ "vpcEndpoints": endpoints })));
         let without = [network("networks/a.yaml", json!([])), manifest("networks/b.yaml", xr("Network", json!({})))];
         let one = [network("networks/a.yaml", json!([{ "name": "s3" }])), manifest("networks/b.yaml", xr("Network", json!({})))];
-        let two = [network("networks/a.yaml", json!([{ "name": "s3" }])), network("networks/b.yaml", json!([{ "name": "s3" }]))];
+        // One of the Foundation's networks, however many of them have some.
+        let foundation = manifest(
+            "foundation/f.yaml",
+            xr("Foundation", json!({ "networks": [{ "name": "a" }, { "vpcEndpoints": [{ "name": "s3" }] }, { "vpcEndpoints": [{ "name": "s3" }] }] })),
+        );
+        let two = [network("networks/a.yaml", json!([{ "name": "s3" }])), foundation.clone()];
         for verified in [false, true] {
             let said = |manifests: &[Manifest]| {
                 let requirements = verified.then(|| of(&packages, None, manifests, &[]));
                 markdown(requirements.as_ref(), manifests)
             };
             assert!(!said(&without).contains("v2.7.0"));
-            let wanted = "`provider-aws-ec2` has to be **v2.7.0 or later**: 1 Network file imports VPC endpoints";
+            let wanted = "`provider-aws-ec2` has to be **v2.7.0 or later**: 1 file imports VPC endpoints";
             assert!(said(&one).contains(wanted), "{}", said(&one));
-            assert!(said(&two).contains("2 Network files import VPC endpoints"), "{}", said(&two));
+            assert!(said(&[foundation.clone()]).contains(wanted), "{}", said(&[foundation.clone()]));
+            assert!(said(&two).contains("2 files import VPC endpoints"), "{}", said(&two));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `crossplane render` hands a composition every field it is given, defined
+    /// or not, so the plan check cannot tell that a Foundation is too old for
+    /// what its networks state. This is what does.
+    #[test]
+    fn what_a_foundation_network_states_is_looked_up_field_by_field() {
+        let dir = temp_dir();
+        let networks = "              networks:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    subnets:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          name:
+                            type: string
+                          ipv6:
+                            type: object
+                            properties:
+                              ulaCidr:
+                                type: string
+                          forProvider:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                    routeTables:
+                      type: object
+                      properties:
+                        externalNames:
+                          type: object
+                          additionalProperties:
+                            type: string
+";
+        package(&dir, "foundation", "Foundation", networks);
+        let packages = Packages::discover(&dir).unwrap();
+        let network = json!({
+            "name": "main",
+            "additionalFlowLogs": [{ "name": "x" }],
+            "vpcEndpoints": [{ "name": "s3" }],
+            "subnets": [
+                { "name": "a", "forProvider": { "enableDns64": true } },
+                { "name": "b", "routeTable": "a", "ipv6": { "native": true, "ulaCidr": "fd00::/64" } },
+            ],
+            "routeTables": { "externalNames": { "private-a": "rtb-1" }, "additionalKeys": ["private-1"], "routes": {}, "defaultRoutes": {} },
+        });
+        let manifests = [manifest("foundation/f.yaml", xr("Foundation", json!({ "networks": [{ "name": "other" }, network] })))];
+        let requirements = of(&packages, None, &manifests, &[]);
+        let fields: Vec<&str> = requirements.packages[0].undefined.iter().map(|field| field.path.as_str()).collect();
+        assert_eq!(
+            fields,
+            [
+                "spec.networks[].additionalFlowLogs",
+                "spec.networks[].routeTables.additionalKeys",
+                "spec.networks[].routeTables.defaultRoutes",
+                "spec.networks[].routeTables.routes",
+                "spec.networks[].subnets[].ipv6.native",
+                "spec.networks[].subnets[].routeTable",
+                "spec.networks[].vpcEndpoints",
+            ]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
