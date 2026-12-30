@@ -554,6 +554,93 @@ mod tests {
         assert_eq!(serde_json::to_value(found).unwrap()["blocks"]["id"], "arn:aws:iam::777777777777:role/data-controlplane");
     }
 
+    /// One import of every shape of IPAM and share the demo has: as it is,
+    /// which is exact, and with one thing wrong, which never is.
+    #[test]
+    fn a_wrong_import_of_an_ipam_shape_is_never_exact() {
+        let pool = |tail: &str| format!("ipam-pool-0a1b2c3d4e5f6a7b{tail}");
+        let team = |tail: &str| format!("ipam-pool-0d0e0f0a0b0c0d0e{tail}");
+        let pool_arn = |tail: &str| format!("arn:aws:ec2::444444444444:ipam-pool/{}", pool(tail));
+        let vpc = |id: &str, owner: &str, region: &str| {
+            json!({ "resourceId": id, "resourceOwner": owner, "resourceRegion": region, "resourceType": "vpc" })
+        };
+        let byoip = "arn:aws:ram:us-east-1:444444444444:resource-share/5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f";
+        let with_principal = |principal: &str| json!({ "resourceShareArn": byoip, "principal": principal });
+        let unit = "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod";
+
+        // What it is, kind, provider config, external name, fields; and the
+        // field that is wrong, with its wrong value.
+        let cases = [
+            ("second-ipam", "VPCIpam", "dev", "ipam-0d0e0f0a0b0c0d0e0".to_string(), json!({ "tier": "free" }), "tier", json!("advanced")),
+            // Three deep: the pool above its parent is not its parent.
+            ("third-level", "VPCIpamPool", "dev", team("c"), json!({ "sourceIpamPoolId": team("b") }), "sourceIpamPoolId", json!(team("a"))),
+            // A pool with two CIDRs: the name of one, the range of the other.
+            (
+                "one-of-two-cidrs", "VPCIpamPoolCidr", "network", format!("10.16.0.0/12_{}", pool("c")),
+                json!({ "cidr": "10.16.0.0/12", "ipamPoolId": pool("c") }), "cidr", json!("10.32.0.0/12"),
+            ),
+            ("public-ipv4", "VPCIpamPool", "network", pool("1"), json!({ "publicIpSource": "amazon" }), "publicIpSource", json!("byoip")),
+            ("advertisable", "VPCIpamPool", "network", pool("4"), json!({ "publiclyAdvertisable": true }), "publiclyAdvertisable", json!(false)),
+            (
+                "planning-pool", "VPCIpamPool", "network", pool("6"),
+                json!({ "sourceResource": vpc("vpc-0a880001", "888888888888", "us-east-1") }),
+                // The account of the IPAM, not of the VPC.
+                "sourceResource", vpc("vpc-0a880001", "444444444444", "us-east-1"),
+            ),
+            (
+                "planning-cidr", "VPCIpamPoolCidr", "network", format!("10.5.0.0/16_{}", pool("6")),
+                json!({ "cidr": "10.5.0.0/16", "ipamPoolId": pool("6") }), "ipamPoolId", json!(pool("b")),
+            ),
+            (
+                "planning-in-the-ipam", "VPCIpamPool", "network", pool("3"),
+                json!({ "sourceResource": vpc("vpc-0e440001", "444444444444", "eu-west-1") }),
+                "sourceResource", vpc("vpc-0e440001", "444444444444", "us-east-1"),
+            ),
+            ("account", "PrincipalAssociation", "network", format!("{byoip},888888888888"), with_principal("888888888888"), "principal", json!("999999999999")),
+            ("unit", "PrincipalAssociation", "network", format!("{byoip},{unit}"), with_principal(unit), "principal", json!(format!("{unit}-2"))),
+            ("invited", "PrincipalAssociation", "network", format!("{byoip},210987654321"), with_principal("210987654321"), "principal", json!("210987654322")),
+            (
+                "pool-not-adopted", "ResourceAssociation", "network", format!("{byoip},{}", pool_arn("0")),
+                json!({ "resourceShareArn": byoip, "resourceArn": pool_arn("0") }), "resourceArn", json!(pool_arn("1")),
+            ),
+        ];
+        let import = |name: String, kind: &str, config: &str, external_name: &str, fields: &Value| {
+            let group = if kind.starts_with("VPC") { "ec2.aws.m.upbound.io" } else { "ram.aws.m.upbound.io" };
+            let mut resource = in_data(group, kind, &name, Some(external_name), json!(["Observe"]), fields.clone());
+            resource["spec"]["providerConfigRef"]["name"] = json!(config);
+            resource
+        };
+        let mut resources = Vec::new();
+        for (name, kind, config, external_name, fields, field, wrong) in &cases {
+            resources.push(import(format!("{name}-right"), kind, config, external_name, fields));
+            let mut bent = fields.clone();
+            bent[*field] = wrong.clone();
+            resources.push(import(format!("{name}-wrong"), kind, config, external_name, &bent));
+            // Through a provider config that reaches another account.
+            resources.push(import(format!("{name}-elsewhere"), kind, "data-prod", external_name, fields));
+        }
+        // The CIDR of a planning pool, named as if in the pool above it.
+        let fields = json!({ "cidr": "10.5.0.0/16", "ipamPoolId": pool("6") });
+        resources.push(import("misnamed".to_string(), "VPCIpamPoolCidr", "network", &format!("10.5.0.0/16_{}", pool("b")), &fields));
+
+        let report = check_fixed(&demo(), resources);
+        for (name, kind, _, _, _, field, _) in &cases {
+            let right = resource_of(&report, &format!("{name}-right"));
+            assert_eq!(right.status, Status::AdoptedExact, "{name}: {} {:?}", right.detail, right.differences);
+            let wrong = resource_of(&report, &format!("{name}-wrong"));
+            if kind.ends_with("Association") {
+                // Its fields are its name: with one wrong it is another one.
+                assert_eq!(wrong.status, Status::WouldCreate, "{name}: {}", wrong.detail);
+            } else {
+                assert_eq!(wrong.status, Status::AdoptedWithDifferences, "{name}: {}", wrong.detail);
+                assert_eq!(wrong.differences.len(), 1, "{name}: {:?}", wrong.differences);
+                assert!(wrong.differences[0].path.starts_with(&format!("spec.forProvider.{field}")), "{:?}", wrong.differences);
+            }
+            assert_eq!(resource_of(&report, &format!("{name}-elsewhere")).status, Status::WouldCreate, "{name}");
+        }
+        assert_eq!(resource_of(&report, "misnamed").status, Status::WouldCreate);
+    }
+
     #[test]
     fn a_kind_that_changes_nothing_in_aws_is_outside_it_and_said_to_write() {
         let auth = in_data(EKS, "ClusterAuth", "data-auth", None, json!(["*"]), json!({ "clusterName": "data", "region": "eu-west-1" }));

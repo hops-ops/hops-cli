@@ -208,14 +208,14 @@
 //!   from the region's prefix (`cn-`, `us-gov-`, else `aws`); other
 //!   partitions are not known here.
 //!
-//! Not written, though the package can now say it: the external names of the
-//! CIDRs of resource planning pools (`ipam.resourcePlanning.*.cidrExternalName`).
-//! The scan writes no `ipam.resourcePlanning` at all: the IPAM domain owns
-//! pools, its inventory does not hold a pool's source resource, and the
-//! Foundation does not pass the block on.
+//! Resource planning pools (IPAM pools made from one VPC, for its subnets) are
+//! written with the network, as `ipam.resourcePlanning`, where the package
+//! renders them as they are; `planning.rs` has the rules. The IPAM domain owns
+//! every other pool, and leaves out the ones [`planning_pools`] names.
 
 mod demo;
 mod layout;
+mod planning;
 mod pools;
 #[cfg(test)]
 mod tests;
@@ -226,6 +226,7 @@ use super::{ipam, Scope};
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::{dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource};
 use layout::{Bundle, Form, Ipv4, Ipv6, Nat, Plan};
+use planning::Planning;
 use pools::{PoolAllocations, Pools};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -993,6 +994,27 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     }
 }
 
+/// Ids of the resource planning pools the networks of this scan hold, for the
+/// IPAM domain, which is mapped first and leaves them out. Every VPC with a
+/// verdict is written, so what is found here is what [`map`] writes: neither
+/// depends on the names pools have in the Foundation, which are not known yet.
+pub fn planning_pools(inventory: &super::Inventory, out: &MapCtx) -> BTreeSet<String> {
+    let network = &inventory.network;
+    let pools = Pools::new(network.ipam_scanned, &inventory.ipam, &network.pool_allocations, BTreeMap::new());
+    let mut held = BTreeSet::new();
+    for scan in &network.regions {
+        for vpc in scan.vpcs.iter().filter(|vpc| scan.owns(&vpc.owner_id) && !vpc.is_default) {
+            let Ok((_, plan)) = verdict(out, scan, &Bundle::of(scan, vpc), &pools) else {
+                continue;
+            };
+            if let Some(planning) = Planning::of(out, scan, vpc, &plan, &pools) {
+                held.extend(planning.pools.iter().map(|(_, pool, _)| pool.id.clone()));
+            }
+        }
+    }
+    held
+}
+
 /// The place of every account among the accounts the scan read: the order
 /// the organization lists them in, which no region has a part in.
 fn account_order(scans: &[RegionScan]) -> BTreeMap<&str, usize> {
@@ -1277,6 +1299,10 @@ fn adopt<'a>(
             let kind = if *public { "ipv6Gua" } else { "ipv6Ula" };
             ipam_spec.insert(kind.to_string(), from_pool(pool, *netmask));
         }
+    }
+    if let Some(planning) = Planning::of(books.out, scan, vpc, plan, pools) {
+        ipam_spec.insert("resourcePlanning".to_string(), planning.spec());
+        planning.enter(books.out, &xr, &at("ipam.resourcePlanning"));
     }
     if !ipam_spec.is_empty() {
         network.insert("ipam".to_string(), Value::Object(ipam_spec));

@@ -817,11 +817,11 @@ mod tests {
         alone.manifests.retain(|manifest| manifest.document["kind"] != "Foundation");
         let readme = markdown(&alone);
         assert!(readme.contains("There is no Foundation among these files, so none of them makes a provider config for another."), "{readme}");
-        assert!(readme.contains("- An AWS provider config named `dev`: 4 files use it. Nothing here creates it."), "{readme}");
+        assert!(readme.contains("- An AWS provider config named `dev`: 5 files use it. Nothing here creates it."), "{readme}");
         assert_eq!(row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml")[3], "`dev`: yours, see above");
         assert!(!readme.contains("member account") || !readme.contains("A way into each member account"), "{readme}");
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
-        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 260 |"), "{readme}");
+        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 282 |"), "{readme}");
 
         // The scan states where the Foundation makes them: the README says
         // where that is, and has nothing left to ask the reader to check.

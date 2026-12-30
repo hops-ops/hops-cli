@@ -28,7 +28,7 @@
 //! (`20-ipam-planning-pools`, `21-ipam-planning-cidrs`): the planning pools of
 //! a network that carves its own subnets out of IPAM. They are IPAM pools, so
 //! the IPAM domain's file is where they are registered (one kind has one
-//! entry); the scan generates no network that asks for them.
+//! entry).
 //!
 //! `Route` is rendered without an external name: the package has no field
 //! for one. The provider finds a route by its route table and destination
