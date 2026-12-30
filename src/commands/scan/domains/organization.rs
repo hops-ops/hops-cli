@@ -41,6 +41,18 @@
 //! The management account is not an `Account`: the Foundation reaches it
 //! through its own provider config.
 //!
+//! For each member account the Foundation makes a provider config named
+//! after the account's key (`foundation/functions/render/
+//! 400-account-providerconfigs.yaml.gotmpl`), and every generated file that
+//! is in a member account names it. A namespaced resource finds a provider
+//! config only in its own namespace, so `memberAccountsProviderConfigs`
+//! states the namespace of the generated files (the package's own choice is
+//! `default`), and `kubernetesProviderConfigRef` the provider config they
+//! are made through. Not stated: `memberAccountsProviderConfigs.
+//! managementPolicies`, which the package sets to `["*"]`: the Foundation
+//! has to create these provider configs, and that writes to the cluster,
+//! not to AWS.
+//!
 //! Assumptions:
 //! - an organization has one root (AWS allows no more);
 //! - the `aws` CLI returns whole lists (it follows pages itself);
@@ -77,6 +89,11 @@ pub const OPERATIONS: &[(&str, &str)] = &[
 /// The package has no other choice
 /// (`foundation/functions/render/400-account-providerconfigs.yaml.gotmpl:45`).
 pub const ACCESS_ROLE: &str = "OrganizationAccountAccessRole";
+
+/// The Kubernetes provider config the Foundation makes the member accounts'
+/// provider configs through. The scan has no flag for it; this is the name
+/// the Foundation package takes when none is stated, stated.
+pub const KUBERNETES_PROVIDER_CONFIG: &str = "default";
 
 /// Tags the provider writes on every resource it manages, from the managed
 /// resource's own kind, name, namespace and provider config. No spec can
@@ -611,6 +628,20 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     }
     let foundation = out.foundation_ref();
     out.management_account = Some(org.management_account_id.clone());
+
+    // Everything that is in a member account names the provider config the
+    // Foundation makes for that account, and looks for it in its own
+    // namespace, which is the Foundation's. Stated even where it is the
+    // package's default: a stated value does not move when a default does.
+    out.foundation.insert(
+        "memberAccountsProviderConfigs".to_string(),
+        json!({ "enabled": true, "namespace": out.namespace }),
+    );
+    // The Foundation makes those provider configs through this one.
+    out.foundation.insert(
+        "kubernetesProviderConfigRef".to_string(),
+        json!({ "name": KUBERNETES_PROVIDER_CONFIG, "kind": "ProviderConfig" }),
+    );
 
     let paths = unit_paths(org, &out.name);
     let is_root = |id: &str| org.roots.iter().any(|root| root.id == id);
