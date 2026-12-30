@@ -142,6 +142,8 @@ pub struct Finding {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub namespace: String,
     pub resource_name: String,
+    /// False for a composed object that is not a managed resource (a `Usage`).
+    pub managed: bool,
     pub management_policies: Vec<String>,
     pub observe_only: bool,
     /// Whether it is a resource of an AWS provider that changes AWS.
@@ -183,6 +185,9 @@ pub struct XrFinding {
     /// Composed objects that are neither XRs nor managed resources. They
     /// are listed with the resources, as outside AWS.
     pub other_objects: usize,
+    /// The XRs among those, itself included, whose `Ready` is False, by
+    /// the path that names them as owners.
+    pub not_ready: Vec<String>,
     pub problems: Vec<String>,
 }
 
@@ -233,7 +238,33 @@ pub struct PlanComparison {
     pub not_observed: usize,
     /// Both have it, but the run had no credentials for its account.
     pub not_checked: usize,
+    /// Composed objects that are not managed resources, by kind. The plan
+    /// check lists managed resources only, so these are in the cluster alone.
+    pub not_managed: BTreeMap<String, usize>,
+    /// What the plan check rendered and the cluster has not composed, where
+    /// the cause is visible.
+    pub waiting: Vec<Waiting>,
+    /// Where the two verdicts differ, or one side has a managed resource
+    /// the other has not and nothing in the cluster says why.
     pub disagreements: Vec<Disagreement>,
+}
+
+/// Resources the plan check rendered that the cluster has not composed,
+/// under an XR that is not Ready while resources it composes have not been
+/// observed. A composition renders some resources only from what others
+/// were observed as, and the plan check renders as if all were.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Waiting {
+    /// The XR that is not Ready: the resources' own, or the nearest above it.
+    pub xr: String,
+    /// How many rendered resources under it are not composed.
+    pub resources: usize,
+    /// Of what it composes: not checked for lack of credentials, not
+    /// reconciled by any provider, and not observed by one that tried.
+    pub not_checked: usize,
+    pub not_observed: usize,
+    pub could_not_observe: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -350,6 +381,9 @@ impl Reader<'_> {
             };
             if self.xr_kinds.contains(&(group_of(api_version).to_string(), kind.to_string())) {
                 let below = format!("{owner} > {}", label(&object));
+                if condition(&object, "Ready").is_some_and(|ready| ready.status == "False") {
+                    finding.not_ready.push(below.clone());
+                }
                 for (which, status) in [("Synced", condition(&object, "Synced")), ("Ready", condition(&object, "Ready"))] {
                     if let Some(status) = status.filter(|status| status.status == "False" && !status.message.is_empty()) {
                         finding.problems.push(format!("{below}: {which} is False: {}", status.message));
@@ -496,6 +530,7 @@ pub fn judge(owner: &str, resource: &Value, resolved: &Value, offline: &Resource
         name: text(&metadata["name"]),
         namespace: text(&metadata["namespace"]),
         resource_name: text(&metadata["annotations"][RESOURCE_NAME_ANNOTATION]),
+        managed,
         observe_only: management_policies == ["Observe"],
         aws: managed && offline.status != Status::OutsideAws,
         synced: condition(resource, "Synced"),
@@ -678,7 +713,7 @@ fn verdicts(planned: &Value, outcome: Outcome) -> Option<(&'static str, &'static
 /// Lays the cluster's findings beside the plan check's, resource by
 /// resource. They are matched by the XRs that compose them, their kind and
 /// their composition resource name, which both sides carry.
-fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
+fn compare_with_plan(plan: &Value, findings: &[Finding], xrs: &[XrFinding]) -> PlanComparison {
     type Key = (String, String, String);
     let mut comparison = PlanComparison::default();
     let mut planned: BTreeMap<Key, &Value> = BTreeMap::new();
@@ -698,12 +733,16 @@ fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
     };
     let mut seen = BTreeSet::new();
     let (mut compared, mut agree, mut not_observed, mut not_checked) = (0, 0, 0, 0);
+    let mut not_managed: BTreeMap<String, usize> = BTreeMap::new();
     for finding in findings {
         let key = (finding.owner.clone(), finding.kind.clone(), finding.resource_name.clone());
         seen.insert(key.clone());
         let outcome = outcome_name(finding.outcome);
         let Some(resource) = planned.get(&key) else {
-            disagree(&key, "absent", &outcome, "the cluster composed it; the plan check rendered no such resource".to_string());
+            match finding.managed {
+                true => disagree(&key, "absent", &outcome, "the cluster composed it; the plan check rendered no such resource".to_string()),
+                false => *not_managed.entry(finding.kind.clone()).or_default() += 1,
+            }
             continue;
         };
         let status = resource["status"].as_str().unwrap_or_default();
@@ -737,12 +776,40 @@ fn compare_with_plan(plan: &Value, findings: &[Finding]) -> PlanComparison {
             agree += 1;
         }
     }
+    // What an XR that is not Ready still waits for, of all it composes at any depth.
+    let not_ready: BTreeSet<&str> = xrs.iter().flat_map(|xr| &xr.not_ready).map(String::as_str).collect();
+    let waits_for = |xr: &str| {
+        let mut waiting = Waiting { xr: xr.to_string(), ..Waiting::default() };
+        for finding in findings.iter().filter(|finding| finding.owner == xr || finding.owner.starts_with(&format!("{xr} > "))) {
+            match finding.outcome {
+                Outcome::NotChecked => waiting.not_checked += 1,
+                Outcome::NotObserved => waiting.not_observed += 1,
+                Outcome::ObserveFailed | Outcome::NotFound => waiting.could_not_observe += 1,
+                _ => {}
+            }
+        }
+        (waiting.not_checked + waiting.not_observed + waiting.could_not_observe > 0).then_some(waiting)
+    };
+    let mut waiting: BTreeMap<String, Waiting> = BTreeMap::new();
     for (key, resource) in &planned {
-        if !seen.contains(key) {
-            let status = resource["status"].as_str().unwrap_or_default();
-            disagree(key, status, "absent", "the plan check rendered it; the cluster composed no such resource".to_string());
+        if seen.contains(key) {
+            continue;
+        }
+        // Its own XR, then each one above it.
+        let mut owners = vec![key.0.as_str()];
+        while let Some((above, _)) = owners[owners.len() - 1].rsplit_once(" > ") {
+            owners.push(above);
+        }
+        match owners.into_iter().filter(|owner| not_ready.contains(owner)).find_map(waits_for) {
+            Some(cause) => waiting.entry(cause.xr.clone()).or_insert(cause).resources += 1,
+            None => {
+                let status = resource["status"].as_str().unwrap_or_default();
+                disagree(key, status, "absent", "the plan check rendered it; the cluster composed no such resource".to_string());
+            }
         }
     }
+    comparison.not_managed = not_managed;
+    comparison.waiting = waiting.into_values().collect();
     comparison.compared = compared;
     comparison.agree = agree;
     comparison.not_observed = not_observed;
@@ -772,6 +839,9 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
             Ok(Some(xr)) => {
                 finding.synced = condition(&xr, "Synced");
                 finding.ready = condition(&xr, "Ready");
+                if finding.ready.as_ref().is_some_and(|ready| ready.status == "False") {
+                    finding.not_ready.push(finding.xr.clone());
+                }
                 if finding.synced.is_none() {
                     finding.problems.push(format!("{}: Crossplane has not reconciled it: it has no Synced condition", finding.xr));
                 }
@@ -848,7 +918,7 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
     }
     report.headline = headline(&ledger(&scan.report), &report.resources);
     if scan.report["plan"].is_object() {
-        report.plan = Some(compare_with_plan(&scan.report["plan"], &report.resources));
+        report.plan = Some(compare_with_plan(&scan.report["plan"], &report.resources, &report.xrs));
     }
     Ok(report)
 }
@@ -1036,7 +1106,7 @@ impl ClusterReport {
                 "\n### Outside AWS\n\nNot resources of an AWS provider: nothing here can change AWS, whatever its policies. They are not counted in the figure above and not judged. This check's own cluster never starts the Kubernetes and Helm providers, so nothing below was written in it; a control plane that runs them writes it.\n"
             );
             // A managed resource of another provider, each with what it writes.
-            let (managed, others): (Vec<&Finding>, Vec<&Finding>) = outside.into_iter().partition(|finding| !finding.management_policies.is_empty());
+            let (managed, others): (Vec<&Finding>, Vec<&Finding>) = outside.into_iter().partition(|finding| finding.managed);
             for finding in managed {
                 let _ = writeln!(md, "- `{}` `{}` (under {}): {}", finding.kind, finding.name, finding.owner, finding.detail);
             }
@@ -1047,7 +1117,7 @@ impl ClusterReport {
         if let Some(plan) = &self.plan {
             let _ = writeln!(
                 md,
-                "\n### Against the offline plan check\n\nOf the managed resources both the plan check rendered and the cluster composed, the cluster has a verdict on {} and the two agree on {}. {} were not observed, so there is nothing to compare.{} They disagree on {}:\n",
+                "\n### Against the offline plan check\n\nOf the managed resources both the plan check rendered and the cluster composed, the cluster has a verdict on {} and the two agree on {}. {} were not observed, so there is nothing to compare.{}",
                 plan.compared,
                 plan.agree,
                 plan.not_observed,
@@ -1055,7 +1125,41 @@ impl ClusterReport {
                     0 => String::new(),
                     count => format!(" {count} were not checked: the run had no credentials for their account."),
                 },
-                plan.disagreements.len()
+            );
+            if !plan.not_managed.is_empty() {
+                let kinds: Vec<String> = plan.not_managed.iter().map(|(kind, count)| format!("{count} `{kind}`")).collect();
+                let _ = writeln!(
+                    md,
+                    "\nThe cluster also composed {} that are not managed resources. The plan check lists managed resources only, so it has none of them, and that is expected; they are under Outside AWS above.",
+                    kinds.join(", ")
+                );
+            }
+            if !plan.waiting.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "\n{} resources the plan check rendered are not composed yet, and the cluster shows why: their XR is not Ready, and resources it composes have not been observed. A composition renders some resources only from what others were observed as; the plan check renders as if all were.\n",
+                    plan.waiting.iter().map(|waiting| waiting.resources).sum::<usize>()
+                );
+                for waiting in &plan.waiting {
+                    let causes: Vec<String> = [
+                        (waiting.not_checked, "not checked for lack of credentials"),
+                        (waiting.not_observed, "not reconciled by any provider"),
+                        (waiting.could_not_observe, "not observed by the provider that tried"),
+                    ]
+                    .into_iter()
+                    .filter(|(count, _)| *count > 0)
+                    .map(|(count, what)| format!("{count} {what}"))
+                    .collect();
+                    let _ = writeln!(md, "- {} under `{}`, which is not Ready; of what it composes, {}", waiting.resources, waiting.xr, causes.join(", "));
+                }
+            }
+            let _ = writeln!(
+                md,
+                "\n{}\n",
+                match plan.disagreements.len() {
+                    0 => "The two disagree on nothing else.".to_string(),
+                    count => format!("They disagree on {count}: the verdicts differ, or one has a managed resource the other has not and nothing in the cluster says why."),
+                }
             );
             let mut groups: BTreeMap<(&str, &str, &str), Vec<&Disagreement>> = BTreeMap::new();
             for disagreement in &plan.disagreements {
@@ -1529,8 +1633,67 @@ mod tests {
         assert_eq!(plan.disagreements[0].what, "the plan check proved it exact; the provider observed other values for `spec.forProvider.name`");
         assert_eq!(plan.disagreements[3].what, "the plan check rendered it; the cluster composed no such resource");
         let markdown = report.markdown();
-        assert!(markdown.contains("the cluster has a verdict on 6 and the two agree on 4. 2 were not observed, so there is nothing to compare. They disagree on 4:"), "{markdown}");
+        assert!(markdown.contains("the cluster has a verdict on 6 and the two agree on 4. 2 were not observed, so there is nothing to compare.\n"), "{markdown}");
+        assert!(markdown.contains("\nThey disagree on 4: the verdicts differ, or one has a managed resource the other has not and nothing in the cluster says why.\n"), "{markdown}");
         assert!(markdown.contains("| `OrganizationalUnit` | adopted-exact | observed-with-differences | 1 | `ou-workloads` under Foundation/acme > Organization/acme |"), "{markdown}");
+    }
+
+    #[test]
+    fn what_is_expected_or_explained_is_told_apart_from_a_disagreement() {
+        let result = demo();
+        let mut scan = output(&result);
+        let observe = json!(["Observe"]);
+        let exact = managed(ORGANIZATIONS, "OrganizationalUnit", "ou-security", Some("ou-demo-security"), observe.clone(), json!({ "name": "Security", "parentId": "r-demo" }), Some(json!({ "id": "ou-demo-security", "name": "Security", "parentId": "r-demo" })));
+        let unobserved = managed(ORGANIZATIONS, "OrganizationalUnit", "ou-prod", Some("ou-demo-prod"), observe, json!({ "name": "Prod", "parentId": "r-demo" }), None);
+        // Composed by the cluster alone: not a managed resource, and a managed one.
+        let usage = json!({ "apiVersion": "protection.crossplane.io/v1beta1", "kind": "Usage", "metadata": { "name": "acme-keeps", "namespace": "default" }, "spec": {} });
+        let object = managed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-extra", None, json!(["*"]), json!({ "manifest": { "kind": "ConfigMap", "metadata": { "name": "extra" } } }), None);
+        scan.report["plan"] = plan(vec![
+            ("OrganizationalUnit", "ou-security", "adopted-exact", vec![]),
+            ("OrganizationalUnit", "ou-prod", "adopted-exact", vec![]),
+            // Rendered offline, from what the Organization would be observed as.
+            ("Account", "network", "adopted-exact", vec![]),
+            ("Account", "audit", "adopted-exact", vec![]),
+        ]);
+        let not_ready = |cluster: &mut MemoryCluster| {
+            let organization = cluster.objects.iter_mut().find(|object| object["kind"] == "Organization").unwrap();
+            organization["status"]["conditions"][1] = json!({ "type": "Ready", "status": "False", "reason": "Creating", "message": "Unready resources: ou-prod" });
+        };
+
+        // The Organization is not Ready and one of its resources is not observed.
+        let mut cluster = cluster_with(&result, vec![exact.clone(), unobserved, usage.clone(), object.clone()]);
+        not_ready(&mut cluster);
+        let report = check(&cluster, &scan).unwrap();
+        let compared = report.plan.as_ref().unwrap();
+        assert_eq!(compared.not_managed, BTreeMap::from([("Usage".to_string(), 1)]));
+        assert_eq!(compared.waiting, [Waiting { xr: "Foundation/acme > Organization/acme".to_string(), resources: 2, not_checked: 0, not_observed: 1, could_not_observe: 0 }]);
+        // Only the managed resource the plan check knows nothing of is left.
+        let left: Vec<(&str, &str, &str)> = compared.disagreements.iter().map(|d| (d.resource_name.as_str(), d.plan.as_str(), d.cluster.as_str())).collect();
+        assert_eq!(left, [("acme-extra", "absent", "outside-aws")]);
+        let markdown = report.markdown();
+        for expected in [
+            "The cluster also composed 1 `Usage` that are not managed resources. The plan check lists managed resources only, so it has none of them, and that is expected;",
+            "2 resources the plan check rendered are not composed yet, and the cluster shows why:",
+            "- 2 under `Foundation/acme > Organization/acme`, which is not Ready; of what it composes, 1 not reconciled by any provider",
+            "They disagree on 1: ",
+        ] {
+            assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
+        }
+
+        // Not Ready with everything it composes observed explains nothing,
+        // and neither does an XR that is Ready.
+        let mut cluster = cluster_with(&result, vec![exact.clone(), usage.clone()]);
+        not_ready(&mut cluster);
+        let unexplained = |report: &ClusterReport| {
+            let compared = report.plan.as_ref().unwrap();
+            (compared.waiting.len(), compared.disagreements.iter().filter(|d| d.cluster == "absent").count())
+        };
+        assert_eq!(unexplained(&check(&cluster, &scan).unwrap()), (0, 3));
+        let mut scan_ready = scan;
+        scan_ready.report["plan"] = plan(vec![("OrganizationalUnit", "ou-security", "adopted-exact", vec![])]);
+        let report = check(&cluster_with(&result, vec![exact, usage]), &scan_ready).unwrap();
+        assert_eq!(report.plan.as_ref().unwrap().disagreements, Vec::new());
+        assert!(report.markdown().contains("The two disagree on nothing else."), "{}", report.markdown());
     }
 
     #[test]
