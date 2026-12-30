@@ -17,7 +17,7 @@ const THUMBPRINT: &str = "9e99a48a9960b14926bb7f3b02e22da2b0ab7280";
 fn own_unread(unread: &[Unread]) -> Vec<&Unread> {
     unread
         .iter()
-        .filter(|unread| ["eks ", "iam ", "kms "].iter().any(|service| unread.call.starts_with(service)))
+        .filter(|unread| ["eks ", "iam ", "kms ", "sqs ", "events "].iter().any(|service| unread.call.starts_with(service)))
         .collect()
 }
 
@@ -168,25 +168,30 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.count("eks:cluster"), 7);
     assert_eq!(run.count("eks:nodegroup"), 6);
     assert_eq!(run.count("eks:addon"), 16);
-    assert_eq!(run.count("eks:access-entry"), 15);
+    assert_eq!(run.count("eks:access-entry"), 17);
     assert_eq!(run.count("eks:pod-identity-association"), 3);
+    assert_eq!(run.count("eks:fargate-profile"), 3);
+    assert_eq!(run.count("sqs:queue"), 1);
+    assert_eq!(run.count("events:rule"), 5);
     // Three of the roles and a key are only known by ARN.
-    assert_eq!(run.count("iam:role"), 32);
-    assert_eq!(run.count("iam:policy"), 4);
+    assert_eq!(run.count("iam:role"), 37);
+    assert_eq!(run.count("iam:policy"), 5);
     assert_eq!(run.count("kms:key"), 4);
     assert_eq!(run.count("ec2:launch-template"), 1);
     assert_eq!(run.count("iam:oidc-provider"), 3);
     // Everything read is in the ledger: nothing dropped, nothing twice.
     assert_eq!(run.inventory.clusters.len(), 7);
-    assert_eq!(run.inventory.roles.len(), 29);
-    assert_eq!(run.inventory.policies.len(), 4);
-    // 74 adopted, 4 out of scope, and 13 that no manifest can import as they
+    assert_eq!(run.inventory.roles.len(), 34);
+    assert_eq!(run.inventory.policies.len(), 5);
+    assert_eq!(run.inventory.queues.len(), 1);
+    assert_eq!(run.inventory.rules.len(), 5);
+    // 88 adopted, 4 out of scope, and 16 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 91);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 74);
+    assert_eq!(entries.iter().filter(own).count(), 108);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 88);
     let mut misfits: Vec<&str> = entries
         .iter()
         .filter(own)
@@ -197,8 +202,11 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(
         misfits,
         [
+            "arn:aws:eks:eu-west-1:121212121212:fargateprofile/lab/experiments/7ec9d2f4-demo",
             "arn:aws:iam::121212121212:role/lab-admin",
             "arn:aws:iam::121212121212:role/lab-cloudwatch",
+            "arn:aws:iam::121212121212:role/lab-fargate-pods",
+            "arn:aws:iam::555555555555:role/KarpenterNodeRole-tools",
             "arn:aws:iam::555555555555:role/eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R",
             "arn:aws:iam::555555555555:role/eksctl-tools-nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S",
             "arn:aws:iam::555555555555:role/platform-admin",
@@ -551,15 +559,55 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
             "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
         })
     );
-    // The other node role's entry is one the spec lists.
+    // The other node role's entry is one the spec lists, and so is the one
+    // EKS made for the role of the Fargate profiles.
+    let pods_role = "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX";
     assert_eq!(
         spec["accessEntries"],
-        json!([{
-            "principalArn": "arn:aws:iam::999999999999:role/dev-general-node",
-            "type": "EC2_LINUX",
-            "forProvider": { "tags": {} },
-        }])
+        json!([
+            {
+                "principalArn": "arn:aws:iam::999999999999:role/dev-general-node",
+                "type": "EC2_LINUX",
+                "forProvider": { "tags": {} },
+            },
+            {
+                "principalArn": format!("arn:aws:iam::999999999999:role/{pods_role}"),
+                "type": "FARGATE_LINUX",
+                "forProvider": { "tags": {} },
+            },
+        ])
     );
+    let mut pods = stated_role(fargate_trust("999999999999", "eu-west-1", "dev"), json!({}));
+    pods["description"] = json!("Fargate pods of dev");
+    pods["inlinePolicy"] = json!([{
+        "name": "logs",
+        "policy": json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "*" }],
+        }).to_string(),
+    }]);
+    assert_eq!(
+        spec["fargate"],
+        json!({
+            "enabled": true,
+            "profileName": "fp-default",
+            "selectors": [{ "namespace": "default" }, { "namespace": "preview-*" }],
+            "subnetIds": ["subnet-0dev00000000fa7ea", "subnet-0dev00000000fa7eb"],
+            "forProvider": { "tags": { "alpha.eksctl.io/cluster-name": "dev" } },
+            "podExecutionRole": { "externalName": pods_role, "forProvider": pods },
+            // The second has the same role, so it says nothing of it.
+            "additional": [{
+                "name": "fp_batch",
+                "selectors": [{ "namespace": "jobs", "labels": { "compute": "fargate", "tier": "batch" } }],
+                "subnetIds": ["subnet-0dev00000000fa7ea"],
+                "forProvider": { "tags": {} },
+            }],
+        })
+    );
+    let entries = &run.out.ledger.entries;
+    assert_eq!(adopted(entry_of(entries, "eks:fargate-profile", "dev/fp-default")), ("EKSCluster/dev", "spec.fargate"));
+    assert_eq!(adopted(entry_of(entries, "eks:fargate-profile", "dev/fp_batch")), ("EKSCluster/dev", "spec.fargate.additional"));
+    assert_eq!(adopted(entry_of(entries, "iam:role", pods_role)), ("EKSCluster/dev", "spec.fargate.podExecutionRole"));
     assert_eq!(spec["oidc"]["forProvider"]["tags"], json!({ "alpha.eksctl.io/cluster-name": "dev" }));
     assert_eq!(
         spec["addons"]["coredns"],
@@ -850,7 +898,8 @@ fn demo_clusters_state_what_a_package_renders_otherwise() {
     let spec = run.spec("clusters/shared-services/us-east-1/tools.yaml");
     assert_eq!(spec["iam"]["nodeRole"], off);
     let principals: Vec<&Value> = spec["accessEntries"].as_array().unwrap().iter().map(|entry| &entry["principalArn"]).collect();
-    assert_eq!(principals, [&json!(node), &json!(runners), &json!(role("platform-admin"))]);
+    let of_karpenter = role("KarpenterNodeRole-tools");
+    assert_eq!(principals, [&json!(of_karpenter), &json!(node), &json!(runners), &json!(role("platform-admin"))]);
     assert_eq!((spec.get("kms"), &spec["encryptionEnabled"]), (None, &json!(false)));
     assert_eq!(spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"], key);
     assert_eq!(
@@ -870,6 +919,7 @@ fn demo_clusters_state_what_a_package_renders_otherwise() {
     assert_eq!(adopted(run.state("iam:role", &node)), ("EKSNodeGroup/tools-main", "spec.nodeRole"));
     for (kind, id, fragment) in [
         ("iam:role", runners.as_str(), "AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role"),
+        ("iam:role", &of_karpenter, "AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role"),
         ("iam:role", &driver, "IRSA always renders a Policy and attaches it"),
         ("kms:key", key, "it has no alias"),
     ] {
@@ -1450,6 +1500,7 @@ fn answers_with_missing_or_odd_keys_do_not_panic() {
                 addons: vec![json!({ "addonName": "vpc-cni" })],
                 entries: vec![(json!({ "principalArn": "arn:aws:iam::123456789012:user/x" }), vec![json!({})])],
                 associations: vec![json!({ "associationId": "a-1" })],
+                profiles: vec![json!({ "fargateProfileName": "fp", "status": "ACTIVE", "selectors": {}, "subnets": "none" })],
             },
         );
     });
@@ -1471,8 +1522,10 @@ fn answers_with_missing_or_odd_keys_do_not_panic() {
     assert!(run.misfit("eks:nodegroup", "odd/ng").contains("capacity type could not be read"));
     assert!(run.misfit("eks:pod-identity-association", "odd//").contains("could not be read"));
     assert!(run.out.manifests.is_empty());
-    // 2 clusters, and odd's node group, add-on, access entry and association.
-    assert_eq!(run.out.ledger.entries.len(), 6);
+    assert!(run.misfit("eks:fargate-profile", "odd/fp").contains("its cluster odd does not fit"));
+    // 2 clusters, and odd's node group, add-on, access entry, association and
+    // Fargate profile.
+    assert_eq!(run.out.ledger.entries.len(), 7);
 }
 
 #[test]
@@ -1897,7 +1950,7 @@ fn a_cluster_outside_the_aws_partition_is_a_misfit() {
     let reason = run.misfit("eks:cluster", "arn:aws-us-gov:eks:us-west-2:123456789012:cluster/app");
     for fragment in [
         "it is not in the aws partition",
-        "eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:68-72",
+        "eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:134-138",
     ] {
         assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
     }
@@ -2546,7 +2599,7 @@ fn access_entries_the_package_cannot_write_are_left_out_alone() {
     assert!(run.misfit("eks:access-entry", &role_arn(ACCOUNT, "hybrid")).contains("type HYBRID_LINUX"));
     // Their roles are in use whether or not the entry is imported.
     assert!(run.misfit("iam:role", "hybrid").contains("it only has access to the cluster"));
-    assert!(run.misfit("iam:role", "fargate").contains("Fargate pods run as it, and the scan does not read Fargate profiles"));
+    assert!(run.misfit("iam:role", "fargate").contains("the entry is for Fargate pods, and no Fargate profile that the scan read runs its pods as it"));
     // In principal order, whatever order AWS listed them in.
     assert_eq!(
         run.spec(&cluster_path("app"))["accessEntries"],
@@ -3075,8 +3128,868 @@ fn an_addon_role_has_one_owner() {
     assert_eq!(alone.paths(), [irsa_path("app", "vpc-cni")]);
 }
 
-/// Every role, key, launch template and customer managed policy that the
-/// inventory names has one ledger entry.
+// ---- Fargate profiles ----
+
+/// A role as EKSCluster renders one for a Fargate profile of the cluster `app`.
+fn fargate_role(fake: &mut Fake, name: &str) -> String {
+    let trust = fargate_trust(ACCOUNT, REGION, "app");
+    fake.role(ACCOUNT, name, trust, &[aws_policy("AmazonEKSFargatePodExecutionRolePolicy")], json!({}));
+    role_arn(ACCOUNT, name)
+}
+
+fn whole_namespace(namespace: &str) -> [(&str, Value); 1] {
+    [(namespace, Value::Null)]
+}
+
+/// What an import states for a role as [`fargate_role`] makes it.
+fn fargate_role_import(name: &str) -> Value {
+    json!({ "externalName": name, "forProvider": stated_role(fargate_trust(ACCOUNT, REGION, "app"), json!({})) })
+}
+
+#[test]
+fn every_fargate_profile_of_a_cluster_is_imported_with_what_is_its_own() {
+    let run = run(|fake| {
+        let (pods, jobs) = (fargate_role(fake, "app-fargate"), fargate_role(fake, "jobs-pods"));
+        standard(fake, REGION, "app", |_, parts| {
+            let labelled = [("jobs", json!({ "tier": "batch" })), ("jobs-*", Value::Null)];
+            let mut bootstrap = profile("bootstrap", &pods, &["subnet-a", "subnet-b"], &whole_namespace("kube-system"));
+            bootstrap["tags"] = json!({ "team": "core", "aws:cloudformation:stack-name": "app" });
+            parts.profiles = vec![
+                profile("web", &pods, &["subnet-a"], &whole_namespace("web")),
+                profile("Jobs_2", &jobs, &["subnet-c"], &labelled),
+                bootstrap,
+            ];
+        });
+    });
+    run.clean();
+    assert_eq!(run.paths(), [cluster_path("app")]);
+    // The one Hops names first, then by name; a role with the first profile
+    // that has it, and named again by no other that shares the first's.
+    assert_eq!(
+        run.spec(&cluster_path("app"))["fargate"],
+        json!({
+            "enabled": true,
+            "profileName": "bootstrap",
+            "selectors": [{ "namespace": "kube-system" }],
+            "subnetIds": ["subnet-a", "subnet-b"],
+            "forProvider": { "tags": { "team": "core" } },
+            "podExecutionRole": fargate_role_import("app-fargate"),
+            "additional": [
+                {
+                    "name": "Jobs_2",
+                    "selectors": [{ "namespace": "jobs", "labels": { "tier": "batch" } }, { "namespace": "jobs-*" }],
+                    "subnetIds": ["subnet-c"],
+                    "forProvider": { "tags": {} },
+                    "podExecutionRole": fargate_role_import("jobs-pods"),
+                },
+                {
+                    "name": "web",
+                    "selectors": [{ "namespace": "web" }],
+                    "subnetIds": ["subnet-a"],
+                    "forProvider": { "tags": {} },
+                },
+            ],
+        })
+    );
+    let (one, more) = ("spec.fargate", "spec.fargate.additional");
+    for (name, path) in [("app/bootstrap", one), ("app/Jobs_2", more), ("app/web", more)] {
+        assert_eq!(adopted(run.state("eks:fargate-profile", name)), ("EKSCluster/app", path), "{name}");
+    }
+    for (name, path) in [("app-fargate", one), ("jobs-pods", more)] {
+        assert_eq!(adopted(run.state("iam:role", name)), ("EKSCluster/app", format!("{path}.podExecutionRole").as_str()), "{name}");
+    }
+
+    // Without one there is nothing to switch on.
+    let none = self::run(|fake| standard(fake, REGION, "app", |_, _| {}));
+    assert_eq!(none.spec(&cluster_path("app"))["fargate"], json!({ "enabled": false }));
+    assert_eq!(none.spec(&cluster_path("app"))["karpenter"], json!({ "enabled": false }));
+}
+
+#[test]
+fn the_role_of_a_fargate_profile_that_cannot_be_imported_is_stated_by_arn() {
+    let long = "q".repeat(52);
+    let run = run(|fake| {
+        let shared = fargate_role(fake, "shared-pods");
+        fake.role(ACCOUNT, "bare-pods", fargate_trust(ACCOUNT, REGION, "app"), &[], json!({}));
+        let (slow, slower) = (fargate_role(fake, "slow-pods"), fargate_role(fake, "app-fargate-pods"));
+        standard(fake, REGION, "app", |_, parts| {
+            parts.profiles = vec![
+                profile("a", &role_arn(ACCOUNT, "bare-pods"), &["subnet-a"], &whole_namespace("a")),
+                profile("b", &shared, &["subnet-a"], &whole_namespace("b")),
+                profile("c", &shared, &["subnet-a"], &whole_namespace("c")),
+                // EKSCluster names a Role `<cluster>-fargate-<profile>`.
+                profile(&long, &slow, &["subnet-a"], &whole_namespace("q")),
+                profile("z", "arn:aws:iam::999999999999:role/elsewhere", &["subnet-a"], &whole_namespace("z")),
+            ];
+        });
+        // Another cluster whose pods run as the same role.
+        standard(fake, REGION, "web", |_, parts| {
+            parts.profiles = vec![
+                profile("pods", &slower, &["subnet-a"], &whole_namespace("a")),
+                profile("same", &shared, &["subnet-a"], &whole_namespace("b")),
+            ];
+        });
+    });
+    run.clean();
+    let fargate = &run.spec(&cluster_path("app"))["fargate"];
+    assert_eq!(fargate["podExecutionRole"], json!({ "arn": role_arn(ACCOUNT, "bare-pods") }));
+    let more: Vec<(&Value, &Value)> =
+        fargate["additional"].as_array().unwrap().iter().map(|one| (&one["name"], &one["podExecutionRole"])).collect();
+    let by_arn = |arn: &str| json!({ "arn": arn });
+    let shared = role_arn(ACCOUNT, "shared-pods");
+    assert_eq!(
+        more,
+        [
+            (&json!("b"), &fargate_role_import("shared-pods")),
+            (&json!("c"), &by_arn(&shared)),
+            (&json!(long), &by_arn(&role_arn(ACCOUNT, "slow-pods"))),
+            (&json!("z"), &by_arn("arn:aws:iam::999999999999:role/elsewhere")),
+        ]
+    );
+    assert_eq!(run.spec(&cluster_path("web"))["fargate"]["additional"][0]["podExecutionRole"], by_arn(&shared));
+    // Every profile is imported whatever its role; a role that is not says why.
+    for name in ["app/a", "app/b", "app/c", "app/z", "web/pods", "web/same"] {
+        adopted(run.state("eks:fargate-profile", name));
+    }
+    assert_eq!(adopted(run.state("iam:role", "shared-pods")).0, "EKSCluster/app");
+    let bare = run.misfit("iam:role", "bare-pods");
+    assert!(bare.contains("the pods of the Fargate profile app/a run as it, and the profile states it by ARN"), "{bare}");
+    assert!(bare.contains("does not have the policy AmazonEKSFargatePodExecutionRolePolicy attached"), "{bare}");
+    assert!(run.misfit("iam:role", "slow-pods").contains("which is taken or has more than 63 characters"));
+    let elsewhere = run.state("iam:role", "arn:aws:iam::999999999999:role/elsewhere");
+    assert!(matches!(elsewhere, Disposition::Misfit { .. } | Disposition::OutOfScope { .. }));
+    all_accounted_for(&run);
+}
+
+#[test]
+fn a_fargate_profile_that_does_not_fit_is_a_misfit_alone() {
+    let run = run(|fake| {
+        let pods = fargate_role(fake, "app-fargate");
+        let (dotted, going) = (fargate_role(fake, "dotted-pods"), fargate_role(fake, "going-pods"));
+        standard(fake, REGION, "app", |_, parts| {
+            let of = |name: &str, role: &str| profile(name, role, &["subnet-a"], &whole_namespace("a"));
+            let mut unread = of("unread", &pods);
+            unread["subnets"] = json!([]);
+            let mut leaving = of("leaving", &going);
+            leaving["status"] = json!("DELETING");
+            // `a-b` and `A_B` are two profiles and one Kubernetes object.
+            parts.profiles = vec![of("a-b", &pods), of("A_B", &pods), of("trailing-", &dotted), unread, leaving];
+        });
+    });
+    run.clean();
+    let fargate = &run.spec(&cluster_path("app"))["fargate"];
+    assert_eq!(fargate["profileName"], "A_B");
+    assert!(fargate.get("additional").is_none(), "{fargate}");
+    for (name, fragment) in [
+        ("app/a-b", "would name its FargateProfile resource app-a-b, and another object in the namespace is already named that"),
+        ("app/trailing-", "its name \"trailing-\" does not begin and end with a letter or digit"),
+        ("app/unread", "its pod execution role, subnets or selectors could not be read"),
+    ] {
+        let reason = run.misfit("eks:fargate-profile", name);
+        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+    }
+    // The role of a profile that runs is in use; of one that does not it is not.
+    assert!(run.misfit("iam:role", "dotted-pods").contains("the pods of the Fargate profile app/trailing- run as it, and that profile does not fit EKSCluster"));
+    assert!(reason(run.state("eks:fargate-profile", "app/leaving")).contains("its status is DELETING; only active Fargate profiles are imported"));
+    assert!(matches!(run.state("eks:fargate-profile", "app/leaving"), Disposition::OutOfScope { .. }));
+    assert!(matches!(run.state("iam:role", "going-pods"), Disposition::OutOfScope { .. }));
+    all_accounted_for(&run);
+}
+
+/// Two clusters in one namespace whose profiles would get one object name.
+#[test]
+fn fargate_profiles_of_two_clusters_never_share_an_object_name() {
+    let run = run(|fake| {
+        let (one, two) = (fargate_role(fake, "one"), fargate_role(fake, "two"));
+        let of = |name: &str, role: &str| profile(name, role, &["subnet-a"], &whole_namespace("a"));
+        standard(fake, REGION, "app", |_, parts| parts.profiles = vec![of("web-x", &one)]);
+        standard(fake, REGION, "app-web", |_, parts| parts.profiles = vec![of("x", &two)]);
+    });
+    run.clean();
+    adopted(run.state("eks:fargate-profile", "app/web-x"));
+    assert!(run.misfit("eks:fargate-profile", "app-web/x").contains("FargateProfile resource app-web-x, and another object"));
+    all_accounted_for(&run);
+}
+
+#[test]
+fn an_auto_mode_cluster_has_no_import_for_a_fargate_profile() {
+    let run = run(|fake| {
+        let pods = fargate_role(fake, "pods");
+        auto(fake, REGION, "auto", |_, parts| {
+            parts.profiles = vec![profile("jobs", &pods, &["subnet-a"], &whole_namespace("jobs"))];
+            parts.entries.push(entry(&pods, "FARGATE_LINUX", &[], &[]));
+        });
+    });
+    run.clean();
+    adopted(run.state("eks:cluster", "auto"));
+    let spec = run.spec(&cluster_path("auto"));
+    assert!(spec.get("fargate").is_none() && spec.get("karpenter").is_none());
+    assert!(run.misfit("eks:fargate-profile", "auto/jobs").contains("AutoEKSCluster renders none"));
+    assert_eq!(
+        run.misfit("iam:role", "pods"),
+        "the pods of the Fargate profile auto/jobs run as it, and AutoEKSCluster renders neither"
+    );
+    assert!(run.misfit("eks:access-entry", &role_arn(ACCOUNT, "pods")).contains("type FARGATE_LINUX"));
+    all_accounted_for(&run);
+}
+
+#[test]
+fn unread_fargate_profiles_are_never_taken_for_absent() {
+    let of_cluster = |operation: &str, name: &str| eks_call(operation, REGION).arg("--cluster-name", name);
+    let build = |fake: &mut Fake| {
+        let pods = fargate_role(fake, "app-fargate");
+        standard(fake, REGION, "app", |_, parts| {
+            parts.profiles = ["a", "b"].map(|name| profile(name, &pods, &["subnet-a"], &whole_namespace(name))).to_vec();
+        });
+    };
+    let list = run_with(build, |aws| aws.fail(of_cluster("list-fargate-profiles", "app"), "AccessDeniedException", "no"));
+    assert_eq!(list.unread.len(), 1);
+    assert_eq!(list.inventory.clusters[0].unread, ["Fargate profiles"]);
+    assert!(list.misfit("eks:cluster", "app").contains("the scan could not read its Fargate profiles"));
+
+    let describe = of_cluster("describe-fargate-profile", "app").arg("--fargate-profile-name", "a");
+    let one = run_with(build, |aws| aws.fail(describe, "AccessDeniedException", "no"));
+    assert!(one.misfit("eks:cluster", "app").contains("the scan could not read its Fargate profiles"));
+    // The one that was read, and its role, are in the ledger all the same.
+    assert_eq!(one.misfit("eks:fargate-profile", "app/b"), "its cluster app does not fit EKSCluster");
+    assert!(one.misfit("iam:role", "app-fargate").contains("its cluster app does not fit EKSCluster"));
+    all_accounted_for(&one);
+
+    // An AutoEKSCluster has no word for them, so it says nothing wrong.
+    let auto_mode = run_with(
+        |fake| auto(fake, REGION, "auto", |_, _| {}),
+        |aws| aws.fail(of_cluster("list-fargate-profiles", "auto"), "AccessDeniedException", "no"),
+    );
+    assert_eq!(auto_mode.unread.len(), 1);
+    assert_eq!(auto_mode.paths(), [cluster_path("auto")]);
+}
+
+// ---- Karpenter ----
+
+const NAMES: [&str; 4] = ["instance-state-change", "rebalance", "scheduled-change", "spot-interruption"];
+
+fn queue_arn(name: &str) -> String {
+    format!("arn:aws:sqs:{REGION}:{ACCOUNT}:{name}")
+}
+
+/// What Karpenter has in AWS for the cluster `app`, but its queue and rules:
+/// the OIDC provider of the cluster, and a role with a policy that names
+/// `queue`. The nodes run as the cluster's own node role.
+fn controller(fake: &mut Fake, queue: &str) {
+    let issuer = issuer(REGION, "app");
+    fake.oidc_provider(ACCOUNT, &issuer, (&["sts.amazonaws.com"], &[THUMBPRINT]), &[]);
+    fake.role(ACCOUNT, "app-karpenter", irsa_trust(ACCOUNT, &issuer, "ops", "karpenter"), &[own_policy("app-karpenter")], json!({}));
+    let policy = karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn(queue), &role_arn(ACCOUNT, "app-node"));
+    fake.policy(ACCOUNT, "app-karpenter", policy, &[]);
+}
+
+/// A queue as EKSCluster makes one.
+fn interruptions(fake: &mut Fake, name: &str) -> String {
+    let arn = queue_arn(name);
+    let attributes = json!({ "MessageRetentionPeriod": "300", "Policy": queue_policy(&arn) });
+    fake.queue((ACCOUNT, REGION, name), attributes, json!({ "team": "core" }))
+}
+
+fn spot_events() -> Value {
+    pattern("aws.ec2", "EC2 Spot Instance Interruption Warning")
+}
+
+/// The queues and rules that no chain ties to a cluster are never asked
+/// about: any call without an answer would be an unread one.
+#[test]
+fn what_karpenter_has_is_found_from_its_service_account() {
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        fake.rule((ACCOUNT, REGION, "app-karpenter-rebalance"), pattern("aws.ec2", "EC2 Instance Rebalance Recommendation"), vec![to("q", &queue)], &[]);
+        spot_role(fake, ACCOUNT);
+        // Not Karpenter's: a role of another service account that may receive
+        // from a queue of its own.
+        fake.role(ACCOUNT, "orders", irsa_trust(ACCOUNT, &issuer(REGION, "app"), "shop", "orders"), &[own_policy("orders")], json!({}));
+        fake.policy(ACCOUNT, "orders", karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn("orders"), "*"), &[]);
+    });
+    run.clean();
+    assert_eq!(run.paths(), [cluster_path("app")]);
+    let karpenter = &run.inventory.clusters[0].karpenter;
+    assert_eq!(karpenter.role_arns, [role_arn(ACCOUNT, "app-karpenter")]);
+    assert_eq!(karpenter.queue_arns, [queue_arn("app")]);
+    assert_eq!(karpenter.node_role_arns, [role_arn(ACCOUNT, "app-node")]);
+    let spec = &run.spec(&cluster_path("app"))["karpenter"];
+    let issuer = issuer(REGION, "app");
+    let policy = karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn("app"), &role_arn(ACCOUNT, "app-node"));
+    let off = json!({ "enabled": false });
+    assert_eq!(
+        *spec,
+        json!({
+            "enabled": true,
+            "release": off,
+            "namespace": "ops",
+            "irsa": {
+                "role": {
+                    "externalName": "app-karpenter",
+                    "forProvider": stated_role(irsa_trust(ACCOUNT, &issuer, "ops", "karpenter"), json!({})),
+                },
+                "policy": { "externalName": "app-karpenter", "forProvider": { "policy": policy.to_string(), "tags": {} } },
+            },
+            "interruptionQueue": {
+                "name": "app",
+                "externalName": format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/app"),
+                "forProvider": { "messageRetentionSeconds": 300, "tags": { "team": "core" } },
+                "policy": { "forProvider": { "policy": serde_json::from_str::<Value>(queue_policy(&queue_arn("app")).as_str().unwrap()).unwrap().to_string() } },
+                "rules": {
+                    "instance-state-change": off,
+                    "rebalance": {
+                        "externalName": "app-karpenter-rebalance",
+                        "forProvider": {
+                            "eventPattern": "{\"source\":[\"aws.ec2\"],\"detail-type\":[\"EC2 Instance Rebalance Recommendation\"]}",
+                            "tags": {},
+                        },
+                        "target": { "forProvider": { "targetId": "q" } },
+                    },
+                    "scheduled-change": off,
+                    "spot-interruption": off,
+                },
+            },
+            "spotServiceLinkedRole": { "forProvider": { "description": "Default EC2 Spot Service Linked Role", "tags": {} } },
+        })
+    );
+    let xr = "EKSCluster/app";
+    for (kind, name, path) in [
+        ("iam:role", "app-karpenter", "spec.karpenter.irsa.role"),
+        ("iam:policy", "app-karpenter", "spec.karpenter.irsa.policy"),
+        ("iam:role", "app-node", "spec.iam.nodeRole"),
+        ("iam:role", "AWSServiceRoleForEC2Spot", "spec.karpenter.spotServiceLinkedRole"),
+        ("sqs:queue", "app", "spec.karpenter.interruptionQueue"),
+        ("events:rule", "app-karpenter-rebalance", "spec.karpenter.interruptionQueue.rules.rebalance"),
+    ] {
+        assert_eq!(adopted(run.state(kind, name)), (xr, path), "{kind} {name}");
+    }
+    assert_eq!((run.count("sqs:queue"), run.count("events:rule")), (1, 1));
+    all_accounted_for(&run);
+
+    // Without a controller the role of EC2 Spot is nothing of the cluster's.
+    let spot_alone = self::run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        spot_role(fake, ACCOUNT);
+    });
+    spot_alone.clean();
+    let named = |entry: &crate::commands::scan::core::Entry| entry.resource.id.contains("AWSServiceRoleForEC2Spot");
+    assert!(!spot_alone.out.ledger.entries.iter().any(named));
+}
+
+/// EKSCluster attaches one policy to the controller's role. What else the
+/// role has is stated on it.
+#[test]
+fn the_nested_role_of_karpenter_states_all_it_has() {
+    let inline = json!({ "Version": "2012-10-17", "Statement": [] });
+    let attached = [own_policy("app-karpenter"), aws_policy("AmazonSSMReadOnlyAccess")];
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        fake.role(ACCOUNT, "app-karpenter", irsa_trust(ACCOUNT, &issuer(REGION, "app"), "ops", "karpenter"), &attached, json!({}));
+        fake.inline_policy(ACCOUNT, "app-karpenter", "more", inline.clone());
+    });
+    run.clean();
+    assert_eq!(adopted(run.state("iam:role", "app-karpenter")), ("EKSCluster/app", "spec.karpenter.irsa.role"));
+    let stated = &run.spec(&cluster_path("app"))["karpenter"]["irsa"]["role"]["forProvider"];
+    assert_eq!(stated["managedPolicyArns"], json!(attached));
+    assert_eq!(stated["inlinePolicy"], json!([{ "name": "more", "policy": inline.to_string() }]));
+}
+
+#[test]
+fn only_a_whole_arn_that_karpenter_is_allowed_ties_a_queue_or_a_role() {
+    let statement = |effect: &str, action: Value, resource: Value| json!({ "Effect": effect, "Action": action, "Resource": resource });
+    let tied = |statements: Vec<Value>| {
+        let run = run(|fake| {
+            standard(fake, REGION, "app", |_, _| {});
+            controller(fake, "app");
+            fake.policy(ACCOUNT, "app-karpenter", json!({ "Version": "2012-10-17", "Statement": statements }), &[]);
+            interruptions(fake, "app");
+        });
+        run.clean();
+        let karpenter = &run.inventory.clusters[0].karpenter;
+        (karpenter.queue_arns.clone(), karpenter.node_role_arns.clone())
+    };
+    let (queue, node) = (queue_arn("app"), role_arn(ACCOUNT, "app-node"));
+    let both = (vec![queue.clone()], vec![node.clone()]);
+    let none = (vec![], vec![]);
+    assert_eq!(
+        tied(vec![statement("Allow", json!("SQS:ReceiveMessage"), json!(queue)), statement("Allow", json!(["iam:PassRole"]), json!([node]))]),
+        both
+    );
+    assert_eq!(tied(vec![statement("Allow", json!("sqs:*"), json!([queue])), statement("Allow", json!("iam:*"), json!(node))]), both);
+    assert_eq!(tied(vec![statement("Allow", json!("*"), json!([queue, node]))]), both);
+    for statements in [
+        vec![statement("Deny", json!("*"), json!([queue, node]))],
+        vec![statement("Allow", json!(["sqs:SendMessage", "iam:GetRole", "sqs:ReceiveMessages"]), json!([queue, node]))],
+        // Each action on the other's resource.
+        vec![statement("Allow", json!("sqs:ReceiveMessage"), json!(node)), statement("Allow", json!("iam:PassRole"), json!(queue))],
+        vec![statement("Allow", json!("*"), json!("*"))],
+        vec![statement("Allow", json!("*"), json!([format!("{queue}*"), format!("arn:aws:iam::{ACCOUNT}:role/*"), format!("arn:aws:iam::{ACCOUNT}:policy/app-karpenter")]))],
+        vec![json!({ "Effect": "Allow", "NotAction": "s3:*", "NotResource": queue })],
+        vec![],
+    ] {
+        assert_eq!(tied(statements.clone()), none, "{statements:?}");
+    }
+}
+
+/// Which roles count as the controller's: those the cluster's own service
+/// account `karpenter` gets.
+#[test]
+fn karpenters_role_is_the_one_its_service_account_gets() {
+    let trust = |statement: Value| json!({ "Version": "2012-10-17", "Statement": statement });
+    let issuer_of = |name: &str| issuer(REGION, name);
+    let base = |namespace: &str, account: &str| irsa_trust(ACCOUNT, &issuer_of("app"), namespace, account)["Statement"][0].clone();
+    let like = || {
+        let mut statement = base("kube-system", "karpenter");
+        statement["Condition"] = json!({ "StringLike": statement["Condition"]["StringEquals"] });
+        statement
+    };
+    let cases = [
+        (trust(json!([base("kube-system", "karpenter")])), true),
+        (trust(base("any", "karpenter")), true),
+        (trust(json!([node_trust()["Statement"][0], like()])), true),
+        (trust(json!([base("karpenter", "karpenter-webhook")])), false),
+        (trust(json!([base("karpenter", "*")])), false),
+        (irsa_trust(ACCOUNT, &issuer_of("web"), "kube-system", "karpenter"), false),
+        (irsa_trust("999999999999", &issuer_of("app"), "kube-system", "karpenter"), false),
+        (node_trust(), false),
+        (Value::Null, false),
+    ];
+    let found = |trust: &Value| {
+        let run = run(|fake| {
+            standard(fake, REGION, "app", |_, _| {});
+            fake.role(ACCOUNT, "controller", trust.clone(), &[], json!({}));
+        });
+        run.clean();
+        let found = !run.inventory.clusters[0].karpenter.role_arns.is_empty();
+        // Nobody else names it, so otherwise it is not read and in no count.
+        assert_eq!(run.inventory.roles.iter().any(|role| role.name == "controller"), found, "{trust}");
+        assert_eq!(run.out.ledger.entries.iter().any(|entry| entry.resource.name.as_deref() == Some("controller")), found, "{trust}");
+        found
+    };
+    for (trust, expected) in cases {
+        assert_eq!(found(&trust), expected, "{trust}");
+    }
+    let mut refused = base("kube-system", "karpenter");
+    refused["Effect"] = json!("Deny");
+    assert!(!found(&trust(refused)));
+}
+
+#[test]
+fn a_controller_with_a_pod_identity_leaves_its_role_to_that_import() {
+    let run = run(|fake| {
+        let policy = karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn("app-events"), &role_arn(ACCOUNT, "app-node"));
+        pod_role(fake, "karpenter-pods", "karpenter-pods", &[]);
+        fake.inline_policy(ACCOUNT, "karpenter-pods", "controller", policy);
+        let queue = interruptions(fake, "app-events");
+        fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+        standard(fake, REGION, "app", |_, parts| {
+            parts.associations.push(association("a-1", "karpenter", "karpenter", &role_arn(ACCOUNT, "karpenter-pods")));
+        });
+    });
+    run.clean();
+    assert!(adopted(run.state("iam:role", "karpenter-pods")).0.starts_with("PodIdentity/"));
+    let karpenter = &run.spec(&cluster_path("app"))["karpenter"];
+    assert_eq!((&karpenter["enabled"], &karpenter["irsa"]), (&json!(true), &json!({ "enabled": false })));
+    assert!(karpenter.get("namespace").is_none());
+    // The account has no Spot role: nothing to import.
+    assert_eq!(karpenter["spotServiceLinkedRole"], json!({ "enabled": false }));
+    assert_eq!(karpenter["interruptionQueue"]["name"], "app-events");
+    assert_eq!(adopted(run.state("events:rule", "spot")).1, "spec.karpenter.interruptionQueue.rules.spot-interruption");
+    all_accounted_for(&run);
+}
+
+/// A controller role the nested IRSA cannot import: without the cluster's
+/// OIDC provider EKSCluster renders none.
+#[test]
+fn a_controller_role_the_cluster_cannot_import_gets_an_irsa_or_says_why() {
+    let with_role = |provider: bool, attached: &[String]| {
+        run(|fake| {
+            standard(fake, REGION, "app", |_, _| {});
+            if provider {
+                fake.oidc_provider(ACCOUNT, &issuer(REGION, "app"), (&["sts.amazonaws.com"], &[THUMBPRINT]), &[]);
+            }
+            fake.role(ACCOUNT, "controller", irsa_trust(ACCOUNT, &issuer(REGION, "app"), "ops", "karpenter"), attached, json!({}));
+        })
+    };
+    let alone = with_role(false, &[own_policy("controller")]);
+    alone.clean();
+    assert_eq!(adopted(alone.state("iam:role", "controller")).0, "IRSA/app-karpenter-controller");
+    assert_eq!(alone.paths(), [cluster_path("app"), irsa_path("app", "karpenter-controller")]);
+    assert_eq!(alone.spec(&cluster_path("app"))["karpenter"], json!({ "enabled": false }));
+
+    // Both of two: one nested, one by itself.
+    let two = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        interruptions(fake, "app");
+        fake.role(ACCOUNT, "canary", irsa_trust(ACCOUNT, &issuer(REGION, "app"), "canary", "karpenter"), &[own_policy("canary")], json!({}));
+    });
+    two.clean();
+    assert_eq!(adopted(two.state("iam:role", "app-karpenter")).0, "EKSCluster/app");
+    assert_eq!(adopted(two.state("iam:role", "canary")).0, "IRSA/app-karpenter-controller");
+    all_accounted_for(&two);
+
+    let managed = with_role(true, &[aws_policy("AmazonEC2FullAccess")]);
+    managed.clean();
+    let reason = managed.misfit("iam:role", "controller");
+    assert!(reason.contains("the role of Karpenter's service account in the cluster app"), "{reason}");
+    all_accounted_for(&managed);
+}
+
+#[test]
+fn a_queue_states_what_the_provider_would_plan_otherwise_and_no_more() {
+    let import_of = |attributes: Value| {
+        let run = run(|fake| {
+            standard(fake, REGION, "app", |_, _| {});
+            controller(fake, "app");
+            fake.queue((ACCOUNT, REGION, "app"), attributes, json!({}));
+        });
+        run.clean();
+        all_accounted_for(&run);
+        run.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"].clone()
+    };
+    // A queue made with SQS's defaults: the package's retention is another.
+    let plain = import_of(json!({}));
+    assert_eq!(plain["forProvider"], json!({ "messageRetentionSeconds": 345600, "tags": {} }));
+    assert_eq!(plain["policy"], json!({ "enabled": false }));
+    assert_eq!(plain["rules"].as_object().unwrap().iter().map(|(name, rule)| (name.as_str(), &rule["enabled"])).collect::<Vec<_>>(), NAMES.map(|name| (name, &json!(false))));
+
+    let other = import_of(json!({
+        "DelaySeconds": "5",
+        "VisibilityTimeout": "0",
+        "ReceiveMessageWaitTimeSeconds": "20",
+        "MaximumMessageSize": "1024",
+        "KmsMasterKeyId": "alias/aws/sqs",
+        "SqsManagedSseEnabled": "false",
+    }));
+    assert_eq!(
+        other["forProvider"],
+        json!({
+            "messageRetentionSeconds": 345600,
+            "delaySeconds": 5,
+            "visibilityTimeoutSeconds": 0,
+            "receiveWaitTimeSeconds": 20,
+            "maxMessageSize": 1024,
+            "kmsMasterKeyId": "alias/aws/sqs",
+            "tags": {},
+        })
+    );
+}
+
+#[test]
+fn a_queue_that_cannot_be_imported_is_a_misfit_with_its_rules() {
+    let sqs = |operation: &str| AwsCall::new("sqs", operation).account(ACCOUNT).region(REGION);
+    let url = format!("https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/app");
+    let build = |fake: &mut Fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+    };
+    for call in [
+        sqs("get-queue-url").arg("--queue-name", "app"),
+        sqs("get-queue-attributes").arg("--queue-url", &url).arg("--attribute-names", "All"),
+        sqs("list-queue-tags").arg("--queue-url", &url),
+    ] {
+        let denied = run_with(build, |aws| aws.fail(call, "AccessDenied", "no"));
+        assert_eq!(denied.unread.len(), 1);
+        let reason = denied.misfit("sqs:queue", "app");
+        assert!(reason.contains("Karpenter in the cluster app"), "{reason}");
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert!(denied.misfit("events:rule", "spot").contains("the queue it sends to is not imported either"));
+        // The rest of Karpenter is what it was.
+        let karpenter = &denied.spec(&cluster_path("app"))["karpenter"];
+        assert_eq!(karpenter["interruptionQueue"], json!({ "enabled": false }));
+        assert_eq!(adopted(denied.state("iam:role", "app-karpenter")).0, "EKSCluster/app");
+        all_accounted_for(&denied);
+    }
+
+    // A policy may name a queue that is no more.
+    let gone = run_with(build, |aws| {
+        aws.fail(sqs("get-queue-url").arg("--queue-name", "app"), "AWS.SimpleQueueService.NonExistentQueue", "no such queue");
+    });
+    assert_eq!(gone.count("sqs:queue"), 0);
+    assert!(gone.inventory.gone.contains(&queue_arn("app")));
+    assert_eq!(gone.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"], json!({ "enabled": false }));
+
+    // One in another region: Karpenter reads only its own, so it is not asked for.
+    let elsewhere = format!("arn:aws:sqs:{OTHER_REGION}:{ACCOUNT}:app");
+    let far = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        fake.policy(ACCOUNT, "app-karpenter", karpenter_policy((ACCOUNT, REGION, "app"), &elsewhere, "*"), &[]);
+    });
+    far.clean();
+    assert!(far.misfit("sqs:queue", &elsewhere).contains("Karpenter in the cluster app"));
+    all_accounted_for(&far);
+}
+
+/// One cluster has one interruption queue in EKSCluster, and one queue has
+/// one manifest.
+#[test]
+fn a_second_queue_and_a_second_cluster_say_who_has_it() {
+    let two_queues = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let statements = json!([{ "Effect": "Allow", "Action": "sqs:ReceiveMessage", "Resource": [queue_arn("aaa"), queue_arn("app")] }]);
+        fake.policy(ACCOUNT, "app-karpenter", json!({ "Version": "2012-10-17", "Statement": statements }), &[]);
+        let (other, own) = (interruptions(fake, "aaa"), interruptions(fake, "app"));
+        fake.rule((ACCOUNT, REGION, "both"), spot_events(), vec![to("aaa", &other), to("app", &own)], &[]);
+        fake.rule((ACCOUNT, REGION, "other"), spot_events(), vec![to("aaa", &other)], &[]);
+    });
+    two_queues.clean();
+    // The one Hops would name, whatever sorts first.
+    assert_eq!(adopted(two_queues.state("sqs:queue", "app")).0, "EKSCluster/app");
+    assert!(two_queues.misfit("sqs:queue", "aaa").contains("EKSCluster renders one interruption queue, and that is app"));
+    adopted(two_queues.state("events:rule", "both"));
+    assert!(two_queues.misfit("events:rule", "other").contains("the queue it sends to is not imported either"));
+    // The rule says what it does besides.
+    let both = two_queues.out.ledger.entries.iter().find(|entry| entry.resource.name.as_deref() == Some("both")).unwrap();
+    let note = both.note.as_deref().unwrap();
+    assert!(note.contains(&format!("The rule also sends to {}.", queue_arn("aaa"))), "{note}");
+    let rules = &two_queues.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"]["rules"];
+    assert_eq!(rules["spot-interruption"]["target"]["forProvider"], json!({ "targetId": "app" }));
+    all_accounted_for(&two_queues);
+
+    let two_clusters = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        standard(fake, REGION, "web", |_, _| {});
+        controller(fake, "app");
+        let issuer = issuer(REGION, "web");
+        fake.oidc_provider(ACCOUNT, &issuer, (&["sts.amazonaws.com"], &[THUMBPRINT]), &[]);
+        fake.role(ACCOUNT, "web-karpenter", irsa_trust(ACCOUNT, &issuer, "ops", "karpenter"), &[own_policy("web-karpenter")], json!({}));
+        fake.policy(ACCOUNT, "web-karpenter", karpenter_policy((ACCOUNT, REGION, "web"), &queue_arn("app"), &role_arn(ACCOUNT, "web-node")), &[]);
+        interruptions(fake, "app");
+        spot_role(fake, ACCOUNT);
+    });
+    two_clusters.clean();
+    for (kind, name) in [("sqs:queue", "app"), ("iam:role", "AWSServiceRoleForEC2Spot")] {
+        assert_eq!(adopted(two_clusters.state(kind, name)).0, "EKSCluster/app", "{name}");
+        assert_eq!(two_clusters.count("sqs:queue"), 1);
+    }
+    let web = &two_clusters.spec(&cluster_path("web"))["karpenter"];
+    let off = json!({ "enabled": false });
+    assert_eq!((&web["interruptionQueue"], &web["spotServiceLinkedRole"]), (&off, &off));
+    assert_eq!(adopted(two_clusters.state("iam:role", "web-karpenter")).0, "EKSCluster/web");
+    all_accounted_for(&two_clusters);
+}
+
+#[test]
+fn a_rule_is_known_by_its_event_pattern_and_stated_as_it_is() {
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        let mut rule = |name: &str, extra: Value, targets: Vec<Value>| {
+            fake.rule((ACCOUNT, REGION, name), extra, targets, &[("team".to_string(), "core".to_string())]);
+        };
+        // The keys in another order are the same pattern.
+        let mut spot = json!({ "EventPattern": "{\"detail-type\":[\"EC2 Spot Instance Interruption Warning\"],\"source\":[\"aws.ec2\"]}" });
+        spot["State"] = json!("DISABLED");
+        spot["Description"] = json!("off: \"yes\"");
+        rule("Alpha.Rule_1", spot, vec![to("q", &queue)]);
+        // A second of the same, one of another shape, and one on a schedule.
+        rule("beta", spot_events(), vec![to("q", &queue), to("log", "arn:aws:logs:us-west-2:123456789012:log-group:x")]);
+        rule("rebalance", pattern("custom", "EC2 Instance Rebalance Recommendation"), vec![to("q", &queue)]);
+        let mut target = to("q", &queue);
+        target["Input"] = json!("{\"kind\":\"tick\"}");
+        target["RoleArn"] = json!(role_arn(ACCOUNT, "events"));
+        rule("tick", json!({ "ScheduleExpression": "rate(1 hour)", "RoleArn": role_arn(ACCOUNT, "events") }), vec![target]);
+    });
+    run.clean();
+    let rules = run.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"]["rules"].as_object().unwrap();
+    let on: Vec<(&str, &Value)> =
+        rules.iter().filter(|(_, rule)| rule.get("externalName").is_some()).map(|(name, rule)| (name.as_str(), &rule["externalName"])).collect();
+    // A name of the composition's is never given to a rule that is not that one.
+    let own = on.iter().find(|(_, name)| **name == json!("rebalance")).unwrap().0;
+    assert_ne!(own, "rebalance");
+    assert_eq!(rules["rebalance"], json!({ "enabled": false }));
+    assert_eq!(on.len(), 4);
+    assert_eq!(
+        rules["spot-interruption"],
+        json!({
+            "externalName": "Alpha.Rule_1",
+            "forProvider": {
+                "eventPattern": "{\"detail-type\":[\"EC2 Spot Instance Interruption Warning\"],\"source\":[\"aws.ec2\"]}",
+                "description": "off: \"yes\"",
+                "state": "DISABLED",
+                "tags": { "team": "core" },
+            },
+            "target": { "forProvider": { "targetId": "q" } },
+        })
+    );
+    assert_eq!(
+        rules["tick"],
+        json!({
+            "externalName": "tick",
+            "forProvider": { "scheduleExpression": "rate(1 hour)", "roleArn": role_arn(ACCOUNT, "events"), "tags": { "team": "core" } },
+            "target": { "forProvider": { "targetId": "q", "input": "{\"kind\":\"tick\"}", "roleArn": role_arn(ACCOUNT, "events") } },
+        })
+    );
+    // The role events are sent with is in use, and no manifest has one for it.
+    assert!(run.misfit("iam:role", "events").contains("the rule states it by ARN, and no Hops package renders a role for a rule"));
+    all_accounted_for(&run);
+
+    let events = |operation: &str| AwsCall::new("events", operation).account(ACCOUNT).region(REGION);
+    let arn = format!("arn:aws:events:{REGION}:{ACCOUNT}:rule/spot");
+    for call in [
+        events("describe-rule").arg("--name", "spot"),
+        events("list-targets-by-rule").arg("--rule", "spot"),
+        events("list-tags-for-resource").arg("--resource-arn", &arn),
+    ] {
+        let denied = run_with(
+            |fake| {
+                standard(fake, REGION, "app", |_, _| {});
+                controller(fake, "app");
+                let queue = interruptions(fake, "app");
+                fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+            },
+            |aws| aws.fail(call, "AccessDeniedException", "no"),
+        );
+        assert_eq!(denied.unread.len(), 1);
+        assert_eq!(denied.misfit("events:rule", "spot"), "the rule, its targets or its tags could not be read");
+        adopted(denied.state("sqs:queue", "app"));
+        all_accounted_for(&denied);
+    }
+}
+
+/// What a queue names is in use too: its key, and where its messages go that
+/// it could not deliver.
+#[test]
+fn the_key_and_the_dead_letter_queue_of_a_queue_are_in_the_ledger() {
+    let key = format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/{KEY_ID}");
+    let failed = queue_arn("failed");
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let redrive = json!({ "deadLetterTargetArn": failed, "maxReceiveCount": 3 });
+        fake.queue((ACCOUNT, REGION, "app"), json!({ "KmsMasterKeyId": KEY_ID, "RedrivePolicy": redrive.to_string() }), json!({}));
+    });
+    run.clean();
+    adopted(run.state("sqs:queue", "app"));
+    assert_eq!(run.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"]["forProvider"]["kmsMasterKeyId"], KEY_ID);
+    assert!(run.misfit("kms:key", &key).contains("no Hops package renders a key for a queue"));
+    assert!(run.misfit("sqs:queue", "failed").contains("it takes the messages that queue could not deliver"));
+    all_accounted_for(&run);
+}
+
+/// The nodes Karpenter starts need no access entry the scan can see.
+#[test]
+fn the_role_of_karpenters_nodes_is_the_clusters_before_a_node_groups() {
+    let node_group = |parts: &mut Parts| parts.nodegroups = vec![nodegroup("main", &role_arn(ACCOUNT, "app-group"), "ON_DEMAND")];
+    let build = |fake: &mut Fake, change: &dyn Fn(&mut Value, &mut Parts)| {
+        controller(fake, "app");
+        interruptions(fake, "app");
+        let nodes = role_arn(ACCOUNT, "karpenter-nodes");
+        fake.policy(ACCOUNT, "app-karpenter", karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn("app"), &nodes), &[]);
+        for name in ["karpenter-nodes", "app-group"] {
+            fake.role(ACCOUNT, name, node_trust(), &standard_node_policies(), json!({}));
+        }
+        standard(fake, REGION, "app", |cluster, parts| {
+            parts.entries.clear();
+            node_group(parts);
+            change(cluster, parts);
+        });
+    };
+    // Mapped in the aws-auth ConfigMap, where the scan does not look.
+    let config_map = run(|fake| build(fake, &|cluster, _| cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP")));
+    config_map.clean();
+    assert_eq!(adopted(config_map.state("iam:role", "karpenter-nodes")), ("EKSCluster/app", "spec.iam.nodeRole"));
+    assert_eq!(config_map.spec(&cluster_path("app"))["iam"]["nodeRole"]["accessEntry"], json!({ "enabled": false }));
+    assert!(adopted(config_map.state("iam:role", "app-group")).0.starts_with("EKSNodeGroup/"));
+    all_accounted_for(&config_map);
+
+    // With entries for both, the one that nothing else can import.
+    let entries = run(|fake| {
+        build(fake, &|_, parts| {
+            parts.entries = ["app-group", "karpenter-nodes"].map(|name| entry(&role_arn(ACCOUNT, name), "EC2_LINUX", &[], &[])).to_vec();
+        })
+    });
+    entries.clean();
+    assert_eq!(adopted(entries.state("iam:role", "karpenter-nodes")), ("EKSCluster/app", "spec.iam.nodeRole"));
+    assert!(adopted(entries.state("iam:role", "app-group")).0.starts_with("EKSNodeGroup/"));
+    all_accounted_for(&entries);
+
+    // One that does not fit is a misfit, and the node group's is the cluster's.
+    let bare = run(|fake| {
+        build(fake, &|cluster, _| cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP"));
+        fake.role(ACCOUNT, "karpenter-nodes", node_trust(), &[], json!({}));
+    });
+    bare.clean();
+    assert!(bare.misfit("iam:role", "karpenter-nodes").contains("AmazonEKSWorkerNodePolicy"));
+    assert_eq!(adopted(bare.state("iam:role", "app-group")), ("EKSCluster/app", "spec.iam.nodeRole"));
+    all_accounted_for(&bare);
+}
+
+/// Karpenter installed next to Auto Mode, and one in a cluster that does not
+/// fit: nothing of it is dropped.
+#[test]
+fn karpenter_of_a_cluster_that_cannot_import_it_is_still_in_the_ledger() {
+    let auto_mode = run(|fake| {
+        auto(fake, REGION, "app", |_, _| {});
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+        spot_role(fake, ACCOUNT);
+    });
+    auto_mode.clean();
+    assert_eq!(adopted(auto_mode.state("iam:role", "app-karpenter")).0, "IRSA/app-karpenter-controller");
+    assert!(auto_mode.misfit("sqs:queue", "app").contains("AutoEKSCluster renders no interruption queue"));
+    auto_mode.misfit("events:rule", "spot");
+    let spot = reason(auto_mode.state("iam:role", "AWSServiceRoleForEC2Spot"));
+    assert!(spot.contains("service-linked role"), "{spot}");
+    assert!(matches!(auto_mode.state("iam:role", "AWSServiceRoleForEC2Spot"), Disposition::OutOfScope { .. }));
+    all_accounted_for(&auto_mode);
+
+    let unfit = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &[], json!({}));
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+    });
+    unfit.clean();
+    unfit.misfit("eks:cluster", "app");
+    assert!(unfit.misfit("sqs:queue", "app").contains("its cluster app does not fit EKSCluster"));
+    unfit.misfit("events:rule", "spot");
+    all_accounted_for(&unfit);
+
+    // One that is being deleted: nobody uses it any more.
+    let going = run(|fake| {
+        standard(fake, REGION, "app", |cluster, _| cluster["status"] = json!("DELETING"));
+        controller(fake, "app");
+        let queue = interruptions(fake, "app");
+        fake.rule((ACCOUNT, REGION, "spot"), spot_events(), vec![to("q", &queue)], &[]);
+    });
+    going.clean();
+    assert_eq!(going.out.ledger.counts().1, 0, "{:?}", going.out.ledger.entries);
+    all_accounted_for(&going);
+}
+
+/// An account whose roles cannot be listed: Karpenter is not found, which
+/// the failed read says, and the cluster is imported as before.
+#[test]
+fn an_unread_list_of_roles_is_reported_and_hides_only_karpenter() {
+    let run = run_with(
+        |fake| {
+            standard(fake, REGION, "app", |_, _| {});
+            controller(fake, "app");
+            interruptions(fake, "app");
+        },
+        |aws| aws.fail(AwsCall::new("iam", "list-roles").account(ACCOUNT), "AccessDenied", "no"),
+    );
+    assert_eq!(run.unread.len(), 1);
+    assert!(run.unread[0].call.starts_with("iam list-roles"), "{}", run.unread[0].call);
+    adopted(run.state("eks:cluster", "app"));
+    assert_eq!((run.count("sqs:queue"), run.count("events:rule")), (0, 0));
+}
+
+/// Every role, key, queue, rule, launch template and customer managed policy
+/// that the inventory names has one ledger entry, and so has every Fargate
+/// profile.
 #[track_caller]
 fn all_accounted_for(run: &Run) {
     let ids: Vec<(&str, &str)> = run
@@ -3088,7 +4001,8 @@ fn all_accounted_for(run: &Run) {
         .collect();
     let mut named: Vec<(&str, String)> = Vec::new();
     for cluster in &run.inventory.clusters {
-        named.extend(cluster.references().into_iter().map(|one| (one.kind, one.id.to_string())));
+        named.extend(run.inventory.references(cluster).into_iter().map(|one| (one.kind, one.id.to_string())));
+        named.extend(cluster.fargate_profiles.iter().map(|profile| ("eks:fargate-profile", profile.arn.clone())));
     }
     for role in &run.inventory.roles {
         let boundary = role.permissions_boundary.iter();
@@ -3723,7 +4637,7 @@ fn only_registered_operations_are_called_each_in_its_account_and_region() {
     let calls = recording.calls.lock().unwrap();
     let mine: Vec<&AwsCall> = calls
         .iter()
-        .filter(|call| ["eks", "iam", "kms"].contains(&call.service.as_str()))
+        .filter(|call| ["eks", "iam", "kms", "sqs", "events"].contains(&call.service.as_str()))
         .collect();
     let mut used = std::collections::BTreeSet::new();
     for call in &mine {
@@ -3752,6 +4666,45 @@ fn only_the_read_of_a_keys_rotation_is_allowed() {
     assert_eq!(ensure_read_only("kms", "get-key-rotation-status"), Ok(()));
     for operation in ["enable-key-rotation", "disable-key-rotation", "rotate-key-on-demand", "get-key-policy", "get-parameters-for-import"] {
         assert_eq!(ensure_read_only("kms", operation).unwrap_err().code, "NotReadOnly", "{operation}");
+    }
+}
+
+/// A queue is read by its settings and tags. A message is taken from whoever
+/// it was for when it is received, so that is refused twice: as no read by its
+/// name, and by its own. Nothing that sends to a queue or changes one or a
+/// rule is allowed either.
+#[test]
+fn no_message_is_read_and_no_queue_or_rule_is_changed() {
+    use crate::commands::scan::aws::ensure_read_only;
+    for (service, operation) in OPERATIONS.iter().filter(|(service, _)| ["sqs", "events"].contains(service)) {
+        assert_eq!(ensure_read_only(service, operation), Ok(()), "{service} {operation}");
+    }
+    for operation in [
+        "receive-message",
+        "send-message",
+        "send-message-batch",
+        "delete-message",
+        "delete-message-batch",
+        "change-message-visibility",
+        "purge-queue",
+        "start-message-move-task",
+        "cancel-message-move-task",
+        "create-queue",
+        "delete-queue",
+        "set-queue-attributes",
+        "tag-queue",
+        "untag-queue",
+        "add-permission",
+        "remove-permission",
+    ] {
+        assert!(!OPERATIONS.contains(&("sqs", operation)), "{operation}");
+        assert_eq!(ensure_read_only("sqs", operation).unwrap_err().code, "NotReadOnly", "{operation}");
+    }
+    for operation in ["put-events", "put-rule", "put-targets", "remove-targets", "delete-rule", "enable-rule", "disable-rule", "tag-resource", "start-replay", "test-event-pattern"] {
+        assert_eq!(ensure_read_only("events", operation).unwrap_err().code, "NotReadOnly", "{operation}");
+    }
+    for operation in ["create-fargate-profile", "delete-fargate-profile"] {
+        assert_eq!(ensure_read_only("eks", operation).unwrap_err().code, "NotReadOnly", "{operation}");
     }
 }
 

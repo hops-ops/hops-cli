@@ -156,7 +156,9 @@ const TABLE: &[Row] = &[
         forms: &["{cluster_name}:{principal_arn}"],
     },
     is("aws_eks_pod_identity_association", "eks:pod-identity-association", &["{association_arn}"]),
+    is("aws_eks_fargate_profile", "eks:fargate-profile", &["{arn}"]),
     is("aws_iam_role", "iam:role", &["{arn}"]),
+    is("aws_iam_service_linked_role", "iam:role", &["{arn}"]),
     // The attachment has its role's name, not its ARN.
     Row {
         tf_type: "aws_iam_role_policy_attachment",
@@ -168,6 +170,24 @@ const TABLE: &[Row] = &[
     is("aws_iam_openid_connect_provider", "iam:oidc-provider", &["{arn}"]),
     is("aws_kms_key", "kms:key", &["{arn}"]),
     part("aws_kms_alias", "kms:key", &["{target_key_arn}"]),
+    is("aws_sqs_queue", "sqs:queue", &["{arn}"]),
+    // The policy has its queue's URL, which is the queue's `id`.
+    Row {
+        tf_type: "aws_sqs_queue_policy",
+        kind: "sqs:queue",
+        tie: Tie::PartVia("aws_sqs_queue", "{id}"),
+        forms: &["{queue_url}"],
+    },
+    is("aws_cloudwatch_event_rule", "events:rule", &["{arn}"]),
+    // The target has its rule's name and event bus. Every target of a rule
+    // goes where the rule goes, also one the ledger's note on the rule says
+    // no manifest has.
+    Row {
+        tf_type: "aws_cloudwatch_event_target",
+        kind: "events:rule",
+        tie: Tie::PartVia("aws_cloudwatch_event_rule", "{event_bus_name}/{name}"),
+        forms: &["{event_bus_name}/{rule}"],
+    },
     is("aws_ecr_pull_through_cache_rule", "ecr:pull-through-cache-rule", &["{ecr_repository_prefix}"]),
     is("aws_ecr_repository_creation_template", "ecr:repository-creation-template", &["{prefix}"]),
     is("aws_ecr_registry_scanning_configuration", "ecr:registry-scanning-configuration", &["{registry_id}"]),
@@ -1495,6 +1515,10 @@ mod tests {
             ("aws_eks_addon", json!({ "id": "prod:coredns", "cluster_name": "prod", "addon_name": "coredns", "arn": "arn:aws:eks:us-east-1:222222222222:addon/prod/coredns/4ab2" }), "eks:addon", "arn:aws:eks:us-east-1:222222222222:addon/prod/coredns/4ab2".into()),
             ("aws_eks_access_entry", json!({ "id": format!("prod:{role}"), "cluster_name": "prod", "principal_arn": role, "access_entry_arn": "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/prod-cluster/5cb3" }), "eks:access-entry", "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/prod-cluster/5cb3".into()),
             ("aws_eks_pod_identity_association", json!({ "id": "a-9njhzpnpnekxo1kxx", "association_id": "a-9njhzpnpnekxo1kxx", "association_arn": "arn:aws:eks:us-east-1:222222222222:podidentityassociation/prod/a-9njhzpnpnekxo1kxx" }), "eks:pod-identity-association", "arn:aws:eks:us-east-1:222222222222:podidentityassociation/prod/a-9njhzpnpnekxo1kxx".into()),
+            ("aws_eks_fargate_profile", json!({ "id": "prod:jobs", "cluster_name": "prod", "fargate_profile_name": "jobs", "arn": "arn:aws:eks:us-east-1:222222222222:fargateprofile/prod/jobs/7ec9" }), "eks:fargate-profile", "arn:aws:eks:us-east-1:222222222222:fargateprofile/prod/jobs/7ec9".into()),
+            ("aws_iam_service_linked_role", json!({ "id": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "arn": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "name": "AWSServiceRoleForEC2Spot", "aws_service_name": "spot.amazonaws.com" }), "iam:role", "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot".into()),
+            ("aws_sqs_queue", json!({ "id": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "url": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "name": "prod", "arn": "arn:aws:sqs:us-east-1:222222222222:prod" }), "sqs:queue", "arn:aws:sqs:us-east-1:222222222222:prod".into()),
+            ("aws_cloudwatch_event_rule", json!({ "id": "prod-spot", "name": "prod-spot", "event_bus_name": "default", "arn": "arn:aws:events:us-east-1:222222222222:rule/prod-spot" }), "events:rule", "arn:aws:events:us-east-1:222222222222:rule/prod-spot".into()),
             ("aws_iam_role", json!({ "id": "prod-cluster", "name": "prod-cluster", "arn": role, "unique_id": "AROAEXAMPLE" }), "iam:role", role.into()),
             ("aws_iam_policy", json!({ "id": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "arn": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "name": "prod-ebs-csi", "policy": "{}" }), "iam:policy", "arn:aws:iam::222222222222:policy/prod-ebs-csi".into()),
             ("aws_iam_openid_connect_provider", json!({ "id": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD", "arn": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD" }), "iam:oidc-provider", "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD".into()),
@@ -2068,6 +2092,9 @@ mod tests {
         let key = "arn:aws:kms:us-east-1:222222222222:key/1234";
         let entry = "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/admin/5cb3";
         let principal = "arn:aws:iam::222222222222:role/admin";
+        let (queue, url) = ("arn:aws:sqs:us-east-1:222222222222:prod", "https://sqs.us-east-1.amazonaws.com/222222222222/prod");
+        let rule = |bus: &str, arn: &str| json!({ "id": "spot", "name": "spot", "event_bus_name": bus, "arn": format!("arn:aws:events:us-east-1:222222222222:rule/{arn}") });
+        let target = |bus: &str| json!({ "id": "spot-queue", "rule": "spot", "event_bus_name": bus, "target_id": "queue", "arn": queue });
         let state = load(&[state(json!([
             resource("", "aws_route_table", "adopted", one(json!({ "id": "rtb-adopted" }))),
             resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0"))),
@@ -2090,6 +2117,14 @@ mod tests {
             resource("", "aws_iam_role_policy_attachment", "foreign", one(attachment("someone-elses"))),
             resource("", "aws_eks_access_entry", "admin", one(json!({ "id": format!("prod:{principal}"), "cluster_name": "prod", "principal_arn": principal, "access_entry_arn": entry }))),
             resource("", "aws_eks_access_policy_association", "admin", one(json!({ "id": format!("prod#{principal}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"), "cluster_name": "prod", "principal_arn": principal, "policy_arn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" }))),
+            resource("", "aws_sqs_queue", "prod", one(json!({ "id": url, "name": "prod", "arn": queue }))),
+            resource("", "aws_sqs_queue_policy", "prod", one(json!({ "id": url, "queue_url": url, "policy": "{}" }))),
+            resource("", "aws_sqs_queue_policy", "foreign", one(json!({ "id": format!("{url}-2"), "queue_url": format!("{url}-2"), "policy": "{}" }))),
+            // Two rules with one name, on two event buses.
+            resource("", "aws_cloudwatch_event_rule", "spot", one(rule("default", "spot"))),
+            resource("", "aws_cloudwatch_event_target", "spot", one(target("default"))),
+            resource("", "aws_cloudwatch_event_rule", "on_a_bus", one(rule("orders", "orders/spot"))),
+            resource("", "aws_cloudwatch_event_target", "on_a_bus", one(target("orders"))),
         ]))])
         .unwrap();
 
@@ -2104,6 +2139,8 @@ mod tests {
             ("kms:key", key),
             ("iam:role", "arn:aws:iam::222222222222:role/node"),
             ("eks:access-entry", entry),
+            ("sqs:queue", queue),
+            ("events:rule", "arn:aws:events:us-east-1:222222222222:rule/spot"),
         ]);
         ledger.misfit(at("ec2:route", "rtb-adopted/10.0.0.0/8"), "sends 10.0.0.0/8 to a peering connection");
         ledger.misfit(at("ec2:route-table", "rtb-misfit"), "has a route to a virtual private gateway");
@@ -2125,6 +2162,10 @@ mod tests {
                 "aws_iam_role_policy_attachment.node",
                 "aws_eks_access_entry.admin",
                 "aws_eks_access_policy_association.admin",
+                "aws_sqs_queue.prod",
+                "aws_sqs_queue_policy.prod",
+                "aws_cloudwatch_event_rule.spot",
+                "aws_cloudwatch_event_target.spot",
             ]
         );
         let kept: Vec<(&str, Option<&str>, bool, &Why)> = file
@@ -2146,6 +2187,9 @@ mod tests {
                 // Its own role was not adopted; the adopted role of the same name is another account's.
                 ("aws_iam_role_policy_attachment.other_node", Some("arn:aws:iam::333333333333:role/node"), true, &Why::NotSeen),
                 ("aws_iam_role_policy_attachment.foreign", None, true, &Why::NotSeen),
+                ("aws_sqs_queue_policy.foreign", None, true, &Why::NotSeen),
+                ("aws_cloudwatch_event_rule.on_a_bus", Some("arn:aws:events:us-east-1:222222222222:rule/orders/spot"), false, &Why::NotSeen),
+                ("aws_cloudwatch_event_target.on_a_bus", Some("arn:aws:events:us-east-1:222222222222:rule/orders/spot"), true, &Why::NotSeen),
             ]
         );
         let text = plan.markdown();
@@ -2156,7 +2200,7 @@ mod tests {
         let lone = load(&[self::state(json!([resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0")))]))]).unwrap();
         let plan = lone.leave_plan(&ledger, None);
         assert_eq!(plan.files[0].removed, ["aws_route.default"]);
-        assert_eq!(plan.not_in_state, 5, "none of the five adopted resources themselves");
+        assert_eq!(plan.not_in_state, 7, "none of the seven adopted resources themselves");
 
         // A role name used twice under one provider configuration names no one role.
         let twice = load(&[self::state(json!([
@@ -2414,6 +2458,11 @@ mod tests {
                 format!("{},arn:aws:sso:::instance/{}", wanted.id, segment(&wanted.id, 1)),
                 wanted.id.split(',').next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string(),
                 wanted.id.replacen('/', "_", 1),
+                format!(
+                    "https://sqs.{}.amazonaws.com/{}/{name}",
+                    wanted.region.as_deref().unwrap_or_default(),
+                    wanted.account.as_deref().unwrap_or_default()
+                ),
             ];
             let rendered = json!({
                 // Rendered with a name of its own, as what a network states is.

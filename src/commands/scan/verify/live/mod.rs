@@ -556,6 +556,10 @@ mod tests {
     fn a_silence_rule_has_a_live_value_or_says_it_is_not_read() {
         // Set by the synthesizer when the inventory has them; no demo resource does.
         const NOT_IN_THE_DEMO: &[&str] = &[
+            // Karpenter's rules have an event pattern and no more.
+            "cloudwatchevents Rule description",
+            "cloudwatchevents Rule roleArn",
+            "cloudwatchevents Rule scheduleExpression",
             // The Outpost of the demo has no NAT gateway on it.
             "ec2 EIP customerOwnedIpv4Pool",
             // The resource a flow log is of, by the prefix of its id.
@@ -578,8 +582,13 @@ mod tests {
             "eks NodeGroup remoteAccess.sourceSecurityGroupIds",
             "iam Policy description",
             "iam Role permissionsBoundary",
+            "iam ServiceLinkedRole customSuffix",
             "kms Key customKeyStoreId",
             "kms Key xksKeyId",
+            // SQS answers none of these for a queue that is neither.
+            "sqs Queue contentBasedDeduplication",
+            "sqs Queue fifoQueue",
+            "sqs Queue kmsMasterKeyId",
         ];
         let result = demo();
         let mut unseen = BTreeSet::new();
@@ -591,11 +600,14 @@ mod tests {
             for entry in result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger) {
                 let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
                 // The external name: the id, or of an ARN one of its parts,
-                // or `<cluster>:<name>` of an add-on.
+                // or `<cluster>:<name>` of an add-on, or the URL of a queue.
                 let id = entry.resource.id.as_str();
                 let mut names: Vec<String> = id.split('/').map(str::to_string).collect();
                 names.push(names.get(1..3).map(|parts| parts.join(":")).unwrap_or_default());
                 names.push(id.to_string());
+                if let ["arn", "aws", "sqs", region, account, queue] = id.split(':').collect::<Vec<_>>()[..] {
+                    names.push(format!("https://sqs.{region}.amazonaws.com/{account}/{queue}"));
+                }
                 let Some(live) = names.iter().find_map(|name| (known.live)(&result.inventory, name, &rendered)) else {
                     continue;
                 };
@@ -618,6 +630,7 @@ mod tests {
         assert_eq!(
             not_looked_at.into_iter().collect::<Vec<_>>(),
             [
+                "cloudwatchevents Target",
                 "ec2 Route",
                 "ec2 VPCEndpointSecurityGroupAssociation",
                 "eks AccessEntry",

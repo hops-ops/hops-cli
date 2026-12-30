@@ -1,7 +1,8 @@
-//! EKS clusters, node groups, pod identities and the IAM and KMS resources
-//! they own: the managed resource kinds `EKSCluster`, `AutoEKSCluster`,
-//! `EKSNodeGroup`, `PodIdentity` and `IRSA`, nested in an `EKSCluster` or
-//! not, render, from `domains::eks::Inventory`.
+//! EKS clusters, node groups, Fargate profiles, pod identities, Karpenter's
+//! queue and rules, and the IAM and KMS resources they own: the managed
+//! resource kinds `EKSCluster`, `AutoEKSCluster`, `EKSNodeGroup`,
+//! `PodIdentity` and `IRSA`, nested in an `EKSCluster` or not, render, from
+//! `domains::eks::Inventory`.
 //!
 //! # How the provider names each kind
 //! Read from `config/externalname.go` of provider-upjet-aws **v2.5.0** (the
@@ -26,23 +27,32 @@
 //! | `NodeGroup.eks` | node group name; the cluster is `forProvider.clusterName` | `TemplatedStringAsIdentifier("node_group_name", "{{ .parameters.cluster_name }}:{{ .external_name }}")` (1266) |
 //! | `PodIdentityAssociation.eks` | association id (`a-...`) | `eksPodIdentityAssociation()` (109) |
 //!
+//! and of v2.11.0, the version these were added with:
+//!
+//! | kind | external name | rule (line of `externalname.go`) |
+//! |---|---|---|
+//! | `FargateProfile.eks` | profile name; the cluster is `forProvider.clusterName` | `FormattedIdentifierUserDefinedNameLast("fargate_profile_name", ":", "cluster_name")` (1520) |
+//! | `ServiceLinkedRole.iam` | role ARN | `config.IdentifierFromProvider` (1781) |
+//! | `Queue.sqs`, `QueuePolicy.sqs` | queue URL | `config.IdentifierFromProvider` (2922, 2925) |
+//! | `Rule.cloudwatchevents` | rule name | `FormattedIdentifierUserDefinedNameLast("name", "/", "event_bus_name")` (883) |
+//! | `Target.cloudwatchevents` | `<event bus>/<rule>/<target id>` | `FormattedIdentifierFromProvider("/", "event_bus_name", "rule", "target_id")` (885) |
+//!
 //! # Kinds without a ledger kind of their own
 //! The scan accounts for a role, not for each of its policy attachments; for
 //! a key, not for each alias; for an access entry, not for each policy
 //! associated with it. A `RolePolicyAttachment` therefore imports its role,
 //! an `Alias` its key and an `AccessPolicyAssociation` its access entry: the
 //! role counts as exact only when the role and every attachment rendered for
-//! it are.
+//! it are. In the same way a `QueuePolicy` imports its queue and a `Target`
+//! its rule, and the service-linked role is a role.
 //!
 //! # Not registered
 //! - `ClusterAuth.eks`: not an AWS resource. A generated spec states
 //!   `clusterAuth.enabled: false`, so neither it nor the provider configs
 //!   and Kubernetes objects that hang off it are rendered.
-//! - `FargateProfile.eks`, `ServiceLinkedRole.iam`, `Queue.sqs`,
-//!   `QueuePolicy.sqs`, `Rule.cloudwatchevents`, `Target.cloudwatchevents`,
-//!   `SecurityGroupIngressRule.ec2`, `LaunchTemplate.ec2`: rendered only for
-//!   Fargate, Karpenter, extra security group rules or a custom launch
-//!   template, none of which a generated spec switches on, and not read.
+//! - `SecurityGroupIngressRule.ec2`, `LaunchTemplate.ec2`: rendered only for
+//!   extra security group rules or a custom launch template, neither of which
+//!   a generated spec switches on, and not read.
 //!
 //! # What the provider reports and the scan cannot know
 //! AWS returns no value for these, so none is synthesized: the cluster's
@@ -68,10 +78,31 @@
 //! not known to the scan, to the provider or to this check.
 //!
 //! # Policy documents
-//! A role's `assumeRolePolicy`, the `policy` of each of its inline policies
-//! and an IAM policy's `policy` are declared `policy:` on their `Kind`
-//! lines and compared by meaning, as the provider does
-//! (`internal/service/iam/role.go:86` and `:134`, `policy.go:98`).
+//! A role's `assumeRolePolicy`, the `policy` of each of its inline policies,
+//! an IAM policy's `policy` and a queue policy's `policy` are declared
+//! `policy:` on their `Kind` lines and compared by meaning, as the provider
+//! does (`internal/service/iam/role.go:86` and `:134`, `policy.go:98`,
+//! `internal/service/sqs/queue_policy.go`, `IAMPolicyDocumentSchemaRequired`).
+//! A rule's `eventPattern` is compared as JSON: the provider stores both sides
+//! decoded and encoded again (`ruleEventPatternJSONDecoder`,
+//! `internal/service/events/rule.go:81` and `:481`).
+//!
+//! # Karpenter's queue and rules
+//! - A target is only compared for the settings a target that is a queue can
+//!   have. EventBridge refuses the others (`ecsTarget`, `batchTarget`,
+//!   `httpTarget`, `kinesisTarget`, `redshiftTarget`, `runCommandTargets`,
+//!   `sagemakerPipelineTarget`, `appsyncTarget`) for a queue, so they need no
+//!   silence rule here. A package that renders a target of another service
+//!   needs them.
+//! - A rule's `state` and `isEnabled` are not planned when the spec has neither
+//!   (their `DiffSuppressFunc`, `internal/service/events/rule.go`), and a
+//!   queue's `policy`, `redrivePolicy`, `redriveAllowPolicy`,
+//!   `sqsManagedSseEnabled`, `kmsDataKeyReusePeriodSeconds`,
+//!   `deduplicationScope` and `fifoThroughputLimit` are `Computed`: none has a
+//!   silence rule. Of a queue whose messages are lost to a dead-letter queue
+//!   or that anybody may write to, the check therefore says nothing.
+//! - `forceDestroy` of a rule and of a target is the spec's own value read back
+//!   (`rule.go:487`, `target.go:1472`); no package sets it.
 //!
 //! # Assumptions
 //! - Names repeat across accounts and regions. A resource is looked up in
@@ -133,12 +164,18 @@
 //!   key the alias was listed under, as `TargetKeyId` is (`:219`).
 //! - A node group's taint without a value has `value: ""`, as the provider
 //!   writes it (`eks/node_group.go:1290`).
+//! - `eventBusName` of a rule and a target: `default`, the bus the scan asked.
+//!   The provider has it from the identifier too (`events/rule.go:479`).
+//! - `awsServiceName`, `customSuffix` of a service-linked role: the parts of its
+//!   ARN, as the provider reads them (`serviceLinkedRoleParseResourceID`,
+//!   `iam/service_linked_role.go:147`).
+//! - `queueUrl` of a queue policy: the identifier.
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
-    policy_resource, provider_resource, role_resource, Cluster, Key, NodeGroup, PodIdentityAssociation,
-    Role,
+    policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource, Cluster,
+    FargateProfile, Key, NodeGroup, PodIdentityAssociation, Queue, Role, Rule,
 };
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
@@ -146,6 +183,8 @@ use serde_json::{json, Value};
 const EKS: &str = "eks.aws.m.upbound.io";
 const IAM: &str = "iam.aws.m.upbound.io";
 const KMS: &str = "kms.aws.m.upbound.io";
+const SQS: &str = "sqs.aws.m.upbound.io";
+const EVENTS: &str = "cloudwatchevents.aws.m.upbound.io";
 
 pub(super) const KINDS: &[Kind] = &[
     Kind {
@@ -317,7 +356,108 @@ pub(super) const KINDS: &[Kind] = &[
         sets: &["policy:policy", "unstated:disableSessionTags", "unstated:policy", "unstated:targetRoleArn"],
         live: pod_identity_association,
     },
+    Kind {
+        group: EKS,
+        kind: "FargateProfile",
+        ledger: "eks:fargate-profile",
+        // `internal/service/eks/fargate_profile.go:40-105`, the read at `:160`.
+        // Any other change than of the tags replaces the profile.
+        sets: &["selector", "selector.labels", "subnetIds", "unstated:selector.labels", "unstated:subnetIds"],
+        live: fargate_profile,
+    },
+    Kind {
+        group: IAM,
+        kind: "ServiceLinkedRole",
+        ledger: "iam:role",
+        // `resourceServiceLinkedRoleRead`, `internal/service/iam/service_linked_role.go:143`.
+        sets: &["unstated:customSuffix", "unstated:description"],
+        live: service_linked_role,
+    },
+    Kind {
+        group: SQS,
+        kind: "Queue",
+        ledger: "sqs:queue",
+        // `queueSchema`, `internal/service/sqs/queue.go:45`, and `consts.go`.
+        sets: &[
+            "unstated:contentBasedDeduplication",
+            "unstated:delaySeconds",
+            "unstated:fifoQueue",
+            "unstated:kmsMasterKeyId",
+            "unstated:maxMessageSize=262144",
+            "unstated:messageRetentionSeconds=345600",
+            "unstated:receiveWaitTimeSeconds",
+            "unstated:visibilityTimeoutSeconds=30",
+        ],
+        live: queue,
+    },
+    Kind {
+        group: SQS,
+        kind: "QueuePolicy",
+        ledger: "sqs:queue",
+        sets: &["policy:policy"],
+        live: queue_policy,
+    },
+    Kind {
+        group: EVENTS,
+        kind: "Rule",
+        ledger: "events:rule",
+        // `resourceRuleFlatten`, `internal/service/events/rule.go:473`.
+        sets: &[
+            "json:eventPattern",
+            "unstated:description",
+            "unstated:eventBusName=default",
+            "unstated:eventPattern",
+            "unstated:roleArn",
+            "unstated:scheduleExpression",
+        ],
+        live: rule,
+    },
+    Kind {
+        group: EVENTS,
+        kind: "Target",
+        ledger: "events:rule",
+        // `resourceTargetFlatten`, `internal/service/events/target.go:1469`.
+        sets: &[
+            "inputTransformer.inputPaths",
+            "unstated:deadLetterConfig",
+            "unstated:deadLetterConfig.arn",
+            "unstated:eventBusName=default",
+            "unstated:input",
+            "unstated:inputPath",
+            "unstated:inputTransformer",
+            "unstated:inputTransformer.inputPaths",
+            "unstated:retryPolicy",
+            "unstated:retryPolicy.maximumEventAgeInSeconds",
+            "unstated:retryPolicy.maximumRetryAttempts",
+            "unstated:roleArn",
+            "unstated:sqsTarget",
+            "unstated:sqsTarget.messageGroupId",
+        ],
+        live: target,
+    },
 ];
+
+/// What is unread of a queue whose attributes could not be read, and whose
+/// tags could not either.
+const QUEUE_UNREAD: &[&str] = &[
+    "tags",
+    "contentBasedDeduplication",
+    "deduplicationScope",
+    "delaySeconds",
+    "fifoQueue",
+    "fifoThroughputLimit",
+    "kmsDataKeyReusePeriodSeconds",
+    "kmsMasterKeyId",
+    "maxMessageSize",
+    "messageRetentionSeconds",
+    "policy",
+    "receiveWaitTimeSeconds",
+    "redriveAllowPolicy",
+    "redrivePolicy",
+    "sqsManagedSseEnabled",
+    "visibilityTimeoutSeconds",
+];
+const RULE_UNREAD: &[&str] = &["tags", "description", "eventPattern", "roleArn", "scheduleExpression", "state"];
 
 fn parameter<'r>(rendered: &'r Value, name: &str) -> Option<&'r str> {
     rendered["spec"]["forProvider"][name].as_str()
@@ -741,6 +881,160 @@ fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered
     })
 }
 
+fn fargate_profile(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let (region, cluster_name) = (parameter(rendered, "region"), parameter(rendered, "clusterName"));
+    let found: Vec<(&str, (&Cluster, &FargateProfile))> = inventory
+        .eks
+        .clusters
+        .iter()
+        .filter(|cluster| region.is_none_or(|region| cluster.region == region))
+        .filter(|cluster| cluster_name.is_none_or(|name| cluster.name == name))
+        .flat_map(|cluster| {
+            let named = cluster.fargate_profiles.iter().filter(|profile| profile.name == external_name);
+            named.map(move |profile| (cluster.account.as_str(), (cluster, profile)))
+        })
+        .collect();
+    let (cluster, profile) = reached(inventory, rendered, found)?;
+    let selectors = profile.selectors.iter();
+    let selectors: Vec<Value> =
+        selectors.map(|selector| json!({ "namespace": selector.namespace, "labels": selector.labels })).collect();
+    Some(Live {
+        resource: profile_resource(cluster, profile),
+        at_provider: json!({
+            "id": format!("{}:{}", cluster.name, profile.name),
+            "arn": profile.arn,
+            "region": cluster.region,
+            "status": profile.status,
+            "clusterName": cluster.name,
+            "podExecutionRoleArn": profile.role_arn,
+            "subnetIds": profile.subnet_ids,
+            "selector": selectors,
+            "tags": profile.tags,
+        }),
+        unread: &[],
+    })
+}
+
+fn service_linked_role(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
+    // The ARN names the account.
+    let role = inventory.eks.roles.iter().find(|role| role.arn == external_name)?;
+    let (service, name) = role.arn.split_once(":role/aws-service-role/")?.1.split_once('/')?;
+    Some(Live {
+        resource: role_resource(role),
+        at_provider: known(json!({
+            "id": role.arn,
+            "arn": role.arn,
+            "name": role.name,
+            "path": role.path,
+            "awsServiceName": service,
+            "customSuffix": name.split_once('_').map(|(_, suffix)| suffix),
+            "description": role.description,
+            "tags": role.tags,
+        })),
+        unread: &[],
+    })
+}
+
+fn find_queue<'i>(inventory: &'i Inventory, rendered: &Value, url: &str) -> Option<&'i Queue> {
+    let region = parameter(rendered, "region");
+    let queue = inventory.eks.queues.iter().find(|queue| queue.url == url)?;
+    let found = region.is_none_or(|region| queue.region == region).then_some((queue.account.as_str(), queue));
+    reached(inventory, rendered, found.into_iter().collect())
+}
+
+fn queue(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let queue = find_queue(inventory, rendered, external_name)?;
+    let mut observed = json!({
+        "id": queue.url,
+        "url": queue.url,
+        "arn": queue.arn,
+        "name": queue.name,
+        "region": queue.region,
+        "tags": queue.tags,
+    });
+    for (field, value) in queue.settings.iter().filter_map(Value::as_object).flatten() {
+        observed[field] = value.clone();
+    }
+    Some(Live {
+        resource: queue_resource(queue),
+        at_provider: known(observed),
+        unread: match (&queue.settings, &queue.tags) {
+            (Some(_), Some(_)) => &[],
+            (Some(_), None) => &QUEUE_UNREAD[..1],
+            (None, Some(_)) => &QUEUE_UNREAD[1..],
+            (None, None) => QUEUE_UNREAD,
+        },
+    })
+}
+
+fn queue_policy(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let queue = find_queue(inventory, rendered, external_name)?;
+    // The provider finds no policy resource at a queue that has none.
+    let policy = queue.policy.as_ref()?;
+    Some(Live {
+        resource: queue_resource(queue),
+        at_provider: json!({ "id": queue.url, "queueUrl": queue.url, "region": queue.region, "policy": policy.to_string() }),
+        unread: &[],
+    })
+}
+
+/// The rule on the default event bus.
+fn find_rule<'i>(inventory: &'i Inventory, rendered: &Value, name: &str) -> Option<&'i Rule> {
+    if parameter(rendered, "eventBusName").is_some_and(|bus| bus != "default") {
+        return None;
+    }
+    let region = parameter(rendered, "region");
+    let rules = inventory.eks.rules.iter();
+    let named = rules.filter(|rule| rule.name == name && region.is_none_or(|region| rule.region == region));
+    reached(inventory, rendered, named.map(|rule| (rule.account.as_str(), rule)).collect())
+}
+
+fn rule(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let rule = find_rule(inventory, rendered, external_name)?;
+    let read = !rule.state.is_empty();
+    Some(Live {
+        resource: rule_resource(rule),
+        at_provider: known(json!({
+            "id": rule.name,
+            "arn": rule.arn,
+            "name": rule.name,
+            "region": rule.region,
+            "eventBusName": "default",
+            "eventPattern": rule.event_pattern,
+            "description": rule.description,
+            "scheduleExpression": rule.schedule_expression,
+            "roleArn": rule.role_arn,
+            "state": read.then_some(&rule.state),
+            "tags": rule.tags,
+        })),
+        unread: match (read, &rule.tags) {
+            (true, Some(_)) => &[],
+            (true, None) => &RULE_UNREAD[..1],
+            (false, Some(_)) => &RULE_UNREAD[1..],
+            (false, None) => RULE_UNREAD,
+        },
+    })
+}
+
+fn target(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    // Neither a rule's name nor a target's id has a `/`.
+    let (name, id) = external_name.strip_prefix("default/")?.split_once('/')?;
+    let rule = find_rule(inventory, rendered, name)?;
+    let target = rule.targets.as_ref()?.iter().find(|target| target.id == id)?;
+    let mut observed = json!({
+        "id": format!("{name}-{id}"),
+        "region": rule.region,
+        "eventBusName": "default",
+        "rule": rule.name,
+        "targetId": target.id,
+        "arn": target.arn,
+    });
+    for (field, value) in target.settings.as_object().into_iter().flatten() {
+        observed[field] = value.clone();
+    }
+    Some(Live { resource: rule_resource(rule), at_provider: observed, unread: &[] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +1146,28 @@ mod tests {
                     format!("association {}", association.id),
                 );
             }
+            for profile in &cluster.fargate_profiles {
+                let of_cluster = rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
+                find(fargate_profile(inventory, &profile.name, &of_cluster), format!("profile {name}/{}", profile.name));
+            }
+        }
+        for queue in &inventory.eks.queues {
+            let Some(config) = provider_config(inventory, &queue.account) else { continue };
+            let here = rendered(&queue.region, &config);
+            find(super::queue(inventory, &queue.url, &here), format!("queue {}", queue.name));
+            find(queue_policy(inventory, &queue.url, &here), format!("the policy of {}", queue.name));
+        }
+        for rule in &inventory.eks.rules {
+            let Some(config) = provider_config(inventory, &rule.account) else { continue };
+            let here = rendered(&rule.region, &config);
+            find(super::rule(inventory, &rule.name, &here), format!("rule {}", rule.name));
+            for target in rule.targets.iter().flatten() {
+                let id = format!("default/{}/{}", rule.name, target.id);
+                find(super::target(inventory, &id, &here), format!("target {id}"));
+            }
+        }
+        for role in inventory.eks.roles.iter().filter(|role| role.arn.contains(":role/aws-service-role/")) {
+            find(service_linked_role(inventory, &role.arn, &Value::Null), format!("service-linked role {}", role.name));
         }
         for policy in &inventory.eks.policies {
             let Some(config) = provider_config(inventory, &policy.account) else { continue };
@@ -892,7 +1208,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 74);
+        assert_eq!(adopted, 88);
     }
 
     #[test]
@@ -1217,6 +1533,308 @@ mod tests {
     }
 
     #[test]
+    fn a_fargate_profile_and_what_karpenter_has_are_synthesized_from_the_inventory() {
+        let result = demo();
+        let inventory = &result.inventory;
+        let dev = |cluster: &str| rendered_with("eu-west-1", "dev", json!({ "clusterName": cluster }));
+        let batch = fargate_profile(inventory, "fp_batch", &dev("dev")).expect("the profile");
+        assert_eq!(batch.resource.kind, "eks:fargate-profile");
+        assert_eq!(batch.resource.name.as_deref(), Some("dev/fp_batch"));
+        assert_eq!(
+            batch.at_provider,
+            json!({
+                "id": "dev:fp_batch",
+                "arn": "arn:aws:eks:eu-west-1:999999999999:fargateprofile/dev/fp_batch/7ec9d2f4-demo",
+                "region": "eu-west-1",
+                "status": "ACTIVE",
+                "clusterName": "dev",
+                "podExecutionRoleArn": "arn:aws:iam::999999999999:role/eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX",
+                "subnetIds": ["subnet-0dev00000000fa7ea"],
+                "selector": [{ "namespace": "jobs", "labels": { "compute": "fargate", "tier": "batch" } }],
+                "tags": {},
+            })
+        );
+        // By name in its cluster, region and account; the ledger's id and the
+        // provider's are not what it is imported by.
+        for name in ["fp-batch", "dev:fp_batch", batch.resource.id.as_str()] {
+            assert!(fargate_profile(inventory, name, &dev("dev")).is_none(), "{name}");
+        }
+        assert!(fargate_profile(inventory, "fp_batch", &dev("data")).is_none());
+        let elsewhere = |region: &str, config: &str| rendered_with(region, config, json!({ "clusterName": "dev" }));
+        assert!(fargate_profile(inventory, "fp_batch", &elsewhere("us-east-1", "dev")).is_none());
+        assert!(fargate_profile(inventory, "fp_batch", &elsewhere("eu-west-1", "data-prod")).is_none());
+
+        let shared = rendered("us-east-1", "shared-services");
+        let url = "https://sqs.us-east-1.amazonaws.com/555555555555/tools";
+        let live = queue(inventory, url, &shared).expect("the queue");
+        assert_eq!(live.resource.id, "arn:aws:sqs:us-east-1:555555555555:tools");
+        let policy = live.at_provider["policy"].as_str().unwrap().to_string();
+        assert_eq!(
+            live.at_provider,
+            json!({
+                "id": url,
+                "url": url,
+                "arn": "arn:aws:sqs:us-east-1:555555555555:tools",
+                "name": "tools",
+                "region": "us-east-1",
+                "delaySeconds": 0,
+                "maxMessageSize": 262144,
+                "messageRetentionSeconds": 300,
+                "policy": policy,
+                "receiveWaitTimeSeconds": 0,
+                "sqsManagedSseEnabled": true,
+                "visibilityTimeoutSeconds": 30,
+                "tags": { "aws:cloudformation:stack-name": "Karpenter-tools" },
+            })
+        );
+        let of_queue = queue_policy(inventory, url, &shared).expect("its policy");
+        assert_eq!(of_queue.resource, live.resource);
+        assert_eq!(of_queue.at_provider["queueUrl"], url);
+        let document = |text: &Value| serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap();
+        assert_eq!(document(&of_queue.at_provider["policy"]), document(&json!(policy)));
+        // Not by name or ARN, and not from another account or region.
+        for name in ["tools", live.resource.id.as_str()] {
+            assert!(queue(inventory, name, &shared).is_none() && queue_policy(inventory, name, &shared).is_none(), "{name}");
+        }
+        for (region, config) in [("eu-west-1", "shared-services"), ("us-east-1", "dev")] {
+            let there = rendered(region, config);
+            assert!(queue(inventory, url, &there).is_none() && queue_policy(inventory, url, &there).is_none(), "{region} {config}");
+        }
+
+        let name = "Karpenter-tools-RebalanceRule-3UIO";
+        let live = rule(inventory, name, &shared).expect("the rule");
+        assert_eq!(
+            live.at_provider,
+            json!({
+                "id": name,
+                "arn": format!("arn:aws:events:us-east-1:555555555555:rule/{name}"),
+                "name": name,
+                "region": "us-east-1",
+                "eventBusName": "default",
+                "eventPattern": "{\"source\":[\"aws.ec2\"],\"detail-type\":[\"EC2 Instance Rebalance Recommendation\"]}",
+                "state": "ENABLED",
+                "tags": { "aws:cloudformation:stack-name": "Karpenter-tools" },
+            })
+        );
+        let id = format!("default/{name}/KarpenterInterruptionQueueTarget");
+        let of_rule = target(inventory, &id, &shared).expect("its target");
+        assert_eq!(of_rule.resource, live.resource);
+        assert_eq!(
+            of_rule.at_provider,
+            json!({
+                "id": format!("{name}-KarpenterInterruptionQueueTarget"),
+                "region": "us-east-1",
+                "eventBusName": "default",
+                "rule": name,
+                "targetId": "KarpenterInterruptionQueueTarget",
+                "arn": "arn:aws:sqs:us-east-1:555555555555:tools",
+            })
+        );
+        let on_a_bus = rendered_with("us-east-1", "shared-services", json!({ "eventBusName": "orders" }));
+        let on_the_default = rendered_with("us-east-1", "shared-services", json!({ "eventBusName": "default" }));
+        assert!(rule(inventory, name, &on_a_bus).is_none() && rule(inventory, name, &on_the_default).is_some());
+        for (region, config) in [("eu-west-1", "shared-services"), ("us-east-1", "dev")] {
+            assert!(rule(inventory, name, &rendered(region, config)).is_none(), "{region} {config}");
+        }
+        for id in [
+            format!("orders/{name}/KarpenterInterruptionQueueTarget"),
+            format!("{name}/KarpenterInterruptionQueueTarget"),
+            format!("default/{name}/another"),
+            format!("default/{name}"),
+            "default/another/KarpenterInterruptionQueueTarget".to_string(),
+        ] {
+            assert!(target(inventory, &id, &shared).is_none(), "{id}");
+        }
+
+        let arn = "arn:aws:iam::555555555555:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot";
+        let spot = service_linked_role(inventory, arn, &shared).expect("the role of EC2 Spot");
+        assert_eq!(
+            spot.at_provider,
+            json!({
+                "id": arn,
+                "arn": arn,
+                "name": "AWSServiceRoleForEC2Spot",
+                "path": "/aws-service-role/spot.amazonaws.com/",
+                "awsServiceName": "spot.amazonaws.com",
+                "description": "Default EC2 Spot Service Linked Role",
+                "tags": {},
+            })
+        );
+        // Another role is not one, whatever it is called by.
+        for name in ["AWSServiceRoleForEC2Spot", "tools-karpenter", "arn:aws:iam::555555555555:role/tools-karpenter"] {
+            assert!(service_linked_role(inventory, name, &shared).is_none(), "{name}");
+        }
+    }
+
+    // Each setting that a queue, a rule, a target, a Fargate profile and a
+    // service-linked role of the edge cases has other than the provider would
+    // plan it: left out it is a difference, stated as it is live it is none,
+    // stated otherwise it is one again.
+    #[test]
+    fn what_a_package_leaves_out_of_a_profile_or_of_karpenters_is_a_difference() {
+        let mut result = edge_cases();
+        let spot = "arn:aws:iam::555555555555:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot";
+        let with_suffix = format!("{spot}_blue");
+        for role in result.inventory.eks.roles.iter_mut().filter(|role| role.arn == spot) {
+            role.arn = with_suffix.clone();
+        }
+        let inventory = &result.inventory;
+        let legacy = rendered("eu-west-1", "legacy-app");
+        let url = "https://sqs.eu-west-1.amazonaws.com/131313131313/billing-interruptions.fifo";
+        let edge = rendered_with("us-east-1", "data-prod", json!({ "clusterName": "edge" }));
+        let the_queue = || queue(inventory, url, &legacy);
+        let the_rule = || rule(inventory, "2024", &legacy);
+        let the_target = || target(inventory, "default/2024/queue", &legacy);
+        let the_role = || service_linked_role(inventory, &with_suffix, &legacy);
+        let cases = [
+            ("FargateProfile", fargate_profile(inventory, "Audit", &edge), "subnetIds", json!(["subnet-another"])),
+            ("ServiceLinkedRole", the_role(), "customSuffix", json!("green")),
+            ("ServiceLinkedRole", the_role(), "description", json!("another")),
+            ("Queue", the_queue(), "contentBasedDeduplication", json!(false)),
+            ("Queue", the_queue(), "delaySeconds", json!(6)),
+            ("Queue", the_queue(), "fifoQueue", json!(false)),
+            ("Queue", the_queue(), "kmsMasterKeyId", json!("alias/aws/sqs")),
+            ("Queue", the_queue(), "maxMessageSize", json!(262144)),
+            ("Queue", the_queue(), "messageRetentionSeconds", json!(345600)),
+            ("Queue", the_queue(), "receiveWaitTimeSeconds", json!(0)),
+            ("Queue", the_queue(), "visibilityTimeoutSeconds", json!(30)),
+            ("Rule", the_rule(), "description", json!("another")),
+            ("Rule", the_rule(), "eventPattern", json!("{\"source\":[\"aws.ec2\"]}")),
+            ("Rule", the_rule(), "roleArn", json!("arn:aws:iam::131313131313:role/another")),
+            ("Rule", the_rule(), "scheduleExpression", json!("rate(2 days)")),
+            ("Rule", the_rule(), "tags", json!({})),
+            ("Target", the_target(), "deadLetterConfig", json!({ "arn": "arn:aws:sqs:eu-west-1:131313131313:another" })),
+            ("Target", the_target(), "inputTransformer", json!({ "inputPaths": { "id": "$.id" }, "inputTemplate": "{\"instance\": <id>}" })),
+            ("Target", the_target(), "retryPolicy", json!({ "maximumEventAgeInSeconds": 3600, "maximumRetryAttempts": 3 })),
+            ("Target", the_target(), "sqsTarget", json!({ "messageGroupId": "another" })),
+        ];
+        for (kind_name, live, field, wrong) in cases {
+            let live = live.unwrap_or_else(|| panic!("{kind_name} with {field}"));
+            let case = format!("{kind_name} {field}");
+            let about = |for_provider: Value| -> Vec<Why> {
+                let path = format!("spec.forProvider.{field}");
+                let found = differences(&for_provider, &live, kind(kind_name).sets).into_iter();
+                found.filter(|difference| difference.path.starts_with(&path)).map(|difference| difference.why).collect()
+            };
+            assert_eq!(about(json!({})), [Why::Unstated], "{case}");
+            let right = live.at_provider[field].clone();
+            assert_eq!(about(json!({ field: right })), [], "{case}");
+            assert!(!about(json!({ field: wrong })).is_empty(), "{case} stated as {wrong}");
+        }
+
+        // Of the three inputs a target can have one, and the one above has
+        // the transformer. It has no role either.
+        for field in ["input", "inputPath", "roleArn"] {
+            let mut live = the_target().unwrap();
+            live.at_provider[field] = json!("$.detail");
+            assert!(left_out("Target", &live, json!({})).contains(&at(field, Why::Unstated)), "{field}");
+        }
+
+        // Part of a block that is stated.
+        let live = the_target().unwrap();
+        for (block, field) in [
+            ("deadLetterConfig", "arn"),
+            ("inputTransformer", "inputPaths"),
+            ("retryPolicy", "maximumRetryAttempts"),
+            ("sqsTarget", "messageGroupId"),
+        ] {
+            let mut stated = live.at_provider[block].clone();
+            assert!(stated.as_object_mut().unwrap().remove(field).is_some(), "{block}.{field}");
+            let path = format!("{block}.{field}");
+            assert!(left_out("Target", &live, json!({ block: stated })).contains(&at(&path, Why::Unstated)), "{path}");
+        }
+        assert_eq!(left_out("Target", &live, json!({ "retryPolicy": { "maximumRetryAttempts": 2 } }))
+            .into_iter().filter(|(path, _)| path.contains("retryPolicy")).collect::<Vec<_>>(),
+            [at("retryPolicy.maximumEventAgeInSeconds", Why::Unstated)]);
+        let mut transformer = live.at_provider["inputTransformer"].clone();
+        transformer["inputPaths"] = json!({});
+        assert!(!differing("Target", &live, json!({ "inputTransformer": transformer })).is_empty());
+
+        // What AWS or the provider settles by itself is no difference left
+        // out; stated, it is compared.
+        let live = the_queue().unwrap();
+        let silent: Vec<String> = left_out("Queue", &live, json!({})).into_iter().map(|(path, _)| path).collect();
+        for (field, wrong) in [
+            ("deduplicationScope", json!("messageGroup")),
+            ("fifoThroughputLimit", json!("perMessageGroupId")),
+            ("kmsDataKeyReusePeriodSeconds", json!(300)),
+            ("redrivePolicy", json!("{}")),
+            ("sqsManagedSseEnabled", json!(true)),
+        ] {
+            assert!(!silent.contains(&format!("spec.forProvider.{field}")), "{field}");
+            assert_eq!(differing("Queue", &live, json!({ field: live.at_provider[field] })), [], "{field}");
+            assert_eq!(differing("Queue", &live, json!({ field: wrong })), [at(field, Why::Differs)], "{field}");
+        }
+        let live = the_rule().unwrap();
+        assert!(!left_out("Rule", &live, json!({})).contains(&at("state", Why::Unstated)));
+        assert_eq!(differing("Rule", &live, json!({ "state": "DISABLED" })), []);
+        assert_eq!(differing("Rule", &live, json!({ "state": "ENABLED" })), [at("state", Why::Differs)]);
+        // The same pattern written otherwise is the same pattern.
+        let pattern = "{ \"detail-type\": [\"EC2 Spot Instance Interruption Warning\"], \"source\": [\"aws.ec2\"] }";
+        assert_eq!(differing("Rule", &live, json!({ "eventPattern": pattern })), []);
+
+        // The defaults the provider plans are the ones of a queue, a rule and
+        // a target that have nothing special.
+        let result = demo();
+        let shared = rendered("us-east-1", "shared-services");
+        let live = queue(&result.inventory, "https://sqs.us-east-1.amazonaws.com/555555555555/tools", &shared).unwrap();
+        assert_eq!(left_out("Queue", &live, json!({ "tags": {} })), [at("messageRetentionSeconds", Why::Unstated)]);
+        let live = rule(&result.inventory, "Karpenter-tools-RebalanceRule-3UIO", &shared).unwrap();
+        assert_eq!(left_out("Rule", &live, json!({ "tags": {} })), [at("eventPattern", Why::Unstated)]);
+        let id = "default/Karpenter-tools-RebalanceRule-3UIO/KarpenterInterruptionQueueTarget";
+        let live = target(&result.inventory, id, &shared).unwrap();
+        assert_eq!(left_out("Target", &live, json!({})), []);
+    }
+
+    // The selectors of a profile and its subnets are sets, a selector's labels
+    // one value, and a queue's policy is read as a document.
+    #[test]
+    fn a_profile_or_a_queue_policy_that_says_something_else_is_a_difference() {
+        let result = edge_cases();
+        let inventory = &result.inventory;
+        let edge = rendered_with("us-east-1", "data-prod", json!({ "clusterName": "edge" }));
+        let live = fargate_profile(inventory, "Audit", &edge).unwrap();
+        let (sealed, trail) = (json!({ "namespace": "audit", "labels": { "seal": "true" } }), json!({ "namespace": "trail" }));
+        let selecting = |selectors: Value| differing("FargateProfile", &live, json!({ "selector": selectors }));
+        assert_eq!(selecting(json!([sealed, trail])), []);
+        assert_eq!(selecting(json!([trail, sealed])), []);
+        for wrong in [
+            json!([sealed]),
+            json!([{ "namespace": "audit" }, trail]),
+            json!([{ "namespace": "audit", "labels": { "seal": "false" } }, trail]),
+            json!([sealed, { "namespace": "trail", "labels": { "seal": "true" } }]),
+            json!([sealed, trail, { "namespace": "default" }]),
+        ] {
+            assert!(!selecting(wrong.clone()).is_empty(), "{wrong}");
+        }
+        for (field, wrong) in [("podExecutionRoleArn", json!("arn:aws:iam::777777777777:role/edge-fargate")), ("clusterName", json!("data"))] {
+            assert_eq!(differing("FargateProfile", &live, json!({ field: wrong })), [at(field, Why::Differs)]);
+        }
+        // One label of two, and one subnet of two, whose order says nothing.
+        let dev = rendered_with("eu-west-1", "dev", json!({ "clusterName": "dev" }));
+        let live = fargate_profile(inventory, "fp_batch", &dev).unwrap();
+        let labelled = |labels: Value| differing("FargateProfile", &live, json!({ "selector": [{ "namespace": "jobs", "labels": labels }] }));
+        assert_eq!(labelled(json!({ "tier": "batch", "compute": "fargate" })), []);
+        assert!(!labelled(json!({ "tier": "batch" })).is_empty());
+        let live = fargate_profile(inventory, "fp-default", &dev).unwrap();
+        let mut subnets = live.at_provider["subnetIds"].as_array().unwrap().clone();
+        subnets.reverse();
+        assert!(subnets.len() > 1);
+        assert_eq!(differing("FargateProfile", &live, json!({ "subnetIds": subnets })), []);
+        assert_eq!(differing("FargateProfile", &live, json!({ "subnetIds": subnets[1..] })), [at("subnetIds", Why::Differs)]);
+
+        let result = demo();
+        let shared = rendered("us-east-1", "shared-services");
+        let live = queue_policy(&result.inventory, "https://sqs.us-east-1.amazonaws.com/555555555555/tools", &shared).unwrap();
+        let mut document: Value = serde_json::from_str(live.at_provider["policy"].as_str().unwrap()).unwrap();
+        let stated = |document: &Value| differing("QueuePolicy", &live, json!({ "policy": document.to_string() }));
+        document["Statement"][0]["Action"] = json!(["sqs:SendMessage"]);
+        assert_eq!(stated(&document), []);
+        document["Statement"].as_array_mut().unwrap().remove(1);
+        assert_eq!(stated(&document), [at("policy", Why::Differs)]);
+    }
+
+    #[test]
     fn a_name_in_several_accounts_is_found_in_the_one_the_provider_config_reaches() {
         let mut result = demo();
         let eks = &mut result.inventory.eks;
@@ -1305,6 +1923,13 @@ mod tests {
                 entry.policies = None;
             }
         }
+        for queue in &mut eks.queues {
+            (queue.settings, queue.policy, queue.tags) = (None, None, None);
+        }
+        for rule in &mut eks.rules {
+            (rule.targets, rule.tags) = (None, None);
+            (rule.state, rule.event_pattern) = (String::new(), None);
+        }
         let inventory = &result.inventory;
 
         let node = role(inventory, "data-node", &data).expect("the role is still there");
@@ -1344,6 +1969,23 @@ mod tests {
         assert!(access_entry(inventory, &format!("data:{admin}"), &data).is_some());
         let policy = format!("data#{admin}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy");
         assert!(access_policy_association(inventory, &policy, &data).is_none());
+
+        let shared = rendered("us-east-1", "shared-services");
+        let url = "https://sqs.us-east-1.amazonaws.com/555555555555/tools";
+        let nothing = queue(inventory, url, &shared).expect("the queue is still there");
+        assert_eq!(nothing.unread, QUEUE_UNREAD);
+        let silent = left_out("Queue", &nothing, json!({}));
+        assert_eq!(silent.len(), 9, "{silent:?}");
+        assert!(silent.iter().all(|(_, why)| *why == Why::NotRead), "{silent:?}");
+        assert!(queue_policy(inventory, url, &shared).is_none());
+        let name = "Karpenter-tools-RebalanceRule-3UIO";
+        let nothing = rule(inventory, name, &shared).expect("the rule is still there");
+        assert_eq!(nothing.unread, RULE_UNREAD);
+        let silent = left_out("Rule", &nothing, json!({}));
+        assert_eq!(silent.len(), 5, "{silent:?}");
+        assert!(silent.iter().all(|(_, why)| *why == Why::NotRead), "{silent:?}");
+        assert_eq!(differing("Rule", &nothing, json!({ "state": "ENABLED" })), [at("state", Why::NotRead)]);
+        assert!(target(inventory, &format!("default/{name}/KarpenterInterruptionQueueTarget"), &shared).is_none());
 
         // No EKS inventory at all.
         let empty = Inventory::default();
@@ -1770,7 +2412,8 @@ mod tests {
             assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
             assert_eq!(resource.management_policies, ["Observe"], "{name}");
             let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
-            assert!(live.kind.starts_with("eks:") || live.kind.starts_with("iam:") || live.kind == "kms:key", "{name}");
+            let known = ["eks:", "iam:", "kms:key", "sqs:queue", "events:rule"];
+            assert!(known.iter().any(|kind| live.kind.starts_with(kind)), "{name}");
             let listed: Vec<&str> = resource
                 .write_only
                 .iter()
@@ -1806,22 +2449,30 @@ mod tests {
         // groups, three of them with their own role, and the role and policy
         // of an add-on. Two clusters have no node role, two a key that is not
         // theirs, two no tagging policy, one no IRSA for its EBS CSI driver:
-        // none of those is rendered.
+        // none of those is rendered. One has two Fargate profiles with a role
+        // and its attachment and access entry; one has Karpenter: its role and
+        // policy, its queue with a policy and five rules, and EC2 Spot's role.
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
             ("Cluster", 7),
-            ("Role", 20),
-            ("Policy", 4),
-            ("RolePolicyAttachment", 35),
+            ("Role", 22),
+            ("Policy", 5),
+            ("RolePolicyAttachment", 37),
             ("Key", 2),
             ("Alias", 2),
             ("OpenIDConnectProvider", 3),
             ("Addon", 16),
-            ("AccessEntry", 15),
+            ("AccessEntry", 17),
             ("AccessPolicyAssociation", 8),
             ("NodeGroup", 6),
             ("PodIdentityAssociation", 1),
+            ("FargateProfile", 2),
+            ("Queue", 1),
+            ("QueuePolicy", 1),
+            ("Rule", 5),
+            ("Target", 5),
+            ("ServiceLinkedRole", 1),
         ];
         for (kind, expected) in rendered {
             assert_eq!(count(kind), expected, "{kind}");
@@ -1851,7 +2502,9 @@ mod tests {
     // name YAML reads as a number, a node role without an access entry, a
     // cluster without a node role that has access entries, add-ons by name, a
     // key of two clusters, an EBS CSI driver with a pod identity and one
-    // without a role, an Auto Mode node role without an access entry
+    // without a role, an Auto Mode node role without an access entry, a
+    // Fargate profile with a role of its own, a queue and a rule with every
+    // setting other than Hops makes them
     // (`domains::eks::demo_with_edge_cases`).
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
@@ -1876,6 +2529,7 @@ mod tests {
             "EKSNodeGroup/edge-gpu-block",
             "EKSNodeGroup/edge-remote",
             "PodIdentity/checkout-payments-ledger",
+            "PodIdentity/billing-karpenter-karpenter",
         ] {
             assert!(adopted.contains(xr), "{xr} is not adopted: {adopted:?}");
         }
@@ -1886,16 +2540,20 @@ mod tests {
         // tagging policy, the node access entry and its policy.
         assert_eq!(under_edge("AutoEKSCluster/checkout"), 16);
         // Cluster, two roles with four attachments, the CNI policy, two
-        // access entries and one add-on.
-        assert_eq!(under_edge("EKSCluster/edge"), 11);
+        // access entries and one add-on; two Fargate profiles, each with its
+        // role and the one attachment.
+        assert_eq!(under_edge("EKSCluster/edge"), 17);
         assert_eq!(under_edge("EKSNodeGroup/edge-gpu-block"), 1);
         // The node group and the role it imports.
         assert_eq!(under_edge("EKSNodeGroup/edge-remote"), 2);
         // The association and its role, which holds its policies itself.
         assert_eq!(under_edge("PodIdentity/checkout-payments-ledger"), 2);
         // Cluster, two roles with four attachments and two add-ons; no access
-        // entry, and no key. The other node group has a role of its own.
-        assert_eq!(under_edge("EKSCluster/billing"), 9);
+        // entry, and no key. A queue without a policy, a rule and the one of
+        // its targets that is the queue. The other node group has a role of
+        // its own, and so has Karpenter.
+        assert_eq!(under_edge("EKSCluster/billing"), 12);
+        assert_eq!(under_edge("PodIdentity/billing-karpenter-karpenter"), 2);
         assert_eq!(under_edge("EKSNodeGroup/billing-batch"), 2);
         assert_eq!(under_edge("EKSNodeGroup/billing-main"), 1);
         // Cluster and its role with one attachment, an access entry with its
@@ -2034,6 +2692,101 @@ mod tests {
                 ("iam:policy", "arn:aws:iam::777777777777:policy/edge-cni-v6"),
                 ("iam:role", "arn:aws:iam::777777777777:role/edge-nodes"),
                 ("kms:key", "arn:aws:kms:us-east-1:666666666666:key/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"),
+            ]
+        );
+    }
+
+    // The same for Fargate profiles and what Karpenter has: of each kind, one
+    // that is wrong, and all of it for a cluster that has none.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_a_fargate_profile_or_of_karpenters_is_never_exact() {
+        let mut result = edge_cases();
+        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
+        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        spec_of("dev", &|spec| {
+            // Another name, a selector without its labels, a role without its
+            // description.
+            spec["fargate"]["profileName"] = json!("default");
+            remove(&mut spec["fargate"]["additional"][0]["selectors"][0], "labels");
+            remove(&mut spec["fargate"]["podExecutionRole"]["forProvider"], "description");
+        });
+        spec_of("edge", &|spec| {
+            // The cluster's subnets, and the role of the first profile.
+            remove(&mut spec["fargate"], "subnetIds");
+            remove(&mut spec["fargate"]["additional"][0], "podExecutionRole");
+        });
+        spec_of("tools", &|spec| {
+            let karpenter = &mut spec["karpenter"];
+            // The policy, and a rule, as the package writes them.
+            remove(&mut karpenter["interruptionQueue"], "policy");
+            remove(&mut karpenter["interruptionQueue"]["rules"], "rebalance");
+            let rules = &mut karpenter["interruptionQueue"]["rules"];
+            rules["scheduled-change"]["target"]["forProvider"]["targetId"] = json!("another");
+            rules["spot-interruption"]["forProvider"]["eventPattern"] = json!("{\"source\":[\"aws.ec2\"]}");
+            remove(&mut karpenter["spotServiceLinkedRole"]["forProvider"], "description");
+            remove(&mut karpenter["irsa"]["policy"]["forProvider"], "policy");
+        });
+        spec_of("billing", &|spec| {
+            let queue = &mut spec["karpenter"]["interruptionQueue"];
+            remove(&mut queue["forProvider"], "delaySeconds");
+            queue["policy"] = json!({ "enabled": true });
+            remove(&mut queue["rules"]["spot-interruption"]["forProvider"], "description");
+            remove(&mut queue["rules"]["spot-interruption"]["target"]["forProvider"], "inputTransformer");
+        });
+        // What a cluster has not.
+        spec_of("legacy", &|spec| spec["fargate"] = json!({ "enabled": true }));
+        spec_of("archive", &|spec| spec["karpenter"] = json!({ "enabled": true, "release": { "enabled": false } }));
+
+        let report = plan_of(&result, &XRS);
+        let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
+        let [archive, billing, dev, edge, legacy, tools] =
+            ["archive", "billing", "dev", "edge", "legacy", "tools"].map(|name| format!("EKSCluster/{name}"));
+        let [archive, billing, dev, edge, legacy, tools] = [&archive, &billing, &dev, &edge, &legacy, &tools].map(|xr| xr.as_str());
+        let spot = |account: &str| format!("arn:aws:iam::{account}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot");
+        let (no_spot, tools_spot) = (spot("131313131313"), spot("555555555555"));
+        let (fifo, queue) = (
+            "https://sqs.eu-west-1.amazonaws.com/131313131313/billing-interruptions.fifo",
+            "https://sqs.us-east-1.amazonaws.com/555555555555/tools",
+        );
+        assert_eq!(
+            not_exact(&report),
+            [
+                (archive, "Queue", "unknown", Status::WouldNotFind, vec![]),
+                (archive, "ServiceLinkedRole", no_spot.as_str(), creates, vec![]),
+                (billing, "Queue", fifo, differs, vec!["delaySeconds"]),
+                (billing, "QueuePolicy", fifo, creates, vec![]),
+                (billing, "Rule", "2024", differs, vec!["description"]),
+                (billing, "Target", "default/2024/queue", differs, vec!["inputTransformer"]),
+                (dev, "FargateProfile", "default", creates, vec![]),
+                (dev, "FargateProfile", "fp_batch", differs, vec!["selector"]),
+                (dev, "Role", "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX", differs, vec!["description"]),
+                (edge, "FargateProfile", "Audit", differs, vec!["podExecutionRoleArn"]),
+                (edge, "FargateProfile", "bootstrap", differs, vec!["subnetIds"]),
+                (legacy, "Role", "legacy-fargate", creates, vec![]),
+                (
+                    legacy,
+                    "RolePolicyAttachment",
+                    "legacy-fargate/arn:aws:iam::aws:policy/AmazonEKSFargatePodExecutionRolePolicy",
+                    creates,
+                    vec![]
+                ),
+                (tools, "QueuePolicy", queue, differs, vec!["policy"]),
+                (tools, "Rule", "Karpenter-tools-SpotInterruptionRule-7RTY", differs, vec!["eventPattern"]),
+                (tools, "Rule", "tools-karpenter-rebalance", creates, vec![]),
+                (tools, "ServiceLinkedRole", tools_spot.as_str(), differs, vec!["description"]),
+                (tools, "Target", "default/Karpenter-tools-ScheduledChangeRule-Q1W8/another", creates, vec![]),
+                ("EKSCluster/tools > IRSA/tools-karpenter", "Policy", "KarpenterControllerPolicy-tools", differs, vec!["policy"]),
+            ]
+        );
+        assert_eq!(
+            missing(&report),
+            [
+                // Rendered once the first Fargate profile is there.
+                ("eks:addon", "arn:aws:eks:eu-west-1:999999999999:addon/dev/coredns/5ac8b1c2-demo"),
+                ("eks:fargate-profile", "arn:aws:eks:eu-west-1:999999999999:fargateprofile/dev/fp-default/7ec9d2f4-demo"),
+                ("events:rule", "arn:aws:events:us-east-1:555555555555:rule/Karpenter-tools-RebalanceRule-3UIO"),
+                ("iam:role", "arn:aws:iam::777777777777:role/pods/edge-audit-pods"),
             ]
         );
     }

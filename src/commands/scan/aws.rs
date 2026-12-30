@@ -50,6 +50,9 @@ const DENIED_READS: &[(&str, &str)] = &[
     ("lambda", "get-function"),
     ("iam", "get-ssh-public-key"),
     ("eks", "get-token"),
+    // Takes messages from whoever is meant to get them, and shows what is in
+    // them. Its name is not a read's either.
+    ("sqs", "receive-message"),
 ];
 
 /// One AWS CLI invocation: `aws <service> <operation> <args...>`.

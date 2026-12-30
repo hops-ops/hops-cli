@@ -1,5 +1,6 @@
-//! EKS clusters and what hangs off them: managed node groups, add-ons, access
-//! entries, pod identity associations, the IAM roles they use, the cluster's
+//! EKS clusters and what hangs off them: managed node groups, Fargate
+//! profiles, add-ons, access entries, pod identity associations, what
+//! Karpenter has in AWS, the IAM roles all of these use, the cluster's
 //! secrets-encryption key and its IAM OIDC provider.
 //!
 //! What they map onto (packages under `xrs/aws/`):
@@ -7,6 +8,9 @@
 //! - any other cluster -> `EKSCluster` (`eks-cluster`)
 //! - a managed node group -> its own `EKSNodeGroup` (`eks-node-group`); neither
 //!   cluster package renders node groups
+//! - Fargate profiles, and Karpenter's interruption queue, EventBridge rules
+//!   and EC2 Spot service-linked role -> the cluster's `EKSCluster`;
+//!   `AutoEKSCluster` renders neither
 //! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
 //! - the IAM role an add-on's service account assumes through the cluster's
 //!   OIDC provider -> `IRSA` (`irsa`), when it has a policy of the account's
@@ -19,21 +23,51 @@
 //! created it. Otherwise the cluster is a misfit and the reason says what an
 //! import would create. `map.rs` holds that, template by template.
 //!
+//! # What is Karpenter's
+//! Karpenter runs inside a cluster, and nothing in the EKS API names what it
+//! has in AWS. The scan does not go by names; it follows what makes Karpenter
+//! work, and what `eks-cluster` writes too:
+//!
+//! 1. The controller's role is one that the service account `karpenter` of
+//!    the cluster gets: the trust policy lets it in through the cluster's OIDC
+//!    provider, or a pod identity association gives it the role. `karpenter`
+//!    is the name the Helm chart, eksctl, terraform-aws-modules and
+//!    `eks-cluster` (`000-state-init`) use, in whatever namespace.
+//! 2. The interruption queue is one that a policy of that role allows it to
+//!    receive messages from, by its ARN. A pattern ties nothing.
+//! 3. A rule that sends to that queue is one of its rules.
+//! 4. The role of the nodes it starts is one that a policy of the
+//!    controller's role allows it to pass on (`iam:PassRole`), by its ARN.
+//! 5. The account's EC2 Spot service-linked role, once there is a controller.
+//!
+//! So a queue or rule without such a chain is never read, and is in no
+//! count: it is not known to be anything of EKS. That includes those of a
+//! controller with another service account name, or one that has its
+//! permissions from the node role.
+//!
+//! No message is ever read from a queue: `sqs receive-message` is refused by
+//! `aws.rs`, and only the attributes and tags are read.
+//!
 //! Assumptions:
 //! - Only the AWS API is read. What lives inside a cluster (Karpenter
 //!   NodePools and NodeClasses, Helm releases, StorageClasses) is invisible,
 //!   so every in-cluster part of a composition is switched off in the spec
 //!   rather than guessed.
-//! - Every role, KMS key and launch template that a cluster or something in
-//!   it names ([`Cluster::references`]) ends in the ledger once, also when it
-//!   could not be read or nothing can import it. Only what AWS says does not
-//!   exist (`Inventory::gone`) is left out.
-//! - Not read in this version: Fargate profiles, launch templates, the
-//!   Karpenter interruption queue and its IAM role, IRSA roles that no add-on
-//!   names. `fargate` and `karpenter` are switched off in an `EKSCluster` so
-//!   the composition renders none of them; a node group that uses a launch
-//!   template states the reference EKS reports (id and version) and leaves
-//!   the template itself alone.
+//! - Every role, KMS key, queue and launch template that a cluster or
+//!   something in it names ([`Inventory::references`]) ends in the ledger once,
+//!   also when it could not be read or nothing can import it. Only what AWS
+//!   says does not exist (`Inventory::gone`) is left out.
+//! - Fargate profiles that cannot be read make an `EKSCluster` a misfit, as
+//!   add-ons do: `fargate.enabled: false` would say that there are none. Roles
+//!   that cannot be listed do not: what the scan ties to Karpenter is never
+//!   all that a cluster may have, and the failed read is reported.
+//! - Not read in this version: launch templates, and IRSA roles that neither
+//!   an add-on names nor Karpenter's service account has. A node group that
+//!   uses a launch template states the reference EKS reports (id and version)
+//!   and leaves the template itself alone.
+//! - A queue's policy and a rule's targets have no ledger entry of their own:
+//!   they belong to the queue and the rule, as a policy attachment belongs to
+//!   its role.
 //! - Security groups and log groups are in no count: no Hops package has one.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
 //!   so a cluster in another partition is a misfit.
@@ -68,7 +102,7 @@ pub(crate) use demo::demo_with_edge_cases;
 pub use map::map;
 pub(crate) use map::{
     addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
-    policy_resource, provider_resource, role_resource,
+    policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource,
 };
 
 use serde::{Deserialize, Serialize};
@@ -89,6 +123,9 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("eks", "list-associated-access-policies"),
     ("eks", "list-pod-identity-associations"),
     ("eks", "describe-pod-identity-association"),
+    ("eks", "list-fargate-profiles"),
+    ("eks", "describe-fargate-profile"),
+    ("iam", "list-roles"),
     ("iam", "get-role"),
     ("iam", "list-attached-role-policies"),
     ("iam", "list-role-policies"),
@@ -101,6 +138,13 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("kms", "get-key-rotation-status"),
     ("kms", "list-aliases"),
     ("kms", "list-resource-tags"),
+    ("sqs", "get-queue-url"),
+    ("sqs", "get-queue-attributes"),
+    ("sqs", "list-queue-tags"),
+    ("events", "list-rule-names-by-target"),
+    ("events", "describe-rule"),
+    ("events", "list-targets-by-rule"),
+    ("events", "list-tags-for-resource"),
 ];
 
 type Tags = BTreeMap<String, String>;
@@ -111,7 +155,8 @@ pub struct Inventory {
     /// In the order accounts and regions were scanned, then by name.
     pub clusters: Vec<Cluster>,
     /// IAM roles that clusters and what is in them refer to, in their own
-    /// account, but for the ones AWS makes ([`aws_made`]).
+    /// account, but for the ones AWS makes ([`aws_made`]). Of those only the
+    /// EC2 Spot role of an account where Karpenter runs.
     pub roles: Vec<Role>,
     /// Customer managed policies attached to those roles.
     pub policies: Vec<Policy>,
@@ -119,8 +164,12 @@ pub struct Inventory {
     pub oidc_providers: Vec<OidcProvider>,
     /// KMS keys that encrypt cluster secrets.
     pub keys: Vec<Key>,
-    /// ARNs of roles and keys that something still names and AWS says do not
-    /// exist.
+    /// The interruption queues of Karpenter (see the module documentation).
+    pub queues: Vec<Queue>,
+    /// EventBridge rules that send to one of them.
+    pub rules: Vec<Rule>,
+    /// ARNs of roles, keys and queues that something still names and AWS says
+    /// do not exist.
     pub gone: BTreeSet<String>,
 }
 
@@ -166,6 +215,8 @@ pub struct Cluster {
     pub addons: Vec<Addon>,
     pub access_entries: Vec<AccessEntry>,
     pub pod_identities: Vec<PodIdentityAssociation>,
+    pub fargate_profiles: Vec<FargateProfile>,
+    pub karpenter: Karpenter,
     /// Kinds of children a read failed for ("access entries", ...). The lists
     /// above are then incomplete, and mapping must not read them as complete.
     pub unread: Vec<String>,
@@ -306,6 +357,99 @@ pub struct PodIdentityAssociation {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct FargateProfile {
+    pub name: String,
+    pub arn: String,
+    pub status: String,
+    pub role_arn: String,
+    pub subnet_ids: Vec<String>,
+    pub selectors: Vec<FargateSelector>,
+    pub tags: Tags,
+}
+
+/// The pods a Fargate profile takes: those of a namespace that have all the
+/// labels.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FargateSelector {
+    pub namespace: String,
+    pub labels: Tags,
+}
+
+/// What ties Karpenter's AWS side to a cluster. All empty when nothing says
+/// that Karpenter runs in it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Karpenter {
+    /// ARNs of the roles the cluster's service account `karpenter` gets.
+    pub role_arns: Vec<String>,
+    /// ARNs of the queues a policy of those roles lets it receive from.
+    pub queue_arns: Vec<String>,
+    /// ARNs of the roles a policy of those roles lets it start nodes with.
+    pub node_role_arns: Vec<String>,
+    /// ARN of the account's EC2 Spot service-linked role, when it has one.
+    pub spot_role_arn: Option<String>,
+}
+
+/// An SQS queue. Its messages are never read.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queue {
+    pub account: String,
+    pub region: String,
+    pub name: String,
+    pub arn: String,
+    pub url: String,
+    /// The settings SQS answered, under the names and in the types the
+    /// provider gives them. `None` when they could not be read.
+    pub settings: Option<Value>,
+    /// The queue policy, as JSON; `None` for a queue that has none.
+    pub policy: Option<Value>,
+    /// ARN of the customer key that encrypts the queue, when the queue names
+    /// it by ARN or id, and of the queue that takes what it cannot deliver.
+    pub key_arn: Option<String>,
+    pub dead_letter_arn: Option<String>,
+    /// `None` when they could not be read.
+    pub tags: Option<Tags>,
+}
+
+/// An EventBridge rule on the default event bus, the only one AWS services
+/// send their events to.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rule {
+    pub account: String,
+    pub region: String,
+    pub name: String,
+    pub arn: String,
+    pub description: Option<String>,
+    /// As the JSON text EventBridge holds.
+    pub event_pattern: Option<String>,
+    pub schedule_expression: Option<String>,
+    pub role_arn: Option<String>,
+    /// `ENABLED`, `DISABLED` or
+    /// `ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS`. Empty for a rule that
+    /// could not be read: then only its name is known.
+    pub state: String,
+    /// ARNs of the queues of Karpenter it sends to.
+    pub queue_arns: Vec<String>,
+    /// `None` when they could not be read.
+    pub targets: Option<Vec<Target>>,
+    /// `None` when they could not be read.
+    pub tags: Option<Tags>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Target {
+    pub id: String,
+    pub arn: String,
+    /// What else the target has, as the provider holds it.
+    pub settings: Value,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Role {
     pub account: String,
     pub name: String,
@@ -400,8 +544,8 @@ impl Cluster {
             .collect()
     }
 
-    /// Every role, key and launch template the cluster and what is in it
-    /// name, one for each place that does.
+    /// Every role, key, queue and launch template the cluster and what is in
+    /// it name, one for each place that does.
     pub(crate) fn references(&self) -> Vec<Reference<'_>> {
         let name = &self.name;
         let cluster = || format!("the cluster {name}");
@@ -423,12 +567,26 @@ impl Cluster {
             }
             found.push(Reference { of: &nodegroup.arn, ..role(&nodegroup.node_role_arn, by, None) });
         }
+        for profile in &self.fargate_profiles {
+            let by = format!("the Fargate profile {name}/{}", profile.name);
+            found.push(Reference { of: &profile.arn, ..role(&profile.role_arn, by, None) });
+        }
+        let karpenter = || format!("Karpenter in the cluster {name}");
+        for arn in self.karpenter.role_arns.iter().chain(&self.karpenter.spot_role_arn) {
+            found.push(role(arn, karpenter(), None));
+        }
+        for arn in &self.karpenter.node_role_arns {
+            found.push(role(arn, format!("Karpenter, for the nodes it starts in the cluster {name},"), None));
+        }
+        for arn in &self.karpenter.queue_arns {
+            found.push(Reference { kind: "sqs:queue", ..role(arn, karpenter(), None) });
+        }
         for entry in &self.access_entries {
             // Node roles show up as EC2-type access entries even when no
             // managed node group uses them (Karpenter, self-managed nodes).
             let why = match entry.entry_type.as_str() {
                 kind if kind.starts_with("EC2") => None,
-                "FARGATE_LINUX" => Some("Fargate pods run as it, and the scan does not read Fargate profiles"),
+                "FARGATE_LINUX" => Some("the entry is for Fargate pods, and no Fargate profile that the scan read runs its pods as it"),
                 _ => Some("it only has access to the cluster, and no Hops package renders such a role"),
             };
             found.push(role(&entry.principal_arn, format!("an access entry of the cluster {name}"), why));
@@ -459,7 +617,42 @@ impl Cluster {
     }
 }
 
-/// A role, key or launch template that a cluster or something in it names.
+impl Inventory {
+    /// What `cluster` and everything in it name, and what its interruption
+    /// queues and their rules name in turn.
+    pub(crate) fn references<'a>(&'a self, cluster: &'a Cluster) -> Vec<Reference<'a>> {
+        let mut found = cluster.references();
+        for queue_arn in &cluster.karpenter.queue_arns {
+            let name = queue_arn.rsplit(':').next().unwrap_or_default();
+            let queue = self.queues.iter().find(|queue| queue.arn == *queue_arn);
+            let mut names = |kind, id: &'a str, by: String, why| found.push(Reference { kind, id, of: &cluster.arn, by, why: Some(why) });
+            let by_queue = || format!("the interruption queue {name} of the cluster {}", cluster.name);
+            if let Some(key) = queue.and_then(|queue| queue.key_arn.as_deref()) {
+                names("kms:key", key, by_queue(), "the queue states the key that encrypts it, and no Hops package renders a key for a queue");
+            }
+            if let Some(other) = queue.and_then(|queue| queue.dead_letter_arn.as_deref()) {
+                names("sqs:queue", other, by_queue(), "it takes the messages that queue could not deliver, and EKSCluster renders one queue");
+            }
+            for rule in self.rules_to(queue_arn) {
+                names("events:rule", &rule.arn, format!("Karpenter in the cluster {}", cluster.name), "the queue it sends to is not imported either");
+                let of_targets = rule.targets.iter().flatten().filter_map(|target| target.settings["roleArn"].as_str());
+                for role in rule.role_arn.as_deref().into_iter().chain(of_targets) {
+                    let by = format!("the EventBridge rule {}", rule.name);
+                    names("iam:role", role, by, "the rule states it by ARN, and no Hops package renders a role for a rule");
+                }
+            }
+        }
+        found
+    }
+
+    /// The rules that send to the queue at `arn`.
+    pub(crate) fn rules_to<'a>(&'a self, arn: &'a str) -> impl Iterator<Item = &'a Rule> {
+        self.rules.iter().filter(move |rule| rule.queue_arns.iter().any(|queue| queue == arn))
+    }
+}
+
+/// A role, key, queue, rule or launch template that a cluster or something
+/// in it names.
 pub(crate) struct Reference<'a> {
     /// Its kind in the ledger.
     pub kind: &'static str,
@@ -473,6 +666,11 @@ pub(crate) struct Reference<'a> {
     /// the manifest of what names it would.
     pub why: Option<&'static str>,
 }
+
+/// The end of the ARN of the service-linked role EC2 Spot uses. The one role
+/// AWS makes that a Hops package renders: `EKSCluster`, for Karpenter
+/// (`25-iam-service-linked-roles.yaml.gotmpl:13`).
+const SPOT_ROLE: &str = ":role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot";
 
 /// Why the role at `arn` is AWS's own to manage, if it is.
 fn aws_made(arn: &str) -> Option<&'static str> {

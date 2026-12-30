@@ -1,4 +1,4 @@
-//! Reads EKS and the IAM and KMS resources clusters refer to.
+//! Reads EKS and the IAM, KMS, SQS and EventBridge resources clusters refer to.
 //!
 //! Every failed read is noted (`Ctx::read`) and leaves a hole the inventory
 //! can show: a cluster that could not be described is absent, a child list
@@ -8,8 +8,9 @@
 //! does not exist is in `Inventory::gone`.
 
 use super::{
-    aws_made, role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, InlinePolicy, Inventory, Key,
-    LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation, Policy, RemoteAccess, Role, Scaling, Tags, Taint,
+    aws_made, role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, FargateProfile,
+    FargateSelector, InlinePolicy, Inventory, Karpenter, Key, LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation,
+    Policy, Queue, RemoteAccess, Role, Rule, Scaling, Tags, Taint, Target, SPOT_ROLE,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
@@ -136,13 +137,27 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
             let listed = names(ctx, call("eks", "list-clusters", &account, Some(&region)), "clusters");
             ctx.for_each_parallel(listed.unwrap_or_default(), |ctx, name| cluster(ctx, &account, &region, &name))
         });
-        let clusters: Vec<Cluster> = regions.into_iter().flatten().flatten().collect();
-        // IAM and KMS are read only for what clusters refer to, so an account
-        // without clusters costs one call per region.
+        let mut clusters: Vec<Cluster> = regions.into_iter().flatten().flatten().collect();
+        // Everything else is read only for what clusters refer to, so an
+        // account without clusters costs one call per region.
         let mut read = Inventory::default();
         if !clusters.is_empty() {
-            read.roles = existing(roles(ctx, &account, &clusters), &mut read.gone);
-            read.policies = policies(ctx, &account, &read.roles);
+            karpenter_roles(ctx, &account, &mut clusters);
+            let mut asked = BTreeSet::new();
+            read.roles = existing(roles(ctx, &account, &clusters, &mut asked), &mut read.gone);
+            read.policies = policies(ctx, &account, &read.roles, &mut asked);
+            for cluster in &mut clusters {
+                let allowed = |service, action| allowed_on(&cluster.karpenter, &read.roles, &read.policies, service, action);
+                let (queues, nodes) = (allowed("sqs", "receivemessage"), allowed("iam", "passrole"));
+                cluster.karpenter.queue_arns = queues;
+                cluster.karpenter.node_role_arns = nodes;
+            }
+            // The roles that only Karpenter's policy names.
+            let of_nodes = existing(roles(ctx, &account, &clusters, &mut asked), &mut read.gone);
+            read.policies.extend(policies(ctx, &account, &of_nodes, &mut asked));
+            read.roles.extend(of_nodes);
+            read.rules = rules(ctx, &account, &clusters);
+            read.queues = existing(queues(ctx, &account, &clusters), &mut read.gone);
             read.keys = existing(keys(ctx, &account, &clusters), &mut read.gone);
             read.oidc_providers = oidc_providers(ctx, &account);
             read.clusters = clusters;
@@ -154,6 +169,8 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         inventory.roles.extend(account.roles);
         inventory.policies.extend(account.policies);
         inventory.keys.extend(account.keys);
+        inventory.queues.extend(account.queues);
+        inventory.rules.extend(account.rules);
         inventory.oidc_providers.extend(account.oidc_providers);
         inventory.gone.extend(account.gone);
         inventory.clusters.extend(account.clusters);
@@ -177,12 +194,19 @@ fn find(ctx: &Ctx, call: AwsCall, key: &str, arn: &str) -> Result<Value, Missing
             unexpected(ctx, &call, key);
             Err(Missing::Unread)
         }
-        Err(error) => {
-            ctx.note_unread(&call, &error);
-            // IAM's code, and KMS's.
-            let gone = matches!(error.code.as_str(), "NoSuchEntity" | "NotFoundException");
-            Err(if gone { Missing::Gone(arn.to_string()) } else { Missing::Unread })
+        Err(error) => Err(missing(ctx, &call, &error, arn)),
+    }
+}
+
+/// Notes the failed read of the thing at `arn`, and says whether it is gone.
+fn missing(ctx: &Ctx, call: &AwsCall, error: &AwsError, arn: &str) -> Missing {
+    ctx.note_unread(call, error);
+    match error.code.as_str() {
+        // IAM's code, KMS's, and the two SQS has.
+        "NoSuchEntity" | "NotFoundException" | "AWS.SimpleQueueService.NonExistentQueue" | "QueueDoesNotExist" => {
+            Missing::Gone(arn.to_string())
         }
+        _ => Missing::Unread,
     }
 }
 
@@ -384,6 +408,31 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
         unread.insert("pod identity associations");
     }
 
+    let listed = names(ctx, of_cluster("list-fargate-profiles"), "fargateProfileNames");
+    if !children(ctx, listed, &mut cluster.fargate_profiles, |ctx, profile| {
+        let describe = of_cluster("describe-fargate-profile").arg("--fargate-profile-name", &profile);
+        let live = object(ctx, describe, "fargateProfile")?;
+        Some(FargateProfile {
+            arn: some_text(&live, "fargateProfileArn").unwrap_or_else(|| format!("{arn}/fargateprofile/{profile}")),
+            name: profile,
+            status: text(&live, "status"),
+            role_arn: text(&live, "podExecutionRoleArn"),
+            subnet_ids: texts(&live["subnets"]),
+            selectors: live["selectors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|selector| FargateSelector {
+                    namespace: text(selector, "namespace"),
+                    labels: string_map(&selector["labels"]),
+                })
+                .collect(),
+            tags: string_map(&live["tags"]),
+        })
+    }) {
+        unread.insert("Fargate profiles");
+    }
+
     cluster.arn = arn;
     cluster.unread = unread.into_iter().map(str::to_string).collect();
     Some(cluster)
@@ -448,15 +497,19 @@ fn node_group(live: &Value, cluster_arn: &str, name: &str) -> NodeGroup {
     }
 }
 
-/// The roles `clusters` refer to that live in `account`, each read once.
-fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Result<Role, Missing>> {
-    // Name -> ARN. AWS's own roles are not a manifest's to import.
-    let wanted: BTreeMap<&str, &str> = clusters
+/// The roles `clusters` refer to that live in `account`, each read once:
+/// `asked` holds the names of the ones that were asked for before.
+fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster], asked: &mut BTreeSet<String>) -> Vec<Result<Role, Missing>> {
+    // Name -> ARN. AWS's own roles are not a manifest's to import, but for
+    // the one EC2 Spot uses.
+    let mut wanted: BTreeMap<&str, &str> = clusters
         .iter()
         .flat_map(Cluster::references)
-        .filter(|reference| reference.kind == "iam:role" && aws_made(reference.id).is_none())
+        .filter(|reference| reference.kind == "iam:role")
+        .filter(|reference| aws_made(reference.id).is_none() || reference.id.ends_with(SPOT_ROLE))
         .filter_map(|reference| Some((role_name(reference.id, account)?, reference.id)))
         .collect();
+    wanted.retain(|name, _| asked.insert(name.to_string()));
 
     let iam = |operation: &str, name: &str| call("iam", operation, account, None).arg("--role-name", name);
     ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, (name, arn)| {
@@ -481,15 +534,17 @@ fn roles(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Result<Role, Mis
 }
 
 /// The customer managed policies attached to `roles`: the account's own, not
-/// the ones AWS manages. A policy that cannot be read is noted and left out.
-fn policies(ctx: &Ctx, account: &str, roles: &[Role]) -> Vec<Policy> {
+/// the ones AWS manages, and none that is `asked` for already. A policy that
+/// cannot be read is noted and left out.
+fn policies(ctx: &Ctx, account: &str, roles: &[Role], asked: &mut BTreeSet<String>) -> Vec<Policy> {
     let own = format!(":iam::{account}:policy/");
-    let wanted: BTreeSet<&str> = roles
+    let mut wanted: BTreeSet<&str> = roles
         .iter()
         .flat_map(|role| role.attached_policies.iter().flatten())
         .map(String::as_str)
         .filter(|arn| arn.starts_with("arn:") && arn.contains(&own))
         .collect();
+    wanted.retain(|arn| asked.insert(arn.to_string()));
     let policies = ctx.for_each_parallel(wanted.into_iter().collect(), |ctx, arn| {
         let iam = |operation: &str| call("iam", operation, account, None).arg("--policy-arn", arn);
         let live = object(ctx, iam("get-policy"), "Policy")?;
@@ -629,4 +684,233 @@ fn oidc_providers(ctx: &Ctx, account: &str) -> Vec<OidcProvider> {
         });
     }
     providers
+}
+
+/// Whether `trust` lets the service account `karpenter`, in any one
+/// namespace, in through the OIDC provider with this ARN.
+fn trusts_karpenter(trust: &Value, provider: &str, issuer: &str) -> bool {
+    let subject = format!("{issuer}:sub");
+    any_of(&trust["Statement"]).any(|statement| {
+        let federated = any_of(&statement["Principal"]["Federated"]).any(|principal| principal == provider);
+        let tests = ["StringEquals", "StringLike"].map(|test| &statement["Condition"][test][&subject]);
+        let accounts = tests.into_iter().flat_map(any_of).filter_map(Value::as_str);
+        let karpenter = |account: &str| account.starts_with("system:serviceaccount:") && account.ends_with(":karpenter");
+        statement["Effect"] == "Allow" && federated && accounts.into_iter().any(karpenter)
+    })
+}
+
+/// What a field of a policy document holds: IAM answers a list of one as
+/// either the list or its item.
+fn any_of(value: &Value) -> impl Iterator<Item = &Value> {
+    match value {
+        Value::Null => &[],
+        Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    }
+    .iter()
+}
+
+/// Finds the roles that the service account `karpenter` of each cluster
+/// gets, through the cluster's OIDC provider or a pod identity association,
+/// and the role of EC2 Spot for the clusters that have one.
+fn karpenter_roles(ctx: &Ctx, account: &str, clusters: &mut [Cluster]) {
+    // With their trust policies. A failed read is noted.
+    let roles = list(ctx, call("iam", "list-roles", account, None), "Roles").unwrap_or_default();
+    let spot = roles.iter().filter_map(|role| some_text(role, "Arn")).find(|arn| arn.ends_with(SPOT_ROLE));
+    for cluster in clusters {
+        let issuer = cluster.oidc_issuer.trim_start_matches("https://");
+        let provider = format!("arn:aws:iam::{account}:oidc-provider/{issuer}");
+        let trusted = roles
+            .iter()
+            .filter(|role| !issuer.is_empty() && trusts_karpenter(&role["AssumeRolePolicyDocument"], &provider, issuer))
+            .filter_map(|role| some_text(role, "Arn"));
+        let associated = cluster
+            .pod_identities
+            .iter()
+            .filter(|association| association.service_account == "karpenter" && !association.role_arn.is_empty())
+            .map(|association| association.role_arn.clone());
+        let arns: BTreeSet<String> = trusted.chain(associated).collect();
+        cluster.karpenter = Karpenter {
+            spot_role_arn: spot.clone().filter(|_| !arns.is_empty()),
+            role_arns: arns.into_iter().collect(),
+            ..Karpenter::default()
+        };
+    }
+}
+
+/// ARNs of the queues (`sqs`) or roles (`iam`) on which a policy of
+/// Karpenter's roles, inline or of the account's own, allows `action`. Only a
+/// whole ARN counts: a pattern says nothing about which one is Karpenter's.
+fn allowed_on(karpenter: &Karpenter, roles: &[Role], policies: &[Policy], service: &str, action: &str) -> Vec<String> {
+    let kind = if service == "iam" { "role/" } else { "" };
+    let allows = |allowed: &Value| {
+        let allowed = allowed.as_str().unwrap_or_default().to_ascii_lowercase();
+        allowed == "*" || allowed.strip_prefix(service).is_some_and(|rest| rest == ":*" || rest.strip_prefix(':') == Some(action))
+    };
+    let named = |arn: &str| {
+        let parts: Vec<&str> = arn.splitn(6, ':').collect();
+        matches!(parts[..], ["arn", _, of, _, _, resource] if of == service && resource.starts_with(kind)) && !arn.contains(['*', '?'])
+    };
+    let roles = roles.iter().filter(|role| karpenter.role_arns.contains(&role.arn));
+    let documents = roles.flat_map(|role| {
+        let inline = role.inline_policies.iter().flatten().map(|policy| &policy.document);
+        let attached = policies.iter().filter(|policy| role.attached_policies.iter().flatten().any(|arn| *arn == policy.arn));
+        inline.chain(attached.filter_map(|policy| policy.document.as_ref()))
+    });
+    let arns: BTreeSet<&str> = documents
+        .flat_map(|document| any_of(&document["Statement"]))
+        .filter(|statement| statement["Effect"] == "Allow" && any_of(&statement["Action"]).any(allows))
+        .flat_map(|statement| any_of(&statement["Resource"]))
+        .filter_map(Value::as_str)
+        .filter(|arn| named(arn))
+        .collect();
+    arns.into_iter().map(str::to_string).collect()
+}
+
+/// `(region, queue ARN, queue name)` of each queue of Karpenter that is in the
+/// account and region of its cluster. Karpenter reads no other.
+fn own_queues<'c>(account: &str, clusters: &'c [Cluster]) -> BTreeSet<(&'c str, &'c str, &'c str)> {
+    let of_cluster = |cluster: &'c Cluster| {
+        let prefix = format!(":sqs:{}:{account}:", cluster.region);
+        let arns = cluster.karpenter.queue_arns.iter();
+        arns.filter_map(move |arn| Some((cluster.region.as_str(), arn.as_str(), arn.split_once(&prefix)?.1)))
+    };
+    clusters.iter().flat_map(of_cluster).collect()
+}
+
+/// The attributes of a queue the provider has a parameter for, and its name
+/// for each (`queueAttributeMap`, `internal/service/sqs/queue.go:178` of
+/// upbound/terraform-provider-aws at 582d6d5ef287). SQS answers numbers and
+/// booleans as text too.
+const QUEUE_ATTRIBUTES: [(&str, &str); 15] = [
+    ("ContentBasedDeduplication", "contentBasedDeduplication"),
+    ("DeduplicationScope", "deduplicationScope"),
+    ("DelaySeconds", "delaySeconds"),
+    ("FifoQueue", "fifoQueue"),
+    ("FifoThroughputLimit", "fifoThroughputLimit"),
+    ("KmsDataKeyReusePeriodSeconds", "kmsDataKeyReusePeriodSeconds"),
+    ("KmsMasterKeyId", "kmsMasterKeyId"),
+    ("MaximumMessageSize", "maxMessageSize"),
+    ("MessageRetentionPeriod", "messageRetentionSeconds"),
+    ("Policy", "policy"),
+    ("ReceiveMessageWaitTimeSeconds", "receiveWaitTimeSeconds"),
+    ("RedriveAllowPolicy", "redriveAllowPolicy"),
+    ("RedrivePolicy", "redrivePolicy"),
+    ("SqsManagedSseEnabled", "sqsManagedSseEnabled"),
+    ("VisibilityTimeout", "visibilityTimeoutSeconds"),
+];
+
+/// Karpenter's queues: their settings and tags. Never a message.
+fn queues(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Result<Queue, Missing>> {
+    ctx.for_each_parallel(own_queues(account, clusters).into_iter().collect(), |ctx, (region, arn, name)| {
+        let sqs = |operation: &str| call("sqs", operation, account, Some(region));
+        // The provider knows a queue by its URL.
+        let get = sqs("get-queue-url").arg("--queue-name", name);
+        let url = match ctx.try_read(&get) {
+            Ok(answer) => some_text(&answer, "QueueUrl"),
+            Err(error) => return Err(missing(ctx, &get, &error, arn)),
+        };
+        let Some(url) = url else {
+            unexpected(ctx, &get, "QueueUrl");
+            return Err(Missing::Unread);
+        };
+        let of_queue = |operation: &str| sqs(operation).arg("--queue-url", &url);
+        let answered = object(ctx, of_queue("get-queue-attributes").arg("--attribute-names", "All"), "Attributes");
+        let json = |attribute: &str| -> Option<Value> {
+            serde_json::from_str(answered.as_ref()?[attribute].as_str()?).ok()
+        };
+        // `alias/aws/sqs` is the key AWS manages. An alias of the account's
+        // own is left as it is: the queue states it, and which key it is for
+        // is not read.
+        let key = answered.as_ref().and_then(|attributes| some_text(attributes, "KmsMasterKeyId"));
+        let key_arn = key.filter(|key| !key.contains("alias/")).map(|key| {
+            if key.starts_with("arn:") { key } else { format!("arn:aws:kms:{region}:{account}:key/{key}") }
+        });
+        Ok(Queue {
+            account: account.to_string(),
+            region: region.to_string(),
+            name: name.to_string(),
+            arn: arn.to_string(),
+            policy: json("Policy").filter(Value::is_object),
+            key_arn,
+            dead_letter_arn: json("RedrivePolicy").and_then(|redrive| some_text(&redrive, "deadLetterTargetArn")),
+            settings: answered.as_ref().map(|attributes| {
+                let known = QUEUE_ATTRIBUTES.into_iter().filter_map(|(attribute, field)| {
+                    let text = attributes[attribute].as_str()?;
+                    let value = serde_json::from_str(text).ok().filter(|value: &Value| value.is_boolean() || value.is_i64());
+                    Some((field.to_string(), value.unwrap_or_else(|| json!(text))))
+                });
+                Value::Object(known.collect())
+            }),
+            // A queue without tags is answered without the key.
+            tags: ctx.read(of_queue("list-queue-tags")).map(|answer| string_map(&answer["Tags"])),
+            url,
+        })
+    })
+}
+
+/// The EventBridge rules that send to Karpenter's queues, each once.
+fn rules(ctx: &Ctx, account: &str, clusters: &[Cluster]) -> Vec<Rule> {
+    let events = |operation: &str, region: &str| call("events", operation, account, Some(region));
+    let listed = ctx.for_each_parallel(own_queues(account, clusters).into_iter().collect(), |ctx, (region, queue, _)| {
+        let list = events("list-rule-names-by-target", region).arg("--target-arn", queue);
+        let names = names(ctx, list, "RuleNames").unwrap_or_default();
+        names.into_iter().map(|name| (region, name, queue.to_string())).collect::<Vec<_>>()
+    });
+    let mut senders: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    for (region, name, queue) in listed.into_iter().flatten() {
+        senders.entry((region, name)).or_default().push(queue);
+    }
+    ctx.for_each_parallel(senders.into_iter().collect(), |ctx, ((region, name), queue_arns)| {
+        let live = ctx.read(events("describe-rule", region).arg("--name", &name)).unwrap_or_default();
+        let arn = some_text(&live, "Arn").unwrap_or_else(|| format!("arn:aws:events:{region}:{account}:rule/{name}"));
+        let targets = list(ctx, events("list-targets-by-rule", region).arg("--rule", &name), "Targets");
+        let tags = list(ctx, events("list-tags-for-resource", region).arg("--resource-arn", &arn), "Tags");
+        Rule {
+            account: account.to_string(),
+            region: region.to_string(),
+            description: some_text(&live, "Description"),
+            event_pattern: some_text(&live, "EventPattern"),
+            schedule_expression: some_text(&live, "ScheduleExpression"),
+            role_arn: some_text(&live, "RoleArn"),
+            state: text(&live, "State"),
+            targets: targets.map(|targets| targets.iter().map(target).collect()),
+            tags: tags.map(|tags| tag_list(&Value::Array(tags))),
+            name,
+            arn,
+            queue_arns,
+        }
+    })
+}
+
+/// A target as the provider holds it (`internal/service/events/target.go` of
+/// upbound/terraform-provider-aws at 582d6d5ef287, `resourceTargetFlatten`).
+/// The settings only a target of another service can have are left out: the
+/// ones here are of a rule that sends to a queue, and a target of the same
+/// rule that is something else is named and not imported.
+fn target(live: &Value) -> Target {
+    let mut settings = Map::new();
+    let mut set = |field: &str, value: Option<Value>| {
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            settings.insert(field.to_string(), value);
+        }
+    };
+    for (answered, field) in [("Input", "input"), ("InputPath", "inputPath"), ("RoleArn", "roleArn")] {
+        set(field, some_text(live, answered).map(Value::from));
+    }
+    for (answered, field, names) in [
+        ("DeadLetterConfig", "deadLetterConfig", &[("Arn", "arn")][..]),
+        ("InputTransformer", "inputTransformer", &[("InputPathsMap", "inputPaths"), ("InputTemplate", "inputTemplate")]),
+        (
+            "RetryPolicy",
+            "retryPolicy",
+            &[("MaximumEventAgeInSeconds", "maximumEventAgeInSeconds"), ("MaximumRetryAttempts", "maximumRetryAttempts")],
+        ),
+        ("SqsParameters", "sqsTarget", &[("MessageGroupId", "messageGroupId")]),
+    ] {
+        let block = &live[answered];
+        let known = names.iter().filter(|(from, _)| !block[*from].is_null());
+        set(field, block.is_object().then(|| known.map(|(from, to)| (to.to_string(), block[*from].clone())).collect()));
+    }
+    Target { id: text(live, "Id"), arn: text(live, "Arn"), settings: Value::Object(settings) }
 }

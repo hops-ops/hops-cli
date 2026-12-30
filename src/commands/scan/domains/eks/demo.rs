@@ -37,6 +37,7 @@ pub(super) struct Parts {
     /// Each access entry with its associated access policies.
     pub entries: Vec<(Value, Vec<Value>)>,
     pub associations: Vec<Value>,
+    pub profiles: Vec<Value>,
 }
 
 /// Writes answers into a `MemoryAws` with the calls `collect` makes.
@@ -44,6 +45,10 @@ pub(super) struct Fake<'a> {
     aws: &'a mut MemoryAws,
     clusters: BTreeMap<(String, String), Vec<String>>,
     providers: BTreeMap<String, Vec<Value>>,
+    /// Account -> role name -> role, as `list-roles` returns it.
+    roles: BTreeMap<String, BTreeMap<String, Value>>,
+    /// `(account, region, queue ARN)` -> the rules that send to it.
+    senders: BTreeMap<(String, String, String), Vec<String>>,
 }
 
 impl<'a> Fake<'a> {
@@ -52,6 +57,8 @@ impl<'a> Fake<'a> {
             aws,
             clusters: BTreeMap::new(),
             providers: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            senders: BTreeMap::new(),
         }
     }
 
@@ -151,6 +158,84 @@ impl<'a> Fake<'a> {
             of_cluster("list-pod-identity-associations"),
             json!({ "associations": summaries }),
         );
+
+        self.aws.answer(
+            of_cluster("list-fargate-profiles"),
+            json!({ "fargateProfileNames": names(&parts.profiles, "fargateProfileName") }),
+        );
+        for mut profile in parts.profiles {
+            let profile_name = profile["fargateProfileName"].as_str().unwrap_or_default().to_string();
+            profile["clusterName"] = json!(name);
+            profile["fargateProfileArn"] =
+                json!(format!("arn:aws:eks:{region}:{account}:fargateprofile/{name}/{profile_name}/7ec9d2f4-demo"));
+            self.aws.answer(
+                of_cluster("describe-fargate-profile").arg("--fargate-profile-name", &profile_name),
+                json!({ "fargateProfile": profile }),
+            );
+        }
+    }
+
+    /// An SQS queue. `attributes` are merged into those of a queue with SQS's
+    /// defaults, and `tags` is an object. Returns its ARN.
+    pub(super) fn queue(&mut self, (account, region, name): (&str, &str, &str), attributes: Value, tags: Value) -> String {
+        let url = format!("https://sqs.{region}.amazonaws.com/{account}/{name}");
+        let arn = format!("arn:aws:sqs:{region}:{account}:{name}");
+        let sqs = |operation: &str| call("sqs", operation, account, Some(region));
+        let mut answered = json!({
+            "QueueArn": arn,
+            "ApproximateNumberOfMessages": "0",
+            "ApproximateNumberOfMessagesNotVisible": "0",
+            "ApproximateNumberOfMessagesDelayed": "0",
+            "CreatedTimestamp": "1747818744",
+            "LastModifiedTimestamp": "1747818811",
+            "VisibilityTimeout": "30",
+            "MaximumMessageSize": "262144",
+            "MessageRetentionPeriod": "345600",
+            "DelaySeconds": "0",
+            "ReceiveMessageWaitTimeSeconds": "0",
+            "SqsManagedSseEnabled": "true",
+        });
+        if let (Some(answered), Some(attributes)) = (answered.as_object_mut(), attributes.as_object()) {
+            answered.extend(attributes.clone());
+        }
+        self.aws.answer(sqs("get-queue-url").arg("--queue-name", name), json!({ "QueueUrl": url }));
+        self.aws.answer(
+            sqs("get-queue-attributes").arg("--queue-url", &url).arg("--attribute-names", "All"),
+            json!({ "Attributes": answered }),
+        );
+        // The CLI prints nothing for a queue without tags.
+        let tags = if tags == json!({}) { json!({}) } else { json!({ "Tags": tags }) };
+        self.aws.answer(sqs("list-queue-tags").arg("--queue-url", &url), tags);
+        self.senders.entry((account.to_string(), region.to_string(), arn.clone())).or_default();
+        arn
+    }
+
+    /// A rule on the default event bus. `extra` is merged into what
+    /// `describe-rule` returns; each target is as `list-targets-by-rule` does.
+    pub(super) fn rule(
+        &mut self,
+        (account, region, name): (&str, &str, &str),
+        extra: Value,
+        targets: Vec<Value>,
+        tags: &[(String, String)],
+    ) -> String {
+        let arn = format!("arn:aws:events:{region}:{account}:rule/{name}");
+        let events = |operation: &str| call("events", operation, account, Some(region));
+        let mut rule = json!({ "Name": name, "Arn": arn, "State": "ENABLED", "EventBusName": "default", "CreatedBy": account });
+        if let (Some(rule), Some(extra)) = (rule.as_object_mut(), extra.as_object()) {
+            rule.extend(extra.clone());
+        }
+        self.aws.answer(events("describe-rule").arg("--name", name), rule);
+        for target in &targets {
+            let to = target["Arn"].as_str().unwrap_or_default().to_string();
+            let senders = self.senders.entry((account.to_string(), region.to_string(), to)).or_default();
+            if !senders.iter().any(|sender| sender == name) {
+                senders.push(name.to_string());
+            }
+        }
+        self.aws.answer(events("list-targets-by-rule").arg("--rule", name), json!({ "Targets": targets }));
+        self.aws.answer(events("list-tags-for-resource").arg("--resource-arn", &arn), json!({ "Tags": tag_list(tags) }));
+        arn
     }
 
     /// A role with `trust` as its trust policy. `extra` is merged into the
@@ -171,6 +256,11 @@ impl<'a> Fake<'a> {
             role.extend(extra.clone());
         }
         self.aws.answer(iam("get-role"), json!({ "Role": role }));
+        // `list-roles` leaves these out.
+        if let Some(role) = role.as_object_mut() {
+            role.retain(|key, _| key != "Tags" && key != "PermissionsBoundary");
+        }
+        self.roles.entry(account.to_string()).or_default().insert(name.to_string(), role);
         let attached: Vec<Value> = attached
             .iter()
             .map(|arn| json!({ "PolicyName": arn.rsplit('/').next(), "PolicyArn": arn }))
@@ -353,6 +443,11 @@ impl<'a> Fake<'a> {
     /// "no clusters here" is an answer and not a failed read.
     pub(super) fn finish(mut self, accounts: &[&str], regions: &[&str]) {
         for account in accounts {
+            // The roles are listed only where there is a cluster.
+            if self.clusters.keys().any(|(of_cluster, _)| of_cluster == account) {
+                let roles: Vec<Value> = self.roles.remove(*account).unwrap_or_default().into_values().collect();
+                self.aws.answer(call("iam", "list-roles", account, None), json!({ "Roles": roles }));
+            }
             for region in regions {
                 let names = self
                     .clusters
@@ -367,6 +462,12 @@ impl<'a> Fake<'a> {
             self.aws.answer(
                 call("iam", "list-open-id-connect-providers", account, None),
                 json!({ "OpenIDConnectProviderList": providers }),
+            );
+        }
+        for ((account, region, arn), rules) in self.senders {
+            self.aws.answer(
+                call("events", "list-rule-names-by-target", &account, Some(&region)).arg("--target-arn", &arn),
+                json!({ "RuleNames": rules }),
             );
         }
     }
@@ -564,6 +665,8 @@ pub(super) fn entry(principal: &str, entry_type: &str, groups: &[&str], policies
         "tags": {},
         "username": if entry_type == "STANDARD" {
             format!("{}/{{{{SessionName}}}}", principal.replace(":iam:", ":sts:").replace(":role/", ":assumed-role/"))
+        } else if entry_type == "FARGATE_LINUX" {
+            "system:node:{{SessionName}}".to_string()
         } else {
             format!("system:node:{{{{EC2PrivateDNSName}}}}/{user}")
         },
@@ -580,6 +683,123 @@ pub(super) fn entry(principal: &str, entry_type: &str, groups: &[&str], policies
         })
         .collect();
     (entry, policies)
+}
+
+/// A Fargate profile as `describe-fargate-profile` returns it, for the pods
+/// of each `(namespace, labels)`.
+pub(super) fn profile(name: &str, role_arn: &str, subnets: &[&str], selectors: &[(&str, Value)]) -> Value {
+    let selectors: Vec<Value> = selectors
+        .iter()
+        .map(|(namespace, labels)| match labels {
+            Value::Null => json!({ "namespace": namespace }),
+            labels => json!({ "namespace": namespace, "labels": labels }),
+        })
+        .collect();
+    json!({
+        "fargateProfileName": name,
+        "createdAt": "2025-05-21T09:31:40.870000+00:00",
+        "podExecutionRoleArn": role_arn,
+        "subnets": subnets,
+        "selectors": selectors,
+        "status": "ACTIVE",
+        "tags": {},
+        "health": { "issues": [] },
+    })
+}
+
+/// Trust policy of a role the pods of a Fargate profile run as.
+pub(super) fn fargate_trust(account: &str, region: &str, cluster: &str) -> Value {
+    let mut document = trust("eks-fargate-pods.amazonaws.com", json!("sts:AssumeRole"));
+    document["Statement"][0]["Condition"] =
+        json!({ "ArnLike": { "aws:SourceArn": format!("arn:aws:eks:{region}:{account}:fargateprofile/{cluster}/*") } });
+    document
+}
+
+/// The event pattern of a rule for one type of event, as EventBridge returns
+/// it: the text it was given.
+pub(super) fn pattern(source: &str, event: &str) -> Value {
+    json!({ "EventPattern": format!("{{\"source\":[\"{source}\"],\"detail-type\":[\"{event}\"]}}") })
+}
+
+/// The target `id` of a rule that sends its events to `arn` as they are.
+pub(super) fn to(id: &str, arn: &str) -> Value {
+    json!({ "Id": id, "Arn": arn })
+}
+
+/// The policy of an interruption queue, as SQS returns it: as text.
+pub(super) fn queue_policy(arn: &str) -> Value {
+    let policy = json!({
+        "Version": "2008-10-17",
+        "Id": "EC2InterruptionPolicy",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": { "Service": ["events.amazonaws.com", "sqs.amazonaws.com"] },
+                "Action": "sqs:SendMessage",
+                "Resource": arn,
+            },
+            {
+                "Sid": "DenyHTTP",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "sqs:*",
+                "Resource": arn,
+                "Condition": { "Bool": { "aws:SecureTransport": "false" } },
+            },
+        ],
+    });
+    json!(policy.to_string())
+}
+
+/// What Karpenter's controller may do: the part that says which cluster,
+/// which queue and which role for its nodes are its own.
+pub(super) fn karpenter_policy((account, region, cluster): (&str, &str, &str), queue_arn: &str, node_role: &str) -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowRegionalReadActions",
+                "Effect": "Allow",
+                "Action": ["ec2:DescribeInstances", "ec2:DescribeInstanceTypes", "ec2:DescribeSubnets", "ec2:DescribeSpotPriceHistory"],
+                "Resource": "*",
+            },
+            {
+                "Sid": "AllowScopedInstanceTermination",
+                "Effect": "Allow",
+                "Action": ["ec2:TerminateInstances", "ec2:DeleteLaunchTemplate"],
+                "Resource": [format!("arn:aws:ec2:{region}:*:instance/*"), format!("arn:aws:ec2:{region}:*:launch-template/*")],
+                "Condition": { "StringEquals": { format!("aws:ResourceTag/kubernetes.io/cluster/{cluster}"): "owned" } },
+            },
+            {
+                "Sid": "AllowInterruptionQueueActions",
+                "Effect": "Allow",
+                "Action": ["sqs:DeleteMessage", "sqs:GetQueueUrl", "sqs:ReceiveMessage"],
+                "Resource": queue_arn,
+            },
+            {
+                "Sid": "AllowAPIServerEndpointDiscovery",
+                "Effect": "Allow",
+                "Action": "eks:DescribeCluster",
+                "Resource": format!("arn:aws:eks:{region}:{account}:cluster/{cluster}"),
+            },
+            {
+                "Sid": "AllowPassingInstanceRole",
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": node_role,
+                "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } },
+            },
+        ],
+    })
+}
+
+/// The role AWS makes in an account that asks for EC2 Spot instances.
+pub(super) fn spot_role(fake: &mut Fake, account: &str) {
+    let mut role = role_at(account, "/aws-service-role/spot.amazonaws.com/", "AWSServiceRoleForEC2Spot");
+    role["Description"] = json!("Default EC2 Spot Service Linked Role");
+    let policy = aws_policy("aws-service-role/AWSEC2SpotServiceRolePolicy");
+    let trust = trust("spot.amazonaws.com", json!("sts:AssumeRole"));
+    fake.role(account, "AWSServiceRoleForEC2Spot", trust, &[policy], role);
 }
 
 pub(super) fn association(id: &str, namespace: &str, service_account: &str, role_arn: &str) -> Value {
@@ -804,7 +1024,9 @@ fn edge_auto(fake: &mut Fake) {
 /// Data Prod, us-east-1: an IPv6 cluster nobody made with Hops, whose node
 /// role has a CNI policy of the account's own; a node group whose capacity
 /// type, taint and release version the `EKSNodeGroup` spec cannot carry, and
-/// one with remote access on a role of its own.
+/// one with remote access on a role of its own. A Fargate profile named
+/// `bootstrap`, as Hops names one, and one whose role is its own and has a
+/// permissions boundary.
 #[cfg(test)]
 fn edge_standard(fake: &mut Fake) {
     let (account, region, name) = ("777777777777", "us-east-1", "edge");
@@ -857,6 +1079,14 @@ fn edge_standard(fake: &mut Fake) {
         remote_nodes,
     );
 
+    let audit_role = format!("arn:aws:iam::{account}:role/pods/edge-audit-pods");
+    let pod_policy = [aws_policy("AmazonEKSFargatePodExecutionRolePolicy"), aws_policy("CloudWatchLogsFullAccess")];
+    let mut audit_pods = role_at(account, "/pods/", "edge-audit-pods");
+    audit_pods["PermissionsBoundary"] = boundary(account);
+    audit_pods["MaxSessionDuration"] = json!(7200);
+    fake.role(account, "edge-audit-pods", fargate_trust(account, region, name), &pod_policy, audit_pods);
+    fake.role(account, "edge-fargate", fargate_trust(account, region, name), &pod_policy[..1], json!({}));
+
     let mut gpu = nodegroup("GPU_Block", &node_role, "CAPACITY_BLOCK");
     gpu["instanceTypes"] = json!(["p5.48xlarge"]);
     gpu["amiType"] = json!("AL2023_x86_64_NVIDIA");
@@ -876,6 +1106,10 @@ fn edge_standard(fake: &mut Fake) {
         Parts {
             nodegroups: vec![gpu, remote],
             addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2")],
+            profiles: vec![
+                profile("bootstrap", &role_arn(account, "edge-fargate"), &["subnet-0edge0000000fa7ea"], &[("kube-system", Value::Null)]),
+                profile("Audit", &audit_role, &["subnet-0edge0000000fa7ea"], &[("audit", json!({ "seal": "true" })), ("trail", Value::Null)]),
+            ],
             entries: vec![
                 entry(&node_role, "EC2_LINUX", &[], &[]),
                 entry(&remote_role, "EC2_LINUX", &[], &[]),
@@ -890,7 +1124,9 @@ fn edge_standard(fake: &mut Fake) {
 /// `EKSCluster` attaches. It is the cluster's node role, without an access
 /// entry. A second node group has a role that lacks one. Its EBS CSI driver
 /// gets its role by pod identity, without an OIDC provider; and it encrypts
-/// with the key `archive` uses too.
+/// with the key `archive` uses too. So does Karpenter, whose queue has every
+/// setting other than Hops makes it, no policy, and one rule: switched off,
+/// on a schedule too, and with a target that rewrites what it sends.
 #[cfg(test)]
 fn edge_config_map(fake: &mut Fake) {
     let (account, region, name) = ("131313131313", "eu-west-1", "billing");
@@ -913,6 +1149,46 @@ fn edge_config_map(fake: &mut Fake) {
     fake.role(account, "billing-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
     fake.role(account, "billing-nodes", node_trust(), &policies, role_at(account, "/nodes/", "billing-nodes"));
     fake.role(account, "billing-batch", node_trust(), &policies[..2], json!({}));
+
+    let failed = format!("arn:aws:sqs:{region}:{account}:billing-failed");
+    let key = shared_key(fake);
+    let queue_arn = fake.queue(
+        (account, region, "billing-interruptions.fifo"),
+        json!({
+            "FifoQueue": "true",
+            "ContentBasedDeduplication": "true",
+            "DeduplicationScope": "queue",
+            "FifoThroughputLimit": "perQueue",
+            "DelaySeconds": "5",
+            "ReceiveMessageWaitTimeSeconds": "20",
+            "VisibilityTimeout": "60",
+            "MaximumMessageSize": "65536",
+            "MessageRetentionPeriod": "3600",
+            "SqsManagedSseEnabled": "false",
+            "KmsMasterKeyId": key,
+            "KmsDataKeyReusePeriodSeconds": "600",
+            "RedrivePolicy": json!({ "deadLetterTargetArn": failed, "maxReceiveCount": 4 }).to_string(),
+        }),
+        json!({}),
+    );
+    let mut nightly = pattern("aws.ec2", "EC2 Spot Instance Interruption Warning");
+    nightly["Description"] = json!("Off: see BILL-204");
+    nightly["ScheduleExpression"] = json!("rate(1 day)");
+    nightly["RoleArn"] = json!(role_arn(account, "billing-events"));
+    nightly["State"] = json!("DISABLED");
+    let mut target = to("queue", &queue_arn);
+    target["InputTransformer"] = json!({ "InputPathsMap": { "id": "$.detail.instance-id" }, "InputTemplate": "{\"instance\": <id>}" });
+    target["RetryPolicy"] = json!({ "MaximumRetryAttempts": 2, "MaximumEventAgeInSeconds": 3600 });
+    target["DeadLetterConfig"] = json!({ "Arn": failed });
+    target["SqsParameters"] = json!({ "MessageGroupId": "interruptions" });
+    let log = to("log", &format!("arn:aws:logs:{region}:{account}:log-group:/aws/events/billing"));
+    fake.rule((account, region, "2024"), nightly, vec![log, target], &[("owner".to_string(), "billing".to_string())]);
+    fake.role(account, "billing-karpenter", pod_identity_trust(), &[], json!({}));
+    // It starts its nodes with the role of the node group `main`.
+    let controller = karpenter_policy((account, region, name), &queue_arn, &format!("arn:aws:iam::{account}:role/nodes/billing-nodes"));
+    fake.inline_policy(account, "billing-karpenter", "controller", controller);
+    fake.role(account, "billing-events", trust("events.amazonaws.com", json!("sts:AssumeRole")), &[], json!({}));
+    let karpenter = association("a-0billing1karpent", "karpenter", "karpenter", &role_arn(account, "billing-karpenter"));
     fake.cluster(
         account,
         region,
@@ -923,7 +1199,7 @@ fn edge_config_map(fake: &mut Fake) {
                 nodegroup("main", &format!("arn:aws:iam::{account}:role/nodes/billing-nodes"), "ON_DEMAND"),
             ],
             addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2"), ebs_csi],
-            associations: vec![driver],
+            associations: vec![driver, karpenter],
             ..Parts::default()
         },
     );
@@ -1287,6 +1563,7 @@ fn data(fake: &mut Fake) {
                 ),
             ],
             associations: vec![observability, cni_pods],
+            ..Parts::default()
         },
     );
 }
@@ -1357,7 +1634,9 @@ pub(super) fn role_at(account: &str, path: &str, name: &str) -> Value {
 /// and the EBS CSI driver's role and policy under the IAM path `/platform/`.
 /// It fits: every resource EKSCluster renders exists. One of its node groups
 /// was added later through an EKSNodeGroup; the other uses a launch template,
-/// which its import refers to by id.
+/// which its import refers to by id. Two Fargate profiles share a role: one
+/// for whole namespaces, one for pods with a label, each in subnets of its
+/// own.
 fn dev(fake: &mut Fake) {
     let (account, region, name) = ("999999999999", "eu-west-1", "dev");
     let stack = |stack: &str| ("aws:cloudformation:stack-name".to_string(), stack.to_string());
@@ -1462,6 +1741,31 @@ fn dev(fake: &mut Fake) {
     let mut ebs_csi = addon("aws-ebs-csi-driver", "v1.41.0-eksbuild.1");
     ebs_csi["serviceAccountRoleArn"] = json!(csi_role);
 
+    let pods_role = role_arn(account, "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX");
+    let mut pods = role_tags(&[stack("eksctl-dev-fargate")]);
+    pods["Description"] = json!("Fargate pods of dev");
+    fake.role(
+        account,
+        "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX",
+        fargate_trust(account, region, name),
+        &[aws_policy("AmazonEKSFargatePodExecutionRolePolicy")],
+        pods,
+    );
+    // Its pods may write their logs.
+    fake.inline_policy(
+        account,
+        "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX",
+        "logs",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{ "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "*" }],
+        }),
+    );
+    let private = ["subnet-0dev00000000fa7ea", "subnet-0dev00000000fa7eb"];
+    let mut default = profile("fp-default", &pods_role, &private, &[("default", Value::Null), ("preview-*", Value::Null)]);
+    default["tags"] = tag_map(&[("alpha.eksctl.io/cluster-name".to_string(), name.to_string())]);
+    let batch = profile("fp_batch", &pods_role, &private[..1], &[("jobs", json!({ "compute": "fargate", "tier": "batch" }))]);
+
     fake.cluster(
         account,
         region,
@@ -1477,7 +1781,10 @@ fn dev(fake: &mut Fake) {
             entries: vec![
                 entry(&old_role, "EC2_LINUX", &[], &[]),
                 entry(&hops_role, "EC2_LINUX", &[], &[]),
+                // EKS made it with the first profile.
+                entry(&pods_role, "FARGATE_LINUX", &[], &[]),
             ],
+            profiles: vec![default, batch],
             ..Parts::default()
         },
     );
@@ -1520,12 +1827,15 @@ fn legacy(fake: &mut Fake) {
 
 /// Shared Services, us-east-1: a standard cluster as eksctl makes it today.
 /// Its node roles pull images with `AmazonEC2ContainerRegistryReadOnly`,
-/// which is not the policy EKSCluster attaches, so neither is the cluster's:
+/// which is not the policy EKSCluster attaches, so none is the cluster's:
 /// the node group imports the one it uses, and nothing can import that of the
-/// self-managed runners. The CNI plugin and the EBS CSI driver have roles of
+/// self-managed runners or that of Karpenter's nodes. The CNI plugin and the EBS CSI driver have roles of
 /// their own: the plugin's has a policy of the account's next to AWS's, and
 /// an `IRSA` imports it; the driver's has AWS's only. The KMS key has no
-/// alias. Fits, but for the runners' role, the driver's role and the key.
+/// alias. Karpenter was installed as its guide says: a queue with the
+/// cluster's name, and next to the rules EKSCluster has one for the end of
+/// capacity reservations. Fits, but for the runners' role, the role of
+/// Karpenter's nodes, the driver's role and the key.
 fn tools(fake: &mut Fake) {
     let (account, region, name) = ("555555555555", "us-east-1", "tools");
     let stack = |stack: &str| ("aws:cloudformation:stack-name".to_string(), format!("eksctl-tools-{stack}"));
@@ -1587,6 +1897,41 @@ fn tools(fake: &mut Fake) {
         &[("team".to_string(), "platform".to_string())],
     );
     people(fake, account, "platform-admin");
+
+    let karpenter = |part: &str| vec![("aws:cloudformation:stack-name".to_string(), format!("Karpenter-tools{part}"))];
+    let queue_name = (account, region, name);
+    let queue_arn = format!("arn:aws:sqs:{region}:{account}:{name}");
+    fake.queue(
+        queue_name,
+        json!({ "MessageRetentionPeriod": "300", "Policy": queue_policy(&queue_arn) }),
+        tag_map(&karpenter("")),
+    );
+    for (rule, source, event) in [
+        ("ScheduledChangeRule-Q1W8", "aws.health", "AWS Health Event"),
+        ("SpotInterruptionRule-7RTY", "aws.ec2", "EC2 Spot Instance Interruption Warning"),
+        ("RebalanceRule-3UIO", "aws.ec2", "EC2 Instance Rebalance Recommendation"),
+        ("InstanceStateChangeRule-P5AS", "aws.ec2", "EC2 Instance State-change Notification"),
+        ("CapacityReservationRule-D6FG", "aws.ec2", "EC2 Capacity Reservation Instance Interruption Warning"),
+    ] {
+        let rule = format!("Karpenter-tools-{rule}");
+        let target = to("KarpenterInterruptionQueueTarget", &queue_arn);
+        fake.rule((account, region, &rule), pattern(source, event), vec![target], &karpenter(""));
+    }
+    fake.role(
+        account,
+        "tools-karpenter",
+        irsa_trust(account, &issuer, "kube-system", "karpenter"),
+        &[format!("arn:aws:iam::{account}:policy/KarpenterControllerPolicy-tools")],
+        tagged("iamserviceaccount-kube-system-karpenter"),
+    );
+    fake.policy(
+        account,
+        "KarpenterControllerPolicy-tools",
+        karpenter_policy(queue_name, &queue_arn, &role_arn(account, "KarpenterNodeRole-tools")),
+        &karpenter(""),
+    );
+    fake.role(account, "KarpenterNodeRole-tools", node_trust(), &node_policies, role_tags(&karpenter("")));
+    spot_role(fake, account);
     fake.oidc_provider(
         account,
         &issuer,
@@ -1612,6 +1957,7 @@ fn tools(fake: &mut Fake) {
             entries: vec![
                 entry(&role_arn(account, &node_role), "EC2_LINUX", &[], &[]),
                 entry(&role_arn(account, &runner_role), "EC2_LINUX", &[], &[]),
+                entry(&role_arn(account, "KarpenterNodeRole-tools"), "EC2_LINUX", &[], &[]),
                 entry(
                     &role_arn(account, "platform-admin"),
                     "STANDARD",
@@ -1628,7 +1974,8 @@ fn tools(fake: &mut Fake) {
 /// with a role, which has only policies AWS manages and which an `IRSA` can
 /// then not import. Its node role has an access entry without
 /// `AmazonEKSAutoNodePolicy`, and its secrets are encrypted with a key of
-/// Shared Services. Fits.
+/// Shared Services. Somebody gave it a Fargate profile too, which
+/// AutoEKSCluster has no template for. Fits, but for the profile and its role.
 fn lab(fake: &mut Fake) {
     let (account, region, name) = ("121212121212", "eu-west-1", "lab");
     let node_role = role_arn(account, "lab-auto-nodes");
@@ -1652,12 +1999,17 @@ fn lab(fake: &mut Fake) {
     cloudwatch["configurationValues"] = json!("{\"containerLogs\":{\"enabled\":false}}");
     let mut metrics = addon("metrics-server", "v0.7.2-eksbuild.3");
     metrics["tags"] = json!({ "team": "lab" });
+    let pods_role = role_arn(account, "lab-fargate-pods");
+    let pod_policy = aws_policy("AmazonEKSFargatePodExecutionRolePolicy");
+    fake.role(account, "lab-fargate-pods", fargate_trust(account, region, name), &[pod_policy], json!({}));
+    let experiments = profile("experiments", &pods_role, &["subnet-01ab000000000fa7e"], &[("experiments", Value::Null)]);
     fake.cluster(
         account,
         region,
         cluster,
         Parts {
             addons: vec![cloudwatch, metrics],
+            profiles: vec![experiments],
             entries: vec![
                 entry(&node_role, "EC2", &[], &[]),
                 entry(
