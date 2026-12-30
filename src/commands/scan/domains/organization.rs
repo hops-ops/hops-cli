@@ -15,7 +15,7 @@
 //!   ("Sandbox Area" is `Sandbox-Area`);
 //! - an account: `name` is a key (a Kubernetes name), `forProvider.name` its
 //!   name in AWS, `forProvider.tags` its tags. With no `ou` it sits directly
-//!   under the root;
+//!   under the root. `roleName` only where it has a role of its own (below);
 //! - a delegated administrator: `account` names an account of the
 //!   Foundation, `accountId` any other;
 //! - a policy the organization's owner wrote, of any type enabled on the
@@ -34,6 +34,34 @@
 //!   to attach a policy, which the Foundation does not pass on): a pair is
 //!   never stated twice.
 //!
+//! A unit nested too deep to be written under its path. The Organization
+//! package names a unit `ou-<path, lowercased, "/" as "-">`, and the Usage
+//! that orders its deletion `delete-<unit>-before-<parent>`; a Kubernetes
+//! name holds 253 characters. A unit for which even its id as the last key
+//! gives a longer name is written as if it sat directly under the root:
+//! - its `path` is its id alone, and `forProvider.name` and
+//!   `forProvider.parentId` state what the package would read from a path.
+//!   It lets `forProvider` overwrite both
+//!   (`organization/functions/render/200-organizational-units.yaml.gotmpl:33-36`);
+//! - all else that refers to a unit does so by its path, so by this one: the
+//!   units below it (`<id>/<name>`; the package looks their parent up by
+//!   path and takes the id it observed), `accounts[].ou`,
+//!   `policies[].attachments.organizationalUnits`, and the package's own
+//!   `status.organizationalUnits`. Delegated administrators name accounts,
+//!   never units;
+//! - only such a unit. One that fits under its parent's path stays there;
+//! - the key is the same in every scan: AWS never changes a unit's id.
+//!   Whether it is needed depends on the names above the unit and on the
+//!   Foundation's, so renaming one of those can move the unit to or from its
+//!   own key, as it changes the path of every unit below the renamed one;
+//! - no two units get one path: AWS gives an id once. Should another unit be
+//!   *named* like this one's id, that one keeps the path, and this one is
+//!   written with its name in front of its id;
+//! - to the package the unit is under the root. So its Usage holds back the
+//!   deletion of the Organization, and nothing in the cluster holds back that
+//!   of the unit it is really in. AWS does: it deletes no unit that still
+//!   has one in it.
+//!
 //! What is never written:
 //! - a value the scan did not read. Tags that could not be read are left
 //!   out, never written as `{}`; the package then renders its own tags, and
@@ -44,11 +72,10 @@
 //!   [`PROVIDER_TAGS`] to the provider.
 //!
 //! What does not fit:
-//! - a unit nested so deep, under names so long, that the Organization
-//!   package would give a Kubernetes object a name of more than 253
-//!   characters: it names a unit `ou-<path, lowercased, "/" as "-">`, and
-//!   the Usage that orders its deletion `delete-<unit>-before-<parent>`.
-//!   And everything below such a unit;
+//! - an account AWS lists without an e-mail address, which the package
+//!   requires;
+//! - a unit, when the Foundation's own name is so long that no Usage can be
+//!   named after both, and the accounts in it;
 //! - a policy whose content could not be read (a policy cannot be written
 //!   without it), and with it what it is attached to;
 //! - an attachment the Organization package could not name: it names each
@@ -83,7 +110,22 @@
 //! neither that it trusts the control plane nor that it can change
 //! anything. A scan that was given no role states [`ACCESS_ROLE`]. The scan
 //! asks each member account whether it has the role, and the report notes
-//! the ones that do not. Not stated:
+//! the ones that do not.
+//!
+//! An account can be read another way: through a profile of its own
+//! (`--account-profile`). A profile's name says nothing of a role, but AWS
+//! says who it signs in as (`sts get-caller-identity` in that account). Where
+//! that is a session of a role, the account does not have the role stated for
+//! all, and the role is one a provider config could assume, the scan states
+//! it in `accounts[].roleName`, with its path, which only IAM knows. That is
+//! the same evidence as above, and as weak. In every other case nothing is
+//! stated for the account, and its provider config tries the role stated for
+//! all: when that role is there too, when the scan signed in as a user or
+//! through IAM Identity Center (whose roles let in nobody else), and when IAM
+//! could not be asked. The README names each account for which no role is
+//! known.
+//!
+//! Not stated:
 //! - `memberAccountsProviderConfigs.managementPolicies`, which the package
 //!   sets to `["*"]`: the Foundation has to create these provider configs,
 //!   and that writes to the cluster, not to AWS;
@@ -216,6 +258,11 @@ pub struct Account {
     /// ([`Inventory::assumed_role`]). `None` when that could not be read,
     /// and for an account no import is written for.
     pub access_role: Option<bool>,
+    /// The role to state for this account alone, with its path: the one the
+    /// scan read it through, where it does not have the role stated for all.
+    /// `None` for every other account, and when no such role is known.
+    #[serde(default)]
+    pub own_role: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -306,21 +353,64 @@ fn read_tags(ctx: &Ctx, resource_id: &str) -> Option<Tags> {
     tags
 }
 
-/// Whether `account` has the role `role`. A role is given as its ARN ends,
-/// with its path if it has one; IAM is asked by the name alone.
-fn read_access_role(ctx: &Ctx, account: &str, role: &str) -> Option<bool> {
-    let name = role.rsplit('/').next().unwrap_or(role);
+/// The role called `name` in `account`, as its ARN ends: with its path, if
+/// it has one. `Some(None)` when there is no such role, `None` when that
+/// could not be read.
+fn read_role(ctx: &Ctx, account: &str, name: &str) -> Option<Option<String>> {
     let call = AwsCall::new("iam", "get-role").account(account).arg("--role-name", name);
     match ctx.try_read(&call) {
         // An answer without a role is no answer AWS gives: not known.
-        Ok(answer) => answer["Role"].is_object().then_some(true),
+        Ok(answer) => {
+            let role = &answer["Role"];
+            let (path, name) = (role["Path"].as_str().unwrap_or_default(), role["RoleName"].as_str()?);
+            Some(Some(format!("{path}{name}").trim_start_matches('/').to_string()))
+        }
         // "There is no such role" is an answer, not a failed read.
-        Err(error) if error.code == "NoSuchEntity" => Some(false),
+        Err(error) if error.code == "NoSuchEntity" => Some(None),
         Err(error) => {
             ctx.note_unread(&call, &error);
             None
         }
     }
+}
+
+/// Whether `account` has the role `stated` (given as its ARN ends, with its
+/// path if it has one), and the role to state for this account instead:
+/// `Account::access_role` and `Account::own_role`.
+fn read_way_in(ctx: &Ctx, account: &str, stated: &str) -> (Option<bool>, Option<String>) {
+    let stated = stated.rsplit('/').next().unwrap_or(stated);
+    // Who the scan is in the account: a session of the member role, or
+    // whatever the account's own profile signs in as. Not noted when it
+    // fails: that the account cannot be read, every other read there says.
+    let call = AwsCall::new("sts", "get-caller-identity").account(account);
+    let identity = ctx.try_read(&call).unwrap_or_default();
+    if let Some(other) = identity["Account"].as_str().filter(|other| *other != account) {
+        let error = AwsError::new(
+            "UnexpectedAnswer",
+            format!("the credentials given for account {account} are for account {other}: all that was read as {account}'s is {other}'s"),
+        );
+        ctx.note_unread(&call, &error);
+        return (None, None);
+    }
+    // arn:aws:sts::<account>:assumed-role/<name, without the path>/<session>
+    let session_of = identity["Arn"]
+        .as_str()
+        .and_then(|arn| arn.split_once(":assumed-role/"))
+        .and_then(|(_, session)| session.split('/').next());
+    if session_of == Some(stated) {
+        return (Some(true), None);
+    }
+    let Some(found) = read_role(ctx, account, stated) else {
+        return (None, None);
+    };
+    let own = match session_of {
+        // A role IAM Identity Center made lets in only the people it signs in.
+        Some(name) if found.is_none() => {
+            read_role(ctx, account, name).flatten().filter(|role| !role.starts_with("aws-reserved/"))
+        }
+        _ => None,
+    };
+    (Some(found.is_some()), own)
 }
 
 /// The policies of one type. Each one that is not AWS's own with its
@@ -441,6 +531,7 @@ pub fn collect(ctx: &Ctx) -> Inventory {
                     parent_id: parent_id.clone(),
                     tags: None,
                     access_role: None,
+                    own_role: None,
                 });
             }
             for unit in items(&units, "OrganizationalUnits") {
@@ -474,10 +565,10 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         .collect();
     let member_ids: Vec<String> = members.iter().map(|&index| inventory.accounts[index].id.clone()).collect();
     let role = inventory.assumed_role().to_string();
-    let read = ctx.for_each_parallel(member_ids, |ctx, id| (read_tags(ctx, &id), read_access_role(ctx, &id, &role)));
-    for (index, (tags, access_role)) in members.into_iter().zip(read) {
-        inventory.accounts[index].tags = tags;
-        inventory.accounts[index].access_role = access_role;
+    let read = ctx.for_each_parallel(member_ids, |ctx, id| (read_tags(ctx, &id), read_way_in(ctx, &id, &role)));
+    for (index, (tags, (access_role, own_role))) in members.into_iter().zip(read) {
+        let account = &mut inventory.accounts[index];
+        (account.tags, account.access_role, account.own_role) = (tags, access_role, own_role);
     }
 
     let access = ctx.read(AwsCall::new(
@@ -535,13 +626,32 @@ pub fn member_role_note(org: &Inventory) -> Option<String> {
     })
 }
 
+/// What to tell the owner about the accounts whose provider config assumes
+/// a role of its own. For the report's Notes.
+pub fn own_role_note(org: &Inventory) -> Option<String> {
+    let own: Vec<String> = org
+        .accounts
+        .iter()
+        .filter_map(|account| Some(format!("{} ({}) through `{}`", account.id, account.name, account.own_role.as_ref()?)))
+        .collect();
+    (!own.is_empty()).then(|| {
+        format!(
+            "The scan read {} of the member accounts through a role of the account's own, and found no role named `{}` there: {}. The Foundation names that role in `accounts[].roleName`, so the ProviderConfig it creates for the account assumes it. That the scan could read through it does not show that it trusts the control plane, or that it can change anything.",
+            own.len(),
+            org.assumed_role(),
+            own.join(", ")
+        )
+    })
+}
+
 /// What to tell the owner about the role the generated provider configs
-/// assume, when the scan saw accounts without it. For the report's Notes.
+/// assume, when the scan saw accounts without it and knows of no other
+/// there. For the report's Notes.
 pub fn access_role_note(org: &Inventory) -> Option<String> {
     let without: Vec<String> = org
         .accounts
         .iter()
-        .filter(|account| account.access_role == Some(false))
+        .filter(|account| account.access_role == Some(false) && account.own_role.is_none())
         .map(|account| format!("{} ({})", account.id, account.name))
         .collect();
     (!without.is_empty()).then(|| {
@@ -612,6 +722,11 @@ fn as_key(text: &str) -> String {
 /// ([`longest_object_name`]). Where the key is not the name, the name is
 /// stated in `forProvider.name`.
 ///
+/// A unit with no such key under its parent's path is written as if it sat
+/// directly under the root: its path is its id as a key, alone (or with the
+/// name in front, should that be another unit's). The map then states its
+/// parent. What is below it is written below that path.
+///
 /// Keys are given out to units whose whole path is plain names first, then
 /// nearer the root first, then in id order. So which of two units keeps a
 /// contested key depends on the units alone, and a unit with a plain path
@@ -639,33 +754,31 @@ fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, R
     let mut taken = BTreeSet::new();
     let mut paths: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     for (_, unit) in order {
-        // (the parent's path with its `/`, what this unit is deleted before)
-        let (parent, before) = match paths.get(unit.parent_id.as_str()) {
-            _ if is_root(&unit.parent_id) => (String::new(), organization.to_string()),
-            Some(Ok(parent)) => (format!("{parent}/"), unit_resource_name(parent)),
-            _ => {
-                paths.insert(&unit.id, Err("its parent organizational unit does not fit".to_string()));
-                continue;
-            }
-        };
         let (name, id) = (as_key(&unit.name), as_key(&unit.id));
         let both = if name.is_empty() || id.is_empty() { String::new() } else { format!("{name}-{id}") };
-        let candidates: Vec<String> = [name, both, id]
-            .into_iter()
-            .filter(|key| !key.is_empty())
-            .map(|key| format!("{parent}{key}"))
-            .collect();
-        let length = |path: &String| longest_object_name(&unit_resource_name(path), &before);
+        // (path, what the package deletes the unit before), best first.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some(Ok(parent)) = paths.get(unit.parent_id.as_str()) {
+            let before = unit_resource_name(parent);
+            candidates.extend([&name, &both, &id].map(|key| (format!("{parent}/{key}"), before.clone())));
+        } else if is_root(&unit.parent_id) {
+            candidates.push((name.clone(), organization.to_string()));
+            candidates.push((both.clone(), organization.to_string()));
+        }
+        candidates.extend([id, both].map(|key| (key, organization.to_string())));
+        candidates.retain(|(path, _)| !path.is_empty() && !path.ends_with('/'));
+
+        let length = |(path, before): &(String, String)| longest_object_name(&unit_resource_name(path), before);
         let found = candidates
             .iter()
-            .find(|path| length(path) <= LONGEST_NAME && !taken.contains(&unit_resource_name(path)));
+            .find(|one| length(one) <= LONGEST_NAME && !taken.contains(&unit_resource_name(&one.0)));
         let found = match (found, candidates.iter().map(length).min()) {
-            (Some(path), _) => {
+            (Some((path, _)), _) => {
                 taken.insert(unit_resource_name(path));
                 Ok(path.clone())
             }
             (None, Some(shortest)) if shortest > LONGEST_NAME => Err(format!(
-                "it is nested too deep, under names too long, to be written: even with its id for a key, the Organization package would give a Kubernetes object for it a name of {shortest} characters, and a name holds {LONGEST_NAME}"
+                "the Foundation's name is too long for it: even with its id for a path, the Organization package would give a Kubernetes object for it a name of {shortest} characters, and a name holds {LONGEST_NAME}"
             )),
             (None, _) => Err("every key there is for it gives a resource name another organizational unit already has".to_string()),
         };
@@ -848,6 +961,10 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 if path.rsplit('/').next() != Some(unit.name.as_str()) {
                     for_provider.insert("name".to_string(), json!(unit.name));
                 }
+                // And the root for the parent of a unit with one key for a path.
+                if !path.contains('/') && !is_root(&unit.parent_id) {
+                    for_provider.insert("parentId".to_string(), json!(unit.parent_id));
+                }
                 if let Some(tags) = &unit.tags {
                     for_provider.insert("tags".to_string(), stated_tags(tags));
                 }
@@ -885,6 +1002,9 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                 });
                 if let Some(path) = unit {
                     entry["ou"] = json!(path);
+                }
+                if let Some(role) = &account.own_role {
+                    entry["roleName"] = json!(role);
                 }
                 accounts.push(entry);
                 out.ledger.adopted(resource, &foundation, "spec.accounts");

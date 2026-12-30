@@ -552,6 +552,7 @@ const ACCOUNTS: &[&str] = &[
     "999999999999",
     "121212121212",
     "131313131313",
+    "151515151515",
 ];
 
 const ZONES: &[&str] = &["a", "b", "c"];
@@ -859,10 +860,15 @@ pub fn demo(aws: &mut MemoryAws) {
     site.default_vpc("0a1c0001");
     done.push(site);
 
-    // Legacy App is in an organizational unit the Foundation cannot hold, so
-    // its otherwise tidy VPC has no Foundation account to live under.
+    // Legacy App: tidy, and as good as any other account's.
     let mut site = at("131313131313", "us-east-1");
     site.layout("0a130001", "legacy-app", "10.130.0.0/16", ZONES, NatGateways::Single);
+    done.push(site);
+
+    // Partner Lab is not in the Foundation (see `synth::acme`), so its VPC
+    // has no Foundation account to live under.
+    let mut site = at("151515151515", "us-east-1");
+    site.vpc("0a150001", "partner-lab", "10.150.0.0/16");
     done.push(site);
 
     // Every account and region left has no VPC at all.

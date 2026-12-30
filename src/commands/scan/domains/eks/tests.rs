@@ -154,6 +154,7 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "clusters/dev/eu-west-1/dev.yaml",
             "clusters/dev/eu-west-1/dev/node-groups/general.yaml",
             "clusters/dev/eu-west-1/dev/node-groups/gpu.yaml",
+            "clusters/legacy-app/us-east-1/legacy/node-groups/nodes.yaml",
             "clusters/storefront-prod/us-east-1/storefront.yaml",
             "clusters/storefront-prod/us-east-1/storefront/pod-identities/storefront.checkout.yaml",
         ]
@@ -172,14 +173,14 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.inventory.clusters.len(), 5);
     assert_eq!(run.inventory.roles.len(), 16);
     assert_eq!(run.inventory.policies.len(), 3);
-    // 42 adopted, 11 that do not fit, 2 out of scope: what exists is
+    // 44 adopted, 9 that do not fit, 2 out of scope: what exists is
     // imported as it is, whoever made it, unless importing would create
     // something.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
     assert_eq!(entries.iter().filter(own).count(), 55);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 42);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 44);
     for entry in &run.out.ledger.entries {
         if let Disposition::Misfit { reason } | Disposition::OutOfScope { reason } = &entry.disposition {
             assert!(!reason.is_empty(), "{} has no reason", entry.resource.id);
@@ -675,15 +676,18 @@ fn demo_misfits_say_what_importing_would_create() {
         other => panic!("{kind} {name} should be a misfit, found {other:?}"),
     };
 
-    // An account that is not in the Foundation: nothing in it is reachable.
-    for (kind, name) in [
-        ("eks:cluster", "legacy"),
-        ("eks:nodegroup", "legacy/nodes"),
-        ("eks:addon", "legacy/vpc-cni"),
-        ("iam:role", "eksClusterRole"),
-        ("iam:role", "legacy-nodes"),
-    ] {
-        assert!(misfit(kind, name).contains("not one of the Foundation's accounts"), "{kind} {name}");
+    // A cluster from before access entries: EKSCluster would make one. (A
+    // cluster in an account that is not in the Foundation is in
+    // `a_cluster_outside_the_foundation_is_a_misfit_with_everything_in_it`.)
+    let legacy = misfit("eks:cluster", "legacy");
+    assert!(legacy.contains("its authentication mode is CONFIG_MAP, so it has no access entries"), "{legacy}");
+    for (kind, name) in [("eks:addon", "legacy/vpc-cni"), ("iam:role", "eksClusterRole")] {
+        assert_eq!(misfit(kind, name), "its cluster legacy does not fit EKSCluster", "{kind} {name}");
+    }
+    // Its node group and that one's role fit without it.
+    for (kind, name) in [("eks:nodegroup", "legacy/nodes"), ("iam:role", "legacy-nodes")] {
+        let fits = matches!(entry_of(entries, kind, name), Disposition::Adopted { xr, .. } if xr == "EKSNodeGroup/legacy-nodes");
+        assert!(fits, "{kind} {name}: {:?}", entry_of(entries, kind, name));
     }
 
     // An Auto Mode cluster made in the console: AutoEKSCluster renders a KMS
@@ -708,7 +712,7 @@ fn demo_misfits_say_what_importing_would_create() {
         "its cluster shop does not fit AutoEKSCluster"
     );
 
-    assert!(run.out.manifests.iter().all(|manifest| !manifest.path.contains("/shop") && !manifest.path.contains("/legacy")));
+    assert!(run.out.manifests.iter().all(|manifest| !manifest.path.contains("/shop") && !manifest.path.ends_with("/legacy.yaml")));
 }
 
 #[test]
@@ -751,7 +755,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 8);
+    assert_eq!(documents(&live).len(), 9);
 }
 
 // ---- one account without an organization, through collect and map ----
