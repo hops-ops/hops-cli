@@ -21,7 +21,8 @@
 //!   exclusion filters are a list.
 //!
 //! Every `forProvider` field the templates set is one the scan reads, so
-//! nothing is `unread`. None of the three takes tags: a template's
+//! nothing is `unread`. So is every field with an `unstated:` rule below, and
+//! `domains::ecr` states each that AWS has a value for. None of the three takes tags: a template's
 //! `resourceTags` are tags for repositories it creates. They are a map the
 //! provider replaces whole, so they are named in `sets`.
 //!

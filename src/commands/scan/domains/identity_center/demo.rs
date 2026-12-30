@@ -150,6 +150,15 @@ impl Store {
         self.users.push(user);
     }
 
+    /// Sets fields of the user added last, in place of what it has there.
+    pub fn details(&mut self, fields: Value) {
+        if let (Some(user), Value::Object(fields)) = (self.users.last_mut(), fields) {
+            for (key, value) in fields {
+                user[key.as_str()] = value;
+            }
+        }
+    }
+
     pub fn member(&mut self, id: &str, group: &str, user: &str) {
         self.members
             .entry(group.to_string())
@@ -334,7 +343,36 @@ pub fn demo(aws: &mut MemoryAws) {
     store.group(ON_CALL, "Ops: On-Call", "", false);
 
     store.user(ALICE, "alice@acme.example", "Alice", "Nguyen", false);
+    // Everything the provider's User holds, some of it no plain text to YAML.
     store.user(BOB, "bob@acme.example", "Bob", "Okafor", false);
+    store.details(json!({
+        "Name": {
+            "GivenName": "Bob",
+            "FamilyName": "Okafor",
+            "MiddleName": "Chidi",
+            "Formatted": "Dr. Bob Chidi Okafor Jr.",
+            "HonorificPrefix": "Dr.",
+            "HonorificSuffix": "Jr.",
+        },
+        "NickName": "Bobby",
+        "Title": "Staff Engineer: Platform",
+        "UserType": "Employee",
+        "ProfileUrl": "https://people.acme.example/bob",
+        "Locale": "en_GB",
+        "PreferredLanguage": "en-GB",
+        "Timezone": "Europe/London",
+        "PhoneNumbers": [{ "Value": "+44 20 7946 0123", "Type": "work", "Primary": true }],
+        "Addresses": [{
+            "StreetAddress": "1 Example Street",
+            "Locality": "London",
+            "Region": "Greater London",
+            "PostalCode": "SW1A 0ZZ",
+            "Country": "GB",
+            "Formatted": "1 Example Street\nLondon\nSW1A 0ZZ",
+            "Type": "work",
+            "Primary": true,
+        }],
+    }));
     store.user(CAROL, "carol@acme.example", "Carol", "Reyes", true);
     // Created through the API with an email address that has no type.
     store.raw_user(json!({
@@ -346,7 +384,14 @@ pub fn demo(aws: &mut MemoryAws) {
         "IdentityStoreId": store.instance.identity_store_id,
     }));
     // Provisioned by the identity provider, but put into a local group in AWS.
+    // What it sent of this one is little, and unquoted YAML would read it as a
+    // boolean, a number and a number without its zero.
     store.user(ERIN, "erin@acme.example", "Erin", "Castillo", true);
+    store.details(json!({
+        "Locale": "no",
+        "PhoneNumbers": [{ "Value": "5550142" }],
+        "Addresses": [{ "PostalCode": "02139", "Primary": false }],
+    }));
     // Two email addresses: the one shape the provider's User cannot hold.
     store.raw_user(json!({
         "UserId": FRANK,

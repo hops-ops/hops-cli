@@ -28,6 +28,12 @@
 //!   policy's targets (`policy_attachment.go:95`, `:158-166`) and sets
 //!   `policy_id` and `target_id` (`policy_attachment.go:107-108`), nothing
 //!   else: found when the policy is attached to that target.
+//!
+//! Fields a composition leaves out: every one with an `unstated:` rule below
+//! is read and stated. The organization's three always, also when empty (one
+//! of them unread, and the organization is not adopted), a policy's `type`
+//! always, and its `description` when it has one. So of a resource the scan
+//! adopted only tags can be unread, and only when AWS did not answer.
 
 use super::{Kind, Live};
 use crate::commands::scan::core::Resource;
@@ -253,6 +259,7 @@ fn policy_attachment(inventory: &Inventory, external_name: &str, _: &Value) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::scan::core::Disposition;
     use crate::commands::scan::synth::OrgBuilder;
     use crate::commands::scan::verify::packages::Package;
     use crate::commands::scan::verify::render::{Rendered, Renderer};
@@ -293,6 +300,22 @@ mod tests {
         assert_eq!(account.at_provider["tags"], json!({}));
         assert!(account.unread.is_empty());
         assert!(super::account(inventory, "000000000000", &rendered).is_none());
+    }
+
+    #[test]
+    fn nothing_of_an_adopted_resource_is_unread_when_aws_answered() {
+        let result = demo();
+        let mut adopted = 0;
+        for known in KINDS {
+            let of_kind = result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger);
+            for entry in of_kind.filter(|entry| matches!(entry.disposition, Disposition::Adopted { .. })) {
+                let live = (known.live)(&result.inventory, &entry.resource.id, &Value::Null).expect("what the scan adopted");
+                assert!(live.unread.is_empty(), "{} {}: {:?}", known.kind, entry.resource.id, live.unread);
+                adopted += 1;
+            }
+        }
+        // The organization, 11 units, 10 accounts, 3 delegations, 6 policies and their 11 attachments.
+        assert_eq!(adopted, 42);
     }
 
     #[test]
