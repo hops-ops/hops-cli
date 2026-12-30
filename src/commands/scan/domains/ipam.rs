@@ -2,8 +2,8 @@
 //! shares, mapped onto `Foundation.spec.ipam` and `Foundation.spec.ramShares`,
 //! and onto `IPAM` XRs of their own.
 //!
-//! What the packages can and cannot hold (from `xrs/aws/ipam` at 827df19,
-//! `xrs/aws/ram-share` at 93cdcb0 and how `xrs/aws/foundation` at 682c812
+//! What the packages can and cannot hold (from `xrs/aws/ipam` at 4201133,
+//! `xrs/aws/ram-share` at 0f09d73 and how `xrs/aws/foundation` at b40322f
 //! passes both down; provider files are those of upbound/
 //! terraform-provider-aws at 582d6d5ef287, `internal/service/ec2` or `ram`):
 //! - The Foundation holds one IPAM. With several, the one in the delegated
@@ -27,12 +27,16 @@
 //! - A pool belongs to one of three lists: IPv4, IPv6 in a private scope (ULA)
 //!   or IPv6 in the public scope (GUA). Pool names are shared by all three
 //!   and are what networks refer to (`poolRef`), see [`pool_refs`].
-//! - A pool holds one CIDR, stated by value whatever the family
-//!   (`007-state-ipam-pools.yaml.gotmpl:80-81`). Further CIDRs of a pool are
-//!   misfits. A top-level public IPv6 pool always gets a CIDR
-//!   (`320-ipv6-gua-pools.yaml.gotmpl:135`), so one without is a misfit, and
-//!   so is a public IPv6 pool without the public IP source or AWS service the
-//!   package always sets (`320:52-53`).
+//! - A pool's CIDRs are stated by value whatever the family: the first, in
+//!   the order of their text, as its `cidr`, any other in `additionalCidrs`,
+//!   named after itself. A pool without a CIDR says nothing, but for a
+//!   top-level public IPv6 one: the package gives such a pool a CIDR unless
+//!   `provisionCidr` is false.
+//! - The package fills in a public IP source and an AWS service on a public
+//!   IPv6 pool. Where the pool has none (one for addresses of one's own often
+//!   has no service), `forProvider` states an empty one in its place, which
+//!   is the provider's way of saying unset; a source other than `amazon` and
+//!   `byoip`, the two the field takes, is stated there too.
 //! - The external name of a pool's CIDR is `<cidr>_<pool id>`, the id the
 //!   provider gives it (`vpc_ipam_pool_cidr.go:230-237`; `network/planning.rs`
 //!   says how it is read back).
@@ -54,14 +58,15 @@
 //! - Any ARN can be a shared resource. A pool of the Foundation's IPAM is
 //!   named by its spec name (`ipamPoolRef`), which the Foundation turns into
 //!   the pool's ARN.
-//! - A principal is an organization, an organizational unit or an account
-//!   (`apis/ramshares/definition.yaml:116-119`, and the Foundation's
-//!   `apis/foundations/definition.yaml:1087`). An IAM role or user, or a
-//!   service, has no type in the package. Its share
-//!   is still adopted, without it, and that one association is a misfit:
-//!   associations are resources of their own, nothing stated about the share
-//!   is wrong, and observing a share never touches an association that is
-//!   not stated. Leaving the whole share out would say less and be no more
+//! - A principal is an organization, an organizational unit, an account, an
+//!   IAM role or user, or a service (`type` in both packages'
+//!   `definition.yaml`). One that is none of these is a misfit, and so is one
+//!   with a comma in it, which IAM allows in names: the provider splits the id
+//!   of an association at its commas (`flex.go:255-281`) and wants two parts.
+//!   The share is still adopted, without it, and only that association is a
+//!   misfit: associations are resources of their own, nothing stated about the
+//!   share is wrong, and observing a share never touches an association that
+//!   is not stated. Leaving the whole share out would say less and be no more
 //!   exact.
 //! - A share's permissions are not stated: the provider keeps the ones the
 //!   share has when none is given (`permission_arns` is optional and
@@ -106,7 +111,10 @@
 //!   and `PubliclyAdvertisable` for a public IPv6 one (CLI reference). A tier
 //!   the answer does not give is not stated.
 //! - A principal that is an account is its 12-digit id; an organization or
-//!   an organizational unit is an `organizations` ARN.
+//!   an organizational unit is an `organizations` ARN, a role or a user an
+//!   `iam` one, and a service its name under `amazonaws.com`. The account and
+//!   region a share limits a service to (`sources`) are not read: the
+//!   provider's association does not have them.
 //!
 //! What would break this: an IPAM whose pools are listed in a region other
 //! than its home region (they would not be read, and the IPAM would look
@@ -254,8 +262,8 @@ pub struct Share {
     pub resources: Option<Vec<String>>,
     /// What the share is shared with now, sorted: account ids (one that was
     /// invited and has not answered yet too), and ARNs of organizations,
-    /// organizational units, IAM roles and users. `None` when they could not
-    /// be read.
+    /// organizational units, IAM roles and users, and service principals.
+    /// `None` when they could not be read.
     pub principals: Option<Vec<String>>,
 }
 
@@ -581,12 +589,11 @@ impl Family {
     }
 }
 
-/// A pool that fits: its entry for the spec, still without a name.
+/// A pool that fits: its entry for the spec, still without a name. It states
+/// every CIDR provisioned in the pool.
 struct Fit {
     family: Family,
     entry: Map<String, Value>,
-    /// The CIDR the entry states, if any.
-    cidr: Option<String>,
 }
 
 /// Words YAML reads as a boolean or as nothing when they stand unquoted.
@@ -735,9 +742,9 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
     if pool.state.starts_with("delete") {
         return Err(format!("is being deleted (state {})", pool.state));
     }
-    let Some(cidrs) = &pool.cidrs else {
+    if pool.cidrs.is_none() {
         return Err("its CIDRs could not be read (see \"Could not read\")".to_string());
-    };
+    }
     // An IPAM has exactly one public scope; every other scope is private.
     let public = pool.scope_type == "public" || pool.scope_id == ipam.public_default_scope_id;
     let family = match (pool.address_family.as_str(), public) {
@@ -781,35 +788,35 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
         entry.insert("locale".to_string(), json!(locale));
     }
 
-    let cidr = cidrs.iter().find(|cidr| cidr.state == "provisioned");
-    match cidr {
-        Some(cidr) => {
-            entry.insert("cidr".to_string(), json!(cidr.cidr));
-            entry.insert("cidrExternalName".to_string(), json!(cidr_id(&cidr.cidr, pool)));
+    match pool.provisioned().split_first() {
+        Some((first, further)) => {
+            entry.insert("cidr".to_string(), json!(first));
+            entry.insert("cidrExternalName".to_string(), json!(cidr_id(first, pool)));
+            if !further.is_empty() {
+                let mut names = Names::default();
+                let further = further
+                    .iter()
+                    .map(|cidr| json!({ "name": names.assign(cidr, cidr, "cidr"), "cidr": cidr, "externalName": cidr_id(cidr, pool) }));
+                entry.insert("additionalCidrs".to_string(), further.collect());
+            }
         }
+        // The package gives this kind of pool, and no other, a CIDR unasked.
         None if family == Family::Gua && parent.is_none() => {
-            return Err(
-                "is a top-level public IPv6 pool with no CIDR in it, and the IPAM package always gives such a pool one".to_string(),
-            );
+            entry.insert("provisionCidr".to_string(), json!(false));
         }
         None => {}
     }
 
     if family == Family::Gua {
+        // The package sets both on such a pool, whatever the spec says. What
+        // their fields cannot say goes over that: "" is unset.
         match pool.public_ip_source.as_deref() {
             Some(source @ ("amazon" | "byoip")) => entry.insert("publicIpSource".to_string(), json!(source)),
-            other => {
-                return Err(format!(
-                    "its public IP source is {}, and the IPAM package always sets amazon or byoip on a public IPv6 pool",
-                    other.unwrap_or("not set")
-                ))
-            }
+            other => overrides.insert("publicIpSource".to_string(), json!(other.unwrap_or_default())),
         };
         match &pool.aws_service {
             Some(service) => entry.insert("awsService".to_string(), json!(service)),
-            None => {
-                return Err("has no AWS service set, and the IPAM package always sets one on a public IPv6 pool".to_string())
-            }
+            None => overrides.insert("awsService".to_string(), json!("")),
         };
     }
 
@@ -833,7 +840,7 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
 
     let mut settings = own_settings(pool);
     if family == Family::Gua {
-        // Said above, in the fields the package has for them.
+        // Said above.
         settings.remove("publicIpSource");
         settings.remove("awsService");
     }
@@ -853,24 +860,20 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
     }
     entry.insert("forProvider".to_string(), Value::Object(overrides));
 
-    Ok(Fit {
-        family,
-        entry,
-        cidr: cidr.map(|cidr| cidr.cidr.clone()),
-    })
+    Ok(Fit { family, entry })
 }
 
-/// Accounts for the CIDRs of `pool`. `adopted` is the one CIDR a spec states,
-/// the XR it is in and where in it; every other provisioned CIDR is a misfit
-/// for `reason`.
-fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&str, &str, &str)>, reason: &str) {
+/// Accounts for the CIDRs of `pool`. `adopted` is the CIDRs a spec states, the
+/// XR it is in and where in it; every other provisioned CIDR is a misfit for
+/// `reason`.
+fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&[&str], &str, &str)>, reason: &str) {
     for cidr in pool.cidrs.iter().flatten() {
         let resource = cidr_resource(ipam, pool, &cidr.cidr);
         match adopted {
             _ if cidr.state != "provisioned" => out
                 .ledger
                 .out_of_scope(resource, format!("not in the pool now (state {})", cidr.state)),
-            Some((stated, xr, path)) if stated == cidr.cidr => out.ledger.adopted(resource, xr, path),
+            Some((stated, xr, path)) if stated.contains(&cidr.cidr.as_str()) => out.ledger.adopted(resource, xr, path),
             _ => out.ledger.misfit(resource, reason),
         }
     }
@@ -881,7 +884,7 @@ fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&st
 /// in, `path` where in its spec.
 pub(crate) fn enter_planning(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, cidr: &str, xr: &str, path: &str) {
     out.ledger.adopted(pool_resource(ipam, pool), xr, &format!("{path}.externalName"));
-    cidr_entries(out, ipam, pool, Some((cidr, xr, &format!("{path}.cidrExternalName"))), "");
+    cidr_entries(out, ipam, pool, Some((&[cidr], xr, &format!("{path}.cidrExternalName"))), "");
 }
 
 /// Accounts for an IPAM that is left out, and for everything in it. The
@@ -973,11 +976,7 @@ fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, ro
             Ok(fit) => {
                 let path = format!("{root}.pools.{}", fit.family.path());
                 out.ledger.adopted(pool_resource(ipam, pool), xr, &path);
-                let reason = format!(
-                    "the IPAM package holds one CIDR per pool, and {} is the one stated",
-                    fit.cidr.as_deref().unwrap_or("none")
-                );
-                cidr_entries(out, ipam, pool, fit.cidr.as_deref().map(|cidr| (cidr, xr, path.as_str())), &reason);
+                cidr_entries(out, ipam, pool, Some((&pool.provisioned(), xr, &path)), "");
                 let mut entry = Map::new();
                 entry.insert("name".to_string(), json!(name(&mut names, &pool.id, name_tag(&pool.tags), "pool")));
                 entry.extend(fit.entry);
@@ -1096,6 +1095,8 @@ fn writable(arn: &str) -> bool {
     !arn.is_empty() && !arn.contains(char::is_whitespace) && !arn.ends_with(':')
 }
 
+const UNWRITABLE: &str = "its ARN has white space in it or ends in a colon, and the Foundation cannot write such an ARN into a share";
+
 /// How a shared resource is listed in a share: the name to give it and its
 /// entry, still without that name. `None` when it cannot be listed.
 fn shared_resource(arn: &str, pools: &BTreeMap<String, String>) -> Option<(String, Value)> {
@@ -1109,30 +1110,48 @@ fn shared_resource(arn: &str, pools: &BTreeMap<String, String>) -> Option<(Strin
     })
 }
 
-/// How a principal is listed in a share, as [`shared_resource`] does. `None`
-/// for an IAM role or user, or a service: the package has no type for them.
-fn shared_with(out: &MapCtx, principal: &str) -> Option<(String, Value)> {
+/// How a principal is listed in a share, as [`shared_resource`] does, or why
+/// it cannot be.
+fn shared_with(out: &MapCtx, principal: &str) -> Result<(String, Value), &'static str> {
+    if principal.contains(',') {
+        return Err("has a comma in it, and the provider cannot read back an association whose id, `<share ARN>,<principal>`, has a second one. Its share is adopted without it");
+    }
     if principal.len() == 12 && principal.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Some(match out.accounts.get(principal) {
+        return Ok(match out.accounts.get(principal) {
             Some(account) => (account.to_string(), json!({ "type": "account", "accountRef": account })),
             None => (format!("account-{principal}"), json!({ "type": "account", "id": principal })),
         });
     }
+    if let Some(service) = service_name(principal) {
+        return Ok((service.to_string(), json!({ "type": "service", "id": principal })));
+    }
     // arn:aws:organizations::<management account>:organization/o-...
     // arn:aws:organizations::<management account>:ou/o-.../ou-...
+    // arn:aws:iam::<account>:role/<path/><name>, and the same for a user
     let fields: Vec<&str> = principal.splitn(6, ':').collect();
-    let ["arn", _, "organizations", _, _, resource] = fields[..] else {
-        return None;
+    let kind = match fields[..] {
+        ["arn", _, service, _, _, resource] => match (service, resource.split_once('/').map(|(kind, _)| kind)) {
+            ("organizations", Some("organization")) => Some("organization"),
+            ("organizations", Some("ou")) => Some("organizationalUnit"),
+            ("iam", Some("role")) => Some("iamRole"),
+            ("iam", Some("user")) => Some("iamUser"),
+            _ => None,
+        },
+        _ => None,
     };
-    let kind = match resource.split_once('/')?.0 {
-        "organization" => "organization",
-        "ou" => "organizationalUnit",
-        _ => return None,
+    let Some(kind) = kind.filter(|_| writable(principal)) else {
+        return Err("is not an organization, an organizational unit, an account, an IAM role or user, or a service, and the RAM share package shares with those only. Its share is adopted without it");
     };
-    writable(principal).then(|| {
-        let name = if kind == "organization" { kind } else { resource.rsplit('/').next().unwrap_or_default() };
-        (name.to_string(), json!({ "type": kind, "arn": principal }))
-    })
+    let name = if kind == "organization" { kind } else { principal.rsplit('/').next().unwrap_or_default() };
+    Ok((name.to_string(), json!({ "type": kind, "arn": principal })))
+}
+
+/// `pca-connector-ad` of `pca-connector-ad.amazonaws.com`: what comes before
+/// the domain of a service principal. `None` for anything else.
+fn service_name(principal: &str) -> Option<&str> {
+    let service = principal.strip_suffix(".amazonaws.com").or(principal.strip_suffix(".amazonaws.com.cn"))?;
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.';
+    (!service.is_empty() && service.bytes().all(plain)).then_some(service)
 }
 
 /// Why `share` is left out of the Foundation: whether that makes it a misfit
@@ -1229,24 +1248,17 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
             let mut listed = Vec::new();
             for entity in entities {
                 let (fallback, fit) = match key {
-                    "resources" => ("resource", shared_resource(entity, &pools)),
+                    "resources" => ("resource", shared_resource(entity, &pools).ok_or(UNWRITABLE)),
                     _ => ("principal", shared_with(out, entity)),
                 };
                 match fit {
-                    Some((preferred, mut item)) => {
+                    Ok((preferred, mut item)) => {
                         item["name"] = json!(name(&mut names, entity, &preferred, fallback));
                         out.ledger
                             .adopted(association(kind, entity), &foundation, &format!("spec.ramShares[{share_name}].{key}"));
                         listed.push(item);
                     }
-                    None if key == "resources" => out.ledger.misfit(
-                        association(kind, entity),
-                        "its ARN has white space in it or ends in a colon, and the Foundation cannot write such an ARN into a share",
-                    ),
-                    None => out.ledger.misfit(
-                        association(kind, entity),
-                        "is not an organization, an organizational unit or an account (it is an IAM role or user, or a service), and the RAM share package shares with those three only. Its share is adopted without it",
-                    ),
+                    Err(reason) => out.ledger.misfit(association(kind, entity), reason),
                 }
             }
             if !listed.is_empty() {
@@ -1509,10 +1521,11 @@ fn install_shares(aws: &mut MemoryAws, account: &str, region: &str, shares: &[De
 /// delegated IPAM administrator) with regional pools shared to the whole
 /// organization, and the untidy corners: a custom scope, a pool with two
 /// CIDRs, a pool without a name, a pool of public IPv4 addresses, a public
-/// IPv6 pool that has no CIDR yet and is shared all the same, resource
-/// planning pools of three VPCs (`network::demo_allocations` has what they
-/// gave out), a second IPAM a team made for itself, with pools three deep,
-/// and RAM shares of other things, one of them with an IAM role.
+/// IPv6 pool that has neither a CIDR yet nor a service and is shared all the
+/// same, resource planning pools of three VPCs (`network::demo_allocations`
+/// has what they gave out), a second IPAM a team made for itself, with pools
+/// three deep, and RAM shares of other things, one of them with an IAM role,
+/// a user and a service.
 pub fn demo(aws: &mut MemoryAws) {
     const NETWORK: &str = "444444444444";
     const SHARED: &str = "555555555555";
@@ -1704,7 +1717,6 @@ pub fn demo(aws: &mut MemoryAws) {
                         "IpamScopeType": "public",
                         "Locale": "us-west-2",
                         "PublicIpSource": "byoip",
-                        "AwsService": "ec2",
                         "PubliclyAdvertisable": true,
                     }),
                 ),
@@ -1790,8 +1802,8 @@ pub fn demo(aws: &mut MemoryAws) {
                 principals: &["arn:aws:organizations::111111111111:organization/o-acme0demo1"],
                 ..Default::default()
             },
-            // Shares the pool the IPAM package cannot hold, with a unit, an
-            // account, and an account of somebody else's that was only asked.
+            // Shares the pool without a CIDR, with a unit, an account, and an
+            // account of somebody else's that was only asked.
             DemoShare {
                 name: "byoip",
                 id: "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f",
@@ -1804,7 +1816,8 @@ pub fn demo(aws: &mut MemoryAws) {
         ],
     );
     // Not an IPAM share: a private certificate authority, shared with a unit,
-    // an account, and a role (which only some kinds of resource allow).
+    // an account, and a role, a user and a service (which only some kinds of
+    // resource allow).
     install_shares(
         aws,
         SHARED,
@@ -1819,6 +1832,8 @@ pub fn demo(aws: &mut MemoryAws) {
                 "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod",
                 "888888888888",
                 "arn:aws:iam::777777777777:role/cert-issuer",
+                "arn:aws:iam::777777777777:user/pki/alice",
+                "pca-connector-ad.amazonaws.com",
             ],
             ..Default::default()
         }],
@@ -2014,6 +2029,12 @@ mod tests {
                     "locale": "eu-west-1",
                     "cidr": "10.16.0.0/12",
                     "cidrExternalName": "10.16.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc",
+                    // Its second CIDR. The one taken out again is not stated.
+                    "additionalCidrs": [{
+                        "name": "10-32-0-0-12",
+                        "cidr": "10.32.0.0/12",
+                        "externalName": "10.32.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc",
+                    }],
                     "forProvider": { "description": "Europe (Ireland)", "tags": { "Name": "euw1" } },
                 },
                 {
@@ -2129,22 +2150,40 @@ mod tests {
         );
         assert_eq!(
             ipam["pools"]["ipv6"]["gua"],
-            json!([{
-                "name": "public-v6",
-                "externalName": "ipam-pool-0a1b2c3d4e5f6a7b4",
-                "managementPolicies": ["Observe"],
-                "locale": "us-east-1",
-                "cidr": "2600:1f28:3d:c000::/52",
-                "cidrExternalName": "2600:1f28:3d:c000::/52_ipam-pool-0a1b2c3d4e5f6a7b4",
-                "publicIpSource": "amazon",
-                "awsService": "ec2",
-                "allocations": { "netmaskLength": { "default": 56 } },
-                "forProvider": {
-                    "description": "Amazon-provided IPv6",
-                    "tags": { "Name": "public-v6" },
-                    "publiclyAdvertisable": true,
+            json!([
+                {
+                    // No CIDR in it, and no service: both said, as the package
+                    // would fill them in.
+                    "name": "byoip-v6",
+                    "externalName": "ipam-pool-0a1b2c3d4e5f6a7b0",
+                    "managementPolicies": ["Observe"],
+                    "locale": "us-west-2",
+                    "provisionCidr": false,
+                    "publicIpSource": "byoip",
+                    "forProvider": {
+                        "description": "",
+                        "tags": { "Name": "byoip-v6" },
+                        "publiclyAdvertisable": true,
+                        "awsService": "",
+                    },
                 },
-            }])
+                {
+                    "name": "public-v6",
+                    "externalName": "ipam-pool-0a1b2c3d4e5f6a7b4",
+                    "managementPolicies": ["Observe"],
+                    "locale": "us-east-1",
+                    "cidr": "2600:1f28:3d:c000::/52",
+                    "cidrExternalName": "2600:1f28:3d:c000::/52_ipam-pool-0a1b2c3d4e5f6a7b4",
+                    "publicIpSource": "amazon",
+                    "awsService": "ec2",
+                    "allocations": { "netmaskLength": { "default": 56 } },
+                    "forProvider": {
+                        "description": "Amazon-provided IPv6",
+                        "tags": { "Name": "public-v6" },
+                        "publiclyAdvertisable": true,
+                    },
+                },
+            ])
         );
     }
 
@@ -2188,11 +2227,7 @@ mod tests {
                     "providerConfigRef": { "name": "network", "kind": "ProviderConfig" },
                     "allowExternalPrincipals": true,
                     "forProvider": { "tags": {} },
-                    // A pool no spec holds has no name to go by: its ARN.
-                    "resources": [{
-                        "name": "ipam-pool-0a1b2c3d4e5f6a7b0",
-                        "arn": "arn:aws:ec2::444444444444:ipam-pool/ipam-pool-0a1b2c3d4e5f6a7b0",
-                    }],
+                    "resources": [{ "name": "byoip-v6", "ipamPoolRef": "byoip-v6" }],
                     "principals": [
                         // Not of the organization, and has not accepted yet.
                         { "name": "account-210987654321", "type": "account", "id": "210987654321" },
@@ -2218,14 +2253,16 @@ mod tests {
                         "name": "resource-0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b",
                         "arn": "arn:aws:acm-pca:us-east-1:555555555555:certificate-authority/0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b",
                     }],
-                    // The IAM role is not listed: the package has no type for it.
                     "principals": [
                         { "name": "storefront-staging", "type": "account", "accountRef": "storefront-staging" },
+                        { "name": "cert-issuer", "type": "iamRole", "arn": "arn:aws:iam::777777777777:role/cert-issuer" },
+                        { "name": "alice", "type": "iamUser", "arn": "arn:aws:iam::777777777777:user/pki/alice" },
                         {
                             "name": "ou-demo-prod",
                             "type": "organizationalUnit",
                             "arn": "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod",
                         },
+                        { "name": "pca-connector-ad", "type": "service", "id": "pca-connector-ad.amazonaws.com" },
                     ],
                 },
             ])
@@ -2248,17 +2285,17 @@ mod tests {
         let adopted = |disposition: &Disposition| matches!(disposition, Disposition::Adopted { .. });
         let misfit = |disposition: &Disposition| matches!(disposition, Disposition::Misfit { .. });
         let out_of_scope = |disposition: &Disposition| matches!(disposition, Disposition::OutOfScope { .. });
-        assert_eq!(mine.len(), 63);
+        assert_eq!(mine.len(), 65);
         assert_eq!((count("ec2:ipam", adopted), count("ec2:ipam", misfit)), (2, 0));
         assert_eq!((count("ec2:ipam-scope", adopted), count("ec2:ipam-scope", out_of_scope)), (1, 4));
-        assert_eq!((count("ec2:ipam-pool", adopted), count("ec2:ipam-pool", misfit)), (17, 1));
+        assert_eq!((count("ec2:ipam-pool", adopted), count("ec2:ipam-pool", misfit)), (18, 0));
         assert_eq!(
             (
                 count("ec2:ipam-pool-cidr", adopted),
                 count("ec2:ipam-pool-cidr", misfit),
                 count("ec2:ipam-pool-cidr", out_of_scope)
             ),
-            (17, 1, 1)
+            (18, 0, 1)
         );
         assert_eq!(
             (
@@ -2269,7 +2306,7 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!((count("ram:resource-association", adopted), count("ram:resource-association", misfit)), (5, 1));
-        assert_eq!((count("ram:principal-association", adopted), count("ram:principal-association", misfit)), (6, 2));
+        assert_eq!((count("ram:principal-association", adopted), count("ram:principal-association", misfit)), (9, 1));
 
         assert_adopted(&result, "ipam-0a1b2c3d4e5f6a7b0", "spec.ipam");
         assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7bb", "spec.ipam.pools.ipv4");
@@ -2281,7 +2318,7 @@ mod tests {
         assert_out_of_scope(&result, "ipam-scope-0a1b2c3d4e5f6a7b1", "built-in default scope");
         assert_out_of_scope(&result, "ipam-scope-0a1b2c3d4e5f6a7b2", "built-in default scope");
         assert_adopted(&result, "ipam-scope-0a1b2c3d4e5f6a7b3", "spec.ipam.scopes");
-        assert_misfit(&result, "10.32.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "one CIDR per pool, and 10.16.0.0/12");
+        assert_adopted(&result, "10.32.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "spec.ipam.pools.ipv4");
         assert_out_of_scope(&result, "10.48.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "state deprovisioned");
 
         // The team's own IPAM, and all that is in it: a file of its own.
@@ -2305,8 +2342,8 @@ mod tests {
             ("Foundation/acme", "spec.networks[billing].ipam.resourcePlanning.ipv6.externalName")
         );
 
-        // The pool the package cannot hold, and the share of it that it can.
-        assert_misfit(&result, "ipam-pool-0a1b2c3d4e5f6a7b0", "top-level public IPv6 pool with no CIDR");
+        // The pool without a CIDR, and the share of it.
+        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7b0", "spec.ipam.pools.ipv6.gua");
         let byoip = "arn:aws:ram:us-east-1:444444444444:resource-share/5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f";
         assert_adopted(
             &result,
@@ -2334,7 +2371,9 @@ mod tests {
         let ca = "arn:aws:ram:us-east-1:555555555555:resource-share/3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7";
         assert_adopted(&result, ca, "spec.ramShares");
         assert_adopted(&result, &format!("{ca},888888888888"), "spec.ramShares[private-ca].principals");
-        assert_misfit(&result, &format!("{ca},arn:aws:iam::777777777777:role/cert-issuer"), "Its share is adopted without it");
+        for principal in ["arn:aws:iam::777777777777:role/cert-issuer", "arn:aws:iam::777777777777:user/pki/alice", "pca-connector-ad.amazonaws.com"] {
+            assert_adopted(&result, &format!("{ca},{principal}"), "spec.ramShares[private-ca].principals");
+        }
 
         // In an account the Foundation does not hold, with what is in it.
         let partner = "arn:aws:ram:us-east-1:151515151515:resource-share/9f8e7d6c-5b4a-4f3e-9d2c-1b0a9f8e7d6c";
@@ -2428,9 +2467,8 @@ mod tests {
         let result = demo_scan();
         out.foundation.insert("ipam".to_string(), spec(&result)["ipam"].clone());
         let refs = pool_refs(&out);
-        // Ten the Foundation's IPAM holds: not the four its networks hold,
-        // and not the one that does not fit.
-        assert_eq!(refs.len(), 10);
+        // Eleven the Foundation's IPAM holds: not the four its networks hold.
+        assert_eq!(refs.len(), 11);
         assert_eq!(refs["ipam-pool-0a1b2c3d4e5f6a7bb"], "use1");
         assert_eq!(refs["ipam-pool-0a1b2c3d4e5f6a7bd"], "pool-f6a7bd");
         assert_eq!(refs["ipam-pool-0a1b2c3d4e5f6a7be"], "ula");
@@ -2438,7 +2476,7 @@ mod tests {
         // The pool in the custom scope.
         assert_eq!(refs["ipam-pool-0a1b2c3d4e5f6a7b5"], "lab");
         assert!(!refs.contains_key("ipam-pool-0a1b2c3d4e5f6a7b6"));
-        assert!(!refs.contains_key("ipam-pool-0a1b2c3d4e5f6a7b0"));
+        assert_eq!(refs["ipam-pool-0a1b2c3d4e5f6a7b0"], "byoip-v6");
         // The team IPAM's pool is not in the spec, so it has no name.
         assert!(!refs.contains_key("ipam-pool-0d0e0f0a0b0c0d0ea"));
     }
@@ -2815,7 +2853,7 @@ mod tests {
     }
 
     #[test]
-    fn public_ipv6_pools_state_their_cidr_and_fit_only_as_the_package_renders_them() {
+    fn public_ipv6_pools_state_their_cidr_source_and_service_or_that_they_have_none() {
         let ipam = network_ipam();
         let public = json!({
             "AddressFamily": "ipv6",
@@ -2845,7 +2883,8 @@ mod tests {
                     gua("d", "v6-min", json!({ "AllocationMinNetmaskLength": 52 })),
                     vec![demo_cidr("2600:1f28:4d::/48", "provisioned")],
                 ),
-                // A top-level pool with no CIDR: the package would ask for one.
+                // A top-level pool with no CIDR: the package would ask for one
+                // unless told not to.
                 (gua("e", "v6-empty", json!({})), vec![demo_cidr("2600:1f28:7d::/48", "pending-provision")]),
                 // A length the package could not ask Amazon for; stated by value, it fits.
                 (gua("f", "v6-byoip", json!({ "PublicIpSource": "byoip" })), vec![demo_cidr("2001:db8::/32", "provisioned")]),
@@ -2857,6 +2896,10 @@ mod tests {
                     gua("5", "v6-odd-source", json!({ "PublicIpSource": "elsewhere" })),
                     vec![demo_cidr("2600:1f28:6d::/48", "provisioned")],
                 ),
+                (
+                    gua("7", "v6-no-source", json!({ "PublicIpSource": null })),
+                    vec![demo_cidr("2600:1f28:8d::/48", "provisioned")],
+                ),
             ],
         );
         let result = small_scan(&aws);
@@ -2864,7 +2907,10 @@ mod tests {
 
         let gua = spec(&result)["ipam"]["pools"]["ipv6"]["gua"].as_array().unwrap();
         let names: Vec<&str> = gua.iter().map(|pool| pool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["v6", "v6-bare", "v6-use1", "v6-byoip", "v6-min"]);
+        assert_eq!(
+            names,
+            ["v6", "v6-bare", "v6-use1", "v6-byoip", "v6-empty", "v6-min", "v6-no-service", "v6-no-source", "v6-odd-source"]
+        );
         assert_eq!(gua[0]["cidr"], "2600:1f28:3d::/48");
         assert!(gua[0].get("netmaskLength").is_none());
         assert_eq!(gua[1]["sourcePoolRef"], "v6");
@@ -2875,16 +2921,81 @@ mod tests {
         assert_eq!(gua[2]["cidrExternalName"], format!("2600:1f28:3d:1000::/52_{}", pool_id("c")));
         assert_eq!(gua[3]["cidr"], "2001:db8::/32");
         assert_eq!(gua[3]["publicIpSource"], "byoip");
-        assert!(gua[4].get("allocations").is_none());
-        assert_eq!(gua[4]["forProvider"]["allocationMinNetmaskLength"], 52);
+        assert!(gua[5].get("allocations").is_none());
+        assert_eq!(gua[5]["forProvider"]["allocationMinNetmaskLength"], 52);
+        // Only the top-level pool without a CIDR has to say so.
+        let empty: Vec<bool> = gua.iter().map(|pool| pool.get("provisionCidr") == Some(&json!(false))).collect();
+        assert_eq!(empty, [false, false, false, false, true, false, false, false, false]);
+        assert!(gua[4].get("cidr").is_none());
+        // Typed where the package's field can say it, over its default otherwise.
+        let said = |pool: &Value, key: &str| (pool.get(key).cloned(), pool["forProvider"].get(key).cloned());
+        assert_eq!(said(&gua[0], "publicIpSource"), (Some(json!("amazon")), None));
+        assert_eq!(said(&gua[0], "awsService"), (Some(json!("ec2")), None));
+        assert_eq!(said(&gua[6], "awsService"), (None, Some(json!(""))));
+        assert_eq!(said(&gua[7], "publicIpSource"), (None, Some(json!(""))));
+        assert_eq!(said(&gua[8], "publicIpSource"), (None, Some(json!("elsewhere"))));
 
         assert_adopted(&result, &format!("2600:1f28:3d:1000::/52_{}", pool_id("c")), "spec.ipam.pools.ipv6.gua");
         assert_adopted(&result, &format!("2001:db8::/32_{}", pool_id("f")), "spec.ipam.pools.ipv6.gua");
-        assert_misfit(&result, &pool_id("e"), "top-level public IPv6 pool with no CIDR in it");
+        for tail in ["e", "4", "5", "7"] {
+            assert_adopted(&result, &pool_id(tail), "spec.ipam.pools.ipv6.gua");
+        }
         assert_out_of_scope(&result, &format!("2600:1f28:7d::/48_{}", pool_id("e")), "state pending-provision");
-        assert_misfit(&result, &pool_id("4"), "has no AWS service set");
-        assert_misfit(&result, &format!("2600:1f28:5d::/48_{}", pool_id("4")), "its pool does not fit");
-        assert_misfit(&result, &pool_id("5"), "public IP source is elsewhere");
+        assert_adopted(&result, &format!("2600:1f28:5d::/48_{}", pool_id("4")), "spec.ipam.pools.ipv6.gua");
+    }
+
+    #[test]
+    fn every_provisioned_cidr_of_a_pool_is_stated_under_a_name_of_its_own() {
+        let mut aws = small_org();
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[
+                (
+                    demo_pool(&network_ipam(), &pool_id("a"), Some("v4"), json!({})),
+                    vec![
+                        demo_cidr("172.16.0.0/12", "provisioned"),
+                        demo_cidr("192.168.0.0/16", "deprovisioned"),
+                        demo_cidr("100.64.0.0/10", "pending-provision"),
+                        demo_cidr("10.0.0.0/8", "provisioned"),
+                        demo_cidr("11.0.0.0/8", "provisioned"),
+                    ],
+                ),
+                (
+                    // Two CIDRs that come to the same name.
+                    demo_pool(&network_ipam(), &pool_id("b"), Some("v6"), json!({ "AddressFamily": "ipv6" })),
+                    vec![
+                        demo_cidr("fd00:1::/48", "provisioned"),
+                        demo_cidr("fd00:2:3::/48", "provisioned"),
+                        demo_cidr("fd00:2::3:0/48", "provisioned"),
+                    ],
+                ),
+            ],
+        );
+        let result = small_scan(&aws);
+        clean(&result);
+        let pools = &spec(&result)["ipam"]["pools"];
+        let id = |cidr: &str, tail: &str| format!("{cidr}_{}", pool_id(tail));
+        assert_eq!(pools["ipv4"][0]["cidr"], "10.0.0.0/8");
+        assert_eq!(
+            pools["ipv4"][0]["additionalCidrs"],
+            json!([
+                { "name": "11-0-0-0-8", "cidr": "11.0.0.0/8", "externalName": id("11.0.0.0/8", "a") },
+                { "name": "172-16-0-0-12", "cidr": "172.16.0.0/12", "externalName": id("172.16.0.0/12", "a") },
+            ])
+        );
+        let names: Vec<&str> =
+            pools["ipv6"]["ula"][0]["additionalCidrs"].as_array().unwrap().iter().map(|cidr| cidr["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        for (cidr, tail, list) in
+            [("10.0.0.0/8", "a", "ipv4"), ("11.0.0.0/8", "a", "ipv4"), ("172.16.0.0/12", "a", "ipv4"), ("fd00:2:3::/48", "b", "ipv6.ula")]
+        {
+            assert_adopted(&result, &id(cidr, tail), &format!("spec.ipam.pools.{list}"));
+        }
+        assert_out_of_scope(&result, &id("192.168.0.0/16", "a"), "state deprovisioned");
+        assert_out_of_scope(&result, &id("100.64.0.0/10", "a"), "state pending-provision");
     }
 
     #[test]
@@ -3193,13 +3304,18 @@ mod tests {
     }
 
     #[test]
-    fn a_principal_the_package_has_no_type_for_is_left_out_of_its_adopted_share() {
+    fn principals_are_listed_by_type_and_one_that_has_none_is_left_out_of_its_adopted_share() {
         let organization = "arn:aws:organizations::100000000001:organization/o-test";
         let unit = "arn:aws:organizations::100000000001:ou/o-test/ou-infra";
-        let role = "arn:aws:iam::100000000002:role/Deploy";
-        let user = "arn:aws:iam::100000000002:user/alice";
+        let role = "arn:aws:iam::100000000002:role/ci/Deploy";
+        let user = "arn:aws:iam::100000000002:user/alice@example.com";
         let service = "pca-connector-ad.amazonaws.com";
+        let china = "example.cn-north-1.amazonaws.com.cn";
         let policy = "arn:aws:organizations::100000000001:policy/o-test/service_control_policy/p-1";
+        let session = "arn:aws:sts::100000000002:assumed-role/Deploy/ci";
+        let root = "arn:aws:iam::100000000002:root";
+        let comma = "arn:aws:iam::100000000002:user/doe,jane";
+        let unknown = [policy, session, root, ".amazonaws.com", "Not A Service.amazonaws.com", "amazonaws.com", "not a principal"];
         let mut aws = small_org();
         install_shares(
             &mut aws,
@@ -3209,7 +3325,7 @@ mod tests {
                 1,
                 "ca",
                 &["arn:aws:acm-pca:us-east-1:100000000002:certificate-authority/12345"],
-                &[organization, unit, NETWORK, "200000000002", role, user, service, policy, "not a principal"],
+                &[&[organization, unit, NETWORK, "200000000002", role, user, service, china, comma][..], &unknown].concat(),
             )],
         );
         let result = small_scan(&aws);
@@ -3221,17 +3337,24 @@ mod tests {
                 { "name": "network", "type": "account", "accountRef": "network" },
                 // An account outside the organization.
                 { "name": "account-200000000002", "type": "account", "id": "200000000002" },
+                { "name": "deploy", "type": "iamRole", "arn": role },
+                { "name": "alice-example-com", "type": "iamUser", "arn": user },
                 { "name": "organization", "type": "organization", "arn": organization },
                 { "name": "ou-infra", "type": "organizationalUnit", "arn": unit },
+                { "name": "example-cn-north-1", "type": "service", "id": china },
+                { "name": "pca-connector-ad", "type": "service", "id": service },
             ])
         );
         // Named so that it is not read as a number.
         assert_eq!(shares(&result)[0]["resources"][0]["name"], "resource-12345");
         assert_adopted(&result, &share_arn(1), "spec.ramShares");
-        assert_adopted(&result, &format!("{},{unit}", share_arn(1)), "spec.ramShares[ca].principals");
-        for principal in [role, user, service, policy, "not a principal"] {
-            assert_misfit(&result, &format!("{},{principal}", share_arn(1)), "shares with those three only. Its share is adopted without it");
+        for principal in [unit, role, user, service, china] {
+            assert_adopted(&result, &format!("{},{principal}", share_arn(1)), "spec.ramShares[ca].principals");
         }
+        for principal in unknown {
+            assert_misfit(&result, &format!("{},{principal}", share_arn(1)), "shares with those only. Its share is adopted without it");
+        }
+        assert_misfit(&result, &format!("{},{comma}", share_arn(1)), "has a comma in it");
     }
 
     #[test]

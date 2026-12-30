@@ -1,14 +1,15 @@
 //! ECR pull-through caches, mapped onto `ECRRegistryCache` XRs
 //! (`xrs/aws/ecr-registry-cache`).
 //!
-//! **Needs the unreleased package**: branch `fix/import-existing-rules` of
-//! `xrs/aws/ecr-registry-cache` (commit 040362c). Every XR written here depends
+//! **Needs the unreleased package**: branch `feat/scan-import-shapes` of
+//! `xrs/aws/ecr-registry-cache` (commit b6d1ce1). Every XR written here depends
 //! on it: only that package puts the external name on rules and on the
 //! scanning configuration, which is how an observe-only resource finds the
 //! live one. The XRs also use what it adds to the XRD
-//! (`enhancedScanning.rules`, `repositoryCreationTemplate.appliedFor`) and rely
-//! on it quoting every value it writes into YAML, so a prefix of `2024` or a
-//! scan filter of `*` arrives as that text.
+//! (`enhancedScanning.rules` and `.defaultRule`,
+//! `repositoryCreationTemplate.appliedFor`, `repositoryCreationTemplates`) and
+//! rely on it quoting every value it writes into YAML, so a prefix of `2024`
+//! or a scan filter of `*` arrives as that text.
 //!
 //! How one `ECRRegistryCache` relates to live ECR, from that package's
 //! templates:
@@ -27,10 +28,16 @@
 //! - A rule with `repositoryCreationTemplate.enabled` also renders one
 //!   `RepositoryCreationTemplate` for the rule's own prefix, with `appliedFor`
 //!   and `resourceTags` always set and the other fields only when given.
+//! - A template whose prefix no rule has (the catch-all `ROOT`, one for a
+//!   namespace below a rule's prefix, one for repositories made by a push or
+//!   by replication) is an entry of `repositoryCreationTemplates`, which
+//!   renders the same way. Its `name` is a key like a rule's.
 //! - `enhancedScanning.enabled` renders the registry's
 //!   `RegistryScanningConfiguration` as `ENHANCED`, with one scanning rule per
 //!   entry of `enhancedScanning.rules`. That form is always the one written
-//!   here: left empty, the package makes a rule of its own from the prefixes.
+//!   here: left empty, the package makes a rule of its own from the prefixes,
+//!   unless `defaultRule` is false. That is how a registry with no scanning
+//!   rule is written.
 //! - Nothing else is rendered: no registry policy, no replication, no
 //!   repositories, no secrets. So none of those are read here.
 //! - Tags: the templates put no AWS tags on anything. `spec.tags` and the
@@ -49,12 +56,9 @@
 //!   `verify/live/ecr.rs`).
 //!
 //! What still does not fit:
-//! - A template whose prefix is not a rule's prefix (a catch-all `ROOT`
-//!   template, or one for a namespace below a rule's prefix): the XR has
-//!   templates only per rule. When such a template does not apply to
-//!   pull-through caches either, it is out of scope instead.
-//! - Enhanced scanning with no scanning rule, or with a rule that has no
-//!   repository filter: the XR always renders at least one rule, and the XRD
+//! - A template or scanning configuration of a registry none of whose rules
+//!   fits: an XR needs a rule.
+//! - Enhanced scanning with a rule that has no repository filter: the XRD
 //!   wants at least one filter in each.
 //! - Values outside the XRD's enums (a scan frequency, tag mutability, filter
 //!   type or `appliedFor` scenario it does not list).
@@ -272,25 +276,32 @@ fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
     })
 }
 
+/// Whether a rule or template (`kind`) can be named after its prefix. Not a
+/// shape ECR has when it cannot, but one an answer could hold.
+fn namable(prefix: &str, kind: &str) -> Result<(), String> {
+    match dns_label(prefix) {
+        Some(_) => Ok(()),
+        None => Err(format!("AWS reports its prefix as \"{prefix}\", which has no letter or digit to name the {kind} by")),
+    }
+}
+
+/// The `name` of a rule or template. It only keys the composed resources; the
+/// prefix is what reaches AWS. The XRD allows a name 40 characters: 30 of the
+/// prefix leave room for the 7 a clash adds.
+fn key(names: &mut Names, prefix: &str, kind: &str) -> String {
+    let preferred: String = prefix.chars().take(30).collect();
+    names.assign(prefix, &preferred, kind)
+}
+
 /// The `spec.rules` entry that renders to exactly this rule.
 fn rule_spec(rule: &Rule, names: &mut Names) -> Result<Map<String, Value>, String> {
-    // Not shapes ECR has, but ones an answer could hold: the XRD wants both
-    // values, and the rule is named after its prefix.
-    if dns_label(&rule.prefix).is_none() {
-        return Err(format!(
-            "AWS reports its prefix as \"{}\", which has no letter or digit to name the rule by",
-            rule.prefix
-        ));
-    }
+    namable(&rule.prefix, "rule")?;
+    // As odd an answer: the XRD wants this too.
     if rule.upstream_registry_url.is_empty() {
         return Err("AWS reports no upstream registry URL for it".to_string());
     }
     let mut spec = Map::new();
-    // `name` only keys the composed resources; the prefix below is what
-    // reaches AWS. The XRD allows a name 40 characters: 30 of the prefix
-    // leave room for the 7 a clash adds.
-    let preferred: String = rule.prefix.chars().take(30).collect();
-    spec.insert("name".to_string(), json!(names.assign(&rule.prefix, &preferred, "rule")));
+    spec.insert("name".to_string(), json!(key(names, &rule.prefix, "rule")));
     spec.insert("ecrRepositoryPrefix".to_string(), json!(rule.prefix));
     spec.insert("upstreamRegistryUrl".to_string(), json!(rule.upstream_registry_url));
     for (key, value) in [
@@ -305,9 +316,11 @@ fn rule_spec(rule: &Rule, names: &mut Names) -> Result<Map<String, Value>, Strin
     Ok(spec)
 }
 
-/// The `repositoryCreationTemplate` of a rule that renders to exactly this
-/// template. Every value AWS reports is set, so no default applies.
-fn template_spec(template: &Template) -> Result<Value, String> {
+/// What renders to exactly this template, in a rule's
+/// `repositoryCreationTemplate` (besides `enabled`) or in an entry of
+/// `repositoryCreationTemplates` (besides its name and prefix). Every value
+/// AWS reports is set, so no default applies.
+fn template_spec(template: &Template) -> Result<Map<String, Value>, String> {
     if template.applied_for.is_empty() {
         return Err(
             "AWS reports nothing it applies to; an ECRRegistryCache would make it apply to pull-through caches"
@@ -325,7 +338,6 @@ fn template_spec(template: &Template) -> Result<Value, String> {
         ));
     }
     let mut spec = Map::new();
-    spec.insert("enabled".to_string(), json!(true));
     spec.insert("appliedFor".to_string(), json!(template.applied_for));
     if let Some(mutability) = &template.image_tag_mutability {
         const KNOWN: [&str; 4] = ["MUTABLE", "IMMUTABLE", "IMMUTABLE_WITH_EXCLUSION", "MUTABLE_WITH_EXCLUSION"];
@@ -367,7 +379,7 @@ fn template_spec(template: &Template) -> Result<Value, String> {
     if !template.resource_tags.is_empty() {
         spec.insert("resourceTags".to_string(), json!(template.resource_tags));
     }
-    Ok(Value::Object(spec))
+    Ok(spec)
 }
 
 fn filter_spec(filter: &Filter) -> Value {
@@ -375,14 +387,12 @@ fn filter_spec(filter: &Filter) -> Value {
 }
 
 /// The `spec.enhancedScanning` that renders to exactly this configuration:
-/// one entry of `rules` per live scanning rule, in the live order. Only
-/// called for scan type `ENHANCED`.
+/// one entry of `rules` per live scanning rule, in the live order, or that
+/// there is none. Only called for scan type `ENHANCED`.
 fn scanning_spec(scanning: &Scanning) -> Result<Value, String> {
+    // Empty `rules` alone would make one that scans every pull-through cache prefix.
     if scanning.rules.is_empty() {
-        return Err(
-            "enhanced scanning is on with no scanning rule; an ECRRegistryCache cannot say that: given no rule, it makes one that scans every pull-through cache prefix continuously"
-                .to_string(),
-        );
+        return Ok(json!({ "enabled": true, "defaultRule": false }));
     }
     let mut rules = Vec::new();
     for rule in &scanning.rules {
@@ -465,37 +475,43 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
         }
     }
 
+    // Templates of prefixes that have no rule.
+    let mut templates = Vec::new();
+    let mut template_names = Names::default();
     for template in &registry.templates {
         let resource = at(TEMPLATE, &template.prefix);
-        if !registry.rules.iter().any(|rule| rule.prefix == template.prefix) {
-            // The XR has a template only per rule, for the rule's own prefix.
-            if template.applied_for.iter().any(|scenario| scenario == FOR_CACHE) {
-                out.ledger.misfit(
-                    resource,
-                    "no pull-through cache rule has this prefix; an ECRRegistryCache only has a template per rule, for the rule's own prefix",
-                );
-            } else {
-                let scenarios = match template.applied_for.as_slice() {
-                    [] => "nothing".to_string(),
-                    scenarios => scenarios.join(", "),
-                };
-                out.ledger.out_of_scope(
-                    resource,
-                    format!("applies to {scenarios}, not to pull-through caches, and no pull-through cache rule has this prefix"),
-                );
-            }
-        } else if let Some((_, rule)) = rules.iter_mut().find(|(prefix, _)| *prefix == template.prefix) {
+        if let Some((_, rule)) = rules.iter_mut().find(|(prefix, _)| *prefix == template.prefix) {
             match template_spec(template) {
-                Ok(spec) => {
-                    rule.insert("repositoryCreationTemplate".to_string(), spec);
+                Ok(fields) => {
+                    let mut spec = Map::from_iter([("enabled".to_string(), json!(true))]);
+                    spec.extend(fields);
+                    rule.insert("repositoryCreationTemplate".to_string(), Value::Object(spec));
                     out.ledger
                         .adopted(resource, &xr, "spec.rules.repositoryCreationTemplate");
                 }
                 Err(reason) => out.ledger.misfit(resource, reason),
             }
-        } else {
+        } else if registry.rules.iter().any(|rule| rule.prefix == template.prefix) {
             out.ledger
                 .misfit(resource, "its pull-through cache rule does not fit");
+        } else if rules.is_empty() {
+            out.ledger.misfit(
+                resource,
+                "none of this registry's pull-through cache rules fit, so there is no ECRRegistryCache to hold its repository creation templates",
+            );
+        } else {
+            match namable(&template.prefix, "template").and_then(|()| template_spec(template)) {
+                Ok(fields) => {
+                    let mut spec = Map::from_iter([
+                        ("name".to_string(), json!(key(&mut template_names, &template.prefix, "template"))),
+                        ("prefix".to_string(), json!(template.prefix)),
+                    ]);
+                    spec.extend(fields);
+                    templates.push(Value::Object(spec));
+                    out.ledger.adopted(resource, &xr, "spec.repositoryCreationTemplates");
+                }
+                Err(reason) => out.ledger.misfit(resource, reason),
+            }
         }
     }
 
@@ -544,6 +560,9 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
         "rules".to_string(),
         rules.into_iter().map(|(_, rule)| Value::Object(rule)).collect(),
     );
+    if !templates.is_empty() {
+        spec.insert("repositoryCreationTemplates".to_string(), Value::Array(templates));
+    }
     if let Some(enhanced_scanning) = enhanced_scanning {
         spec.insert("enhancedScanning".to_string(), enhanced_scanning);
     }
@@ -605,11 +624,11 @@ fn demo_registry(aws: &mut MemoryAws, account: &str, region: &str, rules: Value,
 
 /// Made-up pull-through caches for `synth::acme()`. In Shared Services: a
 /// registry with a prefix that reads as a number, a template shared with
-/// replication and two scanning rules (one filtering on `*`), and a second
-/// region with an ECR-to-ECR rule and a prefix that is not a Kubernetes name,
-/// whose template sets every field a template has.
-/// What does not fit: a catch-all `ROOT` template, enhanced scanning with no
-/// rule, and a rule in an account outside the Foundation.
+/// replication, two for prefixes without a rule (the catch-all `ROOT` one of
+/// them) and two scanning rules (one filtering on `*`), and a second region
+/// with an ECR-to-ECR rule, a prefix that is not a Kubernetes name, whose
+/// template sets every field a template has, and enhanced scanning with no
+/// rule. What does not fit: a rule in an account outside the Foundation.
 pub fn demo(aws: &mut MemoryAws) {
     for account in DEMO_ACCOUNTS {
         for region in crate::commands::scan::synth::DEMO_REGIONS {
@@ -689,7 +708,7 @@ pub fn demo(aws: &mut MemoryAws) {
                 "updatedAt": "2024-02-01T10:12:00+00:00",
             },
             {
-                // Out of scope: nothing to do with pull-through caches.
+                // Nothing to do with pull-through caches.
                 "prefix": "apps",
                 "encryptionConfiguration": { "encryptionType": "AES256" },
                 "resourceTags": [{ "Key": "team", "Value": "platform" }],
@@ -699,8 +718,8 @@ pub fn demo(aws: &mut MemoryAws) {
                 "updatedAt": "2025-03-09T16:00:00+00:00",
             },
             {
-                // Does not fit: the catch-all for every prefix without a
-                // template of its own. No rule has the prefix ROOT.
+                // The catch-all for every prefix without a template of its
+                // own. No rule has the prefix ROOT.
                 "prefix": "ROOT",
                 "encryptionConfiguration": { "encryptionType": "AES256" },
                 "resourceTags": [],
@@ -729,8 +748,7 @@ pub fn demo(aws: &mut MemoryAws) {
     );
 
     // A second region of the same account: an ECR-to-ECR rule, a prefix that
-    // needs another name in the XR, and enhanced scanning with no rule, which
-    // the package cannot say.
+    // needs another name in the XR, and enhanced scanning with no rule.
     demo_registry(
         aws,
         shared,
@@ -986,13 +1004,31 @@ mod tests {
                             },
                         },
                     ],
+                    // The templates of prefixes that have no rule.
+                    "repositoryCreationTemplates": [
+                        {
+                            "name": "apps",
+                            "prefix": "apps",
+                            "appliedFor": ["CREATE_ON_PUSH"],
+                            "imageTagMutability": "IMMUTABLE",
+                            "encryptionConfiguration": [{ "encryptionType": "AES256" }],
+                            "resourceTags": { "team": "platform" },
+                        },
+                        {
+                            "name": "root",
+                            "prefix": "ROOT",
+                            "appliedFor": ["PULL_THROUGH_CACHE"],
+                            "imageTagMutability": "MUTABLE",
+                            "encryptionConfiguration": [{ "encryptionType": "AES256" }],
+                        },
+                    ],
                 },
             })
         );
 
         // The ECR-to-ECR rule keeps its role and upstream prefix, and the
         // prefix with `/` and `.` gets a name the XRD accepts. Enhanced
-        // scanning with no rule did not fit, so the XR leaves scanning alone.
+        // scanning has no rule, and the XR says not to make one.
         assert_eq!(
             manifests[1].document["spec"],
             json!({
@@ -1000,6 +1036,7 @@ mod tests {
                 "region": "eu-west-1",
                 "providerConfigRef": { "name": "shared-services", "kind": "ProviderConfig" },
                 "managementPolicies": ["Observe"],
+                "enhancedScanning": { "enabled": true, "defaultRule": false },
                 "rules": [
                     {
                         "name": "mirror",
@@ -1086,7 +1123,7 @@ mod tests {
             .collect();
         // 7 rules + 5 templates + 3 scanning configurations
         assert_eq!(entries.len(), 15);
-        // Each of the 15 is checked below: 10 adopted, 3 that do not fit, 2 out of scope.
+        // Each of the 15 is checked below: 13 adopted, 1 that does not fit, 1 out of scope.
 
         let adopted = |kind: &str, id: &str, region: &str, path: &str| {
             assert_eq!(
@@ -1108,19 +1145,17 @@ mod tests {
             adopted(TEMPLATE, prefix, "us-east-1", "spec.rules.repositoryCreationTemplate");
         }
         adopted(TEMPLATE, "mirrors/k8s.io", "eu-west-1", "spec.rules.repositoryCreationTemplate");
-        adopted(SCANNING, "555555555555", "us-east-1", "spec.enhancedScanning");
+        for prefix in ["ROOT", "apps"] {
+            adopted(TEMPLATE, prefix, "us-east-1", "spec.repositoryCreationTemplates");
+        }
+        for region in ["us-east-1", "eu-west-1"] {
+            adopted(SCANNING, "555555555555", region, "spec.enhancedScanning");
+        }
 
-        assert_misfit(&entries, TEMPLATE, "ROOT", "us-east-1", "no pull-through cache rule has this prefix");
-        assert_misfit(&entries, SCANNING, "555555555555", "eu-west-1", "no scanning rule");
         assert_misfit(&entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
-        for (kind, id, fragment) in [
-            (TEMPLATE, "apps", "applies to CREATE_ON_PUSH, not to pull-through caches"),
-            (SCANNING, "151515151515", "scan type is BASIC"),
-        ] {
-            match entry(&entries, kind, id, "us-east-1") {
-                Disposition::OutOfScope { reason } => assert!(reason.contains(fragment), "{reason}"),
-                other => panic!("{kind} {id} should be out of scope, got {other:?}"),
-            }
+        match entry(&entries, SCANNING, "151515151515", "us-east-1") {
+            Disposition::OutOfScope { reason } => assert!(reason.contains("scan type is BASIC"), "{reason}"),
+            other => panic!("basic scanning should be out of scope, got {other:?}"),
         }
     }
 
@@ -1167,8 +1202,8 @@ mod tests {
     #[test]
     fn an_account_outside_the_foundation_gets_no_manifest() {
         let mut registry = registry(vec![rule("quay", "quay.io")]);
-        registry.templates = vec![template("quay", &[FOR_CACHE])];
-        registry.scanning = enhanced(&[("CONTINUOUS_SCAN", &["quay/*"])]);
+        registry.templates = vec![template("quay", &[FOR_CACHE]), template("ROOT", &["CREATE_ON_PUSH"])];
+        registry.scanning = enhanced(&[]);
         let inventory = crate::commands::scan::domains::Inventory {
             ecr: Inventory { registries: vec![registry] },
             ..Default::default()
@@ -1178,10 +1213,11 @@ mod tests {
         map(&inventory, &mut out);
 
         assert!(out.manifests.is_empty());
-        assert_eq!(out.ledger.counts(), (0, 3, 0));
+        assert_eq!(out.ledger.counts(), (0, 4, 0));
         let entries = &out.ledger.entries;
         assert_misfit(entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
         assert_misfit(entries, TEMPLATE, "quay", "us-east-1", "rule does not fit");
+        assert_misfit(entries, TEMPLATE, "ROOT", "us-east-1", "none of this registry's");
         assert_misfit(entries, SCANNING, "100000000001", "us-east-1", "none of this registry's");
     }
 
@@ -1285,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn a_template_fits_when_a_rule_has_its_prefix_whatever_it_applies_to() {
+    fn a_template_goes_with_the_rule_of_its_prefix_or_on_its_own() {
         let mut registry = registry(vec![
             rule("ghcr", "ghcr.io"),
             rule("quay", "quay.io"),
@@ -1315,7 +1351,16 @@ mod tests {
             template("team/cache", &[FOR_CACHE]),
             template("ROOT", &[FOR_CACHE]),
             template("team", &["REPLICATION", FOR_CACHE]),
-            template("apps", &["REPLICATION", "CREATE_ON_PUSH"]),
+            Template {
+                description: Some("Pushed by CI".to_string()),
+                resource_tags: BTreeMap::from([("team".to_string(), "platform".to_string())]),
+                ..template("apps", &["REPLICATION", "CREATE_ON_PUSH"])
+            },
+            // Named like the one before it, and too long for a name.
+            template("Apps", &["CREATE_ON_PUSH"]),
+            template(&"x/".repeat(40), &["CREATE_ON_PUSH"]),
+            template("//", &["CREATE_ON_PUSH"]),
+            template("empty", &[]),
         ];
         let out = map_one(registry);
 
@@ -1352,16 +1397,29 @@ mod tests {
 
         let entries = &out.ledger.entries;
         assert_misfit(entries, TEMPLATE, "quay", "us-east-1", "SOMETHING_NEW");
-        assert_misfit(entries, TEMPLATE, "ROOT", "us-east-1", "no pull-through cache rule has this prefix");
-        assert_misfit(entries, TEMPLATE, "team", "us-east-1", "no pull-through cache rule has this prefix");
-        match entry(entries, TEMPLATE, "apps", "us-east-1") {
-            Disposition::OutOfScope { reason } => {
-                assert!(reason.contains("applies to REPLICATION, CREATE_ON_PUSH, not to pull-through caches"), "{reason}")
-            }
-            other => panic!("should be out of scope, got {other:?}"),
-        }
-        // 4 rules + 3 templates adopted; 3 templates do not fit; 1 template out of scope.
-        assert_eq!(out.ledger.counts(), (7, 3, 1));
+        assert_misfit(entries, TEMPLATE, "//", "us-east-1", "no letter or digit to name the template by");
+        assert_misfit(entries, TEMPLATE, "empty", "us-east-1", "nothing it applies to");
+        // 4 rules, their 3 templates and 5 of their own adopted; 3 templates do not fit.
+        assert_eq!(out.ledger.counts(), (12, 3, 0));
+
+        // Those of no rule's prefix, in the order AWS lists them, with no `enabled`.
+        let own = &out.manifests[0].document["spec"]["repositoryCreationTemplates"];
+        let own = own.as_array().unwrap();
+        assert_eq!(own[0], json!({ "name": "root", "prefix": "ROOT", "appliedFor": ["PULL_THROUGH_CACHE"] }));
+        assert_eq!(own[1], json!({ "name": "team", "prefix": "team", "appliedFor": ["REPLICATION", "PULL_THROUGH_CACHE"] }));
+        assert_eq!(
+            own[2],
+            json!({
+                "name": "apps",
+                "prefix": "apps",
+                "appliedFor": ["REPLICATION", "CREATE_ON_PUSH"],
+                "description": "Pushed by CI",
+                "resourceTags": { "team": "platform" },
+            })
+        );
+        let names: std::collections::BTreeSet<&str> = own.iter().map(|template| template["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 5);
+        assert!(names.iter().all(|name| is_rule_name(name)), "{names:?}");
     }
 
     #[test]
@@ -1424,10 +1482,17 @@ mod tests {
         );
         assert_eq!(out.ledger.counts(), (2, 0, 0));
 
+        // No rule: said, or the package would make one.
+        let out = scanned(enhanced(&[]));
+        assert_eq!(
+            out.manifests[0].document["spec"]["enhancedScanning"],
+            json!({ "enabled": true, "defaultRule": false })
+        );
+        assert_eq!(out.ledger.counts(), (2, 0, 0));
+
         let mut regex = enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("SCAN_ON_PUSH", &["^prod"])]);
         regex.as_mut().unwrap().rules[1].filters[0].filter_type = "REGEX".to_string();
         for (scanning, fragment) in [
-            (enhanced(&[]), "no scanning rule"),
             (enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("MANUAL", &["quay/*"])]), "scan frequency MANUAL"),
             (
                 enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("SCAN_ON_PUSH", &[])]),

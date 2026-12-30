@@ -286,14 +286,15 @@ fn resource_share(inventory: &Inventory, external_name: &str, rendered: &Value) 
 }
 
 /// The share and the associated entity an association's id names:
-/// `<share ARN>,<entity>`. An ARN holds no comma, so the first one parts them.
+/// `<share ARN>,<entity>`. An id with a second comma (an IAM name may have
+/// one) names nothing: the provider wants two parts (`flex.go:255-281`).
 fn association<'i>(
     inventory: &'i Inventory,
     external_name: &str,
     rendered: &Value,
     entities: fn(&Share) -> &Option<Vec<String>>,
 ) -> Option<(&'i Share, &'i String)> {
-    let (arn, entity) = external_name.split_once(',')?;
+    let (arn, entity) = external_name.split_once(',').filter(|(_, entity)| !entity.contains(','))?;
     let share = share(inventory, arn).filter(|share| reaches(inventory, rendered, &share.account))?;
     let entity = entities(share).iter().flatten().find(|known| *known == entity)?;
     Some((share, entity))
@@ -458,6 +459,10 @@ mod tests {
         let v6 = format!("fd7a:c3e0:1200::/40_{}", pool_id("e"));
         assert_eq!(vpc_ipam_pool_cidr(inventory, &v6, &NOTHING).expect("an IPv6 CIDR").at_provider["cidr"], "fd7a:c3e0:1200::/40");
 
+        // The second CIDR of the same pool.
+        let second = format!("10.32.0.0/12_{}", pool_id("c"));
+        assert_eq!(vpc_ipam_pool_cidr(inventory, &second, &NOTHING).expect("a second CIDR").at_provider["cidr"], "10.32.0.0/12");
+
         // Not in the pool now: the provider does not find it.
         assert!(vpc_ipam_pool_cidr(inventory, &format!("10.48.0.0/12_{}", pool_id("c")), &NOTHING).is_none());
         // Another pool's CIDR, an unknown pool, and names that are no CIDR id.
@@ -520,6 +525,17 @@ mod tests {
         );
         let unit = format!("{CA_SHARE},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod");
         assert_eq!(principal_association(inventory, &unit, &NOTHING).expect("an OU").resource.id, unit);
+        for principal in ["arn:aws:iam::777777777777:role/cert-issuer", "arn:aws:iam::777777777777:user/pki/alice", "pca-connector-ad.amazonaws.com"] {
+            let live = principal_association(inventory, &format!("{CA_SHARE},{principal}"), &NOTHING).expect(principal);
+            assert_eq!(live.at_provider["principal"], principal);
+        }
+
+        // Shared with it, but the provider cannot read back an id in three parts.
+        let mut with_comma = demo().inventory;
+        let user = "arn:aws:iam::777777777777:user/doe,jane";
+        let ca = with_comma.ipam.shares.iter_mut().find(|share| share.arn == CA_SHARE).unwrap();
+        ca.principals.as_mut().unwrap().push(user.to_string());
+        assert!(principal_association(&with_comma, &format!("{CA_SHARE},{user}"), &NOTHING).is_none());
 
         // A resource is not a principal, nor the other way round.
         assert!(principal_association(inventory, &format!("{POOLS_SHARE},{pool_arn}"), &NOTHING).is_none());
@@ -587,13 +603,14 @@ mod tests {
         rendered.extend(under(&report, "Network").into_iter().filter(|resource| resource.kind.starts_with("VPCIpam")));
         let count = |kind: &str| rendered.iter().filter(|resource| resource.kind == kind).count();
         // Everything the specs state renders: two IPAMs, one custom scope,
-        // seventeen pools with a CIDR each (ten in the Foundation's IPAM,
-        // three in the other, four planning pools in two networks), three
-        // shares and what each shares with whom.
+        // eighteen pools (eleven in the Foundation's IPAM, three in the
+        // other, four planning pools in two networks) with a CIDR each, but
+        // for one with none and one with two, three shares and what each
+        // shares with whom.
         assert_eq!(
             ["VPCIpam", "VPCIpamScope", "VPCIpamPool", "VPCIpamPoolCidr", "ResourceShare", "ResourceAssociation", "PrincipalAssociation"]
                 .map(count),
-            [2, 1, 17, 17, 3, 5, 6]
+            [2, 1, 18, 18, 3, 5, 9]
         );
         let below = |xr: &str| rendered.iter().filter(|resource| resource.owner.starts_with(xr)).count();
         assert_eq!((below("IPAM/ipam-c0d0e0"), below("Foundation/acme > Network/acme-billing")), (7, 4));
@@ -657,12 +674,33 @@ mod tests {
                     named(&mut spec["ipam"]["pools"]["ipv4"], "core-eu-ipv4", &|pool| {
                         pool["forProvider"]["sourceResource"]["resourceId"] = json!("vpc-0a440001");
                     });
+                    // A second CIDR that is not the one named, and one that
+                    // is not in the pool any more.
+                    named(&mut spec["ipam"]["pools"]["ipv4"], "euw1", &|pool| {
+                        let further = pool["additionalCidrs"].as_array_mut().unwrap();
+                        further[0]["cidr"] = json!("10.33.0.0/16");
+                        let gone = format!("10.48.0.0/12_{}", pool_id("c"));
+                        further.push(json!({ "name": "gone", "cidr": "10.48.0.0/12", "externalName": gone }));
+                    });
+                    // What the package fills in for a public IPv6 pool: a
+                    // service, and a CIDR.
+                    named(&mut spec["ipam"]["pools"]["ipv6"]["gua"], "byoip-v6", &|pool| {
+                        pool.as_object_mut().unwrap().remove("provisionCidr");
+                        pool["forProvider"].as_object_mut().unwrap().remove("awsService");
+                    });
+                    // A role, a user and a service the share is not with.
+                    named(&mut spec["ramShares"], "private-ca", &|share| {
+                        let principals = &mut share["principals"];
+                        named(principals, "cert-issuer", &|role| role["arn"] = json!("arn:aws:iam::777777777777:role/pki/cert-issuer"));
+                        named(principals, "alice", &|user| user["arn"] = json!("arn:aws:iam::777777777777:user/alice"));
+                        named(principals, "pca-connector-ad", &|service| service["id"] = json!("pca-connector-scep.amazonaws.com"));
+                    });
                     // A unit and a pool the share is not of.
                     named(&mut spec["ramShares"], "byoip", &|share| {
                         named(&mut share["principals"], "ou-demo-prod", &|unit| {
                             unit["arn"] = json!("arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security");
                         });
-                        share["resources"][0]["arn"] = json!(format!("arn:aws:ec2::444444444444:ipam-pool/{}", pool_id("1")));
+                        share["resources"][0]["ipamPoolRef"] = json!("public-v4");
                     });
                 }
                 "IPAM/ipam-c0d0e0" => {
@@ -699,6 +737,14 @@ mod tests {
                 differs(pool_id("3"), "sourceResource.resourceId"),
                 nothing(format!("{byoip},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security")),
                 nothing(format!("{byoip},arn:aws:ec2::444444444444:ipam-pool/{}", pool_id("1"))),
+                differs(format!("10.32.0.0/12_{}", pool_id("c")), "cidr"),
+                nothing(format!("10.48.0.0/12_{}", pool_id("c"))),
+                differs(pool_id("0"), "awsService"),
+                // The CIDR the package would ask for: nothing says which it is.
+                (String::new(), "WouldNotFind".to_string(), String::new()),
+                nothing(format!("{CA_SHARE},arn:aws:iam::777777777777:role/pki/cert-issuer")),
+                nothing(format!("{CA_SHARE},arn:aws:iam::777777777777:user/alice")),
+                nothing(format!("{CA_SHARE},pca-connector-scep.amazonaws.com")),
                 differs("ipam-0d0e0f0a0b0c0d0e0".to_string(), "tier"),
                 differs("ipam-pool-0d0e0f0a0b0c0d0ec".to_string(), "sourceIpamPoolId"),
                 differs(pool_id("9"), "publicIpSource"),

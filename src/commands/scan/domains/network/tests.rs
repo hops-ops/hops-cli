@@ -2622,23 +2622,21 @@ fn a_planning_pool_its_network_would_render_otherwise_stays_in_the_ipam() {
     assert!(planning(&result).get("ipv4").is_none());
     assert_eq!(held_by(&result, USE1_CHILD), ("Foundation/acme", "spec.ipam.pools.ipv4"));
 
-    // What has no place in the IPAM either: a public pool without the AWS
-    // service both packages give one, and a pool that is being deleted.
-    let assert_misfit = |result: &ScanResult| {
-        let left = result.ledger.entries.iter().find(|entry| entry.resource.id == BILLING_V6).unwrap();
-        assert!(matches!(left.disposition, Disposition::Misfit { .. }), "{left:?}");
-    };
+    // A public pool without the AWS service a Network gives one: the IPAM can
+    // say that it has none.
     let result = bent(&|pools, _| {
         item(pools, "IpamPoolId", BILLING_V6).as_object_mut().unwrap().remove("AwsService");
     });
     assert!(planning(&result).get("ipv6").is_none());
-    assert_misfit(&result);
-    // What a pool on its way out gave is not read, so the network has to list
-    // its subnets, and a list names no pool.
+    assert_eq!(held_by(&result, BILLING_V6), ("Foundation/acme", "spec.ipam.pools.ipv6.gua"));
+    // What has no place in the IPAM either: a pool that is being deleted. What
+    // it gave is not read, so the network has to list its subnets, and a list
+    // names no pool.
     let result = bent(&|pools, _| item(pools, "IpamPoolId", BILLING_V6)["State"] = json!("delete-in-progress"));
     let billing = &own_network(&result, "billing").document["spec"];
     assert!(billing["subnets"].is_array() && billing["ipam"].get("resourcePlanning").is_none(), "{billing}");
-    assert_misfit(&result);
+    let left = result.ledger.entries.iter().find(|entry| entry.resource.id == BILLING_V6).unwrap();
+    assert!(matches!(left.disposition, Disposition::Misfit { .. }), "{left:?}");
 }
 
 #[test]
