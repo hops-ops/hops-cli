@@ -262,7 +262,8 @@ mod tests {
                 "managementPolicies": ["*"],
                 "forProvider": { "manifest": { "kind": "ProviderConfig" } },
             })),
-            // The management account: live, but the scan left it out of scope.
+            // The management account: live, but the scan left it out of scope
+            // and reads no tags of it, so what leaving them out does is not known.
             managed("Account", "management", Some("111111111111"), observe, json!({ "name": "Management" })),
         ]
     }
@@ -308,7 +309,7 @@ mod tests {
             ("delegated-admin-0", Status::CouldNotCheck),
             ("delegation", Status::CouldNotCheck),
             ("acme-pc-audit", Status::OutsideAws),
-            ("management", Status::AdoptedExact),
+            ("management", Status::AdoptedWithDifferences),
         ] {
             assert_eq!(status_of(&report, name), status, "{name}");
         }
@@ -316,7 +317,7 @@ mod tests {
         assert_eq!(totals.managed_resources, 9);
         assert_eq!(
             (totals.adopted_exact, totals.adopted_with_differences, totals.would_create, totals.would_not_find),
-            (3, 1, 1, 0)
+            (2, 2, 1, 0)
         );
         assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 2, 1));
         assert_eq!(
@@ -444,8 +445,8 @@ mod tests {
             "Of 43 live resources of kinds Hops models, the scan adopted 42 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.7% of the 43.",
             "| Adopted, but its rendered import is not exact | 2 |",
             "| Adopted, but nothing rendered is known to import it | 38 |",
-            "| Adopted, with differences | 1 |",
-            "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
+            "| Adopted, with differences | 2 |",
+            "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 2 | 0 |",
             "### Not observe-only",
             "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
             "### Imports nothing the scan saw",
@@ -780,6 +781,13 @@ mod tests {
         let cluster = |name: &str| in_data(EKS, "Cluster", name, Some("data"), json!(["Observe"]), json!({
             "region": "eu-west-1",
             "version": "1.32",
+            "tags": {
+                "Name": "data",
+                "cost-center": "data-platform",
+                "environment": "prod",
+                "hops.ops.com.ai/ekscluster": "data",
+                "hops.ops.com.ai/managed": "true",
+            },
         }));
         // The live cluster was `data`, under provider config `data-prod`.
         let report = check_fixed(&demo(), vec![cluster("data-cluster")]);

@@ -156,6 +156,8 @@
 //!   composition does not set is a difference; an object not named here is
 //!   compared as a block, over the rendered keys only, and a rendered `{}`
 //!   would pass against anything. `tags` is always a map; do not list it.
+//!   Left out altogether it needs no `unstated:` either: every live tag a
+//!   resource would lose is reported, for every kind.
 //!   `tagsAll` is never compared.
 //!   More is declared in the same list, by prefix, with the same dotted
 //!   path:
@@ -559,11 +561,16 @@ mod tests {
             // Unread for a regional gateway, and only that one has any.
             "ec2 NATGateway availabilityZoneAddress",
             "ec2 RouteTableAssociation gatewayId",
+            "eks Cluster outpostConfig",
+            "eks Cluster outpostConfig.controlPlanePlacement",
+            "eks Cluster outpostConfig.controlPlanePlacement.groupName",
             "eks NodeGroup remoteAccess",
             "eks NodeGroup remoteAccess.ec2SshKey",
             "eks NodeGroup remoteAccess.sourceSecurityGroupIds",
             "iam Policy description",
             "iam Role permissionsBoundary",
+            "kms Key customKeyStoreId",
+            "kms Key xksKeyId",
         ];
         let result = demo();
         let mut unseen = BTreeSet::new();

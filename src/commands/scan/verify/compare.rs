@@ -100,6 +100,10 @@
 //!   says it does not read is reported as not read. A path below a block
 //!   (`a.b`) asks only where the composition sets the block. A field no kind
 //!   declares is not looked at.
+//! - **`tags` left out** needs no declaration: it is a difference for every
+//!   kind whose live resource has a tag that is not AWS's (`aws:`) and not
+//!   the provider's own, and "not read" where the synthesizer says so. Only
+//!   the resource's own `tags`: one in a nested block is the block's.
 //!
 //! # What silence means
 //! What the provider does with a field the spec does not have, once the
@@ -152,12 +156,22 @@
 //!   `pkg/config/common.go:109-131`), and a computed map left out is ignored
 //!   (`diffMap:1535`). Never declared here.
 //!
+//! A resource's own `tags` are never silent once it is managed, whatever
+//! the schema says: the provider's tagger first writes its own into
+//! `spec.forProvider.tags` (`Tagger.Initialize`, upjet
+//! `pkg/config/resource.go:371-395`, added to every resource with a `tags`
+//! map by `AddExternalTagsField`, provider-upjet-aws
+//! `config/overrides.go:158`), and the provider sends the map whole. So left
+//! out, those are all it plans, and every other live tag is removed. While
+//! the policy is `["Observe"]` the tagger does nothing (`:372`).
+//!
 //! The declarations were compared with the plan the SDK itself makes
 //! (`schemaMap.Diff`, offline, with v2.11.0's own configuration of each
 //! resource, a sample live value and an empty spec). By reading alone:
-//! `PodIdentityAssociation`, which is not an SDK resource, and
-//! `vpcConfig.endpointPublicAccess`, `taint.value` and
-//! `permissionsBoundary.customerManagedPolicyReference.path`.
+//! `PodIdentityAssociation`, which is not an SDK resource, own `tags`, and
+//! `vpcConfig.endpointPublicAccess`, `taint.value`,
+//! `permissionsBoundary.customerManagedPolicyReference.path` and what is
+//! inside `outpostConfig`, `remoteNetworkConfig` and `zonalShiftConfig`.
 //!
 //! What late initialization changes is the pass after. It fills only a
 //! top-level field that is unset, whose live value is not zero, and that the
@@ -169,11 +183,6 @@
 //! This check reports the first plan, not where it settles.
 //!
 //! # Limits of the silence rules
-//! - `tags` is declared by no kind. A resource the provider manages always
-//!   has some, its own (`Tagger.Initialize`, upjet
-//!   `pkg/config/resource.go`), so live tags would go where a composition
-//!   leaves `tags` out altogether, and nothing here says so (`AccessEntry`,
-//!   `PodIdentityAssociation`).
 //! - `spec.initProvider` is not consulted: the provider drops a change to a
 //!   field stated only there (`filterInitExclusiveDiffs`, upjet
 //!   `external_tfpluginsdk.go:388`), this check reports it. No package
@@ -319,7 +328,7 @@ pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]
         openid_urls: rule(OPENID_URL),
         jsons: rule(JSON),
         // Asked once, of what the managed resource states for good.
-        unstated: if root == "spec.forProvider" { rule(UNSTATED).into_iter().map(Unstated::parse).collect() } else { Vec::new() },
+        unstated: (root == "spec.forProvider").then(|| rule(UNSTATED).into_iter().map(Unstated::parse).collect()),
     };
     let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
     walk.value(root, "", parameters, Some(&live.at_provider));
@@ -336,7 +345,8 @@ struct Rules<'a> {
     write_only: Vec<&'a str>,
     openid_urls: Vec<&'a str>,
     jsons: Vec<&'a str>,
-    unstated: Vec<Unstated<'a>>,
+    /// `None` where silence is not asked about.
+    unstated: Option<Vec<Unstated<'a>>>,
 }
 
 /// A field whose silence the provider reads as a value.
@@ -553,8 +563,13 @@ impl Walk<'_> {
     /// The fields of a block that `fields` leaves out and the provider would
     /// change by it.
     fn left_out(&mut self, path: &str, schema: &str, fields: &Map<String, Value>, live: &Value) {
-        let rules = self.rules;
-        for rule in rules.unstated.iter().filter(|rule| rule.block == schema) {
+        let Some(unstated) = &self.rules.unstated else {
+            return;
+        };
+        if schema.is_empty() {
+            self.tags_left_out(path, fields, live);
+        }
+        for rule in unstated.iter().filter(|rule| rule.block == schema) {
             // A live `null` is no value: the scan may not have read it.
             let observed = live.get(rule.key).filter(|live| !live.is_null());
             // A `null` is a field left out; against a live value it differs already.
@@ -575,6 +590,31 @@ impl Walk<'_> {
                 });
             }
         }
+    }
+
+    /// The resource's own `tags`, left out: the provider would then plan its
+    /// own alone. A `null` against live tags differs already.
+    fn tags_left_out(&mut self, path: &str, fields: &Map<String, Value>, live: &Value) {
+        let observed = live.get("tags").filter(|tags| !tags.is_null());
+        if fields.get("tags").is_some_and(|tags| !tags.is_null() || observed.is_some()) {
+            return;
+        }
+        let removed: Option<Map<String, Value>> = observed.and_then(Value::as_object).map(|tags| {
+            let theirs = |key: &str| key.starts_with("aws:") || PROVIDER_TAGS.contains(&key);
+            tags.iter().filter(|(key, _)| !theirs(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+        });
+        let why = match &removed {
+            Some(removed) if !removed.is_empty() => Why::Unstated,
+            None if self.missing("tags") == Why::NotRead => Why::NotRead,
+            _ => return,
+        };
+        self.found.differences.push(Difference {
+            path: child_path(path, "tags"),
+            rendered: Value::Null,
+            live: removed.map(Value::Object),
+            why,
+            note: Some("not set: the provider would plan its own tags alone".to_string()),
+        });
     }
 
     /// Two policy documents as text. Not the same in meaning: what each
@@ -1157,6 +1197,38 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|difference| difference.why == Why::Reference));
         assert!(!is_unknown_rule("unstated:a=b") && is_unknown_rule("unset:a"));
+    }
+
+    #[test]
+    fn tags_left_out_altogether_are_replaced_by_the_providers_own() {
+        let left_out = |observed: &Live| differences(&json!({ "name": "a", "nested": {} }), observed, &[]);
+        let tagged = live(json!({
+            "name": "a",
+            "tags": { "team": "data", "aws:cloudformation:stack-name": "s", "crossplane-kind": "thing" },
+            // A block's own tags are not the resource's.
+            "nested": { "tags": { "team": "data" } },
+        }));
+        // No kind declares it, and only what would go is shown.
+        let found = left_out(&tagged);
+        assert_eq!(paths(&found), vec![("spec.forProvider.tags", Why::Unstated)]);
+        assert_eq!(found[0].live, Some(json!({ "team": "data" })));
+        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan its own tags alone"));
+
+        // Nothing would go: no tags, AWS's and the provider's alone.
+        for tags in [json!(null), json!({}), json!({ "aws:cloudformation:stack-name": "s", "crossplane-name": "a" })] {
+            assert_eq!(left_out(&live(json!({ "name": "a", "tags": tags }))), Vec::new(), "{tags}");
+        }
+        // Not known to go.
+        let mut unread = live(json!({ "name": "a" }));
+        unread.unread = &["tags"];
+        assert_eq!(paths(&left_out(&unread)), vec![("spec.forProvider.tags", Why::NotRead)]);
+
+        // Said once, however they are left out, and not when they are stated.
+        assert_eq!(differences(&json!({ "tags": null }), &tagged, &[]).len(), 1);
+        assert_eq!(paths(&differences(&json!({ "tags": null }), &unread, &[])), vec![("spec.forProvider.tags", Why::NotRead)]);
+        assert_eq!(paths(&differences(&json!({ "tags": {} }), &tagged, &[])), vec![("spec.forProvider.tags.team", Why::Differs)]);
+        assert_eq!(differences(&json!({ "tags": { "team": "data" } }), &tagged, &[]), Vec::new());
+        assert_eq!(differences_at("spec.initProvider", &json!({}), &tagged, &[]), Compared::default());
     }
 
     #[test]
