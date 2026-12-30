@@ -444,8 +444,14 @@ mod tests {
         assert!(scan.accounts().contains(&"222222222222".to_string()));
         assert!(scan.accounts().len() > 2);
 
-        // A report that points outside the directory is refused, not followed.
+        // Whatever the totals: this share of 524 was read back as another number.
         let report_path = root.join("report/report.json");
+        let mut others = scan.report.clone();
+        others["summary"]["adoptionPercent"] = serde_json::json!(report::adoption_percent(502, 22));
+        fs::write(&report_path, others.to_string()).unwrap();
+        assert_eq!(ScanOutput::load(&root).unwrap().report, others);
+
+        // A report that points outside the directory is refused, not followed.
         for outside in ["../other/foundation.yaml", "/etc/hosts", ""] {
             let mut tampered = scan.report.clone();
             tampered["files"] = serde_json::json!([outside]);

@@ -12,7 +12,9 @@ openssl-sys = { version = "0.9.106", optional = true }
 flate2 = "1.1.0"
 tar = "0.4.44"
 serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.140"
+# Without `float_roundtrip` a number read back from a file this CLI wrote can
+# differ in its last digit, and `hops scan check` compares such numbers.
+serde_json = { version = "1.0.140", features = ["float_roundtrip"] }
 serde_yaml = "0.9.34"
 sha2 = "0.11.0"
 dialoguer = "0.12.0"
