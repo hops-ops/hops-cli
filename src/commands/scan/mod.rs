@@ -56,7 +56,8 @@ pub fn run_cli(cli: &ScanCli) -> Result<(), Box<dyn Error>> {
 
 #[derive(Args, Debug)]
 pub struct ScanArgs {
-    /// Directory to write the generated repository into
+    /// Directory to write the generated repository into. It must be empty,
+    /// or not exist.
     #[arg(long, default_value = "hops-scan")]
     pub output: PathBuf,
 
@@ -64,7 +65,8 @@ pub struct ScanArgs {
     #[arg(long)]
     pub profile: Option<String>,
 
-    /// Region to scan for regional resources (repeatable)
+    /// Region to scan for regional resources (repeatable). Without it, every
+    /// region enabled in each account is scanned.
     #[arg(long = "region")]
     pub regions: Vec<String>,
 
@@ -81,11 +83,13 @@ pub struct ScanArgs {
     #[arg(long, value_name = "DIR")]
     pub record: Option<PathBuf>,
 
-    /// Read answers from a directory saved by --record instead of AWS
+    /// Read answers from a directory saved by --record instead of AWS. Give
+    /// the same --region flags as the scan that made the recording.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["profile", "member_role", "account_profiles", "record", "demo"])]
     pub replay: Option<PathBuf>,
 
-    /// Scan a built-in made-up organization. Needs no AWS access.
+    /// Scan a built-in made-up organization. Needs no AWS access. Its regions
+    /// are fixed: --region is ignored.
     #[arg(long, conflicts_with_all = ["profile", "member_role", "account_profiles", "record"])]
     pub demo: bool,
 

@@ -108,6 +108,7 @@ enum Step {
     Apply {
         #[command(flatten)]
         target: Target,
+        /// Directory `hops scan` wrote
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
     },
@@ -115,6 +116,7 @@ enum Step {
     Start {
         #[command(flatten)]
         target: Target,
+        /// Directory `hops scan` wrote
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
         /// AWS credentials file (INI): [default] for the account the scan
@@ -139,6 +141,7 @@ enum Step {
     Cluster {
         #[command(flatten)]
         target: Target,
+        /// Directory `hops scan` wrote
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
         /// Read again every 30 seconds until the outcome has not changed
@@ -153,6 +156,7 @@ enum Step {
 
 #[derive(Args, Debug)]
 struct MutationArgs {
+    /// Directory `hops scan` wrote
     #[arg(long, value_name = "DIR")]
     output: PathBuf,
 
