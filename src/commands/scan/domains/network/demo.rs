@@ -684,13 +684,14 @@ fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
 /// from IPAM pools, one with a public IPv6 range from one, one with private
 /// subnets only, two of those with subnets from planning pools, one in the
 /// management account, two with the same name, one whose name is not
-/// Kubernetes-safe. Outside the layout, so written as
-/// Networks of their own: one with a public subnet in a single zone, one with
-/// two in one zone, one with ranges of its own choosing, one whose private
-/// subnets share a route table across zones. In the layout and written as one
-/// all the same: the one with VPC endpoints and a second flow log. Untidy: a
-/// VPC in an account the Foundation does not hold, and route tables nobody
-/// uses, three of them duplicates a control plane left behind.
+/// Kubernetes-safe, one with VPC endpoints and a second flow log, and one
+/// whose private subnets share a route table across zones, so that it lists
+/// its subnets there. Outside the layout, so written as Networks of their own:
+/// one with a public subnet in a single zone, one with two in one zone, one
+/// with ranges of its own choosing, one with a second private subnet in a zone
+/// and a shared route table, and two with subnets that have IPv6 addresses
+/// only. Untidy: a VPC in an account the Foundation does not hold, and route
+/// tables nobody uses, three of them duplicates a control plane left behind.
 ///
 /// What a Network only says when told, each somewhere: tags of every kind
 /// (none at all, AWS's own, the provider's own), public subnets that give no
@@ -700,9 +701,7 @@ fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
 /// its defaults), and flow logs to S3 (as Parquet files by the hour, and at
 /// the defaults), to a log group by name with tags of the instances in it, and
 /// to a delivery stream of another account. Subnets with DNS64, with DNS
-/// records by resource name, on an Outpost rack and on an Outpost server; and
-/// one that has IPv6 addresses only, which a Network does not render, so its
-/// VPC is the one that does not fit.
+/// records by resource name, on an Outpost rack and on an Outpost server.
 pub fn demo(aws: &mut MemoryAws) {
     let mut sites: BTreeMap<(&str, &str), Site> = BTreeMap::new();
     for account in ACCOUNTS {
@@ -896,9 +895,10 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(site);
     done.push(network);
 
-    // Data Prod: tidy and dual-stack, with VPC endpoints and two flow logs,
-    // neither of which a Foundation network can say. The endpoints: a gateway
-    // one for S3, an interface one for ECR, and one a service made for itself.
+    // Data Prod: tidy and dual-stack, with VPC endpoints and two flow logs.
+    // The endpoints: a gateway one for S3, an interface one for ECR, which has
+    // the VPC's default security group next to its own, and one a service made
+    // for itself.
     // The flow logs: one to a log group, made by name, and one to a delivery
     // stream.
     // One public subnet does not assign addresses from its IPv6 range.
@@ -926,7 +926,10 @@ pub fn demo(aws: &mut MemoryAws) {
         json!({
             "VpcEndpointType": "Interface",
             "SubnetIds": ["subnet-0a770001prib", "subnet-0a770001pria"],
-            "Groups": [{ "GroupId": "sg-0a770001ecr", "GroupName": "endpoints" }],
+            "Groups": [
+                { "GroupId": "sg-0a770001ecr", "GroupName": "endpoints" },
+                { "GroupId": "sg-0a770001def", "GroupName": "default" },
+            ],
             "PrivateDnsEnabled": true,
             "Tags": name_tag("data-prod-ecr"),
         }),
@@ -1040,20 +1043,95 @@ pub fn demo(aws: &mut MemoryAws) {
     site.set_subnet("subnet-0e990001prib", json!({ "OutpostArn": format!("{outpost}2"), "EnableLniAtDeviceIndex": 1 }));
     done.push(site);
 
-    // Sandbox: a default VPC, and in Europe one with a subnet that has no IPv4
-    // addresses at all.
+    // Sandbox: a default VPC, and in Europe two with subnets that have no IPv4
+    // addresses at all. One has nothing else. The other has a public and a
+    // private subnet with both, and IPv6-only ones next to them: a public one
+    // whose route table leads to the internet gateway for IPv6 alone, a private
+    // one that reaches IPv4 through the NAT gateway (NAT64), one on a table
+    // with no way out for IPv6, and one that shares the table of the private
+    // subnet with both.
     let mut site = at("121212121212", "us-east-1");
     site.default_vpc("0a1c0001");
     done.push(site);
     let mut site = at("121212121212", "eu-west-1");
     site.listed("0e1c0001", "v6-only", "10.92.0.0/16", &[(false, "a", "10.92.0.0/24")], false);
     site.listed_ipv6("0e1c0001", "2a05:d018:abc:fe", &[("pria", 0, true)]);
-    site.set_subnet("subnet-0e1c0001pria", json!({ "CidrBlock": null, "Ipv6Native": true, "EnableDns64": true }));
+    let ipv6_only = |dns64: bool| {
+        json!({
+            "CidrBlock": null, "Ipv6Native": true, "MapPublicIpOnLaunch": false, "EnableDns64": dns64,
+            "PrivateDnsNameOptionsOnLaunch": {
+                "HostnameType": "resource-name", "EnableResourceNameDnsARecord": false, "EnableResourceNameDnsAAAARecord": dns64,
+            },
+        })
+    };
+    site.set_subnet("subnet-0e1c0001pria", ipv6_only(true));
+    let vpc = site.listed("0e1c0002", "v6-mixed", "10.93.0.0/16", &[(true, "a", "10.93.0.0/24"), (false, "a", "10.93.16.0/20")], true);
+    let isolated = "rtb-0e1c0002db";
+    site.route_table(&vpc, "rtb-0e1c0002pub6", "v6-mixed-public-6", "10.93.0.0/16");
+    site.route_table(&vpc, "rtb-0e1c0002prib", "v6-mixed-private-rt-b", "10.93.0.0/16");
+    site.route_table(&vpc, isolated, "v6-mixed-db", "10.93.0.0/16");
+    for (end, zone, public, table) in [
+        ("pubb", "b", true, "rtb-0e1c0002pub6"),
+        ("prib", "b", false, "rtb-0e1c0002prib"),
+        ("pric", "c", false, isolated),
+        ("prix", "a", false, "rtb-0e1c0002pria"),
+    ] {
+        let id = format!("subnet-0e1c0002{end}");
+        site.subnet(&vpc, &id, &format!("v6-mixed-{end}"), zone, "", public, table);
+        site.set_subnet(&id, ipv6_only(end == "prib"));
+    }
+    site.listed_ipv6(
+        "0e1c0002",
+        "2a05:d018:abc:fd",
+        &[("puba", 0, true), ("pria", 1, true), ("pubb", 2, true), ("prib", 3, true), ("pric", 4, false), ("prix", 5, true)],
+    );
+    site.add_route("rtb-0e1c0002pub6", "DestinationIpv6CidrBlock", "::/0", "GatewayId", "igw-0e1c0002");
+    site.add_route("rtb-0e1c0002prib", "DestinationIpv6CidrBlock", "64:ff9b::/96", "NatGatewayId", "nat-0e1c0002a");
+    site.add_route(isolated, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-0e1c0002a");
+    site.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-0e1c0002",
+        "TransitGatewayId": "tgw-0e440001",
+        "VpcId": vpc,
+        "VpcOwnerId": "121212121212",
+        "State": "available",
+        "SubnetIds": ["subnet-0e1c0002pria"],
+        "Options": { "ApplianceModeSupport": "disable", "DnsSupport": "enable", "Ipv6Support": "enable" },
+        "Tags": [],
+    }));
     done.push(site);
 
-    // Legacy App: tidy, and as good as any other account's.
+    // Legacy App: tidy, and as good as any other account's. In Europe too, but
+    // for one route table that the private subnets of both zones share, so
+    // that they have to be listed: with a transit gateway attachment and an
+    // endpoint in them.
     let mut site = at("131313131313", "us-east-1");
     site.layout("0a130001", "legacy-app", "10.130.0.0/16", ZONES, NatGateways::Single);
+    done.push(site);
+    let mut site = at("131313131313", "eu-west-1");
+    let vpc = site.layout("0e130001", "legacy-app-eu", "10.131.0.0/16", &["a", "b"], NatGateways::Single);
+    site.associate("subnet-0e130001prib", "rtb-0e130001pria");
+    site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e130001prib");
+    site.attachments.push(json!({
+        "TransitGatewayAttachmentId": "tgw-attach-0e130001",
+        "TransitGatewayId": "tgw-0e440001",
+        "VpcId": vpc,
+        "VpcOwnerId": "131313131313",
+        "State": "available",
+        "SubnetIds": ["subnet-0e130001pria", "subnet-0e130001prib"],
+        "Options": { "ApplianceModeSupport": "disable", "DnsSupport": "enable", "Ipv6Support": "disable" },
+        "Tags": [],
+    }));
+    site.endpoint(
+        &vpc,
+        "vpce-0e130001ecr",
+        "ecr.api",
+        json!({
+            "VpcEndpointType": "Interface",
+            "SubnetIds": ["subnet-0e130001prib"],
+            "Groups": [{ "GroupId": "sg-0e130001ecr", "GroupName": "endpoints" }],
+            "PrivateDnsEnabled": true,
+        }),
+    );
     done.push(site);
 
     // Partner Lab is not in the Foundation (see `synth::acme`), so its VPC

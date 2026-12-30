@@ -6,7 +6,7 @@
 //!
 //! # The kinds
 //! Every AWS managed resource kind in the templates of the Network package
-//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network-tables`), with the
+//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network-fixes`), with the
 //! provider's external name (`config/externalname.go` of
 //! provider-upjet-aws), which is what a synthesizer is asked for:
 //!
@@ -141,13 +141,19 @@
 //!   only as the allocation id its NAT gateway holds, and the scan states
 //!   none of them for it.
 //! - `Subnet`: `enableDns64`, `ipv6Native` and the two resource-name records.
+//!   `privateDnsHostnameTypeOnLaunch` is not read at all, nor stated: it is
+//!   optional and computed (`vpc_subnet.go:180-185`), so the provider plans
+//!   nothing for a spec without it.
 //! - `TransitGatewayVPCAttachment`: its three options, and `subnetIds` where
 //!   the answer named none (the scan adopts no such attachment).
 //! - `FlowLog`: `maxAggregationInterval`.
 //! - `NATGateway`: `availabilityZoneAddress` of a regional gateway, which the
 //!   scan does not adopt.
 //! - `VPCEndpointSecurityGroupAssociation`: `replaceDefaultAssociation`, which
-//!   is no property of anything in AWS but an order to the provider.
+//!   is no property of anything in AWS but an order to the provider, to take
+//!   the VPC's default group off the endpoint. The package states `false`
+//!   (since 9ea4709), so the entry says something only of a package that does
+//!   not: see the kind's rules.
 //! - `VPCEndpoint`: its policy, IP address type and DNS options. The scan does
 //!   not state them and the package renders none, and the provider then plans
 //!   nothing for them (same file: all three are optional and computed).
@@ -1394,18 +1400,9 @@ mod tests {
     // every resource the package renders for them is found live and is the
     // same in every field compared, those it leaves out included; nothing
     // rendered would be created; nothing adopted is left without an import.
-    // All but one: see `NOT_STATED`.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn rendered_networks_are_exactly_what_is_live() {
-        // The package does not state `replaceDefaultAssociation`
-        // (`008-state-network-routing.yaml.gotmpl`, `$endpoint.securityGroupIds`)
-        // and has no `forProvider` for it, so what the provider would make of
-        // the silence stands: see the kind's rules. Once it does, this fails,
-        // and the line goes.
-        const NOT_STATED: &[&str] = &[
-            "Network/data-prod > VPCEndpointSecurityGroupAssociation/data-prod-endpoint-ecr-api.sg-0a770001ecr: AdoptedWithDifferences 1 fields are not known to stay as they are live [\"spec.forProvider.replaceDefaultAssociation is NotRead (rendered null, live None)\"]",
-        ];
         let report = plan_of(&demo(), &["Network", "Foundation"]);
         // The Foundation composes other domains' XRs too; theirs to assert on.
         for xr in report.xrs.iter().filter(|xr| xr.xr.starts_with("Network/")) {
@@ -1437,7 +1434,7 @@ mod tests {
                 inexact.push(format!("{label}: {:?} {} {differences:?}", resource.status, resource.detail));
             }
         }
-        assert_eq!(inexact, NOT_STATED);
+        assert_eq!(inexact, Vec::<String>::new());
         for kind in [
             "VPC",
             "Subnet",
@@ -1480,7 +1477,7 @@ mod tests {
     // Of each newer shape one import that is wrong. None may count as exact.
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
-    fn a_wrong_import_of_a_route_a_range_a_flow_log_or_an_endpoint_is_never_exact() {
+    fn a_wrong_import_of_one_of_the_newer_shapes_is_never_exact() {
         let mut result = demo();
         let mut wrong = |name: &str, path: &str, value: Value| {
             let network = result
@@ -1512,6 +1509,15 @@ mod tests {
         // no default route after all.
         wrong("dev-eu", "/subnets/3/routeTable", json!("a-2"));
         wrong("dev-eu", "/routeTables/defaultRoutes/private-a-2", json!(true));
+        // Of IPv6-only subnets: another /64, a setting it does not have, one
+        // not said to be IPv6-only, which the package passes over without a
+        // word; of their tables, NAT64 to another gateway and a `::/0` that is
+        // not there.
+        wrong("v6-mixed", "/subnets/1/ipv6/amazonProvidedCidr", json!("2a05:d018:abc:fd09::/64"));
+        wrong("v6-mixed", "/subnets/3/forProvider/enableDns64", json!(false));
+        wrong("v6-only", "/subnets/0/ipv6/native", json!(false));
+        wrong("v6-mixed", "/routeTables/routes/private-b/0/target", json!("nat-0a99"));
+        wrong("v6-mixed", "/routeTables/defaultRoutes/private-c", json!(true));
         // Of the tables no subnet uses: a route to another gateway, a table
         // that is not there, tags it does not have, and one named but not
         // listed, which the package passes over without a word.
@@ -1546,8 +1552,14 @@ mod tests {
                     vec!["tags.Name", "tags[hops.ops.com.ai/network]", "tags[hops.ops.com.ai/tier]"]
                 ),
                 ("rtb-0a99", Status::WouldCreate, vec![]),
+                ("rtb-0e1c0002db_::/0", Status::WouldCreate, vec![]),
+                ("rtb-0e1c0002prib_64:ff9b::/96", Status::AdoptedWithDifferences, vec!["natGatewayId"]),
                 ("rtb-0e990001db_0.0.0.0/0", Status::WouldCreate, vec![]),
+                // Of the subnet that is not rendered.
+                ("rtbassoc-0e1c0001pria", Status::AdoptedWithDifferences, vec!["subnetIdRef"]),
                 ("rtbassoc-0e990001prib", Status::AdoptedWithDifferences, vec!["routeTableId"]),
+                ("subnet-0e1c0002prib", Status::AdoptedWithDifferences, vec!["enableDns64"]),
+                ("subnet-0e1c0002pubb", Status::AdoptedWithDifferences, vec!["ipv6CidrBlock"]),
                 ("vpc-cidr-assoc-0a440001second", Status::AdoptedWithDifferences, vec!["cidrBlock"]),
                 ("vpce-0a770001ecr", Status::AdoptedWithDifferences, vec!["privateDnsEnabled"]),
                 ("vpce-0a770001ecr/sg-0a99", Status::WouldCreate, vec![]),
@@ -1570,8 +1582,14 @@ mod tests {
             "rtb-0a440002dead2",
             "rtb-0a440002dead3",
             "rtb-0e880001old",
+            "rtb-0e1c0002db",
+            "rtb-0e1c0002prib/64:ff9b::/96",
             "rtb-0e990001db",
+            "rtbassoc-0e1c0001pria",
             "rtbassoc-0e990001prib",
+            "subnet-0e1c0001pria",
+            "subnet-0e1c0002prib",
+            "subnet-0e1c0002pubb",
             "vpc-cidr-assoc-0a440001second",
             "vpce-0a770001ecr",
             "vpce-0a770001s3",
@@ -1580,6 +1598,7 @@ mod tests {
         }
         assert!(proven("rtb-0a440001prib") && proven("fl-0a770001") && proven("rtb-0e990001db/10.90.0.0/16"));
         assert!(proven("rtb-0a440002dead1") && proven("rtb-0a440002dead3/::/0"));
+        assert!(proven("subnet-0e1c0002pric") && proven("rtb-0e1c0002prib") && proven("rtb-0e1c0002db/0.0.0.0/0"));
     }
 
     // The same, with one thing wrong in each of two of the Foundation's
