@@ -1316,6 +1316,8 @@ fn text_kubectl_would_read_as_something_else_is_quoted() {
         "observed": true, "count": 1000, "none": null, "title": "On call: yes", "lines": "no\nyes\n",
         "id": "111111111111", "postalCode": "02139", "language": "nb", "word": "true", "at": "@home",
         "cidr": "10.0.0.0/8_ipam-pool-0a1b", "name": "1_prod",
+        "uuid": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", "thumbprint": "9e99a48a9960b14926bb7f3b02e22da2b0ab7280",
+        "hex": "0b9c8d7e", "upper": "9E99A48A9960B149",
     });
     assert_eq!(yaml(&document).unwrap(), serde_yaml::to_string(&document).unwrap());
     // Whatever it writes reads back as the document.

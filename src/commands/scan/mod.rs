@@ -428,7 +428,10 @@ fn misread_by_kubectl(text: &str) -> bool {
     let word = ["y", "n", "yes", "no", "on", "off"].contains(&text.to_ascii_lowercase().as_str());
     let number = text.trim_start_matches(['+', '-', '.', '_']).starts_with(|ch: char| ch.is_ascii_digit())
         && text.chars().all(|ch| ch.is_ascii_hexdigit() || "oOxX_.+-".contains(ch));
-    word || (number && ["_", "O", "X", "B", "0b"].iter().any(|odd| text.contains(odd)))
+    // Another base, by its prefix alone: an id in hex can hold `0b` anywhere.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let binary = ["0b", "0B"].iter().filter_map(|prefix| unsigned.strip_prefix(prefix)).any(|rest| rest.chars().all(|ch| "01+-".contains(ch)));
+    word || (number && (text.contains('_') || binary || unsigned.starts_with("0O") || unsigned.starts_with("0X")))
 }
 
 /// `document` as YAML that kubectl reads as `document`. serde_yaml cannot be
