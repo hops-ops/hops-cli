@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml")[3], "`dev`: yours, see above");
         assert!(!readme.contains("member account") || !readme.contains("A way into each member account"), "{readme}");
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
-        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 260 |"), "{readme}");
+        assert!(readme.contains("| | (the ledger names an XR that is in no file) | | | 275 |"), "{readme}");
 
         // The scan states where the Foundation makes them: the README says
         // where that is, and has nothing left to ask the reader to check.

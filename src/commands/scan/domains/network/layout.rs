@@ -1,15 +1,16 @@
 //! Does a live VPC have a shape the Network package renders?
 //!
 //! The package has two forms. The *layout* form (`subnetLayout`) computes the
-//! subnets, and is the only one a Foundation network can ask for. The *listed*
-//! form (an explicit `subnets` list) takes each subnet as written, and only a
-//! Network of its own can use it. A VPC is tried against the layout first.
+//! subnets. The *listed* form (an explicit `subnets` list) takes each subnet
+//! as written. A VPC is tried against the layout first, and the form it gets
+//! decides where it is written (`mod.rs`).
 //!
 //! The rules are read from the Network package as it is on its branch
 //! `feat/scan-import-network` (`xrs/aws/network`, head 9f0997b, on the
 //! released `origin/main` 83f4e72; `functions/render`, the file each rule
 //! comes from is named with it), and what a Foundation network can say from
-//! the Foundation package on `feat/scan-import`. What the released Network
+//! the Foundation package on `feat/scan-import-all` (head 682c812). What the
+//! released Network
 //! package renders differently is marked "branch only": a manifest that uses
 //! it plans changes, or imports nothing, under the released package.
 //!
@@ -52,9 +53,7 @@
 //!    its route table sends `0.0.0.0/0`.
 //! 6. The VPC's IPv6 range is Amazon-provided (`vpc.ipv6.amazonProvided`) or
 //!    comes from an IPAM pool: `ipam.ipv6Ula` for a pool in a private scope,
-//!    `ipam.ipv6Gua` for one in the public scope. The Foundation passes only
-//!    `ipam.ipv4` and `ipam.ipv6Ula` on, so a layout with a public pool is
-//!    written as a Network of its own. Subnets:
+//!    `ipam.ipv6Gua` for one in the public scope. Subnets:
 //!    - Amazon-provided or public pool: public subnet `i` gets the VPC's /64
 //!      number `i`, private subnet `i` number `i + zones` (also when there
 //!      are no public subnets); both assign IPv6 on creation.
@@ -106,8 +105,16 @@
 //! 14. With `flowLogs.enabled` and `config.logDestinationArn`, one flow log
 //!     of the whole VPC, to CloudWatch Logs (`config.destination:
 //!     cloudwatch`, with `config.iamRoleArn` when given) or to S3 (`s3`),
-//!     recording `config.trafficType` (008, 91). A second flow log of the
-//!     VPC, one of a subnet and one to Kinesis Data Firehose have no place.
+//!     recording `config.trafficType` (008, 91). The rest is said in its
+//!     `forProvider`: a delivery stream (`logDestinationType:
+//!     kinesis-data-firehose`; `config.destination` has no word for it and is
+//!     left out), the role of a flow log that is not to CloudWatch Logs, the
+//!     role of another account it delivers to (`deliverCrossAccountRole`), and
+//!     `maxAggregationInterval`. That last one always, when it was read:
+//!     unstated, the provider takes 600 seconds (`vpc_flow_log.go`, a schema
+//!     default on a field that forces a new resource) and would replace a flow
+//!     log that has 60. A second flow log of the VPC and one of a subnet have
+//!     no place.
 //!
 //! A VPC fits the layout when its subnets fill exactly those slots. NAT
 //! gateways that do not match rule 11 do not stop the VPC from fitting: the
@@ -167,7 +174,7 @@
 
 use super::pools::{Holder, Pools, Source};
 use super::{FlowLog, Gateway, NatGateway, RegionScan, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 
@@ -312,10 +319,11 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// Whether only a Network of its own can say this: a `subnets` list, or
-    /// an IPv6 range from a public pool (rule 6).
+    /// Whether this is written as a Network of its own rather than among the
+    /// Foundation's networks: the form decides, and nothing else (`mod.rs`,
+    /// "Where a VPC is written").
     pub fn own(&self) -> bool {
-        matches!(self.form, Form::Listed) || matches!(self.ipv6, Ipv6::Pool { public: true, .. })
+        matches!(self.form, Form::Listed)
     }
 
     /// Every subnet in the order a list holds them, with its tier (`public`,
@@ -854,16 +862,19 @@ fn listed_form(public: &Slots, private: &Slots, more: &[(&'static str, String, S
     Ok(())
 }
 
-/// Rule 14: `flowLogs.config` for a flow log of the VPC, or why a Network
-/// cannot state it. Phrased to follow nothing: the reason stands alone.
-pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog) -> Result<Value, String> {
+/// Rule 14: `flowLogs.config` for a flow log of the VPC, and next to it the
+/// `flowLogs.forProvider` fields for what `config` has no word for (all but
+/// the tags); or why a Network cannot state it. Phrased to follow nothing: the
+/// reason stands alone.
+pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog) -> Result<(Value, Map<String, Value>), String> {
     let destination = match flow_log.destination_type.as_str() {
-        "cloud-watch-logs" => "cloudwatch",
-        "s3" => "s3",
+        "cloud-watch-logs" => Some("cloudwatch"),
+        "s3" => Some("s3"),
+        "kinesis-data-firehose" => None,
         "" => return Err("the scan got no destination type for this flow log, and a Network states where its flow log delivers".to_string()),
         other => {
             return Err(format!(
-                "this flow log delivers to \"{other}\"; a Network renders a flow log to CloudWatch Logs or to S3 and no other (91-flow-logs)"
+                "this flow log delivers to \"{other}\", which is not a destination the scan knows; it knows CloudWatch Logs, S3 and Data Firehose"
             ));
         }
     };
@@ -876,16 +887,29 @@ pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog) -> Result<Value, S
             flow_log.traffic_type
         ));
     }
-    let mut config = json!({
-        "destination": destination,
-        "logDestinationArn": arn,
-        "trafficType": flow_log.traffic_type,
-    });
-    // Only a flow log to CloudWatch Logs is rendered with its role.
-    if destination == "cloudwatch" && !flow_log.role_arn.is_empty() {
-        config["iamRoleArn"] = json!(flow_log.role_arn);
+    let mut config = json!({ "logDestinationArn": arn, "trafficType": flow_log.traffic_type });
+    let mut for_provider = Map::new();
+    match destination {
+        Some(destination) => config["destination"] = json!(destination),
+        None => {
+            for_provider.insert("logDestinationType".to_string(), json!(flow_log.destination_type));
+        }
     }
-    Ok(config)
+    if !flow_log.role_arn.is_empty() {
+        // `config` has the role of a flow log to CloudWatch Logs only.
+        if destination == Some("cloudwatch") {
+            config["iamRoleArn"] = json!(flow_log.role_arn);
+        } else {
+            for_provider.insert("iamRoleArn".to_string(), json!(flow_log.role_arn));
+        }
+    }
+    if !flow_log.cross_account_role_arn.is_empty() {
+        for_provider.insert("deliverCrossAccountRole".to_string(), json!(flow_log.cross_account_role_arn));
+    }
+    if let Some(seconds) = flow_log.aggregation_interval {
+        for_provider.insert("maxAggregationInterval".to_string(), json!(seconds));
+    }
+    Ok((config, for_provider))
 }
 
 /// Rule 11, L6.
