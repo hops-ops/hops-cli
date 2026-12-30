@@ -581,7 +581,7 @@ pub fn markdown(result: &ScanResult) -> String {
     let _ = writeln!(md, "\n## Scanning again\n");
     let _ = writeln!(
         md,
-        "The files carry no date and nothing else that differs from one run to the next. The same organization, scanned again with the same flags and the same version of `hops`, gives the same files byte for byte unless something in AWS changed. So a new scan is a diff: scan into an empty directory (the scan refuses one that is not empty), copy the result over this tree, and `git diff` shows what changed in AWS."
+        "The files carry no date and nothing else that differs from one run to the next. The same organization, scanned again with the same flags and the same version of `hops`, gives the same files byte for byte unless something in AWS changed. So a new scan is a diff: scan into an empty directory (the scan refuses one that is not empty), replace the files of this tree with the result, so that a file the new scan no longer writes goes too, and `git diff` shows what changed in AWS."
     );
     md
 }
