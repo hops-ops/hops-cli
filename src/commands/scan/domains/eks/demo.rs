@@ -698,11 +698,14 @@ fn clusters(fake: &mut Fake) {
     shop(fake);
     dev(fake);
     legacy(fake);
+    tools(fake);
+    lab(fake);
 }
 
-/// The demo, and next to it four clusters that have what the demo's do not:
+/// The demo, and next to it five clusters that have what the demo's do not:
 /// each value an import states because a package would fix or derive it
-/// otherwise, and each way to have no access entry for a node role. Only the plan check's own test scans them
+/// otherwise, and each way to have no access entry for a node role, no key of
+/// the cluster's own and no IRSA for the EBS CSI driver. Only the plan check's own test scans them
 /// (`verify/live/eks.rs`), so that `--demo` stays a small organization.
 #[cfg(test)]
 pub(crate) fn demo_with_edge_cases(aws: &mut MemoryAws) {
@@ -712,6 +715,7 @@ pub(crate) fn demo_with_edge_cases(aws: &mut MemoryAws) {
     edge_standard(&mut fake);
     edge_config_map(&mut fake);
     edge_unlisted_nodes(&mut fake);
+    edge_auto_config_map(&mut fake);
     fake.finish(&DEMO_ACCOUNTS, DEMO_REGIONS);
 }
 
@@ -884,11 +888,26 @@ fn edge_standard(fake: &mut Fake) {
 /// Legacy App, eu-west-1: a cluster that only uses the aws-auth ConfigMap,
 /// like the demo's `legacy`, but whose node group's role has every policy
 /// `EKSCluster` attaches. It is the cluster's node role, without an access
-/// entry. A second node group has a role that lacks one.
+/// entry. A second node group has a role that lacks one. Its EBS CSI driver
+/// gets its role by pod identity, without an OIDC provider; and it encrypts
+/// with the key `archive` uses too.
 #[cfg(test)]
 fn edge_config_map(fake: &mut Fake) {
     let (account, region, name) = ("131313131313", "eu-west-1", "billing");
     let mut cluster = cluster(account, region, name, "billing-cluster");
+    encrypt(&mut cluster, &shared_key(fake));
+    let mut ebs_csi = addon("aws-ebs-csi-driver", "v1.44.0-eksbuild.1");
+    ebs_csi["podIdentityAssociations"] =
+        json!([format!("arn:aws:eks:{region}:{account}:podidentityassociation/{name}/a-0billing1ebscsi")]);
+    let mut driver = association("a-0billing1ebscsi", "kube-system", "ebs-csi-controller-sa", &role_arn(account, "billing-ebs-csi"));
+    driver["ownerArn"] = json!(format!("arn:aws:eks:{region}:{account}:addon/{name}/aws-ebs-csi-driver/5ac8b1c2-demo"));
+    fake.role(
+        account,
+        "billing-ebs-csi",
+        pod_identity_trust(),
+        &[aws_policy("service-role/AmazonEBSCSIDriverPolicy")],
+        json!({}),
+    );
     cluster["accessConfig"] = json!({ "authenticationMode": "CONFIG_MAP" });
     let policies = ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryPullOnly", "AmazonEKS_CNI_Policy"].map(aws_policy);
     fake.role(account, "billing-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
@@ -903,7 +922,8 @@ fn edge_config_map(fake: &mut Fake) {
                 nodegroup("batch", &role_arn(account, "billing-batch"), "SPOT"),
                 nodegroup("main", &format!("arn:aws:iam::{account}:role/nodes/billing-nodes"), "ON_DEMAND"),
             ],
-            addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2")],
+            addons: vec![addon("kube-proxy", "v1.33.0-eksbuild.2"), ebs_csi],
+            associations: vec![driver],
             ..Parts::default()
         },
     );
@@ -912,11 +932,13 @@ fn edge_config_map(fake: &mut Fake) {
 /// Legacy App, eu-west-1: a cluster in `API_AND_CONFIG_MAP` with an access
 /// entry for people and none for its nodes, which it does not have through a
 /// node group either. Its add-ons are ones `EKSCluster` has no field for: one
-/// with a role for its service account, one with a marketplace name.
+/// with a role for its service account, one with a marketplace name; and an
+/// EBS CSI driver that has only the permissions of its nodes.
 #[cfg(test)]
 fn edge_unlisted_nodes(fake: &mut Fake) {
     let (account, region, name) = ("131313131313", "eu-west-1", "archive");
     let mut cluster = cluster(account, region, name, "archive-cluster");
+    encrypt(&mut cluster, &shared_key(fake));
     cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
     fake.role(account, "archive-cluster", cluster_trust(), &[aws_policy("AmazonEKSClusterPolicy")], json!({}));
     let mut s3 = addon("aws-mountpoint-s3-csi-driver", "v2.0.0-eksbuild.1");
@@ -929,13 +951,47 @@ fn edge_unlisted_nodes(fake: &mut Fake) {
         region,
         cluster,
         Parts {
-            addons: vec![s3, kubecost],
+            addons: vec![s3, kubecost, addon("aws-ebs-csi-driver", "v1.44.0-eksbuild.1")],
             entries: vec![entry(
                 &role_arn(account, "archive-admin"),
                 "STANDARD",
                 &[],
                 &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
             )],
+            ..Parts::default()
+        },
+    );
+}
+
+/// The key two clusters of Legacy App encrypt with, made for neither.
+#[cfg(test)]
+fn shared_key(fake: &mut Fake) -> String {
+    let id = ("131313131313", "eu-west-1", "c3d4e5f6-7a8b-4c9d-8e0f-1a2b3c4d5e6f");
+    fake.key(id, "Secrets of every cluster", &["alias/legacy/eks"], &[])
+}
+
+/// Dev, us-east-1: a cluster that was moved to Auto Mode and still only maps
+/// its nodes in the aws-auth ConfigMap: its node role has no access entry.
+/// Two of its add-ons are ones `EKSCluster` has fields for, one of them with
+/// a role.
+#[cfg(test)]
+fn edge_auto_config_map(fake: &mut Fake) {
+    let (account, region, name) = ("999999999999", "us-east-1", "moved");
+    let node_role = role_arn(account, "moved-nodes");
+    let mut cluster = cluster(account, region, name, "moved-cluster");
+    auto_mode(&mut cluster, &node_role, &["system"]);
+    cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
+    fake.role(account, "moved-cluster", cluster_trust(), &auto_cluster_policies(), json!({}));
+    let node_policies = ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodeMinimalPolicy"].map(aws_policy);
+    fake.role(account, "moved-nodes", node_trust(), &node_policies, json!({}));
+    let mut vpc_cni = addon("vpc-cni", "v1.19.5-eksbuild.1");
+    vpc_cni["serviceAccountRoleArn"] = json!(role_arn(account, "moved-vpc-cni"));
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            addons: vec![vpc_cni, addon("coredns", "v1.11.4-eksbuild.10")],
             ..Parts::default()
         },
     );
@@ -1417,6 +1473,129 @@ fn legacy(fake: &mut Fake) {
         Parts {
             nodegroups: vec![nodes],
             addons: vec![addon("vpc-cni", "v1.16.0-eksbuild.1")],
+            ..Parts::default()
+        },
+    );
+}
+
+/// Shared Services, us-east-1: a standard cluster as eksctl makes it today.
+/// Its node roles pull images with `AmazonEC2ContainerRegistryReadOnly`,
+/// which is not the policy EKSCluster attaches, so neither is the cluster's:
+/// the node group imports the one it uses, and nothing can import that of the
+/// self-managed runners. The CNI plugin and the EBS CSI driver have roles of
+/// their own, the driver's with AWS's managed policy; the KMS key has no
+/// alias. Fits, but for the runners' role, the driver's role and the key.
+fn tools(fake: &mut Fake) {
+    let (account, region, name) = ("555555555555", "us-east-1", "tools");
+    let stack = |stack: &str| ("aws:cloudformation:stack-name".to_string(), format!("eksctl-tools-{stack}"));
+    let tagged = |part: &str| role_tags(&[stack(part), ("alpha.eksctl.io/cluster-name".to_string(), name.to_string())]);
+    let role = |part: &str| format!("eksctl-tools-{part}");
+    let cluster_role = role("cluster-ServiceRole-8KQ2V5XW1N3D");
+    let node_role = role("nodegroup-main-NodeInstanceRole-4PZ7T9RB6C1M");
+    let runner_role = role("nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S");
+    let cni_role = role("addon-vpc-cni-Role1-6WD1K4NE9U7A");
+    let csi_role = role("addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R");
+    let issuer = issuer(region, name);
+
+    let key = fake.key(
+        (account, region, "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d"),
+        "eksctl secrets of tools",
+        &[],
+        &[("team".to_string(), "platform".to_string())],
+    );
+    let mut cluster = cluster(account, region, name, &cluster_role);
+    cluster["accessConfig"]["authenticationMode"] = json!("API_AND_CONFIG_MAP");
+    encrypt(&mut cluster, &key);
+    cluster["tags"] = tag_map(&[stack("cluster"), ("alpha.eksctl.io/cluster-name".to_string(), name.to_string())]);
+
+    fake.role(
+        account,
+        &cluster_role,
+        cluster_trust(),
+        &["AmazonEKSClusterPolicy", "AmazonEKSVPCResourceController"].map(aws_policy),
+        tagged("cluster"),
+    );
+    let node_policies = ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryReadOnly", "AmazonSSMManagedInstanceCore"].map(aws_policy);
+    fake.role(account, &node_role, node_trust(), &node_policies, tagged("nodegroup-main"));
+    fake.role(account, &runner_role, node_trust(), &node_policies, tagged("nodegroup-runners"));
+    fake.role(
+        account,
+        &csi_role,
+        irsa_trust(account, &issuer, "kube-system", "ebs-csi-controller-sa"),
+        &[aws_policy("service-role/AmazonEBSCSIDriverPolicy")],
+        tagged("addon-aws-ebs-csi-driver"),
+    );
+    fake.oidc_provider(
+        account,
+        &issuer,
+        (&["sts.amazonaws.com"], &["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"]),
+        &[],
+    );
+    let mut vpc_cni = addon("vpc-cni", "v1.19.5-eksbuild.1");
+    vpc_cni["serviceAccountRoleArn"] = json!(role_arn(account, &cni_role));
+    let mut ebs_csi = addon("aws-ebs-csi-driver", "v1.44.0-eksbuild.1");
+    ebs_csi["serviceAccountRoleArn"] = json!(role_arn(account, &csi_role));
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            nodegroups: vec![nodegroup("main", &role_arn(account, &node_role), "ON_DEMAND")],
+            addons: vec![
+                vpc_cni,
+                addon("coredns", "v1.12.1-eksbuild.2"),
+                addon("kube-proxy", "v1.33.0-eksbuild.2"),
+                ebs_csi,
+            ],
+            entries: vec![
+                entry(&role_arn(account, &node_role), "EC2_LINUX", &[], &[]),
+                entry(&role_arn(account, &runner_role), "EC2_LINUX", &[], &[]),
+                entry(
+                    &role_arn(account, "platform-admin"),
+                    "STANDARD",
+                    &[],
+                    &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
+                ),
+            ],
+            ..Parts::default()
+        },
+    );
+}
+
+/// Sandbox, eu-west-1: an Auto Mode cluster with EKS add-ons, one of them
+/// with a role. Its node role has an access entry without
+/// `AmazonEKSAutoNodePolicy`, and its secrets are encrypted with a key of
+/// Shared Services. Fits.
+fn lab(fake: &mut Fake) {
+    let (account, region, name) = ("121212121212", "eu-west-1", "lab");
+    let node_role = role_arn(account, "lab-auto-nodes");
+    let mut cluster = cluster(account, region, name, "lab-auto-cluster");
+    auto_mode(&mut cluster, &node_role, &["general-purpose"]);
+    encrypt(&mut cluster, "arn:aws:kms:eu-west-1:555555555555:key/0b9a8c7d-6e5f-4d3c-8b2a-1f0e9d8c7b6a");
+
+    fake.role(account, "lab-auto-cluster", cluster_trust(), &auto_cluster_policies(), json!({}));
+    let node_policies = ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodeMinimalPolicy"].map(aws_policy);
+    fake.role(account, "lab-auto-nodes", node_trust(), &node_policies, json!({}));
+    let mut cloudwatch = addon("amazon-cloudwatch-observability", "v4.1.0-eksbuild.1");
+    cloudwatch["serviceAccountRoleArn"] = json!(role_arn(account, "lab-cloudwatch"));
+    cloudwatch["configurationValues"] = json!("{\"containerLogs\":{\"enabled\":false}}");
+    let mut metrics = addon("metrics-server", "v0.7.2-eksbuild.3");
+    metrics["tags"] = json!({ "team": "lab" });
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            addons: vec![cloudwatch, metrics],
+            entries: vec![
+                entry(&node_role, "EC2", &[], &[]),
+                entry(
+                    &role_arn(account, "lab-admin"),
+                    "STANDARD",
+                    &[],
+                    &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
+                ),
+            ],
             ..Parts::default()
         },
     );

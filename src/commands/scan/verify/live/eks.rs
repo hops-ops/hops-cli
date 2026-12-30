@@ -892,7 +892,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 53);
+        assert_eq!(adopted, 72);
     }
 
     #[test]
@@ -1696,6 +1696,40 @@ mod tests {
         );
     }
 
+    // Whichever add-on it is: a role that is live and not stated is removed by
+    // the provider, one that is stated and not live is added.
+    #[test]
+    fn the_role_of_any_addon_is_a_difference_until_it_is_stated() {
+        const FIELD: &str = "serviceAccountRoleArn";
+        let mut result = demo();
+        let clusters = &mut result.inventory.eks.clusters;
+        let data = clusters.iter_mut().find(|cluster| cluster.name == "data").unwrap();
+        for addon in &mut data.addons {
+            addon.service_account_role_arn = Some(format!("arn:aws:iam::777777777777:role/{}", addon.name));
+        }
+        let names: Vec<String> = data.addons.iter().map(|addon| addon.name.clone()).collect();
+        for known in ["vpc-cni", "coredns", "kube-proxy", "eks-pod-identity-agent", "aws-ebs-csi-driver", "amazon-cloudwatch-observability"] {
+            assert!(names.iter().any(|name| name == known), "{known}");
+        }
+        let about = |inventory: &Inventory, name: &str, stated: Value| -> Vec<(String, Why)> {
+            let live = addon(inventory, &format!("data:{name}"), &rendered("eu-west-1", "data-prod")).unwrap();
+            let found = differences(&stated, &live, kind("Addon").sets).into_iter();
+            found.map(|difference| (difference.path, difference.why)).filter(|(path, _)| path.contains(FIELD)).collect()
+        };
+        for name in &names {
+            let role = format!("arn:aws:iam::777777777777:role/{name}");
+            assert_eq!(about(&result.inventory, name, json!({})), [at(FIELD, Why::Unstated)], "{name}");
+            assert_eq!(about(&result.inventory, name, json!({ FIELD: role })), [], "{name}");
+            assert_eq!(about(&result.inventory, name, json!({ FIELD: "another" })), [at(FIELD, Why::Differs)], "{name}");
+        }
+        let data = result.inventory.eks.clusters.iter_mut().find(|cluster| cluster.name == "data").unwrap();
+        data.addons.iter_mut().for_each(|addon| addon.service_account_role_arn = None);
+        for name in &names {
+            assert_eq!(about(&result.inventory, name, json!({})), [], "{name}");
+            assert!(!about(&result.inventory, name, json!({ FIELD: "another" })).is_empty(), "{name}");
+        }
+    }
+
     // Run with the packages the generated specs target (see `testing.rs`):
     //
     //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
@@ -1760,23 +1794,24 @@ mod tests {
         let report = plan_of(&result, &XRS);
         let resources = all_right(&report);
         let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
-        // Five clusters with everything they own, a pod identity and five
-        // node groups, one of them with its own role. One cluster has no node
-        // role, one no key and no tagging policy: none of those is rendered.
+        // Seven clusters with everything they own, a pod identity and six node
+        // groups, three of them with their own role. Two clusters have no node
+        // role, two a key that is not theirs, two no tagging policy, one no
+        // IRSA for its EBS CSI driver: none of those is rendered.
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
-            ("Cluster", 5),
-            ("Role", 15),
+            ("Cluster", 7),
+            ("Role", 19),
             ("Policy", 3),
-            ("RolePolicyAttachment", 26),
+            ("RolePolicyAttachment", 34),
             ("Key", 2),
             ("Alias", 2),
-            ("OpenIDConnectProvider", 2),
-            ("Addon", 10),
-            ("AccessEntry", 10),
-            ("AccessPolicyAssociation", 6),
-            ("NodeGroup", 5),
+            ("OpenIDConnectProvider", 3),
+            ("Addon", 16),
+            ("AccessEntry", 15),
+            ("AccessPolicyAssociation", 8),
+            ("NodeGroup", 6),
             ("PodIdentityAssociation", 1),
         ];
         for (kind, expected) in rendered {
@@ -1800,12 +1835,14 @@ mod tests {
         scan(&aws, &options).expect("the demo organization scans")
     }
 
-    // The same for four clusters that have what the demo's do not: an Auto
+    // The same for five clusters that have what the demo's do not: an Auto
     // Mode cluster without a private endpoint, an IPv6 cluster, roles and
     // policies under paths and with permissions boundaries, a node group whose
     // capacity type and taint the spec cannot carry, an inline policy whose
     // name YAML reads as a number, a node role without an access entry, a
-    // cluster without a node role that has access entries, add-ons by name
+    // cluster without a node role that has access entries, add-ons by name, a
+    // key of two clusters, an EBS CSI driver with a pod identity and one
+    // without a role, an Auto Mode node role without an access entry
     // (`domains::eks::demo_with_edge_cases`).
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
@@ -1826,6 +1863,7 @@ mod tests {
             "EKSCluster/edge",
             "EKSCluster/billing",
             "EKSCluster/archive",
+            "AutoEKSCluster/moved",
             "EKSNodeGroup/edge-gpu-block",
             "EKSNodeGroup/edge-remote",
             "PodIdentity/checkout-payments-ledger",
@@ -1846,14 +1884,57 @@ mod tests {
         assert_eq!(under_edge("EKSNodeGroup/edge-remote"), 2);
         // The association and its role, which holds its policies itself.
         assert_eq!(under_edge("PodIdentity/checkout-payments-ledger"), 2);
-        // Cluster, two roles with four attachments and an add-on; no access
-        // entry. The other node group has a role of its own.
-        assert_eq!(under_edge("EKSCluster/billing"), 8);
+        // Cluster, two roles with four attachments and two add-ons; no access
+        // entry, and no key. The other node group has a role of its own.
+        assert_eq!(under_edge("EKSCluster/billing"), 9);
         assert_eq!(under_edge("EKSNodeGroup/billing-batch"), 2);
         assert_eq!(under_edge("EKSNodeGroup/billing-main"), 1);
         // Cluster and its role with one attachment, an access entry with its
-        // policy, two add-ons.
-        assert_eq!(under_edge("EKSCluster/archive"), 7);
+        // policy, three add-ons; no key.
+        assert_eq!(under_edge("EKSCluster/archive"), 8);
+        // Cluster, two roles with seven attachments, two add-ons.
+        assert_eq!(under_edge("AutoEKSCluster/moved"), 12);
+    }
+
+    /// Changes the spec of the generated cluster `name`.
+    fn mistake(result: &mut crate::commands::scan::ScanResult, name: &str, wrong: impl Fn(&mut Value)) {
+        let clusters = result
+            .manifests
+            .iter_mut()
+            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster")));
+        let mut named = clusters.filter(|manifest| manifest.document["metadata"]["name"] == name);
+        let spec = &mut named.next().unwrap_or_else(|| panic!("no cluster {name}")).document["spec"];
+        let before = spec.clone();
+        wrong(spec);
+        assert_ne!(*spec, before, "{name}: no mistake");
+    }
+
+    /// Every resource that is not exact: XR, kind, external name, status and
+    /// the fields that differ.
+    fn not_exact(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<(&str, &str, &str, Status, Vec<&str>)> {
+        let mut found: Vec<(&str, &str, &str, Status, Vec<&str>)> = Vec::new();
+        for resource in XRS.iter().flat_map(|xr| under(report, xr)) {
+            if resource.status != Status::AdoptedExact {
+                let paths = resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider."));
+                let name = resource.external_name.as_deref().unwrap_or("unknown");
+                found.push((resource.owner.as_str(), resource.kind.as_str(), name, resource.status, paths.collect()));
+            }
+        }
+        found.sort_by_key(|(owner, kind, name, ..)| (*owner, *kind, *name));
+        found
+    }
+
+    /// What the ledger calls adopted and no rendered resource imports.
+    fn missing(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<(&str, &str)> {
+        let mine = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
+        let mut missing: Vec<(&str, &str)> = report
+            .adopted_but_not_imported
+            .iter()
+            .filter(|missing| mine(&missing.live.kind))
+            .map(|missing| (missing.live.kind.as_str(), missing.live.id.split("/9cc7b1a2").next().unwrap_or_default()))
+            .collect();
+        missing.sort();
+        missing
     }
 
     // Of each shape an import can switch off or name, one that is wrong. None
@@ -1862,16 +1943,7 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_what_a_cluster_has_not_is_never_exact() {
         let mut result = edge_cases();
-        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| {
-            let clusters = result.manifests.iter_mut().filter(|manifest| {
-                matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster"))
-            });
-            let mut named = clusters.filter(|manifest| manifest.document["metadata"]["name"] == name);
-            let spec = &mut named.next().unwrap_or_else(|| panic!("no cluster {name}")).document["spec"];
-            let before = spec.clone();
-            wrong(spec);
-            assert_ne!(*spec, before, "{name}: no mistake");
-        };
+        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
         // A node role, and an access entry for one, that are not there.
         spec_of("legacy", &|spec| spec["iam"]["nodeRole"]["enabled"] = json!(true));
         spec_of("billing", &|spec| spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true));
@@ -1900,20 +1972,11 @@ mod tests {
         });
 
         let report = plan_of(&result, &XRS);
-        let mut found: Vec<(&str, &str, &str, Status, Vec<&str>)> = Vec::new();
-        for resource in XRS.iter().flat_map(|xr| under(&report, xr)) {
-            if resource.status != Status::AdoptedExact {
-                let paths = resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider."));
-                let name = resource.external_name.as_deref().unwrap_or("unknown");
-                found.push((resource.owner.as_str(), resource.kind.as_str(), name, resource.status, paths.collect()));
-            }
-        }
-        found.sort_by_key(|(owner, kind, name, ..)| (*owner, *kind, *name));
         let tagging = "AmazonEKSAutoClusterRole/arn:aws:iam::888888888888:policy/shop-resource-tagging";
         let attached = ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodePolicy", "AmazonEKS_CNI_Policy"]
             .map(|policy| format!("legacy-node/arn:aws:iam::aws:policy/{policy}"));
         assert_eq!(
-            found,
+            not_exact(&report),
             [
                 ("AutoEKSCluster/shop", "Alias", "shop-secrets", Status::WouldCreate, vec![]),
                 ("AutoEKSCluster/shop", "Key", "unknown", Status::WouldNotFind, vec![]),
@@ -1950,18 +2013,9 @@ mod tests {
                 ("EKSCluster/legacy", "RolePolicyAttachment", attached[2].as_str(), Status::WouldCreate, vec![]),
             ]
         );
-        // What the ledger calls adopted and no rendered resource imports. The
-        // `shop` cluster and its access entries wait for the key.
-        let mine = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
-        let mut missing: Vec<(&str, &str)> = report
-            .adopted_but_not_imported
-            .iter()
-            .filter(|missing| mine(&missing.live.kind))
-            .map(|missing| (missing.live.kind.as_str(), missing.live.id.split("/9cc7b1a2").next().unwrap_or_default()))
-            .collect();
-        missing.sort();
+        // The `shop` cluster and its access entries wait for the key.
         assert_eq!(
-            missing,
+            missing(&report),
             [
                 ("eks:access-entry", "arn:aws:eks:us-east-1:777777777777:access-entry/edge/role/777777777777/edge-nodes"),
                 ("eks:access-entry", "arn:aws:eks:us-east-1:888888888888:access-entry/shop/role/888888888888/AmazonEKSAutoNodeRole"),
@@ -1971,6 +2025,95 @@ mod tests {
                 ("iam:policy", "arn:aws:iam::777777777777:policy/edge-cni-v6"),
                 ("iam:role", "arn:aws:iam::777777777777:role/edge-nodes"),
                 ("kms:key", "arn:aws:kms:us-east-1:666666666666:key/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"),
+            ]
+        );
+    }
+
+    // The same for what is stated in place of a resource the packages would
+    // render: the node role, the key, the role of an add-on.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_what_is_stated_instead_is_never_exact() {
+        let mut result = edge_cases();
+        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
+        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        let node = "eksctl-tools-nodegroup-main-NodeInstanceRole-4PZ7T9RB6C1M";
+        let driver = "eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R";
+        spec_of("tools", &|spec| {
+            // The node role that lacks an attachment, imported by the cluster.
+            spec["iam"]["nodeRole"] = json!({ "externalName": node, "accessEntry": { "enabled": false } });
+            // The CNI plugin's role left out, and the driver's imported with
+            // an IRSA, whose policy is not there.
+            remove(&mut spec["addons"]["vpcCni"]["forProvider"], "serviceAccountRoleArn");
+            spec["addons"]["ebsCsi"]["irsa"] = json!({ "role": { "externalName": driver } });
+            remove(&mut spec["addons"]["ebsCsi"]["forProvider"], "serviceAccountRoleArn");
+            // The key, which has no alias.
+            spec["encryptionEnabled"] = json!(true);
+            spec["kms"] = json!({ "externalName": "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d" });
+        });
+        spec_of("lab", &|spec| {
+            // The node role's entry has not the policy this renders with it.
+            spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true);
+            spec["accessEntries"].as_array_mut().unwrap().remove(1);
+            let addons = &mut spec["addons"]["additional"];
+            remove(&mut addons[0]["forProvider"], "serviceAccountRoleArn");
+            remove(&mut addons[0], "configurationValues");
+            addons[1]["name"] = json!("metrics");
+            // Another key.
+            spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"] = json!("arn:aws:kms:eu-west-1:121212121212:key/abc");
+        });
+        // An access entry that is not there, and an add-on not listed.
+        spec_of("moved", &|spec| {
+            spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true);
+            spec["addons"]["additional"].as_array_mut().unwrap().remove(0);
+        });
+        // The driver without its pod identity, and with a role it has not;
+        // and a key left out.
+        spec_of("billing", &|spec| remove(&mut spec["addons"]["ebsCsi"]["forProvider"], "podIdentityAssociation"));
+        spec_of("archive", &|spec| {
+            spec["addons"]["ebsCsi"]["forProvider"]["serviceAccountRoleArn"] = json!("arn:aws:iam::131313131313:role/another");
+            remove(&mut spec["forProvider"], "encryptionConfig");
+        });
+
+        let report = plan_of(&result, &XRS);
+        let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
+        let (tools, irsa) = ("EKSCluster/tools", "EKSCluster/tools > IRSA/tools-ebs-csi");
+        let auto_nodes = |cluster: &str, role: &str| format!("{cluster}#{role}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy");
+        let lab_nodes = auto_nodes("lab", "arn:aws:iam::121212121212:role/lab-auto-nodes");
+        let moved_nodes = auto_nodes("moved", "arn:aws:iam::999999999999:role/moved-nodes");
+        let attached = |policy: &str| format!("{node}/arn:aws:iam::aws:policy/{policy}");
+        let (pull, cni) = (attached("AmazonEC2ContainerRegistryPullOnly"), attached("AmazonEKS_CNI_Policy"));
+        let own_policy = format!("{driver}/arn:aws:iam::555555555555:policy/tools-ebs-csi");
+        let hops = ["tags[hops.ops.com.ai/ekscluster]", "tags[hops.ops.com.ai/managed]"];
+        let eksctl = "tags[alpha.eksctl.io/cluster-name]";
+        assert_eq!(
+            not_exact(&report),
+            [
+                ("AutoEKSCluster/lab", "AccessPolicyAssociation", lab_nodes.as_str(), creates, vec![]),
+                ("AutoEKSCluster/lab", "Addon", "lab:amazon-cloudwatch-observability", differs, vec!["serviceAccountRoleArn"]),
+                ("AutoEKSCluster/lab", "Addon", "lab:metrics", creates, vec![]),
+                ("AutoEKSCluster/lab", "Cluster", "lab", differs, vec!["encryptionConfig.provider.keyArn"]),
+                ("AutoEKSCluster/moved", "AccessEntry", "moved:arn:aws:iam::999999999999:role/moved-nodes", creates, vec![]),
+                ("AutoEKSCluster/moved", "AccessPolicyAssociation", moved_nodes.as_str(), creates, vec![]),
+                ("EKSCluster/archive", "Addon", "archive:aws-ebs-csi-driver", differs, vec!["serviceAccountRoleArn"]),
+                ("EKSCluster/archive", "Cluster", "archive", differs, vec!["encryptionConfig"]),
+                ("EKSCluster/billing", "Addon", "billing:aws-ebs-csi-driver", differs, vec!["podIdentityAssociation"]),
+                (tools, "Addon", "tools:vpc-cni", differs, vec!["serviceAccountRoleArn"]),
+                (tools, "Alias", "tools-secrets", creates, vec![]),
+                (tools, "Key", "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d", differs, vec!["description", "tags.Name", "tags.team", hops[0], hops[1]]),
+                (tools, "Role", node, differs, vec!["tags.Name", eksctl, hops[0], hops[1]]),
+                (tools, "RolePolicyAttachment", pull.as_str(), creates, vec![]),
+                (tools, "RolePolicyAttachment", cni.as_str(), creates, vec![]),
+                (irsa, "Policy", "tools-ebs-csi", creates, vec![]),
+                (irsa, "Role", driver, differs, vec!["tags.Name", eksctl, hops[0], "tags[hops.ops.com.ai/irsa]", hops[1]]),
+                (irsa, "RolePolicyAttachment", own_policy.as_str(), creates, vec![]),
+            ]
+        );
+        assert_eq!(
+            missing(&report),
+            [
+                ("eks:addon", "arn:aws:eks:eu-west-1:121212121212:addon/lab/metrics-server/5ac8b1c2-demo"),
+                ("eks:addon", "arn:aws:eks:us-east-1:999999999999:addon/moved/coredns/5ac8b1c2-demo"),
             ]
         );
     }
