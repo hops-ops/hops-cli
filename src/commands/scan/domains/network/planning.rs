@@ -7,7 +7,7 @@
 //! block on as it is (`010-state-foundation-networks.yaml.gotmpl:157`,
 //! `500-networks.yaml.gotmpl:55-57`, at 682c812).
 //!
-//! What the package decides by itself there (Network package at 01f3a1b,
+//! What the package decides by itself there (Network package at 4b99139,
 //! `functions/render`), and so what a pool must be like to be written there:
 //! - One pool per family, a child of the pool the VPC takes its own range
 //!   from, which has to be stated (`20-ipam-planning-pools.yaml.gotmpl:12`,

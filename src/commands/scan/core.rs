@@ -423,6 +423,10 @@ pub struct Entry {
     pub resource: Resource,
     #[serde(flatten)]
     pub disposition: Disposition,
+    /// What the owner should know of a resource all the same, now that it is
+    /// adopted. A misfit and a resource out of scope say it in their reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Every live resource, each with exactly one disposition.
@@ -451,7 +455,7 @@ impl Ledger {
             ));
             return;
         }
-        self.entries.push(Entry { resource, disposition });
+        self.entries.push(Entry { resource, disposition, note: None });
     }
 
     pub fn adopted(&mut self, resource: Resource, xr: &str, path: &str) {
@@ -462,6 +466,17 @@ impl Ledger {
                 path: path.to_string(),
             },
         );
+    }
+
+    /// [`Ledger::adopted`], with something to say of the resource: a
+    /// sentence of its own, as the report prints it.
+    pub fn adopted_noting(&mut self, resource: Resource, xr: &str, path: &str, note: String) {
+        let entered = self.entries.len();
+        self.adopted(resource, xr, path);
+        // Nothing is entered for a resource that already is.
+        if let Some(entry) = self.entries.get_mut(entered) {
+            entry.note = Some(note);
+        }
     }
 
     pub fn misfit(&mut self, resource: Resource, reason: impl Into<String>) {

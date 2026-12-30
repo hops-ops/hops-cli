@@ -6,7 +6,7 @@
 //!
 //! # The kinds
 //! Every AWS managed resource kind in the templates of the Network package
-//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network-shapes`), with the
+//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network-tables`), with the
 //! provider's external name (`config/externalname.go` of
 //! provider-upjet-aws), which is what a synthesizer is asked for:
 //!
@@ -1512,6 +1512,13 @@ mod tests {
         // no default route after all.
         wrong("dev-eu", "/subnets/3/routeTable", json!("a-2"));
         wrong("dev-eu", "/routeTables/defaultRoutes/private-a-2", json!(true));
+        // Of the tables no subnet uses: a route to another gateway, a table
+        // that is not there, tags it does not have, and one named but not
+        // listed, which the package passes over without a word.
+        wrong("platform", "/routeTables/routes/private-0a440002dead1/0/target", json!("eigw-0a99"));
+        wrong("platform", "/routeTables/externalNames/private-0a440002dead2", json!("rtb-0a99"));
+        wrong("platform", "/routeTables/forProvider/public-0a440002dead3/tags", json!({ "Name": "platform" }));
+        wrong("storefront-staging-eu", "/routeTables/additionalKeys", json!([]));
 
         let report = plan_of(&result, &["Foundation", "Network"]);
         let mut found: Vec<_> = under(&report, "Network")
@@ -1531,6 +1538,10 @@ mod tests {
                 ("rtb-0a440001pria_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["transitGatewayId"]),
                 ("rtb-0a440001prib_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["destinationCidrBlock"]),
                 ("rtb-0a440001pric_10.99.0.0/16", Status::WouldCreate, vec![]),
+                ("rtb-0a440002dead1_::/0", Status::AdoptedWithDifferences, vec!["egressOnlyGatewayId"]),
+                ("rtb-0a440002dead2_::/0", Status::AdoptedWithDifferences, vec!["routeTableId"]),
+                ("rtb-0a440002dead3", Status::AdoptedWithDifferences, vec!["tags"]),
+                ("rtb-0a99", Status::WouldCreate, vec![]),
                 ("rtb-0e990001db_0.0.0.0/0", Status::WouldCreate, vec![]),
                 ("rtbassoc-0e990001prib", Status::AdoptedWithDifferences, vec!["routeTableId"]),
                 ("vpc-cidr-assoc-0a440001second", Status::AdoptedWithDifferences, vec!["cidrBlock"]),
@@ -1551,6 +1562,10 @@ mod tests {
             "rtb-0a440001prib/10.0.0.0/8",
             "rtb-0a440001pric/10.0.0.0/8",
             "rtb-0a440001pric",
+            "rtb-0a440002dead1/::/0",
+            "rtb-0a440002dead2",
+            "rtb-0a440002dead3",
+            "rtb-0e880001old",
             "rtb-0e990001db",
             "rtbassoc-0e990001prib",
             "vpc-cidr-assoc-0a440001second",
@@ -1560,6 +1575,7 @@ mod tests {
             assert!(!proven(id), "{id}");
         }
         assert!(proven("rtb-0a440001prib") && proven("fl-0a770001") && proven("rtb-0e990001db/10.90.0.0/16"));
+        assert!(proven("rtb-0a440002dead1") && proven("rtb-0a440002dead3/::/0"));
     }
 
     // The same, with one thing wrong in each of two of the Foundation's

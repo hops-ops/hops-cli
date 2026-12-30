@@ -141,6 +141,16 @@ pub fn markdown(result: &ScanResult) -> String {
         }
     }
 
+    let noted: Vec<(&Entry, &String)> =
+        result.ledger.entries.iter().filter_map(|entry| Some((entry, entry.note.as_ref()?))).collect();
+    if !noted.is_empty() {
+        let _ = writeln!(md, "\n## Adopted, and worth a look\n");
+        let _ = writeln!(md, "Written as imports like the rest. Before you let Hops manage them, decide whether you still want them.\n");
+        for (entry, note) in noted {
+            let _ = writeln!(md, "- {} {}: {note}", entry.resource.kind, label(entry));
+        }
+    }
+
     let misfits: Vec<&Entry> = result
         .ledger
         .entries

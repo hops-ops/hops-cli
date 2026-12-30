@@ -689,8 +689,8 @@ fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
 /// two in one zone, one with ranges of its own choosing, one whose private
 /// subnets share a route table across zones. In the layout and written as one
 /// all the same: the one with VPC endpoints and a second flow log. Untidy: a
-/// VPC in an account the Foundation does not hold, and a route table nobody
-/// uses.
+/// VPC in an account the Foundation does not hold, and route tables nobody
+/// uses, three of them duplicates a control plane left behind.
 ///
 /// What a Network only says when told, each somewhere: tags of every kind
 /// (none at all, AWS's own, the provider's own), public subnets that give no
@@ -777,6 +777,39 @@ pub fn demo(aws: &mut MemoryAws) {
             json!({ "Key": "crossplane-name", "Value": "platform" }),
             json!({ "Key": "crossplane-providerconfig", "Value": "default" }),
         ]);
+    // It has made some of its route tables more than once, too: three that
+    // nothing uses, under the names of two in use, with the routes those had.
+    let table = |id: &str, name: &str, tier: &str| {
+        (
+            format!("rtb-{PLATFORM}{id}"),
+            json!([
+                { "Key": "crossplane-kind", "Value": "routetable.ec2.aws.m.upbound.io" },
+                { "Key": "crossplane-name", "Value": name },
+                { "Key": "crossplane-providerconfig", "Value": "default" },
+                { "Key": "hops.ops.com.ai/network", "Value": "platform" },
+                { "Key": "hops.ops.com.ai/tier", "Value": tier },
+            ]),
+        )
+    };
+    for (id, tags) in [table("pub", "platform-public", "public"), table("pria", "platform-private-rt-a", "private")] {
+        let table = item(&mut network.route_tables, "RouteTableId", &id);
+        table["Tags"].as_array_mut().unwrap().extend(tags.as_array().unwrap().clone());
+    }
+    for (id, name, tier) in [
+        ("dead1", "platform-private-rt-a", "private"),
+        ("dead2", "platform-private-rt-a", "private"),
+        ("dead3", "platform-public", "public"),
+    ] {
+        let (id, tags) = table(id, name, tier);
+        network.route_table(&format!("vpc-{PLATFORM}"), &id, "", "10.4.0.0/16");
+        if tier == "public" {
+            network.add_route(&id, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &format!("igw-{PLATFORM}"));
+            network.add_route(&id, "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{PLATFORM}"));
+        } else {
+            network.add_route(&id, "DestinationIpv6CidrBlock", "::/0", "EgressOnlyInternetGatewayId", &format!("eigw-{PLATFORM}"));
+        }
+        item(&mut network.route_tables, "RouteTableId", &id)["Tags"] = tags;
+    }
     // "edge" has a public IPv6 range from an IPAM pool (`ipam.ipv6Gua`).
     network.layout(EDGE, "edge", "10.44.0.0/16", &["a", "b"], NatGateways::None);
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);

@@ -383,7 +383,7 @@ fn kinds_used(manifests: &[Manifest]) -> BTreeMap<String, usize> {
 /// What the files need of a provider beyond what the packages ask for.
 ///
 /// One thing so far, from the Network package's README ("spec.vpcEndpoints[]",
-/// at 01f3a1b): its `upbound.yaml` asks for any v2 of provider-aws-ec2. Only a
+/// at 4b99139): its `upbound.yaml` asks for any v2 of provider-aws-ec2. Only a
 /// Network of its own holds endpoints, so the generated files are all there is
 /// to look at.
 fn provider_note(manifests: &[Manifest]) -> Option<String> {

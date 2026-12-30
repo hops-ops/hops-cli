@@ -6,6 +6,7 @@ use crate::commands::scan::domains::ipam;
 use crate::commands::scan::synth::{self, OrgBuilder};
 use crate::commands::scan::{scan, ScanOptions, ScanResult};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 const ACCOUNT: &str = "100000000001";
 const REGION: &str = "us-east-1";
@@ -1056,6 +1057,10 @@ fn a_vpc_endpoint_is_stated_with_what_it_is_attached_to() {
             "ServiceName": "com.amazonaws.vpce.us-east-1.vpce-svc-1", "VpcEndpointType": "GatewayLoadBalancer", "SubnetIds": ["subnet-1puba"],
         }));
         site.add_route("rtb-1prib", "DestinationCidrBlock", "10.77.0.0/16", "GatewayId", "vpce-fw");
+        // One on a table no subnet uses, which the network has all the same.
+        site.route_table("vpc-1", "rtb-0a1", "", "10.9.0.0/16");
+        site.endpoint("vpc-1", "vpce-ddb", "dynamodb", json!({ "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-0a1", "rtb-1pria"] }));
+        site.add_route("rtb-0a1", "DestinationPrefixListId", "pl-2", "GatewayId", "vpce-ddb");
     });
     // The Foundation passes no endpoints on: a Network of its own, laid out.
     assert!(networks(&result).is_empty());
@@ -1082,11 +1087,12 @@ fn a_vpc_endpoint_is_stated_with_what_it_is_attached_to() {
     let mut s3 = base("s3", "Gateway", "com.amazonaws.us-east-1.s3", "vpce-s3", json!({ "Name": "main-s3" }));
     s3["routeTables"] = json!(["private-a", "private-b", "public"]);
     let stated = spec["vpcEndpoints"].as_array().unwrap();
-    assert_eq!(stated[..3], [ecr, firewall, s3]);
+    assert_eq!((&stated[0]["externalName"], &stated[0]["routeTables"]), (&json!("vpce-ddb"), &json!(["private-0a1", "private-a"])));
+    assert_eq!(stated[1..4], [ecr, firewall, s3]);
     // No groups and no private DNS were answered for it, and none are stated.
-    assert_eq!(stated[3]["externalName"], "vpce-s3b");
-    assert_ne!(stated[3]["name"], "s3");
-    assert!(stated[3].get("privateDnsEnabled").is_none());
+    assert_eq!(stated[4]["externalName"], "vpce-s3b");
+    assert_ne!(stated[4]["name"], "s3");
+    assert!(stated[4].get("privateDnsEnabled").is_none());
     assert_eq!(adopted_at(&result, "vpce-ecr"), "spec.vpcEndpoints[ecr-api].externalName");
     assert_eq!(adopted_by(&result, "vpce-ecr"), "Network/main");
     // The route to the firewall is somebody's; the one to the prefix list is not.
@@ -1095,7 +1101,7 @@ fn a_vpc_endpoint_is_stated_with_what_it_is_attached_to() {
         json!({ "private-b": [{ "destination": "10.77.0.0/16", "target": "vpce-fw", "externalName": "rtb-1prib_10.77.0.0/16" }] })
     );
     assert!(entries(&result, "rtb-1pria/pl-1").is_empty());
-    assert_eq!(counts(&result), (20 + 5, 0, 1));
+    assert_eq!(counts(&result), (20 + 5 + 2, 0, 1));
 
     // In a list, a subnet goes by its item's name.
     let result = with(&|site| {
@@ -1107,9 +1113,8 @@ fn a_vpc_endpoint_is_stated_with_what_it_is_attached_to() {
     // What stays outside, each for its reason. None of them makes the VPC a
     // Network of its own.
     let result = with(&|site| {
-        site.route_table("vpc-1", "rtb-spare", "spare", "10.9.0.0/16");
         site.endpoint("vpc-1", "vpce-theirs", "s3", json!({ "VpcEndpointType": "Interface", "SubnetIds": ["subnet-1pria"], "RequesterManaged": true }));
-        site.endpoint("vpc-1", "vpce-spare", "s3", json!({ "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-1pria", "rtb-spare"] }));
+        site.endpoint("vpc-1", "vpce-main", "s3", json!({ "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-1pria", "rtb-1main"] }));
         site.endpoint("vpc-1", "vpce-res", "db", json!({ "VpcEndpointType": "Resource", "SubnetIds": ["subnet-1pria"] }));
         site.endpoint("vpc-1", "vpce-lost", "sqs", json!({ "VpcEndpointType": "Interface", "SubnetIds": ["subnet-unknown"] }));
         site.endpoint("vpc-1", "vpce-going", "sns", json!({ "VpcEndpointType": "Interface", "State": "deleting" }));
@@ -1119,7 +1124,7 @@ fn a_vpc_endpoint_is_stated_with_what_it_is_attached_to() {
     assert_eq!(networks(&result), networks(&with(&|_| {})));
     assert!(out_of_scope(&result, "vpce-theirs").contains("made and manages (AWS reports it as RequesterManaged)"));
     for (id, wanted) in [
-        ("vpce-spare", "is associated with route table rtb-spare, which no subnet uses"),
+        ("vpce-main", "is associated with route table rtb-1main, which the Network does not have (see that table's entry)"),
         ("vpce-res", "is of type Resource; a Network has gateway, interface and gateway load balancer endpoints"),
         ("vpce-lost", "is in subnet subnet-unknown, which the scan does not know as a subnet of this VPC"),
         ("vpce-going", "is in state \"deleting\", not available"),
@@ -1169,7 +1174,14 @@ fn a_vpc_with_none_of_the_newer_shapes_says_nothing_of_them() {
         let written: Vec<Value> = written.collect();
         assert_eq!(written.len(), 1);
         let network = &written[0];
-        for path in ["/vpc/secondaryCidrs", "/routeTables/routes", "/routeTables/defaultRoutes", "/additionalFlowLogs", "/vpcEndpoints"] {
+        for path in [
+            "/vpc/secondaryCidrs",
+            "/routeTables/additionalKeys",
+            "/routeTables/routes",
+            "/routeTables/defaultRoutes",
+            "/additionalFlowLogs",
+            "/vpcEndpoints",
+        ] {
             assert!(network.pointer(path).is_none(), "{path}: {network}");
         }
         let subnets = network["subnets"].as_array().cloned().unwrap_or_default();
@@ -1180,10 +1192,10 @@ fn a_vpc_with_none_of_the_newer_shapes_says_nothing_of_them() {
 #[test]
 fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
     let mut site = tidy(NatGateways::Single);
-    // An unused route table, and an S3 endpoint that is on it.
-    site.route_table("vpc-1", "rtb-spare", "spare", "10.9.0.0/16");
-    site.endpoint("vpc-1", "vpce-s3", "s3", json!({ "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-spare"] }));
-    site.add_route("rtb-spare", "DestinationPrefixListId", "pl-1", "GatewayId", "vpce-s3");
+    // The route table of a gateway, and an S3 endpoint that is on it.
+    site.route_table("vpc-1", "rtb-edge", "edge", "10.9.0.0/16");
+    site.endpoint("vpc-1", "vpce-s3", "s3", json!({ "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-edge"] }));
+    site.add_route("rtb-edge", "DestinationPrefixListId", "pl-1", "GatewayId", "vpce-s3");
     // An attachment and a flow log the answers say too little about.
     site.attachments.push(json!({
         "TransitGatewayAttachmentId": "tgw-attach-1", "TransitGatewayId": "tgw-1",
@@ -1194,13 +1206,13 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
         json!({ "FlowLogId": "fl-subnet", "ResourceId": "subnet-1puba" }),
         json!({ "FlowLogId": "fl-eni", "ResourceId": "eni-1" }),
     ]);
-    // An egress-only gateway on a VPC without IPv6, and an edge association.
+    // An egress-only gateway on a VPC without IPv6.
     site.egress_only_gateways.push(json!({
         "EgressOnlyInternetGatewayId": "eigw-1",
         "Attachments": [{ "State": "attached", "VpcId": "vpc-1" }],
     }));
-    item(&mut site.route_tables, "RouteTableId", "rtb-spare")["Associations"] = json!([{
-        "RouteTableAssociationId": "rtbassoc-edge", "RouteTableId": "rtb-spare", "GatewayId": "igw-1", "Main": false,
+    item(&mut site.route_tables, "RouteTableId", "rtb-edge")["Associations"] = json!([{
+        "RouteTableAssociationId": "rtbassoc-edge", "RouteTableId": "rtb-edge", "GatewayId": "igw-1", "Main": false,
     }]);
     // An internet gateway attached to nothing.
     site.internet_gateways.push(json!({ "InternetGatewayId": "igw-loose", "OwnerId": ACCOUNT, "Attachments": [] }));
@@ -1211,13 +1223,13 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
     assert_eq!(networks(&result), networks(&scan_site(&tidy(NatGateways::Single))));
 
     for (id, kind, wanted) in [
-        ("rtb-spare", "ec2:route-table", "no subnet uses this route table"),
-        ("vpce-s3", "ec2:vpc-endpoint", "is associated with route table rtb-spare, which no subnet uses"),
+        ("rtb-edge", "ec2:route-table", "this route table is associated with igw-1, and a Network associates its route tables with its own subnets only"),
+        ("vpce-s3", "ec2:vpc-endpoint", "is associated with route table rtb-edge, which the Network does not have"),
         ("tgw-attach-1", "ec2:transit-gateway-vpc-attachment", "the scan cannot tell which of the VPC's subnets it is in (none named)"),
         ("fl-vpc", "ec2:flow-log", "the scan got no destination type for this flow log"),
         ("fl-subnet", "ec2:flow-log", "a Network renders a flow log for the whole VPC only"),
         ("eigw-1", "ec2:egress-only-internet-gateway", "the VPC has no IPv6 range"),
-        ("rtbassoc-edge", "ec2:route-table-association", "routes gateway igw-1 through route table rtb-spare"),
+        ("rtbassoc-edge", "ec2:route-table-association", "routes gateway igw-1 through route table rtb-edge"),
     ] {
         let reason = misfit(&result, id);
         assert_eq!(entry(&result, id).resource.kind, kind);
@@ -1227,7 +1239,7 @@ fn pieces_the_package_cannot_hold_are_misfits_one_by_one() {
     assert!(misfit(&result, "igw-loose").contains("is not attached to any VPC"));
     assert!(out_of_scope(&result, "fl-eni").contains("records eni-1"));
     // The endpoint stands for the route it added.
-    assert!(entries(&result, "rtb-spare/pl-1").is_empty());
+    assert!(entries(&result, "rtb-edge/pl-1").is_empty());
     assert_eq!(counts(&result), (20, 8, 2));
 }
 
@@ -2625,27 +2637,172 @@ fn a_planning_pool_outside_the_ipams_home_region_stays_in_the_ipam() {
 // Route tables nobody uses
 // ---------------------------------------------------------------------------
 
+/// The keys of the route tables the package renders for a network, worked out
+/// from what the network says as the package does it (`008-state-network-routing`).
+fn table_keys(network: &Value) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for subnet in network["subnets"].as_array().into_iter().flatten() {
+        let named = subnet["routeTable"].as_str();
+        keys.insert(match (subnet["public"].as_bool().unwrap(), named) {
+            (true, None) => "public".to_string(),
+            (true, Some(key)) => format!("public-{key}"),
+            (false, _) => format!("private-{}", named.or(subnet["availabilityZone"].as_str()).unwrap()),
+        });
+    }
+    let layout = &network["subnetLayout"];
+    for zone in layout["availabilityZones"].as_array().into_iter().flatten() {
+        if layout["public"]["enabled"] == true {
+            keys.insert("public".to_string());
+        }
+        if layout["private"]["enabled"] == true {
+            keys.insert(format!("private-{}", zone.as_str().unwrap()));
+        }
+    }
+    for key in network["routeTables"]["additionalKeys"].as_array().into_iter().flatten() {
+        assert!(keys.insert(key.as_str().unwrap().to_string()), "{key} is the key of a table a subnet uses");
+    }
+    keys
+}
+
+/// The package refuses a key it does not know under `routes` and
+/// `defaultRoutes`, and passes over one under `externalNames` and
+/// `forProvider` without a word: the import would be missing and nobody told.
+fn every_key_is_a_table(network: &Value) {
+    let tables = table_keys(network);
+    let keys = |field: &str| -> BTreeSet<String> {
+        network["routeTables"][field].as_object().into_iter().flatten().map(|(key, _)| key.clone()).collect()
+    };
+    for field in ["externalNames", "forProvider"] {
+        assert_eq!(keys(field), tables, "{field} of {}", network["vpc"]["externalName"]);
+    }
+    for field in ["routes", "defaultRoutes"] {
+        assert!(keys(field).is_subset(&tables), "{field} of {}", network["vpc"]["externalName"]);
+    }
+}
+
+/// Every network a scan wrote, in the Foundation or on its own.
+fn written(result: &ScanResult) -> Vec<Value> {
+    let own = standalone(result).into_iter().map(|manifest| manifest.document["spec"].clone());
+    networks(result).into_iter().chain(own).collect()
+}
+
 #[test]
-fn unused_route_tables_are_reported_and_do_not_stop_the_vpc() {
+fn every_key_a_network_gives_a_route_table_is_one_of_a_table_it_has() {
+    let demo = written(&demo_scan());
+    assert!(demo.iter().any(|network| network["routeTables"]["additionalKeys"].is_array()));
+    assert!(demo.iter().any(|network| network["subnets"].as_array().into_iter().flatten().any(|subnet| subnet["routeTable"].is_string())));
+    demo.iter().for_each(every_key_is_a_table);
+}
+
+/// Tables like the ones a control plane leaves behind: tagged, without a
+/// name, with the routes of the table each was a copy of.
+fn leave_tables(site: &mut Site) {
+    for (id, tier) in [("rtb-0b2", "private"), ("rtb-0c1", "public"), ("rtb-0a3", "private")] {
+        site.route_table("vpc-1", id, "", "10.9.0.0/16");
+        item(&mut site.route_tables, "RouteTableId", id)["Tags"] = json!([
+            { "Key": "crossplane-name", "Value": format!("main-{tier}") },
+            { "Key": "hops.ops.com.ai/tier", "Value": tier },
+        ]);
+    }
+    site.add_route("rtb-0b2", "DestinationIpv6CidrBlock", "::/0", "EgressOnlyInternetGatewayId", "eigw-1");
+    for (key, destination) in [("DestinationCidrBlock", "0.0.0.0/0"), ("DestinationIpv6CidrBlock", "::/0")] {
+        site.add_route("rtb-0c1", key, destination, "GatewayId", "igw-1");
+    }
+}
+
+#[test]
+fn a_route_table_nothing_is_associated_with_is_adopted_with_its_routes() {
+    let mut laid_out = tidy(NatGateways::PerZone);
+    laid_out.dual_stack("1", "2600:1f18:abcd:ef", ZONES);
+    let mut listed = tidy(NatGateways::PerZone);
+    listed.dual_stack("1", "2600:1f18:abcd:ef", ZONES);
+    listed.set_subnet("subnet-1pria", json!({ "CidrBlock": "10.9.200.0/24" }));
+    for (site, xr, root) in [(laid_out, "Foundation/acme", "spec.networks[main]"), (listed, "Network/main", "spec")] {
+        let before = scan_site(&site);
+        let mut site = site;
+        leave_tables(&mut site);
+        let result = scan_site(&site);
+        clean(&result);
+        let [mut network]: [Value; 1] = written(&result).try_into().unwrap();
+        every_key_is_a_table(&network);
+        let tables = network["routeTables"].clone();
+        assert_eq!(tables["additionalKeys"], json!(["private-0a3", "private-0b2", "public-0c1"]));
+        assert_eq!(tables["externalNames"]["private-0b2"], "rtb-0b2");
+        assert_eq!(tables["externalNames"]["public-0c1"], "rtb-0c1");
+        assert_eq!(tables["forProvider"]["private-0b2"], json!({ "tags": { "hops.ops.com.ai/tier": "private" } }));
+        // Every route is stated, the default ones too, and there is no word
+        // about default routes: the package adds none to these tables.
+        assert_eq!(
+            tables["routes"],
+            json!({
+                "private-0b2": [{ "destination": "::/0", "target": "eigw-1", "externalName": "rtb-0b2_::/0" }],
+                "public-0c1": [
+                    { "destination": "0.0.0.0/0", "target": "igw-1", "externalName": "rtb-0c1_0.0.0.0/0" },
+                    { "destination": "::/0", "target": "igw-1", "externalName": "rtb-0c1_::/0" },
+                ],
+            })
+        );
+        assert!(tables.get("defaultRoutes").is_none());
+        assert_eq!(adopted_by(&result, "rtb-0b2"), xr);
+        assert_eq!(adopted_at(&result, "rtb-0b2"), format!("{root}.routeTables.externalNames.private-0b2"));
+        assert_eq!(adopted_at(&result, "rtb-0c1/::/0"), format!("{root}.routeTables.routes.public-0c1[::/0].externalName"));
+        // Three tables and three routes more, and nothing else is different:
+        // not which NAT gateway a table in use gets, not a table's key.
+        let (adopted, misfits, out) = counts(&before);
+        assert_eq!(counts(&result), (adopted + 6, misfits, out));
+        let tables = network["routeTables"].as_object_mut().unwrap();
+        tables.remove("additionalKeys");
+        tables.remove("routes");
+        for field in ["externalNames", "forProvider"] {
+            tables[field].as_object_mut().unwrap().retain(|key, _| !key.contains('0'));
+        }
+        assert_eq!([network], written(&before).as_slice());
+    }
+}
+
+#[test]
+fn unused_route_tables_need_no_subnet_and_there_is_room_for_two_hundred() {
+    let mut site = tidy(NatGateways::None);
+    site.subnets.clear();
+    site.route_tables.retain(|table| table["RouteTableId"] == "rtb-1main");
+    site.route_table("vpc-1", "rtb-0c1", "left", "10.9.0.0/16");
+    site.add_route("rtb-0c1", "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", "igw-1");
+    // What AWS puts there and takes away again is not the network's to say.
+    site.add_route("rtb-0c1", "DestinationCidrBlock", "10.66.0.0/16", "GatewayId", "vgw-1");
+    item(&mut site.route_tables, "RouteTableId", "rtb-0c1")["Routes"][2]["Origin"] = json!("EnableVgwRoutePropagation");
+    let result = scan_site(&site);
+    clean(&result);
+    let found = network(&result, "main");
+    every_key_is_a_table(&found);
+    assert_eq!(found["subnetLayout"], json!({ "public": { "enabled": false }, "private": { "enabled": false } }));
+    assert_eq!(
+        found["routeTables"],
+        json!({
+            "additionalKeys": ["public-0c1"],
+            "externalNames": { "public-0c1": "rtb-0c1" },
+            "associationExternalNames": {},
+            "forProvider": { "public-0c1": { "tags": { "Name": "left" } } },
+            "routes": { "public-0c1": [{ "destination": "0.0.0.0/0", "target": "igw-1", "externalName": "rtb-0c1_0.0.0.0/0" }] },
+            "managementPolicies": ["Observe"],
+        })
+    );
+    assert!(misfit(&result, "rtb-0c1/10.66.0.0/16").contains("AWS propagates it into the table"));
+
     let mut site = tidy(NatGateways::Single);
-    // Eight more, with no name and no association.
-    for number in 0..8 {
-        site.route_table("vpc-1", &format!("rtb-spare{number}"), "", "10.9.0.0/16");
+    for number in 0..=200 {
+        site.route_table("vpc-1", &format!("rtb-{number:08x}"), "", "10.9.0.0/16");
     }
     let result = scan_site(&site);
     clean(&result);
-    assert!(matches!(entry(&result, "vpc-1").disposition, Disposition::Adopted { .. }));
-    assert_eq!(networks(&result).len(), 1);
-    for number in 0..8 {
-        let id = format!("rtb-spare{number}");
-        assert_eq!(
-            misfit(&result, &id),
-            "no subnet uses this route table, and a Network has no place for an extra one. VPC vpc-1 is adopted without it."
-        );
-        assert_eq!(entry(&result, &id).resource.name, None);
-    }
-    assert!(out_of_scope(&result, "rtb-1main").contains("main route table"));
-    assert_eq!(counts(&result), (20, 8, 1));
+    assert_eq!(network(&result, "main")["routeTables"]["additionalKeys"].as_array().unwrap().len(), 200);
+    assert_eq!(
+        misfit(&result, "rtb-000000c8"),
+        "no subnet uses this route table, and a Network has room for 200 of those. VPC vpc-1 is adopted without it."
+    );
+    assert_eq!(counts(&result), (20 + 200, 1, 1));
+    // The main table is nobody's to manage, and the reason says what it would take.
+    let main = out_of_scope(&result, "rtb-1main");
+    assert!(main.contains("main route table") && main.contains("leave `Delete` out of `routeTables.managementPolicies`"), "{main}");
 }
 
 /// The two tags the provider writes on what it manages.
@@ -2669,7 +2826,8 @@ fn an_unused_piece_with_the_provider_tags_of_an_adopted_one_is_called_its_likely
     // A second table made under the name of the first: no name, no association.
     site.route_table("vpc-1", "rtb-twin", "", "10.9.0.0/16");
     provider_tags(&mut site.route_tables, "RouteTableId", "rtb-twin", TABLE, "main-private-rt-a");
-    // The same, but a gateway is routed through it: nothing says it is idle.
+    // The same, but a gateway is routed through it: it is in use, and stays
+    // outside.
     site.route_table("vpc-1", "rtb-edge", "", "10.9.0.0/16");
     provider_tags(&mut site.route_tables, "RouteTableId", "rtb-edge", TABLE, "main-private-rt-b");
     item(&mut site.route_tables, "RouteTableId", "rtb-edge")["Associations"] = json!([{
@@ -2698,20 +2856,28 @@ fn an_unused_piece_with_the_provider_tags_of_an_adopted_one_is_called_its_likely
     let result = scan_site(&site);
     clean(&result);
     assert_eq!(adopted_at(&result, "rtb-1pria"), "spec.networks[main].routeTables.externalNames.private-a");
-    assert_eq!(
-        misfit(&result, "rtb-twin"),
-        "no subnet uses this route table, and a Network has no place for an extra one. It carries the same `crossplane-name` and `crossplane-kind` tags (`main-private-rt-a`) as rtb-1pria (main-private-rt-a), which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one. Nothing is associated with it, so it is not in use. VPC vpc-1 is adopted without it."
-    );
+    assert_eq!(entry(&result, "rtb-1pria").note, None);
+    let duplicate = "Nothing is associated with this route table, so it is not in use. It carries the same `crossplane-name` and `crossplane-kind` tags (`main-private-rt-a`) as rtb-1pria (main-private-rt-a), which is adopted: it looks like a duplicate of that one, left behind by a control plane that made both and kept track of one.";
+    assert_eq!(adopted_at(&result, "rtb-twin"), "spec.networks[main].routeTables.externalNames.private-twin");
+    assert_eq!(entry(&result, "rtb-twin").note.as_deref(), Some(duplicate));
+    // It is adopted, and whoever reads the report learns that it is clutter.
+    let report = crate::commands::scan::report::markdown(&result);
+    let (_, noted) = report.split_once("## Adopted, and worth a look").unwrap();
+    let (noted, misfits) = noted.split_once("## Did not fit").unwrap();
+    assert!(noted.contains(&format!("- ec2:route-table `rtb-twin` in {ACCOUNT} {REGION}: {duplicate}")), "{noted}");
+    assert!(!misfits.contains("rtb-twin"), "{misfits}");
+    let resources = crate::commands::scan::report::json(&result)["resources"].clone();
+    let listed = |id: &str| resources.as_array().unwrap().iter().find(|resource| resource["id"] == id).unwrap().clone();
+    assert_eq!((&listed("rtb-twin")["state"], &listed("rtb-twin")["note"]), (&json!("adopted"), &json!(duplicate)));
+    assert!(listed("rtb-1pria").get("note").is_none());
     let edge = misfit(&result, "rtb-edge");
     assert!(edge.contains("as rtb-1prib (main-private-rt-b), which is adopted: it looks like a duplicate"), "{edge}");
     assert!(!edge.contains("not in use"), "{edge}");
-    // Without the evidence the reason is what it was.
+    // Without the evidence only what is certain is said. (Two duplicates are
+    // not called each other's: a twin is a table in use.)
     for id in ["rtb-other", "rtb-kind", "rtb-nokind", "rtb-plain"] {
-        assert_eq!(
-            misfit(&result, id),
-            "no subnet uses this route table, and a Network has no place for an extra one. VPC vpc-1 is adopted without it.",
-            "{id}"
-        );
+        let note = entry(&result, id).note.as_deref();
+        assert_eq!(note, Some("Nothing is associated with this route table, so it is not in use."), "{id}");
     }
     assert_eq!(
         misfit(&result, "igw-twin"),
@@ -4086,12 +4252,35 @@ fn demo_networks_are_adopted_or_explained() {
         let reason = misfit(&result, vpc);
         assert!(reason.contains(wanted), "{vpc}: {reason}");
     }
-    for (id, wanted) in [
-        ("rtb-0e880001old", "no subnet uses this route table"),
-    ] {
-        let reason = misfit(&result, id);
-        assert!(reason.contains(wanted), "{id}: {reason}");
-    }
+    // Route tables nothing uses, with the routes they have. The three of
+    // "platform" look like duplicates of two in use.
+    assert_eq!(
+        network(&result, "storefront-staging-eu")["routeTables"]["additionalKeys"],
+        json!(["private-0e880001old"])
+    );
+    assert_eq!(
+        platform["routeTables"]["additionalKeys"],
+        json!(["private-0a440002dead1", "private-0a440002dead2", "public-0a440002dead3"])
+    );
+    assert_eq!(
+        platform["routeTables"]["forProvider"]["public-0a440002dead3"],
+        json!({ "tags": { "hops.ops.com.ai/network": "platform", "hops.ops.com.ai/tier": "public" } })
+    );
+    assert_eq!(platform["routeTables"]["routes"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        platform["routeTables"]["routes"]["private-0a440002dead1"],
+        json!([{ "destination": "::/0", "target": "eigw-0a440002", "externalName": "rtb-0a440002dead1_::/0" }])
+    );
+    let noted: Vec<(&str, bool)> = result
+        .ledger
+        .entries
+        .iter()
+        .filter_map(|entry| Some((entry.resource.id.as_str(), entry.note.as_ref()?.contains("looks like a duplicate"))))
+        .collect();
+    assert_eq!(
+        noted,
+        [("rtb-0a440002dead1", true), ("rtb-0a440002dead2", true), ("rtb-0a440002dead3", true), ("rtb-0e880001old", false)]
+    );
     for vpc in ["vpc-0a1d0001", "vpc-0a3d0001", "vpc-0a6d0001", "vpc-0a1c0001"] {
         assert!(out_of_scope(&result, vpc).contains("default VPC"), "{vpc}");
     }
@@ -4101,13 +4290,13 @@ fn demo_networks_are_adopted_or_explained() {
         Some("444444444444")
     );
 
-    // Adopted: tools 20, log-archive 18, audit-private 8, platform 21, core 23,
-    // core (eu) 16, storefront-prod 24, staging 15, edge 14, legacy-app 20,
+    // Adopted: tools 20, log-archive 18, audit-private 8, platform 28, core 23,
+    // core (eu) 16, storefront-prod 24, staging 16, edge 14, legacy-app 20,
     // checkout 8, billing 5; and on their own analytics 14, data-prod 25,
     // dev 23, dev-eu 18, shared 21. Planning pools are the IPAM domain's to
-    // count. Left: Partner Lab's VPC, the route table nobody uses, and the VPC
-    // with the IPv6-only subnet with its 4 pieces.
-    assert_eq!(counts(&result), (293, 7, 34));
+    // count. Left: Partner Lab's VPC, and the VPC with the IPv6-only subnet
+    // with its 4 pieces.
+    assert_eq!(counts(&result), (301, 6, 34));
 }
 
 #[test]
@@ -4122,9 +4311,9 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     }
     assert!(networks(&result).iter().all(|network| network.get("ipam").is_none()));
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
-    // "platform" with its 20 pieces, "edge" with its 13, "checkout" with its
+    // "platform" with its 23 pieces, "edge" with its 13, "checkout" with its
     // 7 and "billing" with its 4 are misfits now.
-    assert_eq!(counts(&result), (245, 55, 34));
+    assert_eq!(counts(&result), (246, 57, 34));
 }
 
 #[test]
@@ -4139,7 +4328,7 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (293, 7, 34));
+    assert_eq!(counts(&replayed), (301, 6, 34));
     assert_eq!(standalone(&replayed).len(), 5);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();

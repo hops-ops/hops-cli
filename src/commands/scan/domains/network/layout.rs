@@ -5,15 +5,15 @@
 //! as written. A VPC is tried against the layout first.
 //!
 //! The rules are read from the Network package as it is on its branch
-//! `feat/scan-import-network-shapes` (`xrs/aws/network`, head 01f3a1b, on the
+//! `feat/scan-import-network-tables` (`xrs/aws/network`, head 4b99139, on the
 //! released `origin/main` 83f4e72; `functions/render`, the file each rule
 //! comes from is named with it), and what a Foundation network can say from
 //! the Foundation package on `feat/scan-import-all` (head 682c812). What the
 //! released Network
 //! package renders differently is marked "branch only": a manifest that uses
 //! it plans changes, or imports nothing, under the released package. Rules 15
-//! to 17 and L3 are branch only as a whole, and need that branch at 01f3a1b:
-//! its earlier head (9f0997b) knows none of them.
+//! to 18 and L3 are branch only as a whole. Rules 15 to 17 and L3 came with
+//! 01f3a1b and rule 18 with 4b99139; an earlier head knows none of them.
 //!
 //! Next to each external name the branch has a `forProvider` pass-through
 //! (branch only): each key in it is rendered after the template's own and
@@ -147,6 +147,16 @@
 //!     names the associations after the ids of the two ends, so every end must
 //!     be a resource of this network, and the types are gateway, interface and
 //!     gateway load balancer (008, 92).
+//! 18. Each key in `routeTables.additionalKeys` is one more route table, that
+//!     no subnet has to use: no association, and no default routes unless
+//!     `defaultRoutes` asks for them, so every route it has is stated like
+//!     any other (rule 15). The key is `public-<key>` or `private-<key>`, and
+//!     decides no more than the tags the package would give the table, which
+//!     the scan states anyway. The scan calls a table after its own id
+//!     (`private-0ccccccccccccccc2`), which is 8 or 17 hex digits and so never
+//!     a key a subnet's table has (L3); `public` when it leads to an internet
+//!     gateway. There is room for [`SPARE_TABLES`] (008, 80; the XRD). This
+//!     holds without any subnet too.
 //!
 //! A VPC fits the layout when its subnets fill exactly those slots. NAT
 //! gateways that do not match rule 11 do not stop the VPC from fitting: the
@@ -228,6 +238,11 @@ const ANY_IPV6: &str = "::/0";
 /// What `describe-vpcs` gives as the `Ipv6Pool` of a range from an IPAM pool,
 /// whichever pool that is.
 const IPAM_MANAGED: &str = "IPAM Managed";
+
+/// The most keys `routeTables.additionalKeys` takes (`maxItems` in
+/// `apis/networks/definition.yaml`), which is as many route tables as AWS lets
+/// a VPC have before somebody asks for more.
+pub const SPARE_TABLES: usize = 200;
 
 /// How the ids of the route targets a Network has a field for start (rule 15,
 /// `81-routes.yaml.gotmpl`). A Cloud WAN core network and an ODB network are
@@ -367,6 +382,9 @@ pub struct Plan<'a> {
     /// Listed form only: the further subnets of a tier in a zone, in the
     /// order they are listed: (tier, zone letter, slot).
     pub more: Vec<(&'static str, String, Slot<'a>)>,
+    /// The route tables nothing is associated with, by id (rule 18). Not the
+    /// VPC's main table, which has an association that says so.
+    pub spare: Vec<&'a RouteTable>,
     pub ipv4: Ipv4,
     pub ipv6: Ipv6,
     /// Present exactly when there is a public subnet.
@@ -396,7 +414,7 @@ impl<'a> Plan<'a> {
 
     /// Every route table a subnet uses, once, under its key in `routeTables`
     /// (L3): `public`, `private-a`, or the key of the first subnet that uses it.
-    pub fn tables(&self) -> Vec<(String, &'a RouteTable)> {
+    pub fn used_tables(&self) -> Vec<(String, &'a RouteTable)> {
         let mut tables: Vec<(String, &'a RouteTable)> = Vec::new();
         for (tier, _, key, slot) in self.slots() {
             if tables.iter().any(|(_, table)| table.id == slot.table.id) {
@@ -406,6 +424,22 @@ impl<'a> Plan<'a> {
             tables.push((if first_public { "public".to_string() } else { key }, slot.table));
         }
         tables
+    }
+
+    /// Every route table the network has: those, and the ones no subnet uses.
+    pub fn tables(&self) -> Vec<(String, &'a RouteTable)> {
+        let mut tables = self.used_tables();
+        tables.extend(self.spare.iter().map(|table| {
+            let public = table.routes.iter().any(|route| route.target.starts_with("igw-"));
+            let id = table.id.trim_start_matches("rtb-");
+            (format!("{}-{id}", if public { "public" } else { "private" }), *table)
+        }));
+        tables
+    }
+
+    /// Whether the table is one no subnet uses.
+    pub fn is_spare(&self, id: &str) -> bool {
+        self.spare.iter().any(|table| table.id == id)
     }
 
     pub fn table_key(&self, id: &str) -> Option<String> {
@@ -466,7 +500,8 @@ impl<'a> Plan<'a> {
                 Some(why) => routes.left_out.push((route, why)),
             }
         }
-        let defaults = self.default_routes(table_key);
+        // A table no subnet uses gets none (rule 18).
+        let defaults = if self.is_spare(&table.id) { Vec::new() } else { self.default_routes(table_key) };
         routes.no_defaults = defaults
             .iter()
             .any(|(destination, _)| !routes.stated.iter().any(|route| route.destination == *destination));
@@ -498,7 +533,7 @@ impl<'a> Plan<'a> {
         }
         let elsewhere = if gateway {
             endpoint.route_table_ids.iter().find(|id| self.table_key(id).is_none()).map(|id| {
-                format!("is associated with route table {id}, which no subnet uses and the Network therefore does not have")
+                format!("is associated with route table {id}, which the Network does not have (see that table's entry)")
             })
         } else {
             let known = |id: &String| self.slots().iter().any(|(.., slot)| slot.subnet.id == *id);
@@ -741,6 +776,10 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
         }
     }
 
+    let mut spare: Vec<&RouteTable> = bundle.route_tables.iter().copied().filter(|table| table.associations.is_empty()).collect();
+    spare.sort_by_key(|table| &table.id);
+    spare.truncate(SPARE_TABLES);
+
     let zones: BTreeSet<&String> = public.keys().chain(private.keys()).collect();
     let mut plan = Plan {
         form: Form::Listed,
@@ -749,6 +788,7 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
         public,
         private,
         more,
+        spare,
         ipv4,
         ipv6,
         igw,
@@ -1088,7 +1128,7 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
     }
     // How many private tables get the NAT gateway they use, or none when they
     // use none. The others state their own route (rule 15).
-    let tables = plan.tables();
+    let tables = plan.used_tables();
     let right = |single: &Option<String>| {
         let private = tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("private-")?, table)));
         private

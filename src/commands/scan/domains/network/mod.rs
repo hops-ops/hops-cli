@@ -30,7 +30,7 @@
 //!   Foundation does not hold has no ProviderConfig, and fits neither.
 //!
 //! Package versions. What is written is exact for the Network package on its
-//! branch `feat/scan-import-network-shapes` (head 01f3a1b) and the Foundation package
+//! branch `feat/scan-import-network-tables` (head 4b99139) and the Foundation package
 //! on `feat/scan-import-all` (head 682c812), neither released when this was
 //! written. An older Foundation drops `ipam.ipv6Gua` from a network: that VPC
 //! would be stated without its IPv6 range. The released Network package
@@ -51,7 +51,9 @@
 //!   spelled `...:0::/64`, which is not how EC2 reports it.
 //! - `subnets[].routeTable`, `routeTables.routes`, `routeTables.defaultRoutes`,
 //!   `vpc.secondaryCidrs`, `additionalFlowLogs` and `vpcEndpoints`: not known.
-//!   The branch's earlier head (9f0997b) does not know these either.
+//!   Nor is `routeTables.additionalKeys`, which the branch has only since
+//!   4b99139; where it is not known the tables it names are left out without a
+//!   word, and their routes are refused.
 //! - VPC endpoints need provider-aws-ec2 v2.7.0 or later, which the package
 //!   does not ask for by itself; the scan's requirements say so when it wrote
 //!   one (`requirements.rs`).
@@ -186,7 +188,8 @@
 //!   point at the VPC.
 //! - Pieces the package has no place for are misfits one by one, and the VPC
 //!   is still adopted without them: further transit gateway attachments
-//!   (above), route tables no subnet uses, VPC endpoints on such a table or of
+//!   (above), route tables a gateway is associated with, VPC endpoints on a
+//!   table the Network does not have or of
 //!   a type the package does not have, NAT gateways in an arrangement a Network
 //!   does not have (more than one in a zone, or a private one: the package
 //!   renders an elastic IP for every NAT gateway), and gateways of a tier the
@@ -200,9 +203,15 @@
 //!   what the package renders, since the package never lists routes inside a
 //!   route table. `local` routes and routes a gateway VPC endpoint put there
 //!   are skipped (the endpoint's own entry stands for them).
+//! - A route table nothing is associated with is adopted with its routes
+//!   (`routeTables.additionalKeys`; `layout.rs`, rule 18), so that Hops can
+//!   manage it, or remove it. It is not in use, and its ledger entry has a
+//!   note that says so, and of which table in use it looks like a duplicate
+//!   when its tags say that ([`left_behind`]).
 //! - A route table's `Main` association is how AWS marks the main table, not a
 //!   resource. The main route table AWS creates with every VPC is out of scope
-//!   when no subnet uses it.
+//!   when no subnet uses it: nobody made it, and AWS deletes it only with the
+//!   VPC.
 //! - The default VPC of a region is out of scope together with everything in
 //!   it: AWS creates it, nobody lays it out deliberately, and its shape (public
 //!   subnets only, all on the main route table) is not one a Network has.
@@ -1095,6 +1104,11 @@ impl Books<'_> {
         self.out.ledger.adopted(resource, xr, &path);
     }
 
+    fn adopted_noting(&mut self, piece: Piece, xr: &str, path: String, note: String) {
+        let resource = self.enter(&piece);
+        self.out.ledger.adopted_noting(resource, xr, &path, note);
+    }
+
     fn misfit(&mut self, piece: Piece, reason: impl Into<String>) {
         let resource = self.enter(&piece);
         self.out.ledger.misfit(resource, reason);
@@ -1385,6 +1399,7 @@ fn adopt<'a>(
     let mut association_names = Map::new();
     let mut routes = Map::new();
     let mut no_default_routes = Map::new();
+    let mut additional_keys = Vec::new();
     for (tier, zone, key, slot) in plan.slots() {
         let subnet = slot.subnet;
         subnet_resources.insert(&subnet.id, format!("{rendered_as}-{key}"));
@@ -1440,14 +1455,21 @@ fn adopt<'a>(
             at(&format!("routeTables.associationExternalNames.{association_key}")),
         );
     }
+    let used = plan.used_tables();
+    let twin_of = |table: &RouteTable| left_behind(&table.tags, used.iter().map(|(_, used)| (used.id.as_str(), &used.tags)));
     for (key, table) in plan.tables() {
         table_names.insert(key.clone(), json!(table.id));
         table_settings.insert(key.clone(), json!({ "tags": stated_tags(&table.tags) }));
-        books.adopted(
-            Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags),
-            &xr,
-            at(&format!("routeTables.externalNames.{key}")),
-        );
+        let piece = Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags);
+        let path = at(&format!("routeTables.externalNames.{key}"));
+        if plan.is_spare(&table.id) {
+            // Rule 18.
+            additional_keys.push(key.clone());
+            let note = format!("Nothing is associated with this route table, so it is not in use.{}", twin_of(table));
+            books.adopted_noting(piece, &xr, path, note);
+        } else {
+            books.adopted(piece, &xr, path);
+        }
         // Rule 15. The default routes are part of the table's entry; every
         // route the network states has one of its own.
         let said = plan.routes(&key, table, &bundle.endpoints);
@@ -1631,7 +1653,7 @@ fn adopt<'a>(
             }),
         );
     }
-    // A VPC without subnets has no route tables a Network renders.
+    // A VPC may have none but its main table.
     if !table_names.is_empty() {
         let mut route_tables = json!({
             "externalNames": table_names,
@@ -1639,6 +1661,10 @@ fn adopt<'a>(
             "forProvider": table_settings,
             "managementPolicies": observe_only(),
         });
+        if !additional_keys.is_empty() {
+            additional_keys.sort();
+            route_tables["additionalKeys"] = json!(additional_keys);
+        }
         if !routes.is_empty() {
             route_tables["routes"] = Value::Object(routes);
         }
@@ -1882,20 +1908,17 @@ fn adopt<'a>(
         if table.associations.iter().any(|association| association.main) {
             books.out_of_scope(
                 piece,
-                "the VPC's main route table, which AWS creates with the VPC; no subnet uses it and the Network leaves it alone",
+                "the VPC's main route table, which AWS creates with the VPC and deletes only with it; no subnet uses it and the Network leaves it alone (one that managed it would have to leave `Delete` out of `routeTables.managementPolicies`)",
             );
         } else {
-            let adopted = plan.tables();
-            let twin = left_behind(&table.tags, adopted.iter().map(|(_, table)| (table.id.as_str(), &table.tags)));
-            // Only said of a likely duplicate, and only when it shows.
-            let idle = match twin.is_empty() || !table.associations.is_empty() {
-                true => "",
-                false => " Nothing is associated with it, so it is not in use.",
+            let why = match table.associations.first() {
+                Some(association) => format!(
+                    "this route table is associated with {}, and a Network associates its route tables with its own subnets only",
+                    association.gateway_id.as_ref().or(association.subnet_id.as_ref()).map_or("nothing the scan knows", String::as_str)
+                ),
+                None => format!("no subnet uses this route table, and a Network has room for {} of those", layout::SPARE_TABLES),
             };
-            books.misfit(
-                piece,
-                format!("no subnet uses this route table, and a Network has no place for an extra one.{twin}{idle} {without}"),
-            );
+            books.misfit(piece, format!("{why}.{} {without}", twin_of(table)));
         }
         edge_associations(books, scan, table, &without);
     }
