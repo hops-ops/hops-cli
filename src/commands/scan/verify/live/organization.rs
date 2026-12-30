@@ -1,11 +1,33 @@
-//! AWS Organizations: `Organization`, `OrganizationalUnit` and `Account`,
-//! from `domains::organization::Inventory`.
+//! AWS Organizations: `Organization`, `OrganizationalUnit`, `Account`,
+//! `DelegatedAdministrator`, `Policy` and `PolicyAttachment`, from
+//! `domains::organization::Inventory`.
 //!
 //! What the scan could not read is left out of `at_provider` and named in
-//! `unread`: the tags of a unit or an account whose tags read failed (and of
-//! an account no import is written for, whose tags are not read), the
-//! organization's policy types or trusted services. This file is also the
-//! worked example the instructions in `live/mod.rs` point at.
+//! `unread`: the tags of a unit, an account or a policy whose tags read
+//! failed (and of an account no import is written for, whose tags are not
+//! read), the organization's policy types or trusted services, a policy's
+//! document (never read for one of AWS's own). This file is also the worked
+//! example the instructions in `live/mod.rs` point at.
+//!
+//! The two policy kinds, as the provider's Terraform resources read them
+//! (`internal/service/organizations/` of upbound/terraform-provider-aws at
+//! 582d6d5ef287, the commit provider-upjet-aws v2.11.0 builds from):
+//! - `Policy`: its read sets `arn`, `content`, `description`, `name` and
+//!   `type` from `DescribePolicy` (`policy.go:132-136`), and the tags
+//!   interceptor its tags by its id (`policy.go:32`). `content` is declared
+//!   `json:`: the schema has `DiffSuppressFunc:
+//!   verify.SuppressEquivalentJSONDiffs` (`policy.go:59`), which compares
+//!   two documents as JSON and not as IAM policies, so `"Action": "x"` and
+//!   `"Action": ["x"]` are a difference here. A policy AWS manages is read
+//!   like any other (`policy.go:138` only warns; the refusal at `:217` is
+//!   in Terraform's import, which the provider does not run: upjet refreshes,
+//!   `pkg/controller/external_tfpluginsdk.go:573`), so one is found, and is
+//!   then imported but not adopted.
+//! - `PolicyAttachment`: identified by `<target id>:<policy id>`, from its
+//!   own fields (`identity.rs`). Its read looks the target up among the
+//!   policy's targets (`policy_attachment.go:95`, `:158-166`) and sets
+//!   `policy_id` and `target_id` (`policy_attachment.go:107-108`), nothing
+//!   else: found when the policy is attached to that target.
 
 use super::{Kind, Live};
 use crate::commands::scan::core::Resource;
@@ -43,6 +65,20 @@ pub(super) const KINDS: &[Kind] = &[
         ledger: "organizations:delegated-administrator",
         sets: &[],
         live: delegated_administrator,
+    },
+    Kind {
+        group: GROUP,
+        kind: "Policy",
+        ledger: "organizations:policy",
+        sets: &["json:content"],
+        live: policy,
+    },
+    Kind {
+        group: GROUP,
+        kind: "PolicyAttachment",
+        ledger: "organizations:policy-attachment",
+        sets: &[],
+        live: policy_attachment,
     },
 ];
 
@@ -160,10 +196,59 @@ fn delegated_administrator(inventory: &Inventory, external_name: &str, _: &Value
     })
 }
 
+fn policy(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
+    let policy = inventory
+        .organization
+        .policies
+        .iter()
+        .find(|policy| policy.id == external_name)?;
+    let mut at_provider = json!({
+        "id": policy.id,
+        "arn": policy.arn,
+        "name": policy.name,
+        "type": policy.kind,
+        "description": policy.description,
+    });
+    if let Some(content) = &policy.content {
+        at_provider["content"] = json!(content);
+    }
+    let (at_provider, unread) = match (tagged(at_provider, &policy.tags), &policy.content) {
+        ((at_provider, _), None) if policy.tags.is_none() => (at_provider, &["content", "tags"][..]),
+        ((at_provider, _), None) => (at_provider, &["content"][..]),
+        (tagged, Some(_)) => tagged,
+    };
+    Some(Live {
+        resource: Resource::new("organizations:policy", &policy.id),
+        at_provider,
+        unread,
+    })
+}
+
+/// The provider derives this identifier from the fields,
+/// `<target id>:<policy id>`, which is also the ledger's id. Neither id
+/// holds a `:`.
+fn policy_attachment(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
+    let (target_id, policy_id) = external_name.split_once(':')?;
+    let policy = inventory
+        .organization
+        .policies
+        .iter()
+        .find(|policy| policy.id == policy_id)?;
+    // Not known to be attached there, also when the targets were not read.
+    let target = policy.targets.iter().flatten().find(|target| target.id == target_id)?;
+    Some(Live {
+        resource: Resource::new("organizations:policy-attachment", external_name),
+        at_provider: json!({ "id": external_name, "policyId": policy.id, "targetId": target.id }),
+        unread: &[],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::scan::synth::OrgBuilder;
     use crate::commands::scan::verify::testing::{demo, demo_organization, plan_of, under, Status};
+    use crate::commands::scan::{scan, ScanOptions};
 
     // The pure pattern: an inventory in, a `Live` out. No Docker, no packages.
     #[test]
@@ -176,7 +261,7 @@ mod tests {
         assert_eq!(org.resource, Resource::new("organizations:organization", "o-acme0demo1"));
         assert_eq!(org.at_provider["masterAccountId"], "111111111111");
         assert_eq!(org.at_provider["roots"][0]["id"], "r-demo");
-        assert_eq!(org.at_provider["enabledPolicyTypes"], json!(["SERVICE_CONTROL_POLICY"]));
+        assert_eq!(org.at_provider["enabledPolicyTypes"], json!(["SERVICE_CONTROL_POLICY", "TAG_POLICY"]));
         assert!(organization(inventory, "o-other", &rendered).is_none());
 
         let unit = organizational_unit(inventory, "ou-demo-prod", &rendered).expect("a nested OU");
@@ -235,6 +320,56 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_is_what_describe_policy_says_and_an_attachment_is_found_by_target_and_policy() {
+        let mut result = demo();
+        let rendered = Value::Null;
+        let root_user = policy(&result.inventory, "p-demo0003", &rendered).expect("a policy");
+        assert_eq!(root_user.resource, Resource::new("organizations:policy", "p-demo0003"));
+        assert!(root_user.unread.is_empty());
+        let content = root_user.at_provider["content"].as_str().unwrap();
+        assert!(content.contains("DenyRoot"), "{content}");
+        assert_eq!(
+            root_user.at_provider,
+            json!({
+                "id": "p-demo0003",
+                "arn": "arn:aws:organizations::111111111111:policy/o-acme0demo1/service_control_policy/p-demo0003",
+                "name": "Deny Root User",
+                "type": "SERVICE_CONTROL_POLICY",
+                "description": "Nobody signs in as root in a member account",
+                "content": content,
+                "tags": { "Owner": "Team: Security" },
+            })
+        );
+        assert!(policy(&result.inventory, "p-demo9999", &rendered).is_none());
+        // AWS's own is there to be found, and the scan read nothing more of it.
+        let aws_own = policy(&result.inventory, "p-FullAWSAccess", &rendered).unwrap();
+        assert_eq!(aws_own.unread, ["content", "tags"]);
+        assert!(aws_own.at_provider.get("content").is_none());
+
+        let on_root = policy_attachment(&result.inventory, "r-demo:p-demo0003", &rendered).unwrap();
+        assert_eq!(on_root.resource, Resource::new("organizations:policy-attachment", "r-demo:p-demo0003"));
+        assert_eq!(on_root.at_provider, json!({ "id": "r-demo:p-demo0003", "policyId": "p-demo0003", "targetId": "r-demo" }));
+        // Another target, another policy, the two the other way round, and one alone.
+        for wrong in ["ou-demo-security:p-demo0003", "r-demo:p-demo0002", "p-demo0003:r-demo", "p-demo0003"] {
+            assert!(policy_attachment(&result.inventory, wrong, &rendered).is_none(), "{wrong}");
+        }
+
+        // What was not read is named; an attachment that was not read is not found.
+        for known in &mut result.inventory.organization.policies {
+            known.targets = None;
+            if known.id == "p-demo0003" {
+                known.tags = None;
+            } else {
+                known.content = None;
+            }
+        }
+        assert_eq!(policy(&result.inventory, "p-demo0003", &rendered).unwrap().unread, ["tags"]);
+        let unread = policy(&result.inventory, "p-demo0002", &rendered).unwrap();
+        assert_eq!((unread.unread, unread.at_provider.get("content")), (&["content"][..], None));
+        assert!(policy_attachment(&result.inventory, "r-demo:p-demo0003", &rendered).is_none());
+    }
+
+    #[test]
     fn no_organization_means_no_live_organization() {
         let inventory = Inventory::default();
         assert!(organization(&inventory, "", &Value::Null).is_none());
@@ -248,15 +383,24 @@ mod tests {
     //
     // The Foundation and Organization packages must be ones that take what
     // an import states (`organization.featureSet`, `forProvider` of a unit
-    // and of an account, `accountId` of a delegated administrator).
+    // and of an account, `accountId` of a delegated administrator, and
+    // `policies`).
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn every_rendered_organization_resource_is_proven_exact() {
         let report = plan_of(&demo_organization(), &["Foundation"]);
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
         let resources = under(&report, "Organization");
-        // What the scan adopted: the organization, 10 units, 9 accounts, 3 delegations.
-        for (kind, adopted) in [("Organization", 1), ("OrganizationalUnit", 10), ("Account", 9), ("DelegatedAdministrator", 3)] {
+        // What the scan adopted: the organization, 10 units, 9 accounts, 3
+        // delegations, 6 policies and the 10 things they are attached to.
+        for (kind, adopted) in [
+            ("Organization", 1),
+            ("OrganizationalUnit", 10),
+            ("Account", 9),
+            ("DelegatedAdministrator", 3),
+            ("Policy", 6),
+            ("PolicyAttachment", 10),
+        ] {
             let of_kind: Vec<_> = resources.iter().filter(|resource| resource.kind == kind).collect();
             assert_eq!(of_kind.len(), adopted, "{kind}");
             for resource in of_kind {
@@ -266,9 +410,66 @@ mod tests {
                 assert!(resource.live.is_some());
             }
         }
-        for kind in ["organizations:organization", "organizations:organizational-unit", "organizations:account", "organizations:delegated-administrator"] {
+        for kind in KINDS.iter().map(|kind| kind.ledger) {
             assert!(report.adopted_but_not_imported.iter().all(|missing| missing.live.kind != kind), "{kind}");
             assert!(report.imported_but_not_adopted.iter().all(|extra| extra.live.kind != kind), "{kind}");
+        }
+    }
+
+    // The scan counts it as adopted, so the Foundation has to render it.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn an_organization_with_only_its_management_account_is_proven_exact() {
+        let options = ScanOptions { name: "acme", namespace: "default", provider_config: "default", regions: Vec::new(), only: vec!["organization alone".to_string()] };
+        let result = scan(&OrgBuilder::new("o-test", "100000000001").build(), &options).unwrap();
+        let report = plan_of(&result, &["Foundation"]);
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let found: Vec<_> = under(&report, "Organization").iter().map(|resource| (resource.kind.as_str(), resource.status)).collect();
+        assert_eq!(found, [("Organization", Status::AdoptedExact)]);
+        assert_eq!((report.headline.adopted, report.headline.exact), (1, 1));
+    }
+
+    // The same render with imports that are wrong on purpose.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_policy_import_that_is_wrong_is_not_proven_exact() {
+        let mut result = demo_organization();
+        let foundation = result.manifests.iter_mut().find(|manifest| manifest.document["kind"] == "Foundation").unwrap();
+        let policies = foundation.document["spec"]["policies"].as_array_mut().unwrap();
+        let mut change = |id: &str, field: &str, value: Value| {
+            let policy = policies.iter_mut().find(|policy| policy["externalName"] == id).unwrap();
+            let key = policy["name"].as_str().unwrap().to_string();
+            policy[field] = value;
+            key
+        };
+        // An id no policy has: it and its attachment to the root.
+        let no_such = change("p-demo0001", "externalName", json!("p-demo9999"));
+        // Another meaning: what is denied to everybody is denied to nobody.
+        let content = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
+        let other_meaning = change("p-demo0003", "content", json!(content));
+        // The unit next to the one it is attached to.
+        let other_target = change("p-demo0005", "attachments", json!({ "organizationalUnits": ["Security"] }));
+
+        let report = plan_of(&result, &["Foundation"]);
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let resources = under(&report, "Organization");
+        let named = |name: &str| resources.iter().find(|resource| resource.name == name).unwrap_or_else(|| panic!("no {name}"));
+        for (name, status) in [
+            (format!("policy-{no_such}"), Status::WouldCreate),
+            (format!("attach-{no_such}-to-root"), Status::WouldCreate),
+            (format!("policy-{other_meaning}"), Status::AdoptedWithDifferences),
+            (format!("attach-{other_meaning}-to-root"), Status::AdoptedExact),
+            (format!("policy-{other_target}"), Status::AdoptedExact),
+            (format!("attach-{other_target}-to-ou-security"), Status::WouldCreate),
+        ] {
+            println!("{name}: {:?} {}", named(&name).status, named(&name).detail);
+            assert_eq!(named(&name).status, status, "{name}");
+        }
+        let differs: Vec<&str> = named(&format!("policy-{other_meaning}")).differences.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(differs, ["spec.forProvider.content"]);
+        // What they should have imported is said to be imported by nothing.
+        for id in ["p-demo0001", "r-demo:p-demo0001", "ou-demo-sandbox:p-demo0005"] {
+            assert!(report.adopted_but_not_imported.iter().any(|missing| missing.live.id == id), "{id}");
         }
     }
 }

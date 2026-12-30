@@ -102,10 +102,14 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
             "externalName": "o-acme0demo1",
             "managementPolicies": ["Observe"],
             "featureSet": "ALL",
-            "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY"],
+            "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY", "TAG_POLICY"],
             "awsServiceAccessPrincipals":
                 ["cloudtrail.amazonaws.com", "ipam.amazonaws.com", "ram.amazonaws.com", "sso.amazonaws.com"],
         })
+    );
+    assert_eq!(
+        spec["memberAccountsProviderConfigs"],
+        json!({ "enabled": true, "namespace": "default", "roleName": "OrganizationAccountAccessRole" })
     );
 
     // Parents come before children. The OU with a space has a key of its
@@ -176,6 +180,54 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
         ])
     );
 
+    // The owner's policies, each with a key, its name, type and document
+    // as AWS has them, and what it is attached to. AWS's own is not there.
+    let policies = spec["policies"].as_array().unwrap();
+    let policy = |id: &str| policies.iter().find(|policy| policy["externalName"] == id).unwrap();
+    assert_eq!(
+        policies.iter().map(|policy| policy["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["deny-leaving-the-organization", "region-guardrail-draft", "deny-root-user", "region-guardrail", "region-guardrail-mo0005", "require-cost-center"]
+    );
+    assert_eq!(
+        policy("p-demo0001"),
+        &json!({
+            "name": "deny-leaving-the-organization",
+            "externalName": "p-demo0001",
+            "type": "SERVICE_CONTROL_POLICY",
+            "content": r#"{"Statement":[{"Action":"organizations:LeaveOrganization","Effect":"Deny","Resource":"*","Sid":"DenyLeaving"}],"Version":"2012-10-17"}"#,
+            "forProvider": { "name": "deny-leaving-the-organization", "tags": {} },
+            "attachments": { "root": true },
+        })
+    );
+    // Attached to nothing: no attachments, and its description stated.
+    assert!(policy("p-demo0002").get("attachments").is_none());
+    assert_eq!(policy("p-demo0002")["forProvider"]["description"], "Draft: not attached anywhere yet");
+    // The root, a unit by its path, an account by its key.
+    assert_eq!(
+        policy("p-demo0003")["forProvider"],
+        json!({ "name": "Deny Root User", "description": "Nobody signs in as root in a member account", "tags": { "Owner": "Team: Security" } })
+    );
+    assert_eq!(
+        policy("p-demo0003")["attachments"],
+        json!({ "root": true, "organizationalUnits": ["Workloads/Prod"], "accounts": ["dev"] })
+    );
+    // What the Foundation does not hold, by id: the management account, the
+    // account and the unit that do not fit, the closed account.
+    assert_eq!(
+        policy("p-demo0004")["attachments"],
+        json!({ "targetIds": ["111111111111", "131313131313", "141414141414", "ou-demo-awaiting"] })
+    );
+    // The same key twice over: the second has its id after it. Its document
+    // is written as AWS holds it, tabs and line breaks and all.
+    assert_eq!(policy("p-demo0005")["forProvider"]["name"], "region_guardrail");
+    assert_eq!(policy("p-demo0005")["attachments"], json!({ "organizationalUnits": ["Sandbox-Area"] }));
+    let by_hand = policy("p-demo0005")["content"].as_str().unwrap();
+    assert!(by_hand.starts_with("{\n\t\"Statement\": [\n") && by_hand.ends_with("\"Version\": \"2012-10-17\"\n}\n"), "{by_hand}");
+    assert_eq!(policy("p-demo0006")["type"], "TAG_POLICY");
+    assert_eq!(policy("p-demo0006")["attachments"], json!({ "root": true }));
+    // A pair is stated once: nothing goes the Account package's own way.
+    assert!(!spec.to_string().contains("policyAttachments"));
+
     // One account joined by invitation and has no access role: the report says so.
     let note = "1 of the member accounts has no role named `OrganizationAccountAccessRole`: 131313131313 (Legacy App). The ProviderConfig the Foundation creates";
     assert_eq!(result.notes.len(), 1);
@@ -214,7 +266,10 @@ fn every_provider_config_a_file_names_is_made_in_its_namespace_or_asked_for() {
         let spec = &foundation(&result)["spec"];
 
         // Stated, whatever the namespace: the package's own choice is `default`.
-        assert_eq!(spec["memberAccountsProviderConfigs"], json!({ "enabled": true, "namespace": namespace }));
+        assert_eq!(
+            spec["memberAccountsProviderConfigs"],
+            json!({ "enabled": true, "namespace": namespace, "roleName": "OrganizationAccountAccessRole" })
+        );
         assert_eq!(spec["kubernetesProviderConfigRef"], json!({ "name": "default", "kind": "ProviderConfig" }));
         // What the Foundation makes: one provider config per account, named after its key.
         let made: Vec<&str> = spec["accounts"].as_array().unwrap().iter().map(|account| account["name"].as_str().unwrap()).collect();
@@ -224,7 +279,7 @@ fn every_provider_config_a_file_names_is_made_in_its_namespace_or_asked_for() {
         let asked_kubernetes = format!("- A Kubernetes provider config named `default` in the namespace `{namespace}`, allowed to create AWS provider configs in `{namespace}`");
         assert!(readme.contains(asked_aws) && readme.contains(&asked_kubernetes), "{readme}");
         assert!(readme.contains(&format!("looks for it in its own namespace: what is asked for above has to be in `{namespace}`.")), "{readme}");
-        assert!(readme.contains(&format!("It makes them in the namespace `{namespace}` (`spec.memberAccountsProviderConfigs.namespace` of `foundation/acme.yaml`)")), "{readme}");
+        assert!(readme.contains(&format!("It makes them in the namespace `{namespace}` (`spec.memberAccountsProviderConfigs.namespace`)")), "{readme}");
         assert!(!readme.contains("Check before you apply"));
 
         let (mut by_member, mut by_own) = (0, 0);
@@ -263,17 +318,41 @@ fn a_scan_with_nothing_to_note_has_no_notes_section() {
 }
 
 #[test]
-fn a_scan_run_with_another_role_than_the_provider_configs_assume_is_noted() {
-    use domains::organization::member_role_note;
-    let org = organization_of(&one_member().build()).inventory.organization;
-    let note = member_role_note(Some("ReadOnlyScan"), &org).unwrap();
-    assert!(note.starts_with("The scan read the member accounts through the role `ReadOnlyScan`. The ProviderConfig the Foundation creates for a member account assumes the role `OrganizationAccountAccessRole` and no other"), "{note}");
-    // The same role, or no role at all (profiles, a replay, the demo): nothing to say.
-    assert_eq!(member_role_note(Some("OrganizationAccountAccessRole"), &org), None);
-    assert_eq!(member_role_note(None, &org), None);
-    // No member account, no provider config to assume anything.
-    let alone = organization_of(&OrgBuilder::new("o-test", "100000000001").build()).inventory.organization;
-    assert_eq!(member_role_note(Some("ReadOnlyScan"), &alone), None);
+fn the_provider_configs_assume_the_role_the_scan_read_the_member_accounts_through() {
+    let role_of = |result: &ScanResult| foundation(result)["spec"]["memberAccountsProviderConfigs"]["roleName"].clone();
+    // No role given (profiles, the demo), or the one AWS makes: that one,
+    // stated, and nothing to note.
+    for given in [None, Some("OrganizationAccountAccessRole".to_string())] {
+        let mut aws = one_member().build();
+        aws.member_role = given;
+        let result = organization_of(&aws);
+        assert_eq!(role_of(&result), "OrganizationAccountAccessRole");
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+    }
+
+    // A role given, with its path: stated as given and noted, and each
+    // member account is asked whether it has it, by its name.
+    let mut org = one_member();
+    let root = org.root();
+    org.account(&root, "100000000003", "Invited", "invited@example.com", "ACTIVE");
+    let mut aws = org.build();
+    aws.member_role = Some("scanners/ReadOnlyScan".to_string());
+    let role = |account: &str| AwsCall::new("iam", "get-role").account(account).arg("--role-name", "ReadOnlyScan");
+    aws.answer(role("100000000002"), json!({ "Role": { "Path": "/scanners/", "RoleName": "ReadOnlyScan" } }));
+    aws.fail(role("100000000003"), "NoSuchEntity", "The role with name ReadOnlyScan cannot be found.");
+    let result = organization_of(&aws);
+    assert_eq!(role_of(&result), "scanners/ReadOnlyScan");
+    assert_eq!(result.notes.len(), 2, "{:?}", result.notes);
+    assert!(result.notes[0].starts_with("The scan read the member accounts through the role `scanners/ReadOnlyScan`, so the Foundation names it in `spec.memberAccountsProviderConfigs.roleName`"), "{:?}", result.notes);
+    assert!(result.notes[1].starts_with("1 of the member accounts has no role named `scanners/ReadOnlyScan`: 100000000003 (Invited)."), "{:?}", result.notes);
+    assert!(result.unread.is_empty(), "{:?}", result.unread);
+
+    // No member account: no provider config assumes anything, nothing to note.
+    let mut alone = OrgBuilder::new("o-test", "100000000001").build();
+    alone.member_role = Some("ReadOnlyScan".to_string());
+    let result = organization_of(&alone);
+    assert_eq!(role_of(&result), "ReadOnlyScan");
+    assert!(result.notes.is_empty(), "{:?}", result.notes);
 }
 
 #[test]
@@ -291,8 +370,8 @@ fn the_report_counts_each_operation_the_scan_can_make_once() {
 fn every_resource_is_accounted_for_once_with_a_reason() {
     let result = scan(&synth::acme(), &options()).unwrap();
     // Organization kinds only; other domains test their own resources.
-    // 1 organization + 11 units + 12 accounts + 3 delegations + 3 policies,
-    // one of them attached to the root
+    // 1 organization + 11 units + 12 accounts + 3 delegations + 7 policies
+    // + the 10 things the owner's 6 are attached to
     let mut counts = (0, 0, 0);
     for entry in &result.ledger.entries {
         if entry.resource.kind.starts_with("organizations:") {
@@ -303,20 +382,28 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
             }
         }
     }
-    assert_eq!(counts, (23, 5, 3));
+    assert_eq!(counts, (39, 2, 3));
 
     assert!(matches!(disposition(&result, "111111111111"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "141414141414"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "p-FullAWSAccess"), Disposition::OutOfScope { .. }));
-    for id in ["ou-demo-sandbox", "121212121212", "ou-demo-lob", "141414141414/cloudtrail.amazonaws.com"] {
+    for id in [
+        "ou-demo-sandbox",
+        "121212121212",
+        "ou-demo-lob",
+        "141414141414/cloudtrail.amazonaws.com",
+        "p-demo0001",
+        "p-demo0002",
+        "r-demo:p-demo0001",
+        // On an account that is not in the Foundation, and on the unit it is in.
+        "131313131313:p-demo0004",
+        "ou-demo-awaiting:p-demo0004",
+    ] {
         assert!(matches!(disposition(&result, id), Disposition::Adopted { .. }), "{id}");
     }
     for (id, fragment) in [
         ("ou-demo-awaiting", "nested too deep, under names too long, to be written: even with its id for a key, the Organization package would give a Kubernetes object for it a name of 284 characters, and a name holds 253"),
         ("131313131313", "organizational unit does not fit"),
-        ("p-demo0001", "no resource for an organization policy"),
-        ("p-demo0002", "no resource for an organization policy"),
-        ("r-demo:p-demo0001", "attached to the root or to an organizational unit"),
     ] {
         match disposition(&result, id) {
             Disposition::Misfit { reason } => assert!(reason.contains(fragment), "{id}: {reason}"),
@@ -509,15 +596,19 @@ fn an_organization_whose_settings_could_not_be_read_is_not_adopted() {
 }
 
 #[test]
-fn an_organization_that_holds_nothing_is_not_adopted() {
-    // Only the management account: the Foundation would render no Organization.
+fn an_organization_that_holds_nothing_but_its_management_account_is_adopted() {
+    // The Foundation renders the Organization its `externalName` states.
     let result = organization_of(&OrgBuilder::new("o-test", "100000000001").build());
-    assert!(reason(&result, "o-test").contains("renders an Organization only to hold one"));
-    assert_eq!(result.ledger.counts(), (0, 1, 2));
-    // Its id is still stated, so that nothing would ever create another.
-    assert_eq!(foundation(&result)["spec"]["organization"]["externalName"], "o-test");
+    assert!(matches!(disposition(&result, "o-test"), Disposition::Adopted { .. }));
+    // The organization; the management account and AWS's own policy are out of scope.
+    assert_eq!(result.ledger.counts(), (1, 0, 2));
+    let spec = &foundation(&result)["spec"];
+    assert_eq!(spec["organization"]["externalName"], "o-test");
+    for nothing in ["organizationalUnits", "accounts", "delegatedAdministrators", "policies"] {
+        assert!(spec.get(nothing).is_none(), "{nothing}");
+    }
 
-    // A delegated administrator is enough to hold.
+    // A delegated administrator that is no account of the Foundation.
     let mut org = OrgBuilder::new("o-test", "100000000001");
     let root = org.root();
     org.account(&root, "100000000002", "Closed", "closed@example.com", "SUSPENDED");
@@ -690,51 +781,229 @@ fn a_unit_holds_accounts_only_if_their_usages_can_be_named() {
     assert_eq!(units[1]["path"], "ou-2");
 }
 
-#[test]
-fn policies_and_what_they_are_attached_to_do_not_fit() {
-    let mut aws = one_member().build();
-    let policy = |id: &str, name: &str, aws_managed: bool| {
-        json!({ "Id": id, "Arn": format!("arn:aws:organizations::100000000001:policy/o-test/service_control_policy/{id}"),
-            "Name": name, "Description": "", "Type": "SERVICE_CONTROL_POLICY", "AwsManaged": aws_managed })
-    };
-    let targets = |id: &str| AwsCall::new("organizations", "list-targets-for-policy").arg("--policy-id", id);
-    aws.answer(
-        AwsCall::new("organizations", "list-policies").arg("--filter", "SERVICE_CONTROL_POLICY"),
-        json!({ "Policies": [
-            policy("p-unread", "unread", false),
-            policy("p-guard", "guardrails", false),
-            policy("p-FullAWSAccess", "FullAWSAccess", true),
-        ]}),
-    );
-    aws.answer(
-        targets("p-guard"),
-        json!({ "Targets": [
-            { "TargetId": "ou-apps", "Arn": "arn:aws:organizations::100000000001:ou/o-test/ou-apps", "Name": "Apps", "Type": "ORGANIZATIONAL_UNIT" },
-            { "TargetId": "100000000002", "Arn": "arn:aws:organizations::100000000001:account/o-test/100000000002", "Name": "App", "Type": "ACCOUNT" },
-        ]}),
-    );
-    aws.fail(targets("p-unread"), "AccessDeniedException", "denied");
-    let result = organization_of(&aws);
+const ALLOW_ALL: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
 
-    assert!(reason(&result, "p-FullAWSAccess").starts_with("AWS-managed policy"));
-    assert!(matches!(disposition(&result, "p-FullAWSAccess"), Disposition::OutOfScope { .. }));
-    for id in ["p-guard", "p-unread"] {
-        assert!(matches!(disposition(&result, id), Disposition::Misfit { .. }), "{id}");
+fn policy_call(operation: &str, id: &str) -> AwsCall {
+    AwsCall::new("organizations", operation).arg("--policy-id", id)
+}
+
+#[test]
+fn a_policy_is_written_with_everything_it_is_attached_to() {
+    let mut org = one_member();
+    let root = org.root();
+    org.account(&root, "100000000003", "Closed", "closed@example.com", "SUSPENDED");
+    org.policy("p-guard", "Guard Rails", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    // Listed by AWS in no order: written sorted by id, each in its place.
+    for target in ["ou-apps", root.as_str(), "100000000003", "100000000002", "100000000001"] {
+        org.attach("p-guard", target);
     }
-    assert!(reason(&result, "ou-apps:p-guard").contains("attached to the root or to an organizational unit"));
-    assert!(reason(&result, "100000000002:p-guard").contains("nowhere to state a policy attached to an account"));
-    // Sorted by id, whatever order AWS listed them in. AWS's own policy is
-    // attached everywhere and is not asked about.
+    let result = organization_of(&org.build());
+
+    assert_eq!(
+        foundation(&result)["spec"]["policies"],
+        json!([{
+            "name": "guard-rails",
+            "externalName": "p-guard",
+            "type": "SERVICE_CONTROL_POLICY",
+            "content": ALLOW_ALL,
+            "forProvider": { "name": "Guard Rails", "tags": {} },
+            "attachments": {
+                "root": true,
+                "organizationalUnits": ["Apps"],
+                "accounts": ["app"],
+                // The management account and a closed one: not the Foundation's.
+                "targetIds": ["100000000001", "100000000003"],
+            },
+        }])
+    );
+    for id in ["p-guard", "r-demo:p-guard", "ou-apps:p-guard", "100000000002:p-guard", "100000000003:p-guard", "100000000001:p-guard"] {
+        assert!(matches!(disposition(&result, id), Disposition::Adopted { .. }), "{id}");
+    }
+    // AWS's own policy is not written, and where it is attached is not asked.
+    assert!(matches!(disposition(&result, "p-FullAWSAccess"), Disposition::OutOfScope { .. }));
+    let reason = reason(&result, "p-FullAWSAccess");
+    assert!(reason.starts_with("AWS's own policy") && reason.contains("attaches it by default"), "{reason}");
+    assert!(!foundation(&result).to_string().contains("FullAWSAccess"));
     let policies = &result.inventory.organization.policies;
-    assert_eq!(policies.iter().map(|policy| policy.id.as_str()).collect::<Vec<_>>(), ["p-FullAWSAccess", "p-guard", "p-unread"]);
-    assert!(policies[0].targets.is_none());
-    assert_eq!(policies[1].targets.as_ref().unwrap().len(), 2);
-    // What a policy is attached to could not be read: said, not guessed.
-    assert!(policies[2].targets.is_none());
+    assert_eq!(policies.iter().map(|policy| policy.id.as_str()).collect::<Vec<_>>(), ["p-FullAWSAccess", "p-guard"]);
+    assert!(policies[0].targets.is_none() && policies[0].content.is_none());
+    assert_eq!(policies[1].arn, "arn:aws:organizations::100000000001:policy/o-test/service_control_policy/p-guard");
+}
+
+#[test]
+fn policies_of_every_enabled_type_are_read_and_no_other() {
+    let mut org = one_member();
+    let root = org.root();
+    org.policy_types(&["BACKUP_POLICY", "TAG_POLICY"]);
+    org.policy("p-tags", "tags", "TAG_POLICY", "", r#"{"tags":{}}"#);
+    org.policy("p-backup", "backup", "BACKUP_POLICY", "", r#"{"plans":{}}"#);
+    org.attach("p-backup", &root);
+    // Its type is not enabled: AWS is not asked for it.
+    org.policy("p-scp", "scp", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    let mut aws = org.build();
+    aws.quiet = false;
+    let result = organization_of(&aws);
+    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert_eq!(
+        foundation(&result)["spec"]["policies"],
+        json!([
+            { "name": "backup", "externalName": "p-backup", "type": "BACKUP_POLICY", "content": r#"{"plans":{}}"#,
+              "forProvider": { "name": "backup", "tags": {} }, "attachments": { "root": true } },
+            { "name": "tags", "externalName": "p-tags", "type": "TAG_POLICY", "content": r#"{"tags":{}}"#,
+              "forProvider": { "name": "tags", "tags": {} } },
+        ])
+    );
+}
+
+#[test]
+fn policy_keys_do_not_depend_on_the_listing_order() {
+    let scan_of = |ids: [&str; 3]| {
+        let mut org = one_member();
+        let names = BTreeMap::from([("p-aaaa1111", "Guard Rails"), ("p-bbbb2222", "guard_rails"), ("p-cccc3333", "!!!")]);
+        for id in ids {
+            org.policy(id, names[id], "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+        }
+        let result = organization_of(&org.build());
+        let policies = foundation(&result)["spec"]["policies"].as_array().unwrap().clone();
+        policies.iter().map(|policy| (policy["externalName"].as_str().unwrap().to_string(), policy["name"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+    };
+    // The lower id keeps the key two names make; a name with no letter or
+    // digit gets a key from the id.
+    let expected = [("p-aaaa1111", "guard-rails"), ("p-bbbb2222", "guard-rails-bb2222"), ("p-cccc3333", "policy-cc3333")];
+    let expected: Vec<(String, String)> = expected.iter().map(|(id, key)| (id.to_string(), key.to_string())).collect();
+    assert_eq!(scan_of(["p-aaaa1111", "p-bbbb2222", "p-cccc3333"]), expected);
+    assert_eq!(scan_of(["p-cccc3333", "p-bbbb2222", "p-aaaa1111"]), expected);
+}
+
+#[test]
+fn what_could_not_be_read_of_a_policy_is_never_written_as_nothing() {
+    let mut org = one_member();
+    let root = org.root();
+    for id in ["p-nocontent", "p-notags", "p-notargets"] {
+        org.policy(id, id, "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+        org.attach(id, &root);
+    }
+    let mut aws = org.build();
+    aws.fail(policy_call("describe-policy", "p-nocontent"), "AccessDeniedException", "denied");
+    aws.fail(tags_of("p-notags"), "AccessDeniedException", "denied");
+    aws.fail(policy_call("list-targets-for-policy", "p-notargets"), "AccessDeniedException", "denied");
+    let result = organization_of(&aws);
+    assert_eq!(result.unread.len(), 3, "{:?}", result.unread);
+
+    // Without its document a policy cannot be written, nor what it is attached to.
+    assert!(reason(&result, "p-nocontent").contains("could not read its content"));
+    assert_eq!(reason(&result, "r-demo:p-nocontent"), "its policy does not fit");
+    let policies = foundation(&result)["spec"]["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 2);
+    // Tags left out, not written as none; the package then renders its own.
+    assert_eq!(policies[0]["forProvider"], json!({ "name": "p-notags" }));
+    assert_eq!(policies[0]["attachments"], json!({ "root": true }));
+    // What it is attached to is not known: the policy is written, no attachment is.
+    assert_eq!(policies[1]["externalName"], "p-notargets");
+    assert!(policies[1].get("attachments").is_none());
+    assert!(result.ledger.entries.iter().all(|entry| !entry.resource.id.ends_with(":p-notargets")));
+
+    // An answer without a document is not a document.
+    let mut org = one_member();
+    org.policy("p-odd", "odd", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    let mut aws = org.build();
+    aws.answer(policy_call("describe-policy", "p-odd"), json!({ "Policy": { "PolicySummary": { "Id": "p-odd" } } }));
+    let result = organization_of(&aws);
+    assert!(reason(&result, "p-odd").contains("could not read its content"));
     assert_eq!(result.unread.len(), 1);
-    assert!(result.unread[0].call.contains("list-targets-for-policy --policy-id p-unread"));
-    // Nothing of this is in the Foundation.
-    assert!(!foundation(&result).to_string().contains("p-guard"));
+    assert!(result.unread[0].call.contains("describe-policy --policy-id p-odd"), "{:?}", result.unread);
+}
+
+#[test]
+fn an_attachment_the_package_could_not_name_is_left_out_and_the_rest_stays() {
+    let mut org = one_member();
+    let root = org.root();
+    // A unit whose resource name is `ou-to-root`, and a tree of units deep
+    // enough that a long policy key no longer fits beside their names.
+    let to_root = org.unit(&root, "ou-ab12-cdefgh34", "to-root");
+    let mut deep = root.clone();
+    for (id, name) in [
+        ("ou-ab12-level001", "Mergers-and-Acquisitions"),
+        ("ou-ab12-level002", "Northwind-Traders-International"),
+        ("ou-ab12-level003", "Europe-Middle-East-and-Africa"),
+        ("ou-lob", "Legacy-Line-of-Business-Applications"),
+    ] {
+        deep = org.unit(&deep, id, name);
+    }
+    let third = "ou-ab12-level003";
+    // `attach-a-to-ou-to-root` twice over: on the root for the policy
+    // `a-to-ou`, on the unit `to-root` for the policy `a`.
+    org.policy("p-1", "a-to-ou", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    org.attach("p-1", &root);
+    org.policy("p-2", "a", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    org.attach("p-2", &to_root);
+    // A key as long as a key gets, on units three and four down.
+    let long = "x".repeat(63);
+    org.policy("p-3", &long, "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    for target in [third, deep.as_str(), root.as_str()] {
+        org.attach("p-3", target);
+    }
+    // A target AWS lists that is nothing the scan found, with an id of no known form.
+    org.policy("p-4", "stray", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    let mut aws = org.build();
+    aws.answer(
+        policy_call("list-targets-for-policy", "p-4"),
+        json!({ "Targets": [
+            { "TargetId": "OU-GONE", "Name": "Gone", "Type": "ORGANIZATIONAL_UNIT" },
+            { "TargetId": "r-demo", "Name": "Root", "Type": "ROOT" },
+        ]}),
+    );
+    let result = organization_of(&aws);
+    let policies = foundation(&result)["spec"]["policies"].as_array().unwrap();
+    let attachments = |index: usize| policies[index]["attachments"].clone();
+
+    assert_eq!(attachments(0), json!({ "root": true }));
+    // The name is taken: by its id, which gives another name.
+    assert_eq!(attachments(1), json!({ "targetIds": ["ou-ab12-cdefgh34"] }));
+    // Three down, the Usage's name would be 2 * 63 + 33 + 89 = 248 characters
+    // by path, which a name holds. Four down it would be 285: by id, and this
+    // unit's id is not one the package takes for a unit it does not find by path.
+    assert_eq!(policies[2]["name"], long);
+    assert_eq!(attachments(2), json!({ "root": true, "organizationalUnits": ["Mergers-and-Acquisitions/Northwind-Traders-International/Europe-Middle-East-and-Africa"] }));
+    assert!(matches!(disposition(&result, "ou-lob"), Disposition::Adopted { .. }));
+    let reason_of_long = reason(&result, "ou-lob:p-3");
+    assert!(reason_of_long.contains("a name another attachment has or one of more than 253 characters") && reason_of_long.contains("(`ou-lob`)"), "{reason_of_long}");
+    // Its policy and the policy's other attachments are written all the same.
+    assert!(matches!(disposition(&result, "p-3"), Disposition::Adopted { .. }));
+    assert!(matches!(disposition(&result, "r-demo:p-3"), Disposition::Adopted { .. }));
+
+    assert_eq!(attachments(3), json!({ "root": true }));
+    assert!(reason(&result, "OU-GONE:p-4").contains("has an id (`OU-GONE`) the package does not take"));
+    assert!(!foundation(&result).to_string().contains("OU-GONE"));
+}
+
+#[test]
+fn a_long_key_on_a_deep_unit_is_attached_by_the_units_id() {
+    let mut org = one_member();
+    let mut deep = org.root();
+    for (id, name) in [
+        ("ou-ab12-level001", "Mergers-and-Acquisitions"),
+        ("ou-ab12-level002", "Northwind-Traders-International"),
+        ("ou-ab12-level003", "Europe-Middle-East-and-Africa"),
+        ("ou-ab12-level004", "Legacy-Line-of-Business-Applications"),
+    ] {
+        deep = org.unit(&deep, id, name);
+    }
+    org.policy("p-long", &"x".repeat(63), "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    org.attach("p-long", &deep);
+    org.policy("p-short", "short", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    org.attach("p-short", &deep);
+    let result = organization_of(&org.build());
+    let policies = &foundation(&result)["spec"]["policies"];
+    // The unit is the Foundation's, and its path names it where the name fits.
+    assert_eq!(policies[0]["attachments"], json!({ "targetIds": ["ou-ab12-level004"] }));
+    assert_eq!(
+        policies[1]["attachments"],
+        json!({ "organizationalUnits": ["Mergers-and-Acquisitions/Northwind-Traders-International/Europe-Middle-East-and-Africa/Legacy-Line-of-Business-Applications"] })
+    );
+    for id in ["ou-ab12-level004:p-long", "ou-ab12-level004:p-short"] {
+        assert!(matches!(disposition(&result, id), Disposition::Adopted { .. }), "{id}");
+    }
 }
 
 #[test]
@@ -789,6 +1058,26 @@ fn recorded_scan_replays_to_the_same_report() {
     let replayed = scan(&ReplayAws::new(dir.clone()), &options()).unwrap();
     assert_eq!(report::json(&live), report::json(&replayed));
     assert_eq!(report::markdown(&live), report::markdown(&replayed));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_recording_replays_with_the_role_it_was_read_through() {
+    let role_of = |dir: &std::path::Path| {
+        let result = scan(&ReplayAws::new(dir.to_path_buf()), &options()).unwrap();
+        foundation(&result)["spec"]["memberAccountsProviderConfigs"]["roleName"].clone()
+    };
+    let dir = temp_dir();
+    let mut aws = one_member().build();
+    aws.member_role = Some("ReadOnlyScan".to_string());
+    aws.dump(&dir).unwrap();
+    assert_eq!(role_of(&dir), "ReadOnlyScan");
+    // Recorded again without a role: the earlier one does not linger.
+    one_member().build().dump(&dir).unwrap();
+    assert_eq!(role_of(&dir), "OrganizationAccountAccessRole");
+    // A recording from before recordings said so.
+    std::fs::remove_file(dir.join("member-role.txt")).unwrap();
+    assert_eq!(role_of(&dir), "OrganizationAccountAccessRole");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

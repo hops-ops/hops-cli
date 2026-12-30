@@ -326,7 +326,7 @@ mod tests {
             assert!(unread.code.starts_with("AccessDenied"), "{unread:?}");
         }
         assert_eq!(result.inventory.security.accounts.len(), 11);
-        assert_eq!(result.inventory.security.reads, 243);
+        assert_eq!(result.inventory.security.reads, 246);
     }
 
     #[test]
