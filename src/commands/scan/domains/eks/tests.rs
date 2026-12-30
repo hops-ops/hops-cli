@@ -155,33 +155,50 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "clusters/dev/eu-west-1/dev/node-groups/gpu.yaml",
             "clusters/legacy-app/us-east-1/legacy.yaml",
             "clusters/legacy-app/us-east-1/legacy/node-groups/nodes.yaml",
+            "clusters/sandbox/eu-west-1/lab.yaml",
+            "clusters/shared-services/us-east-1/tools.yaml",
+            "clusters/shared-services/us-east-1/tools/node-groups/main.yaml",
             "clusters/storefront-prod/us-east-1/storefront.yaml",
             "clusters/storefront-prod/us-east-1/storefront/pod-identities/storefront.checkout.yaml",
             "clusters/storefront-staging/us-east-1/shop.yaml",
         ]
     );
 
-    assert_eq!(run.count("eks:cluster"), 5);
-    assert_eq!(run.count("eks:nodegroup"), 5);
-    assert_eq!(run.count("eks:addon"), 10);
-    assert_eq!(run.count("eks:access-entry"), 10);
+    assert_eq!(run.count("eks:cluster"), 7);
+    assert_eq!(run.count("eks:nodegroup"), 6);
+    assert_eq!(run.count("eks:addon"), 16);
+    assert_eq!(run.count("eks:access-entry"), 15);
     assert_eq!(run.count("eks:pod-identity-association"), 3);
-    assert_eq!(run.count("iam:role"), 17);
+    assert_eq!(run.count("iam:role"), 23);
     assert_eq!(run.count("iam:policy"), 3);
-    assert_eq!(run.count("kms:key"), 2);
-    assert_eq!(run.count("iam:oidc-provider"), 2);
+    assert_eq!(run.count("kms:key"), 3);
+    assert_eq!(run.count("iam:oidc-provider"), 3);
     // Everything read is in the ledger: nothing dropped, nothing twice.
-    assert_eq!(run.inventory.clusters.len(), 5);
-    assert_eq!(run.inventory.roles.len(), 17);
+    assert_eq!(run.inventory.clusters.len(), 7);
+    assert_eq!(run.inventory.roles.len(), 23);
     assert_eq!(run.inventory.policies.len(), 3);
-    // 53 adopted, none that does not fit, 4 out of scope: what exists is
-    // imported as it is, whoever made it.
+    // 72 adopted, 4 out of scope, and 3 that no manifest can import as they
+    // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 57);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 53);
-    assert!(entries.iter().filter(own).all(|entry| !matches!(entry.disposition, Disposition::Misfit { .. })));
+    assert_eq!(entries.iter().filter(own).count(), 79);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 72);
+    let mut misfits: Vec<&str> = entries
+        .iter()
+        .filter(own)
+        .filter(|entry| matches!(entry.disposition, Disposition::Misfit { .. }))
+        .map(|entry| entry.resource.id.as_str())
+        .collect();
+    misfits.sort();
+    assert_eq!(
+        misfits,
+        [
+            "arn:aws:iam::555555555555:role/eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R",
+            "arn:aws:iam::555555555555:role/eksctl-tools-nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S",
+            "arn:aws:kms:us-east-1:555555555555:key/7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d",
+        ]
+    );
     for entry in &run.out.ledger.entries {
         if let Disposition::Misfit { reason } | Disposition::OutOfScope { reason } = &entry.disposition {
             assert!(!reason.is_empty(), "{} has no reason", entry.resource.id);
@@ -806,6 +823,72 @@ fn demo_clusters_without_all_a_package_renders_switch_it_off() {
     }
 }
 
+/// What a cluster has in place of what a package renders is stated, and what
+/// no manifest can import as it is says why.
+#[test]
+fn demo_clusters_state_what_a_package_renders_otherwise() {
+    let run = demo_run();
+    let off = json!({ "enabled": false });
+    let role = |name: &str| role_arn("555555555555", name);
+    let node = role("eksctl-tools-nodegroup-main-NodeInstanceRole-4PZ7T9RB6C1M");
+    let runners = role("eksctl-tools-nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S");
+    let driver = role("eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R");
+    let key = "arn:aws:kms:us-east-1:555555555555:key/7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d";
+
+    let spec = run.spec("clusters/shared-services/us-east-1/tools.yaml");
+    assert_eq!(spec["iam"]["nodeRole"], off);
+    let principals: Vec<&Value> = spec["accessEntries"].as_array().unwrap().iter().map(|entry| &entry["principalArn"]).collect();
+    assert_eq!(principals, [&json!(node), &json!(runners), &json!(role("platform-admin"))]);
+    assert_eq!((spec.get("kms"), &spec["encryptionEnabled"]), (None, &json!(false)));
+    assert_eq!(spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"], key);
+    assert_eq!(
+        spec["addons"]["vpcCni"]["forProvider"],
+        json!({ "tags": {}, "serviceAccountRoleArn": role("eksctl-tools-addon-vpc-cni-Role1-6WD1K4NE9U7A") })
+    );
+    assert_eq!(
+        spec["addons"]["ebsCsi"],
+        json!({
+            "enabled": true,
+            "version": "v1.44.0-eksbuild.1",
+            "irsa": off,
+            "forProvider": { "tags": {}, "serviceAccountRoleArn": driver },
+        })
+    );
+    // One owner for the node role; none for the rest.
+    assert_eq!(adopted(run.state("iam:role", &node)), ("EKSNodeGroup/tools-main", "spec.nodeRole"));
+    for (kind, id, fragment) in [
+        ("iam:role", runners.as_str(), "AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role"),
+        ("iam:role", &driver, "always creates a Policy and attaches it"),
+        ("kms:key", key, "it has no alias"),
+    ] {
+        assert!(run.misfit(kind, id).contains(fragment), "{fragment:?} missing from {:?}", run.misfit(kind, id));
+    }
+
+    let spec = run.spec("clusters/sandbox/eu-west-1/lab.yaml");
+    assert_eq!((&spec["kms"], &spec["encryptionEnabled"]), (&off, &json!(true)));
+    assert_eq!(
+        spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"],
+        "arn:aws:kms:eu-west-1:555555555555:key/0b9a8c7d-6e5f-4d3c-8b2a-1f0e9d8c7b6a"
+    );
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], off);
+    assert_eq!(
+        spec["accessEntries"][1],
+        json!({ "principalArn": "arn:aws:iam::121212121212:role/lab-auto-nodes", "type": "EC2", "forProvider": { "tags": {} } })
+    );
+    assert_eq!(
+        spec["addons"],
+        json!({ "additional": [
+            {
+                "name": "amazon-cloudwatch-observability",
+                "version": "v4.1.0-eksbuild.1",
+                "configurationValues": "{\"containerLogs\":{\"enabled\":false}}",
+                "forProvider": { "tags": {}, "serviceAccountRoleArn": "arn:aws:iam::121212121212:role/lab-cloudwatch" },
+            },
+            { "name": "metrics-server", "version": "v0.7.2-eksbuild.3", "forProvider": { "tags": { "team": "lab" } } },
+        ] })
+    );
+}
+
 #[test]
 fn every_generated_xr_is_observe_only_and_names_its_provider_config() {
     let run = demo_run();
@@ -846,7 +929,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 11);
+    assert_eq!(documents(&live).len(), 14);
 }
 
 /// A recording made before the scan asked for a key's rotation has no answer
@@ -867,14 +950,14 @@ fn a_recording_without_the_rotation_of_keys_still_replays() {
     let old = demo_run_on(&ReplayAws::new(dir.clone()));
     std::fs::remove_dir_all(&dir).unwrap();
 
-    assert_eq!(removed, 2);
+    assert_eq!(removed, 3);
     let unread = own_unread(&old.unread);
-    assert_eq!(unread.len(), 2);
+    assert_eq!(unread.len(), 3);
     for read in unread {
         assert!(read.call.starts_with("kms get-key-rotation-status "), "{}", read.call);
         assert_eq!(read.code, "NotRecorded");
     }
-    assert_eq!(now.inventory.keys.iter().map(|key| key.rotation).collect::<Vec<_>>(), [Some(true), Some(false)]);
+    assert_eq!(now.inventory.keys.iter().map(|key| key.rotation).collect::<Vec<_>>(), [Some(false), Some(true), Some(false)]);
     assert!(old.inventory.keys.iter().all(|key| key.rotation.is_none()));
     // Everything is adopted as before; only the one word is missing.
     assert_eq!(
@@ -1308,13 +1391,25 @@ fn an_unreadable_role_is_a_reason_not_a_guess() {
     // The node role was read, and belongs to a cluster that does not fit.
     assert_eq!(role.misfit("iam:role", "app-node"), "its cluster app does not fit EKSCluster");
 
+    // A node role is not needed to import the cluster, but whether this one
+    // can be imported is not guessed either.
     let attachments = run_with(
         |fake| standard(fake, REGION, "app", |_, _| {}),
         |aws| aws.fail(iam_call("list-attached-role-policies", "app-node"), "AccessDenied", "no"),
     );
+    assert_eq!(attachments.unread.len(), 1);
+    assert_eq!(attachments.spec(&cluster_path("app"))["iam"]["nodeRole"], json!({ "enabled": false }));
     assert!(attachments
-        .misfit("eks:cluster", "app")
+        .misfit("iam:role", "app-node")
         .contains("policies attached to its node role app-node could not be read"));
+    // AutoEKSCluster always renders its node role.
+    let attachments = run_with(
+        |fake| auto(fake, REGION, "auto", |_, _| {}),
+        |aws| aws.fail(iam_call("list-attached-role-policies", "auto-node"), "AccessDenied", "no"),
+    );
+    assert!(attachments
+        .misfit("eks:cluster", "auto")
+        .contains("policies attached to its node role auto-node could not be read"));
 }
 
 #[test]
@@ -1620,19 +1715,6 @@ fn what_an_ekscluster_would_create_is_a_reason() {
     };
     let cases: Vec<(&[&str], Change)> = vec![
         (
-            &[
-                "its role app-node has no customer managed policy attached",
-                "EKSCluster renders the Policy app-node-cni-ipv6 and attaches it to that role",
-                "eks-cluster functions/render/20-iam-policies.yaml.gotmpl:10",
-                "eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:15",
-            ],
-            with(|cluster, _| cluster["kubernetesNetworkConfig"]["ipFamily"] = json!("ipv6")),
-        ),
-        (
-            &["key of another account or region", "eks-cluster functions/render/40-kms.yaml.gotmpl:11"],
-            with(|cluster, _| encrypt(cluster, "arn:aws:kms:us-east-1:999999999999:key/abc")),
-        ),
-        (
             &["its encryption configuration is not one entry with one KMS key"],
             with(|cluster, _| {
                 let entry = json!({ "resources": ["secrets"], "provider": { "keyArn": "k" } });
@@ -1646,28 +1728,6 @@ fn what_an_ekscluster_would_create_is_a_reason() {
                 "The cluster fits once the policy is attached to the role",
             ],
             then(|fake| fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &[], json!({}))),
-        ),
-        (
-            // What eksctl and Terraform attached before the pull-only policy existed.
-            &["its node role app-node does not have the policy AmazonEC2ContainerRegistryPullOnly attached"],
-            then(|fake| {
-                let policies = ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryReadOnly", "AmazonEKS_CNI_Policy"];
-                fake.role(ACCOUNT, "app-node", node_trust(), &policies.map(aws_policy), json!({}))
-            }),
-        ),
-        (
-            &[
-                "its cluster role and node role are the same role, app-controlplane",
-                "eks-cluster functions/render/10-iam-roles.yaml.gotmpl:9 and :49",
-            ],
-            Box::new(|fake| {
-                standard(fake, REGION, "app", |_, parts| {
-                    parts.entries = vec![entry(&role_arn(ACCOUNT, "app-controlplane"), "EC2_LINUX", &[], &[])]
-                });
-                let mut policies = standard_node_policies();
-                policies.push(aws_policy("AmazonEKSClusterPolicy"));
-                fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &policies, json!({}));
-            }),
         ),
     ];
     for (fragments, change) in cases {
@@ -1686,19 +1746,128 @@ fn what_an_ekscluster_would_create_is_a_reason() {
 /// and says which resource is gone.
 #[test]
 fn a_cluster_whose_role_is_gone_says_which() {
-    let run = run_with(
-        |fake| standard(fake, REGION, "app", |_, _| {}),
-        |aws| aws.fail(iam_call("get-role", "app-node"), "NoSuchEntity", "The role with name app-node cannot be found."),
-    );
+    let gone = |role: &'static str| {
+        run_with(
+            |fake| standard(fake, REGION, "app", |_, _| {}),
+            |aws| aws.fail(iam_call("get-role", role), "NoSuchEntity", "The role cannot be found."),
+        )
+    };
+    let run = gone("app-controlplane");
     assert_eq!(run.unread.len(), 1);
     let reason = run.misfit("eks:cluster", "app");
     for fragment in [
-        "its node role arn:aws:iam::123456789012:role/app-node could not be read (it no longer exists",
-        "EKSCluster always renders that Role (eks-cluster functions/render/10-iam-roles.yaml.gotmpl:49) and would create one",
+        "its cluster role arn:aws:iam::123456789012:role/app-controlplane could not be read (it no longer exists",
+        "EKSCluster always renders that Role (eks-cluster functions/render/10-iam-roles.yaml.gotmpl:9) and would create one",
     ] {
         assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
     }
     assert!(run.out.manifests.is_empty());
+
+    // Without its node role the cluster is imported as it is, entry and all.
+    let run = gone("app-node");
+    assert_eq!(run.unread.len(), 1);
+    let spec = run.spec(&cluster_path("app"));
+    assert_eq!(spec["iam"]["nodeRole"], json!({ "enabled": false }));
+    assert_eq!(spec["accessEntries"][0]["principalArn"], role_arn(ACCOUNT, "app-node"));
+    assert_eq!(run.count("iam:role"), 1);
+}
+
+/// A node role EKSCluster would change by importing it is left out of the
+/// cluster, its access entry is stated with the others, and the first node
+/// group that uses it imports it. No other manifest can.
+#[test]
+fn a_node_role_that_is_not_as_rendered_is_not_the_clusters() {
+    let off = json!({ "enabled": false });
+    // What eksctl and Terraform attached before the pull-only policy existed.
+    let read_only = || ["AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryReadOnly", "AmazonEKS_CNI_Policy"].map(aws_policy);
+    let with_groups = |groups: &'static [&'static str]| {
+        move |fake: &mut Fake| {
+            standard(fake, REGION, "app", |_, parts| {
+                parts.nodegroups = groups.iter().map(|name| nodegroup(name, &role_arn(ACCOUNT, "app-node"), "ON_DEMAND")).collect();
+            });
+            fake.role(ACCOUNT, "app-node", node_trust(), &read_only(), json!({}));
+        }
+    };
+    let entries = json!([{ "principalArn": role_arn(ACCOUNT, "app-node"), "type": "EC2_LINUX", "forProvider": { "tags": {} } }]);
+
+    let grouped = run(with_groups(&["one", "two"]));
+    grouped.clean();
+    let spec = grouped.spec(&cluster_path("app"));
+    assert_eq!(spec["iam"]["nodeRole"], off);
+    assert_eq!(spec["accessEntries"], entries);
+    assert_eq!(
+        adopted(grouped.state("eks:access-entry", &role_arn(ACCOUNT, "app-node"))),
+        ("EKSCluster/app", "spec.accessEntries")
+    );
+    // One owner, though two node groups use it.
+    assert_eq!(adopted(grouped.state("iam:role", "app-node")), ("EKSNodeGroup/app-one", "spec.nodeRole"));
+    let owners = grouped.out.manifests.iter().filter(|manifest| manifest.document["spec"]["nodeRole"].get("externalName").is_some());
+    assert_eq!(owners.count(), 1);
+
+    // Self-managed nodes: nobody can import the role, and the reason says why.
+    let ungrouped = run(with_groups(&[]));
+    ungrouped.clean();
+    assert_eq!(ungrouped.spec(&cluster_path("app"))["iam"]["nodeRole"], off);
+    assert_eq!(ungrouped.spec(&cluster_path("app"))["accessEntries"], entries);
+    assert_eq!(
+        ungrouped.misfit("iam:role", "app-node"),
+        "its node role app-node does not have the policy AmazonEC2ContainerRegistryPullOnly attached; EKSCluster renders that attachment with the role (eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:9-18) and would attach it, and no node group's manifest imports it"
+    );
+
+    // A second one that is as rendered is the cluster's, whatever its name.
+    let second = run(|fake| {
+        with_groups(&[])(fake);
+        standard(fake, REGION, "app", |_, parts| {
+            for role in ["b-nodes", "c-nodes"] {
+                parts.entries.push(entry(&role_arn(ACCOUNT, role), "EC2_LINUX", &[], &[]));
+            }
+        });
+        fake.role(ACCOUNT, "app-node", node_trust(), &read_only(), json!({}));
+        for role in ["b-nodes", "c-nodes"] {
+            fake.role(ACCOUNT, role, node_trust(), &standard_node_policies(), json!({}));
+        }
+    });
+    second.clean();
+    assert_eq!(adopted(second.state("iam:role", "b-nodes")), ("EKSCluster/app", "spec.iam.nodeRole"));
+    assert!(second.misfit("iam:role", "app-node").contains("AmazonEC2ContainerRegistryPullOnly"));
+    assert!(second.misfit("iam:role", "c-nodes").contains("EKSCluster imports one node role, which is another"));
+
+    // IPv6 nodes without a policy for it; the cluster's own role; and a role
+    // another cluster has.
+    let ipv6 = run(|fake| standard(fake, REGION, "app", |cluster, _| cluster["kubernetesNetworkConfig"]["ipFamily"] = json!("ipv6")));
+    ipv6.clean();
+    let iam = &ipv6.spec(&cluster_path("app"))["iam"];
+    assert_eq!((&iam["nodeRole"], iam.get("nodeCniIpv6Policy")), (&off, None));
+    let reason = ipv6.misfit("iam:role", "app-node");
+    for fragment in [
+        "its role app-node has no customer managed policy attached",
+        "EKSCluster renders the Policy app-node-cni-ipv6 next to the role",
+        "eks-cluster functions/render/20-iam-policies.yaml.gotmpl:10",
+        "eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:15",
+    ] {
+        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+    }
+    let one_role = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            parts.entries = vec![entry(&role_arn(ACCOUNT, "app-controlplane"), "EC2_LINUX", &[], &[])]
+        });
+        let mut policies = standard_node_policies();
+        policies.push(aws_policy("AmazonEKSClusterPolicy"));
+        fake.role(ACCOUNT, "app-controlplane", cluster_trust(), &policies, json!({}));
+    });
+    one_role.clean();
+    assert_eq!(one_role.spec(&cluster_path("app"))["iam"]["nodeRole"], off);
+    assert_eq!(
+        adopted(one_role.state("iam:role", "app-controlplane")),
+        ("EKSCluster/app", "spec.iam.controlPlaneRole")
+    );
+    let shared = run(|fake| {
+        standard(fake, REGION, "one", |_, _| {});
+        standard(fake, REGION, "two", |_, parts| parts.entries = vec![entry(&role_arn(ACCOUNT, "one-node"), "EC2_LINUX", &[], &[])]);
+    });
+    shared.clean();
+    assert_eq!(adopted(shared.state("iam:role", "one-node")), ("EKSCluster/one", "spec.iam.nodeRole"));
+    assert_eq!(shared.spec(&cluster_path("two"))["iam"]["nodeRole"], off);
 }
 
 #[test]
@@ -1841,9 +2010,6 @@ fn an_auto_mode_cluster_says_which_defaults_it_has_not() {
 
 #[test]
 fn what_an_autoekscluster_would_create_is_a_reason() {
-    let with = |change: fn(&mut Value, &mut Parts)| -> Change {
-        Box::new(move |fake| auto(fake, REGION, "auto", change))
-    };
     let then = |after: fn(&mut Fake)| -> Change {
         Box::new(move |fake| {
             auto(fake, REGION, "auto", |_, _| {});
@@ -1853,24 +2019,25 @@ fn what_an_autoekscluster_would_create_is_a_reason() {
     let cases: Vec<(&[&str], Change)> = vec![
         (
             &[
-                "it has no access entry for its node role auto-node",
-                "auto-eks-cluster functions/render/60-access.yaml.gotmpl:12",
-            ],
-            with(|_, parts| parts.entries.clear()),
-        ),
-        (
-            &[
-                "the access entry of its node role lacks AmazonEKSAutoNodePolicy",
-                "auto-eks-cluster functions/render/60-access.yaml.gotmpl:36",
-            ],
-            with(|_, parts| parts.entries[0].1.clear()),
-        ),
-        (
-            &[
                 "its node role auto-node does not have the policy AmazonEKSWorkerNodeMinimalPolicy attached",
                 "auto-eks-cluster functions/render/30-iam-attachments.yaml.gotmpl:17-156",
+                "The cluster fits once the policy is attached to the role",
             ],
             then(|fake| fake.role(ACCOUNT, "auto-node", node_trust(), &[aws_policy("AmazonEC2ContainerRegistryPullOnly")], json!({}))),
+        ),
+        (
+            &[
+                "its cluster role and node role are the same role, auto-controlplane",
+                "auto-eks-cluster functions/render/10-iam-roles.yaml.gotmpl:9 and :48",
+            ],
+            Box::new(|fake| {
+                auto(fake, REGION, "auto", |cluster, _| {
+                    cluster["computeConfig"]["nodeRoleArn"] = json!(role_arn(ACCOUNT, "auto-controlplane"))
+                });
+                let mut policies = auto_cluster_policies();
+                policies.extend(["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodeMinimalPolicy"].map(aws_policy));
+                fake.role(ACCOUNT, "auto-controlplane", cluster_trust(), &policies, json!({}));
+            }),
         ),
     ];
     for (fragments, change) in cases {
@@ -1881,7 +2048,7 @@ fn what_an_autoekscluster_would_create_is_a_reason() {
             assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
         }
         // Its roles are misfits with it, each counted once.
-        assert_eq!(run.misfit("iam:role", "auto-node"), "its cluster auto does not fit AutoEKSCluster");
+        assert_eq!(run.misfit("iam:role", "auto-controlplane"), "its cluster auto does not fit AutoEKSCluster");
         assert_eq!(run.out.ledger.counts().0, 0, "{fragments:?}");
     }
 
@@ -1904,6 +2071,54 @@ fn what_an_autoekscluster_would_create_is_a_reason() {
 }
 
 /// What AutoEKSCluster fixes in its template is stated from the cluster.
+/// The entry AutoEKSCluster renders for the node role comes with a policy.
+/// One without it is stated with the others; without any, none is.
+#[test]
+fn an_auto_mode_node_role_is_imported_without_the_entry_it_has_not() {
+    let node = role_arn(ACCOUNT, "auto-node");
+    let with = |change: fn(&mut Parts)| {
+        let run = run(|fake| auto(fake, REGION, "auto", |_, parts| change(parts)));
+        run.clean();
+        assert_eq!(adopted(run.state("iam:role", "auto-node")), ("AutoEKSCluster/auto", "spec.iam.nodeRole"));
+        run
+    };
+    let off = json!({ "enabled": false });
+
+    let without = with(|parts| parts.entries.clear());
+    let spec = without.spec(&cluster_path("auto"));
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], off);
+    assert!(spec.get("accessEntries").is_none());
+
+    // No policy at all, another policy, or the policy for a namespace only.
+    for (change, policies) in [
+        ((|parts| parts.entries[0].1.clear()) as fn(&mut Parts), Value::Null),
+        (
+            |parts| {
+                let node = role_arn(ACCOUNT, "auto-node");
+                parts.entries = vec![entry(&node, "EC2", &[], &[("AmazonEKSAutoNodePolicy", "namespace", &["a"])])]
+            },
+            json!([{
+                "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy",
+                "accessScope": { "type": "namespace", "namespaces": ["a"] },
+            }]),
+        ),
+    ] {
+        let run = with(change);
+        let spec = run.spec(&cluster_path("auto"));
+        assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], off);
+        let entry = &spec["accessEntries"][0];
+        assert_eq!((&entry["principalArn"], &entry["type"]), (&json!(node), &json!("EC2")));
+        assert_eq!(entry.get("accessPolicies").unwrap_or(&Value::Null), &policies);
+        assert_eq!(adopted(run.state("eks:access-entry", &node)), ("AutoEKSCluster/auto", "spec.accessEntries"));
+    }
+
+    // One that has it says none of this.
+    let whole = with(|_| {});
+    let spec = whole.spec(&cluster_path("auto"));
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "forProvider": { "type": "EC2", "tags": {} } }));
+    assert!(spec.get("accessEntries").is_none() && spec.get("addons").is_none());
+}
+
 #[test]
 fn an_auto_mode_cluster_states_what_the_package_would_fix() {
     let run = run(|fake| {
@@ -2022,58 +2237,103 @@ fn the_secrets_key_is_imported_with_one_of_its_aliases() {
     );
     assert_eq!(adopted(own.state("kms:key", &key)), ("AutoEKSCluster/auto", "spec.kms"));
 
+    // Any other key is stated by ARN with neither Key nor Alias, and not
+    // imported: `kind` (standard or not) of cluster, encrypted with `arn`.
+    let stated = |run: &Run, name: &str, arn: &str, reasons: &[&str]| {
+        let spec = run.spec(&cluster_path(name));
+        assert_eq!(
+            spec["forProvider"]["encryptionConfig"],
+            json!({ "provider": { "keyArn": arn }, "resources": ["secrets"] })
+        );
+        if run.document(&cluster_path(name))["kind"] == "AutoEKSCluster" {
+            assert_eq!((&spec["kms"], &spec["encryptionEnabled"]), (&json!({ "enabled": false }), &json!(true)));
+        } else {
+            assert_eq!((spec.get("kms"), &spec["encryptionEnabled"]), (None, &json!(false)));
+        }
+        if reasons.is_empty() {
+            assert!(run.out.ledger.entries.iter().all(|entry| entry.resource.id != arn));
+            return;
+        }
+        let reason = run.misfit("kms:key", arn);
+        for fragment in reasons {
+            assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
+        }
+    };
+
     // Without an alias the package would create one.
     let bare = run(|fake| {
         auto(fake, REGION, "auto", |_, _| {});
         fake.key((ACCOUNT, REGION, KEY_ID), "eks", &[], &[]);
     });
     bare.clean();
-    let reason = bare.misfit("eks:cluster", "auto");
-    for fragment in [
-        "its KMS key 11111111-2222-4333-8444-555555555555 has no alias",
+    stated(&bare, "auto", &key, &[
+        "the cluster auto encrypts its secrets with it and states it by ARN, without importing it: it has no alias",
         "auto-eks-cluster functions/render/40-kms.yaml.gotmpl:37",
         "would create alias/auto-secrets",
-        "The cluster fits once the key has an alias",
-    ] {
-        assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
-    }
-    assert_eq!(bare.misfit("kms:key", &key), "its cluster auto does not fit AutoEKSCluster");
+        "It can be imported once it has an alias",
+    ]);
 
     let kms = |operation: &str| AwsCall::new("kms", operation).account(ACCOUNT).region(REGION).arg("--key-id", &key);
-    for (operation, fragment) in [("list-aliases", "aliases of its KMS key"), ("list-resource-tags", "tags of its KMS key")] {
+    for (operation, fragment) in [("list-aliases", "its aliases could not be read"), ("list-resource-tags", "its tags could not be read")] {
         let unread = run_with(
             |fake| auto(fake, REGION, "auto", |_, _| {}),
             |aws| aws.fail(kms(operation), "AccessDeniedException", "no"),
         );
         assert_eq!(unread.unread.len(), 1);
-        assert!(unread.misfit("eks:cluster", "auto").contains(fragment), "{fragment}");
+        stated(&unread, "auto", &key, &[fragment]);
     }
-    // A key that was deleted under the cluster.
+    // A key that was deleted under the cluster, and one of another account:
+    // neither was read, so the ledger has no key.
     let gone = run_with(
         |fake| auto(fake, REGION, "auto", |_, _| {}),
         |aws| aws.fail(kms("describe-key"), "NotFoundException", "gone"),
     );
-    let reason = gone.misfit("eks:cluster", "auto");
-    assert!(reason.contains("could not be read (it no longer exists, or the read was denied)"), "{reason}");
-    assert!(reason.contains("auto-eks-cluster functions/render/40-kms.yaml.gotmpl:11"), "{reason}");
-
-    // A standard cluster may have a key, and two clusters cannot both own one.
-    let shared = run(|fake| {
-        let key = fake.key((ACCOUNT, REGION, "abc"), "shared", &["alias/shared"], &[]);
-        standard(fake, REGION, "one", |cluster, _| encrypt(cluster, &key));
-        standard(fake, REGION, "two", |cluster, _| encrypt(cluster, &key));
+    assert_eq!(gone.unread.len(), 1);
+    stated(&gone, "auto", &key, &[]);
+    let foreign = "arn:aws:kms:us-west-2:999999999999:key/abc";
+    let elsewhere = run(|fake| {
+        auto(fake, REGION, "auto", |cluster, _| encrypt(cluster, foreign));
+        standard(fake, REGION, "app", |cluster, _| encrypt(cluster, foreign));
     });
-    shared.clean();
-    let spec = shared.spec(&cluster_path("one"));
-    assert_eq!(spec["encryptionEnabled"], true);
-    assert_eq!(spec["kms"]["alias"], json!({ "externalName": "alias/shared" }));
-    assert_eq!(
-        spec["forProvider"]["encryptionConfig"],
-        json!({ "provider": { "keyArn": format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/abc") }, "resources": ["secrets"] })
-    );
-    assert!(shared
-        .misfit("eks:cluster", "two")
-        .contains("its KMS key abc is already imported by another cluster"));
+    elsewhere.clean();
+    stated(&elsewhere, "auto", foreign, &[]);
+    stated(&elsewhere, "app", foreign, &[]);
+
+    // A standard cluster may have a key of its own, too.
+    let abc = format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/abc");
+    let with_abc = |alias: &'static str, clusters: &'static [&'static str]| {
+        let run = run(|fake| {
+            let key = fake.key((ACCOUNT, REGION, "abc"), "secrets", &[alias], &[]);
+            for name in clusters {
+                standard(fake, REGION, name, |cluster, _| encrypt(cluster, &key));
+            }
+        });
+        run.clean();
+        run
+    };
+    let owns = |run: &Run, name: &str, alias: &str| {
+        let spec = run.spec(&cluster_path(name));
+        assert_eq!(spec["encryptionEnabled"], true);
+        assert_eq!(spec["kms"]["alias"], json!({ "externalName": alias }));
+        assert_eq!(
+            spec["forProvider"]["encryptionConfig"],
+            json!({ "provider": { "keyArn": abc }, "resources": ["secrets"] })
+        );
+        assert_eq!(adopted(run.state("kms:key", &abc)), (format!("EKSCluster/{name}").as_str(), "spec.kms"));
+    };
+    owns(&with_abc("alias/shared", &["one"]), "one", "alias/shared");
+    // One that several clusters use is nobody's, unless it was made for one.
+    let shared = with_abc("alias/shared", &["one", "two"]);
+    for name in ["one", "two"] {
+        stated(&shared, name, &abc, &["2 clusters encrypt with it", "eks-cluster functions/render/40-kms.yaml.gotmpl:11"]);
+    }
+    for clusters in [&["one", "two"][..], &["two", "zero"]] {
+        let lent = with_abc("alias/two-secrets", clusters);
+        owns(&lent, "two", "alias/two-secrets");
+        for name in clusters.iter().filter(|name| **name != "two") {
+            assert_eq!(lent.spec(&cluster_path(name))["encryptionEnabled"], false);
+        }
+    }
 }
 
 /// What the packages have no word for on a key, a cluster, a role and an
@@ -2311,8 +2571,11 @@ fn run_auto_entry() -> Run {
         fake.role(ACCOUNT, "linux", node_trust(), &[], json!({}));
     });
     run.clean();
-    // The role of a node entry is read; here nothing generated owns it.
-    assert!(matches!(run.state("iam:role", "linux"), Disposition::OutOfScope { .. }));
+    // The role of a node entry is read; here nothing generated can own it.
+    assert_eq!(
+        run.misfit("iam:role", "linux"),
+        "nodes of the cluster auto use it, but AutoEKSCluster imports one node role, which is another, and no node group's manifest imports it"
+    );
     run
 }
 
@@ -2498,10 +2761,14 @@ fn addons_are_imported_one_by_one() {
         json!({ "configurationValues": "", "tags": {} })
     );
 
-    let cases: Vec<(&[&str], Change)> = vec![
+    // A driver whose role the IRSA would change by importing it is imported
+    // without the IRSA, its role stated by ARN.
+    let cases: Vec<(&str, &[&str], Change)> = vec![
         (
+            "ebs-driver-role",
             &[
-                "through the cluster's IAM OIDC provider",
+                "the add-on app/aws-ebs-csi-driver uses it, and no manifest imports it",
+                "only with the cluster's IAM OIDC provider",
                 "eks-cluster functions/render/005-state-ekscluster.yaml.gotmpl:30",
                 "the cluster has none",
             ],
@@ -2511,14 +2778,8 @@ fn addons_are_imported_one_by_one() {
             }),
         ),
         (
-            &[
-                "it has no IAM role for its service account",
-                "eks-cluster functions/render/85-addons.yaml.gotmpl:24",
-            ],
-            Box::new(move |fake| with_ebs(fake, None, true)),
-        ),
-        (
             // The usual setup: AWS's policy and no other.
+            "ebs-driver-role",
             &[
                 "its role ebs-driver-role has no customer managed policy attached (an AWS managed policy such as AmazonEBSCSIDriverPolicy is not one)",
                 "irsa functions/render/200-policy.yaml.gotmpl:3",
@@ -2528,27 +2789,102 @@ fn addons_are_imported_one_by_one() {
                 driver_role(fake, aws_policy("service-role/AmazonEBSCSIDriverPolicy"));
             }),
         ),
-        (
-            &["its IAM role app-node is already imported by another cluster or manifest"],
-            Box::new(move |fake| with_ebs(fake, Some("app-node"), true)),
-        ),
+        // The cluster has that role already.
+        ("app-node", &[], Box::new(move |fake| with_ebs(fake, Some("app-node"), true))),
+        // It gets the node role's permissions.
+        ("", &[], Box::new(move |fake| with_ebs(fake, None, true))),
     ];
-    for (fragments, build) in cases {
+    for (role, fragments, build) in cases {
         let run = run(build);
         run.clean();
-        let reason = run.misfit("eks:addon", "app/aws-ebs-csi-driver");
+        let mut expected = json!({
+            "enabled": true,
+            "version": "v1.44.0-eksbuild.1",
+            "irsa": { "enabled": false },
+            "forProvider": { "tags": { "team": "storage" } },
+        });
+        if !role.is_empty() {
+            expected["forProvider"]["serviceAccountRoleArn"] = json!(role_arn(ACCOUNT, role));
+        }
+        assert_eq!(run.spec(&cluster_path("app"))["addons"]["ebsCsi"], expected);
+        assert_eq!(
+            adopted(run.state("eks:addon", "app/aws-ebs-csi-driver")),
+            ("EKSCluster/app", "spec.addons.ebsCsi")
+        );
         for fragment in fragments {
+            let reason = run.misfit("iam:role", role);
             assert!(reason.contains(fragment), "{fragment:?} missing from {reason:?}");
         }
-        // The cluster still fits, with the add-on switched off.
-        assert_eq!(run.spec(&cluster_path("app"))["addons"]["ebsCsi"], json!({ "enabled": false }));
+        assert_eq!(adopted(run.state("iam:role", "app-node")), ("EKSCluster/app", "spec.iam.nodeRole"));
     }
 
-    // AutoEKSCluster has no add-ons at all.
-    let on_auto = run(|fake| auto(fake, REGION, "auto", |_, parts| parts.addons.push(addon("coredns", "v1"))));
+    // AutoEKSCluster takes any add-on by its name, those of the five too.
+    let on_auto = run(|fake| {
+        auto(fake, REGION, "auto", |_, parts| {
+            let mut ebs = addon("aws-ebs-csi-driver", "v2");
+            ebs["serviceAccountRoleArn"] = json!(role_arn(ACCOUNT, "ebs-driver-role"));
+            parts.addons = vec![addon("coredns", "v1"), ebs, addon(&"a".repeat(64), "v1")];
+        });
+        driver_role(fake, own_policy());
+    });
     on_auto.clean();
-    assert!(on_auto.misfit("eks:addon", "auto/coredns").contains("no place for EKS add-ons"));
-    assert_eq!(on_auto.paths(), [cluster_path("auto")]);
+    assert_eq!(
+        on_auto.spec(&cluster_path("auto"))["addons"],
+        json!({ "additional": [
+            {
+                "name": "aws-ebs-csi-driver",
+                "version": "v2",
+                "forProvider": { "tags": {}, "serviceAccountRoleArn": role_arn(ACCOUNT, "ebs-driver-role") },
+            },
+            { "name": "coredns", "version": "v1", "forProvider": { "tags": {} } },
+        ] })
+    );
+    assert_eq!(
+        adopted(on_auto.state("eks:addon", "auto/coredns")),
+        ("AutoEKSCluster/auto", "spec.addons.additional")
+    );
+    assert!(on_auto
+        .misfit("eks:addon", &format!("auto/{}", "a".repeat(64)))
+        .contains("spec.addons.additional of AutoEKSCluster accepts"));
+    assert!(on_auto.misfit("iam:role", "ebs-driver-role").contains("AutoEKSCluster renders no IAM role for an add-on"));
+}
+
+/// The provider removes a service account role that is not stated, and the
+/// add-on then has the node role's permissions.
+#[test]
+fn every_addon_states_its_service_account_role() {
+    let arn = |addon: &str| role_arn(ACCOUNT, &format!("irsa-{addon}"));
+    for (key, name) in [
+        ("vpcCni", "vpc-cni"),
+        ("coredns", "coredns"),
+        ("kubeProxy", "kube-proxy"),
+        ("podIdentityAgent", "eks-pod-identity-agent"),
+        ("ebsCsi", "aws-ebs-csi-driver"),
+        ("additional", "metrics-server"),
+    ] {
+        let with_role = |role: Option<String>| {
+            let run = run_with(
+                |fake| {
+                    standard(fake, REGION, "app", |_, parts| {
+                        let mut one = addon(name, "v1");
+                        if let Some(role) = role {
+                            one["serviceAccountRoleArn"] = json!(role);
+                        }
+                        parts.addons = vec![one];
+                    })
+                },
+                |_| {},
+            );
+            let setting = &run.spec(&cluster_path("app"))["addons"][key];
+            let setting = if key == "additional" { &setting[0] } else { setting };
+            setting["forProvider"].clone()
+        };
+        assert_eq!(with_role(Some(arn(name)))["serviceAccountRoleArn"], arn(name), "{name}");
+        // Without one, the field is not written.
+        for none in [None, Some(String::new())] {
+            assert!(with_role(none).get("serviceAccountRoleArn").is_none(), "{name}");
+        }
+    }
 }
 
 #[test]
