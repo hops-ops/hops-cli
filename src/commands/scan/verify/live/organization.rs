@@ -246,7 +246,9 @@ fn policy_attachment(inventory: &Inventory, external_name: &str, _: &Value) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::scan::synth::OrgBuilder;
     use crate::commands::scan::verify::testing::{demo, demo_organization, plan_of, under, Status};
+    use crate::commands::scan::{scan, ScanOptions};
 
     // The pure pattern: an inventory in, a `Live` out. No Docker, no packages.
     #[test]
@@ -412,6 +414,19 @@ mod tests {
             assert!(report.adopted_but_not_imported.iter().all(|missing| missing.live.kind != kind), "{kind}");
             assert!(report.imported_but_not_adopted.iter().all(|extra| extra.live.kind != kind), "{kind}");
         }
+    }
+
+    // The scan counts it as adopted, so the Foundation has to render it.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn an_organization_with_only_its_management_account_is_proven_exact() {
+        let options = ScanOptions { name: "acme", namespace: "default", provider_config: "default", regions: Vec::new(), only: vec!["organization alone".to_string()] };
+        let result = scan(&OrgBuilder::new("o-test", "100000000001").build(), &options).unwrap();
+        let report = plan_of(&result, &["Foundation"]);
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let found: Vec<_> = under(&report, "Organization").iter().map(|resource| (resource.kind.as_str(), resource.status)).collect();
+        assert_eq!(found, [("Organization", Status::AdoptedExact)]);
+        assert_eq!((report.headline.adopted, report.headline.exact), (1, 1));
     }
 
     // The same render with imports that are wrong on purpose.
