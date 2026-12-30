@@ -6,13 +6,14 @@
 //!
 //! # The kinds
 //! Every AWS managed resource kind in the templates of the Network package
-//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network`), with the
+//! (`functions/render/*.gotmpl`, branch `feat/scan-import-network-shapes`), with the
 //! provider's external name (`config/externalname.go` of
 //! provider-upjet-aws), which is what a synthesizer is asked for:
 //!
 //! | Kind | Template | External name |
 //! |------|----------|---------------|
 //! | `VPC` | `10-vpc` | the VPC id |
+//! | `VPCIPv4CidrBlockAssociation` | `11-vpc-secondary-cidrs` | the association id (`vpc-cidr-assoc-…`) |
 //! | `Subnet` | `50-subnets` | the subnet id |
 //! | `InternetGateway` | `60-internet-gateway` | the gateway id |
 //! | `EgressOnlyInternetGateway` | `61-egress-only-igw` | the gateway id |
@@ -20,9 +21,13 @@
 //! | `NATGateway` | `70-nat-gateways` | the gateway id |
 //! | `RouteTable` | `80-route-tables` | the route table id |
 //! | `RouteTableAssociation` | `80-route-tables` | the association id (`rtbassoc-…`) |
-//! | `Route` | `60`, `61`, `70` | `<route table id>_<destination>` |
+//! | `Route` | `60`, `61`, `70`, `81-routes` | `<route table id>_<destination>` |
 //! | `TransitGatewayVPCAttachment` | `90-transit-gateway` | the attachment id |
 //! | `FlowLog` | `91-flow-logs` | the flow log id |
+//! | `VPCEndpoint` | `92-vpc-endpoints` | the endpoint id |
+//! | `VPCEndpointRouteTableAssociation` | `92-vpc-endpoints` | `<endpoint id>/<route table id>` |
+//! | `VPCEndpointSubnetAssociation` | `92-vpc-endpoints` | `<endpoint id>/<subnet id>` |
+//! | `VPCEndpointSecurityGroupAssociation` | `92-vpc-endpoints` | `<endpoint id>/<security group id>` |
 //!
 //! The package also renders `VPCIpamPool` and `VPCIpamPoolCidr`
 //! (`20-ipam-planning-pools`, `21-ipam-planning-cidrs`): the planning pools of
@@ -30,10 +35,10 @@
 //! the IPAM domain's file is where they are registered (one kind has one
 //! entry).
 //!
-//! `Route` is rendered without an external name: the package has no field
-//! for one. The provider finds a route by its route table and destination
-//! (`verify/identity.rs` derives the same), so a route is imported all the
-//! same.
+//! A default route (`60`, `61`, `70`) is rendered without an external name:
+//! the package has no field for one. The provider finds a route by its route
+//! table and destination (`verify/identity.rs` derives the same), so it is
+//! imported all the same. A route the network states (`81-routes`) has one.
 //!
 //! # What the package sets and the scan states
 //! Next to every external name the package takes a `forProvider` whose keys
@@ -49,20 +54,31 @@
 //!   subnet resources), `FlowLog.trafficType`, `.logDestinationType`,
 //!   `.logDestination`, `.iamRoleArn` (through `flowLogs.config`, or where
 //!   that cannot say them through its `forProvider`),
-//!   `.deliverCrossAccountRole`, `.maxAggregationInterval`.
+//!   `.deliverCrossAccountRole`, `.maxAggregationInterval`;
+//! - `VPCEndpoint.vpcEndpointType`, `.serviceName`, `.privateDnsEnabled`.
 //!
 //! What is left for a template to decide is what `classify` checks against
 //! live before it lets a VPC through: ranges, zones, which table a subnet
 //! uses, the default routes.
 //!
-//! # A route imports its route table
-//! A route has no id in AWS: it is a line of a route table, and the ledger
-//! has it that way too (`domains::network`: "routes are part of their route
-//! table"). So `Route` is registered as importing `ec2:route-table`, and
-//! what it returns is the table's ledger resource with the route's fields.
-//! A route table then counts as exact only when the `RouteTable` and every
-//! `Route` rendered into it are. A route the package does not render is an
-//! `ec2:route` misfit in the ledger, which nothing imports.
+//! # What has no ledger entry of its own
+//! Some managed resources stand for a line of another live resource. They
+//! return that one's ledger resource with their own fields, so it counts as
+//! exact only when all of them are, and one that is not there holds it back
+//! too ([`part_of`]):
+//! - a default route: a route has no id in AWS, it is a line of a route
+//!   table, and the ledger has it that way (`domains::network`: "routes are
+//!   part of their route table"). A route the network states is in the ledger
+//!   (`ec2:route`, `<route table id>/<destination>`), and that is what its
+//!   `Route` returns. The two are told apart by the external name, which the
+//!   package renders for a stated route only;
+//! - what a VPC endpoint is attached to: the three association kinds return
+//!   the endpoint. AWS lists the attachments on the endpoint and gives them
+//!   no id. An attachment the network leaves out goes unnoticed here, as the
+//!   provider would not notice it either: it reads the endpoint's own lists
+//!   back, and plans nothing for them when they are not stated
+//!   (`internal/service/ec2/vpc_endpoint.go`: `route_table_ids`,
+//!   `subnet_ids` and `security_group_ids` are optional and computed).
 //!
 //! # What is stated as live
 //! Every value comes from the inventory. Where the provider does not read a
@@ -102,6 +118,8 @@
 //!   ledger counts, so it is the one returned.
 //! - A managed resource states its region, and the live resource is looked
 //!   for there. One that states none is looked for in every region read.
+//! - The associations of a VPC endpoint state no `id`: what the provider
+//!   gives them is a hash (`a-<endpoint id><hash>`), and nothing refers to it.
 //! - A VPC has at most one IPv6 range that counts (`classify` adopts no VPC
 //!   with more); the first is reported, as the provider does.
 //! - `FlowLog.logDestination` is the ARN as `ec2 describe-flow-logs` gives
@@ -117,10 +135,15 @@
 //!   gateway holds, and the scan states neither for it.
 //! - `TransitGatewayVPCAttachment`: `subnetIds` where the answer named none
 //!   (the scan adopts no such attachment).
+//! - `VPCEndpoint`: its policy, IP address type and DNS options. The scan does
+//!   not state them and the package renders none, and the provider then plans
+//!   nothing for them (same file: all three are optional and computed).
 
 use super::{Kind, Live};
-use crate::commands::scan::domains::network::{RegionScan, Tags};
+use crate::commands::scan::core::Resource;
+use crate::commands::scan::domains::network::{Endpoint, RegionScan, Tags};
 use crate::commands::scan::domains::Inventory;
+use crate::commands::scan::verify::identity::annotation;
 use serde_json::{json, Map, Value};
 
 const GROUP: &str = "ec2.aws.m.upbound.io";
@@ -163,7 +186,8 @@ pub(super) const KINDS: &[Kind] = &[
         sets: &[],
         live: route_table_association,
     },
-    Kind { group: GROUP, kind: "Route", ledger: "ec2:route-table", sets: &[], live: route },
+    // Or `ec2:route-table`, for a default route.
+    Kind { group: GROUP, kind: "Route", ledger: "ec2:route", sets: &[], live: route },
     Kind {
         group: GROUP,
         kind: "TransitGatewayVPCAttachment",
@@ -172,6 +196,35 @@ pub(super) const KINDS: &[Kind] = &[
         live: transit_gateway_attachment,
     },
     Kind { group: GROUP, kind: "FlowLog", ledger: "ec2:flow-log", sets: &[], live: flow_log },
+    Kind {
+        group: GROUP,
+        kind: "VPCIPv4CidrBlockAssociation",
+        ledger: "ec2:vpc-cidr-block-association",
+        sets: &[],
+        live: cidr_association,
+    },
+    Kind { group: GROUP, kind: "VPCEndpoint", ledger: "ec2:vpc-endpoint", sets: &[], live: endpoint },
+    Kind {
+        group: GROUP,
+        kind: "VPCEndpointRouteTableAssociation",
+        ledger: "ec2:vpc-endpoint",
+        sets: &[],
+        live: |inventory, name, rendered| attached(inventory, name, rendered, "routeTableId", |of| &of.route_table_ids),
+    },
+    Kind {
+        group: GROUP,
+        kind: "VPCEndpointSubnetAssociation",
+        ledger: "ec2:vpc-endpoint",
+        sets: &[],
+        live: |inventory, name, rendered| attached(inventory, name, rendered, "subnetId", |of| &of.subnet_ids),
+    },
+    Kind {
+        group: GROUP,
+        kind: "VPCEndpointSecurityGroupAssociation",
+        ledger: "ec2:vpc-endpoint",
+        sets: &[],
+        live: |inventory, name, rendered| attached(inventory, name, rendered, "securityGroupId", |of| &of.security_group_ids),
+    },
 ];
 
 /// The scans a managed resource may live in: those of the region it states.
@@ -467,6 +520,9 @@ fn target_field(target: &str) -> Option<&'static str> {
     if target == "local" {
         return Some("gatewayId");
     }
+    if target.starts_with("arn:") && target.contains(":odb:") {
+        return Some("odbNetworkArn");
+    }
     PREFIXES
         .iter()
         .find(|(prefix, _)| target.starts_with(prefix))
@@ -492,7 +548,8 @@ fn route_id(table: &str, destination: &str) -> String {
 }
 
 /// A route has no id of its own in AWS. The provider's external name is
-/// `<route table id>_<destination>`, and the ledger counts it with its table.
+/// `<route table id>_<destination>`, and the ledger counts it with its table
+/// unless the network states it.
 fn route(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
     // No route table id holds `_`, and no destination does either.
     let (table_id, destination) = external_name.split_once('_')?;
@@ -519,9 +576,100 @@ fn route(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
     if let Some(field) = target_field(&route.target) {
         set(&mut fields, field, route.target.as_str());
     }
+    let resource = match annotation(rendered) {
+        Some(_) => scan.resource("ec2:route", &format!("{}/{}", table.id, route.destination), None),
+        None => scan.resource("ec2:route-table", &table.id, Some(&table.tags)),
+    };
+    Some(Live { resource, at_provider: Value::Object(fields), unread: &[] })
+}
+
+/// The live resource that a managed resource which imports nothing would add a
+/// line to: a route's table, an association's VPC endpoint. What the files say
+/// of that resource is then not what is live.
+pub fn part_of(inventory: &Inventory, group: &str, kind: &str, external_name: &str, rendered: &Value) -> Option<Resource> {
+    let (owner, look): (_, fn(&Inventory, &str, &Value) -> Option<Live>) = match kind {
+        _ if group != GROUP => return None,
+        "Route" => (external_name.split_once('_')?.0, route_table),
+        "VPCEndpointRouteTableAssociation" | "VPCEndpointSubnetAssociation" | "VPCEndpointSecurityGroupAssociation" => {
+            (external_name.split_once('/')?.0, endpoint)
+        }
+        _ => return None,
+    };
+    look(inventory, owner, rendered).map(|live| live.resource)
+}
+
+/// One more IPv4 range of a VPC. The provider reads the range and the VPC
+/// (`vpc_ipv4_cidr_block_association.go:138-158`).
+fn cidr_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let (scan, (vpc, association)) = find(
+        inventory,
+        rendered,
+        |scan| {
+            scan.vpcs.iter().find_map(|vpc| {
+                let association = vpc.secondary_cidrs.iter().find(|association| association.id == external_name)?;
+                Some((vpc, association))
+            })
+        },
+        |(vpc, _)| &vpc.owner_id,
+    )?;
+    let mut fields = observed(scan, &association.id);
+    set(&mut fields, "vpcId", vpc.id.as_str());
+    set(&mut fields, "cidrBlock", association.cidr.as_str());
     Some(Live {
-        resource: scan.resource("ec2:route-table", &table.id, Some(&table.tags)),
+        resource: scan.resource("ec2:vpc-cidr-block-association", &association.id, None),
         at_provider: Value::Object(fields),
+        unread: &[],
+    })
+}
+
+fn find_endpoint<'i>(inventory: &'i Inventory, id: &str, rendered: &'i Value) -> Option<(&'i RegionScan, &'i Endpoint)> {
+    find(
+        inventory,
+        rendered,
+        |scan| scan.endpoints.iter().find(|endpoint| endpoint.id == id),
+        |endpoint| &endpoint.owner_id,
+    )
+}
+
+fn endpoint(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let (scan, endpoint) = find_endpoint(inventory, external_name, rendered)?;
+    let mut fields = observed(scan, &endpoint.id);
+    set(&mut fields, "ownerId", endpoint.owner_id.as_str());
+    set(&mut fields, "vpcId", endpoint.vpc_id.as_str());
+    set(&mut fields, "serviceName", endpoint.service.as_str());
+    set(&mut fields, "vpcEndpointType", endpoint.kind.as_str());
+    set(&mut fields, "state", endpoint.state.as_str());
+    set(&mut fields, "requesterManaged", endpoint.requester_managed);
+    set(&mut fields, "routeTableIds", json!(endpoint.route_table_ids));
+    set(&mut fields, "subnetIds", json!(endpoint.subnet_ids));
+    set(&mut fields, "securityGroupIds", json!(endpoint.security_group_ids));
+    set(&mut fields, "tags", tags(&endpoint.tags));
+    if let Some(enabled) = endpoint.private_dns {
+        set(&mut fields, "privateDnsEnabled", enabled);
+    }
+    Some(Live {
+        resource: scan.resource("ec2:vpc-endpoint", &endpoint.id, Some(&endpoint.tags)),
+        at_provider: Value::Object(fields),
+        unread: &[],
+    })
+}
+
+/// One attachment of a VPC endpoint, `<endpoint id>/<child id>`: there when
+/// the endpoint lists the child, which is how the provider looks for it
+/// (`find.go:3341-3391`).
+fn attached(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+    field: &str,
+    children: fn(&Endpoint) -> &[String],
+) -> Option<Live> {
+    let (id, child) = external_name.split_once('/')?;
+    let (scan, endpoint) = find_endpoint(inventory, id, rendered)?;
+    let child = children(endpoint).iter().find(|listed| *listed == child)?;
+    Some(Live {
+        resource: scan.resource("ec2:vpc-endpoint", &endpoint.id, Some(&endpoint.tags)),
+        at_provider: json!({ "region": scan.region, "vpcEndpointId": endpoint.id, field: child }),
         unread: &[],
     })
 }
@@ -816,7 +964,69 @@ mod tests {
         let local = route(inventory, "rtb-0a440002pub_10.4.0.0/16", &region).unwrap();
         assert_eq!(local.at_provider["gatewayId"], "local");
 
-        assert_eq!(kind_of(GROUP, "Route").unwrap().ledger, "ec2:route-table");
+        // One the network states has a name, and a ledger entry of its own.
+        let mut named = region.clone();
+        named["metadata"]["annotations"]["crossplane.io/external-name"] = json!("rtb-0a440001prib_10.0.0.0/8");
+        let stated = route(inventory, "rtb-0a440001prib_10.0.0.0/8", &named).unwrap();
+        assert!(same(&stated, &at("444444444444", "us-east-1", "ec2:route", "rtb-0a440001prib/10.0.0.0/8")));
+        assert_eq!(stated.at_provider["transitGatewayId"], "tgw-0a440001");
+        assert_eq!(kind_of(GROUP, "Route").unwrap().ledger, "ec2:route");
+    }
+
+    #[test]
+    fn a_secondary_range_is_found_by_its_association() {
+        let result = demo();
+        let region = in_region("us-east-1");
+        let id = "vpc-cidr-assoc-0a440001second";
+        let live = cidr_association(&result.inventory, id, &region).unwrap();
+        assert!(same(&live, &at("444444444444", "us-east-1", "ec2:vpc-cidr-block-association", id)));
+        assert_eq!(
+            live.at_provider,
+            json!({ "id": id, "region": "us-east-1", "vpcId": "vpc-0a440001", "cidrBlock": "100.64.0.0/16" })
+        );
+        // The primary range is the VPC's own, not one of these.
+        assert!(cidr_association(&result.inventory, "vpc-cidr-assoc-0a440001", &region).is_none());
+    }
+
+    #[test]
+    fn an_endpoint_and_what_it_is_attached_to_are_one_ledger_resource() {
+        let result = demo();
+        let region = in_region("us-east-1");
+        let ledger = |id: &str| at("777777777777", "us-east-1", "ec2:vpc-endpoint", id);
+        let live = endpoint(&result.inventory, "vpce-0a770001s3", &region).unwrap();
+        assert!(same(&live, &ledger("vpce-0a770001s3")));
+        assert_eq!(live.at_provider["vpcEndpointType"], "Gateway");
+        assert_eq!(live.at_provider["serviceName"], "com.amazonaws.us-east-1.s3");
+        assert_eq!(live.at_provider["tags"], json!({}));
+        // Not in the answer, so not stated as off.
+        assert!(live.at_provider.get("privateDnsEnabled").is_none());
+
+        let ecr = endpoint(&result.inventory, "vpce-0a770001ecr", &region).unwrap();
+        assert_eq!(ecr.at_provider["privateDnsEnabled"], true);
+        assert_eq!(ecr.at_provider["subnetIds"], json!(["subnet-0a770001pria", "subnet-0a770001prib"]));
+
+        let association = |kind: &str, name: &str| (kind_of(GROUP, kind).unwrap().live)(&result.inventory, name, &region);
+        let table = association("VPCEndpointRouteTableAssociation", "vpce-0a770001s3/rtb-0a770001prib").unwrap();
+        assert!(same(&table, &ledger("vpce-0a770001s3")));
+        assert_eq!(
+            table.at_provider,
+            json!({ "region": "us-east-1", "vpcEndpointId": "vpce-0a770001s3", "routeTableId": "rtb-0a770001prib" })
+        );
+        // One that is not there would be a line of the endpoint, or of the table.
+        let part = |kind: &str, name: &str| part_of(&result.inventory, GROUP, kind, name, &region);
+        assert_eq!(part("VPCEndpointSubnetAssociation", "vpce-0a770001s3/subnet-0a99").unwrap().id, "vpce-0a770001s3");
+        assert_eq!(part("Route", "rtb-0a770001pria_10.99.0.0/16").unwrap().kind, "ec2:route-table");
+        assert!(part("Route", "rtb-none_10.99.0.0/16").is_none());
+        assert!(part("Subnet", "subnet-0a99").is_none());
+        // A table it is not on, an endpoint nobody has, half a name.
+        for name in ["vpce-0a770001s3/rtb-0a770001pub", "vpce-none/rtb-0a770001prib", "vpce-0a770001s3"] {
+            assert!(association("VPCEndpointRouteTableAssociation", name).is_none(), "{name}");
+        }
+        let subnet = association("VPCEndpointSubnetAssociation", "vpce-0a770001ecr/subnet-0a770001pria").unwrap();
+        assert_eq!(subnet.at_provider["subnetId"], "subnet-0a770001pria");
+        let group = association("VPCEndpointSecurityGroupAssociation", "vpce-0a770001ecr/sg-0a770001ecr").unwrap();
+        assert_eq!(group.at_provider["securityGroupId"], "sg-0a770001ecr");
+        assert!(same(&group, &ledger("vpce-0a770001ecr")));
     }
 
     #[test]
@@ -919,6 +1129,8 @@ mod tests {
         assert_eq!(route_id("rtb-4e616f6d69", "::/0"), "r-rtb-4e616f6d692750132062");
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(target_field("arn:aws:networkmanager::1:core-network/core-network-1"), Some("coreNetworkArn"));
+        assert_eq!(target_field("arn:aws:odb:us-east-1:1:odb-network/odbnet-1"), Some("odbNetworkArn"));
         assert_eq!(target_field("pl-1"), None);
         assert_eq!(target_field(""), None);
     }
@@ -933,18 +1145,23 @@ mod tests {
             if !matches!(entry.disposition, Disposition::Adopted { .. }) {
                 continue;
             }
-            // A route has no ledger entry of its own, so `Route` is not asked.
-            let Some(known) = KINDS
-                .iter()
-                .find(|known| known.ledger == entry.resource.kind && known.kind != "Route")
-            else {
+            // The kind of the resource itself comes before those of its parts.
+            let Some(known) = KINDS.iter().find(|known| known.ledger == entry.resource.kind) else {
                 continue;
             };
-            let region = in_region(entry.resource.region.as_deref().unwrap());
-            let live = (known.live)(&result.inventory, &entry.resource.id, &region)
-                .unwrap_or_else(|| panic!("{} {} is not found", known.kind, entry.resource.id));
+            let mut region = in_region(entry.resource.region.as_deref().unwrap());
+            // The ledger's id of a route is not quite its external name.
+            let name = match known.kind {
+                "Route" => entry.resource.id.replacen('/', "_", 1),
+                _ => entry.resource.id.clone(),
+            };
+            region["metadata"]["annotations"]["crossplane.io/external-name"] = json!(name);
+            let live = (known.live)(&result.inventory, &name, &region)
+                .unwrap_or_else(|| panic!("{} {name} is not found", known.kind));
             assert_eq!(live.resource, entry.resource, "{}", known.kind);
-            assert_eq!(live.at_provider["id"], entry.resource.id.as_str());
+            if known.kind != "Route" {
+                assert_eq!(live.at_provider["id"], entry.resource.id.as_str());
+            }
             assert_eq!(live.at_provider["region"], entry.resource.region.as_deref().unwrap());
             found += 1;
         }
@@ -1007,6 +1224,11 @@ mod tests {
             "EIP",
             "TransitGatewayVPCAttachment",
             "FlowLog",
+            "VPCIPv4CidrBlockAssociation",
+            "VPCEndpoint",
+            "VPCEndpointRouteTableAssociation",
+            "VPCEndpointSubnetAssociation",
+            "VPCEndpointSecurityGroupAssociation",
         ] {
             assert!(resources.iter().any(|resource| resource.kind == kind), "no {kind} rendered");
         }
@@ -1027,6 +1249,91 @@ mod tests {
             .map(|stranger| format!("{} imports {} {}", stranger.managed_resource, stranger.live.kind, stranger.live.id))
             .collect();
         assert_eq!(strangers, Vec::<String>::new());
+    }
+
+    // Of each newer shape one import that is wrong. None may count as exact.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_a_route_a_range_a_flow_log_or_an_endpoint_is_never_exact() {
+        let mut result = demo();
+        let mut wrong = |name: &str, path: &str, value: Value| {
+            let network = result
+                .manifests
+                .iter_mut()
+                .find_map(|manifest| match manifest.document["kind"].as_str()? {
+                    "Network" if manifest.document["metadata"]["name"] == name => Some(&mut manifest.document["spec"]),
+                    "Foundation" => manifest.document["spec"]["networks"].as_array_mut()?.iter_mut().find(|network| network["name"] == name),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no network {name}"));
+            let field = network.pointer_mut(path).unwrap_or_else(|| panic!("{name} states no {path}"));
+            assert_ne!(*field, value, "{name}{path} is no mistake");
+            *field = value;
+        };
+        wrong("core", "/routeTables/routes/private-a/0/target", json!("tgw-0a99"));
+        // The name of one route, the destination of another.
+        wrong("core", "/routeTables/routes/private-b/0/destination", json!("10.0.0.0/9"));
+        // A route that is not there.
+        wrong("core", "/routeTables/routes/private-c/0/externalName", json!("rtb-0a440001pric_10.99.0.0/16"));
+        wrong("core", "/vpc/secondaryCidrs/0/cidr", json!("100.65.0.0/16"));
+        wrong("data-prod", "/additionalFlowLogs/0/config/trafficType", json!("ALL"));
+        wrong("data-prod", "/vpcEndpoints/0/privateDnsEnabled", json!(false));
+        // A subnet, a security group and a route table the endpoints are not attached to.
+        wrong("data-prod", "/vpcEndpoints/0/subnets/1", json!("private-c"));
+        wrong("data-prod", "/vpcEndpoints/0/securityGroupIds/0", json!("sg-0a99"));
+        wrong("data-prod", "/vpcEndpoints/1/routeTables/2", json!("public"));
+        // A subnet on another route table than it says, and a table that has
+        // no default route after all.
+        wrong("dev-eu", "/subnets/3/routeTable", json!("a-2"));
+        wrong("dev-eu", "/routeTables/defaultRoutes/private-a-2", json!(true));
+
+        let report = plan_of(&result, &["Foundation", "Network"]);
+        let mut found: Vec<_> = under(&report, "Network")
+            .into_iter()
+            .filter(|resource| !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws))
+            .map(|resource| {
+                let paths: Vec<&str> =
+                    resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider.")).collect();
+                (resource.external_name.as_deref().unwrap_or("unknown"), resource.status, paths)
+            })
+            .collect();
+        found.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(
+            found,
+            [
+                ("fl-0a770001stream", Status::AdoptedWithDifferences, vec!["trafficType"]),
+                ("rtb-0a440001pria_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["transitGatewayId"]),
+                ("rtb-0a440001prib_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["destinationCidrBlock"]),
+                ("rtb-0a440001pric_10.99.0.0/16", Status::WouldCreate, vec![]),
+                ("rtb-0e990001db_0.0.0.0/0", Status::WouldCreate, vec![]),
+                ("rtbassoc-0e990001prib", Status::AdoptedWithDifferences, vec!["routeTableId"]),
+                ("vpc-cidr-assoc-0a440001second", Status::AdoptedWithDifferences, vec!["cidrBlock"]),
+                ("vpce-0a770001ecr", Status::AdoptedWithDifferences, vec!["privateDnsEnabled"]),
+                ("vpce-0a770001ecr/sg-0a99", Status::WouldCreate, vec![]),
+                ("vpce-0a770001ecr/subnet-0a770001pric", Status::WouldCreate, vec![]),
+                ("vpce-0a770001s3/rtb-0a770001pub", Status::WouldCreate, vec![]),
+            ]
+        );
+        // And what they stand for, or would add a line to, is not proven.
+        let proven = |id: &str| {
+            let mut parts = under(&report, "Network").into_iter().filter(|part| part.stands_for().is_some_and(|live| live.id == id)).peekable();
+            parts.peek().is_some() && parts.all(|part| part.status == Status::AdoptedExact)
+        };
+        for id in [
+            "fl-0a770001stream",
+            "rtb-0a440001pria/10.0.0.0/8",
+            "rtb-0a440001prib/10.0.0.0/8",
+            "rtb-0a440001pric/10.0.0.0/8",
+            "rtb-0a440001pric",
+            "rtb-0e990001db",
+            "rtbassoc-0e990001prib",
+            "vpc-cidr-assoc-0a440001second",
+            "vpce-0a770001ecr",
+            "vpce-0a770001s3",
+        ] {
+            assert!(!proven(id), "{id}");
+        }
+        assert!(proven("rtb-0a440001prib") && proven("fl-0a770001") && proven("rtb-0e990001db/10.90.0.0/16"));
     }
 
     // The same, with one thing wrong in each of two of the Foundation's

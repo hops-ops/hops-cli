@@ -29,7 +29,8 @@
 //! And a live resource counts as proven only when every managed resource
 //! that imports it does, and none that is part of it is one the provider
 //! could not find (`plan::ResourcePlan::blocks`: an IAM role with a
-//! `RolePolicyAttachment` rendered without an external name).
+//! `RolePolicyAttachment` rendered without an external name), or that is not
+//! there yet (a route the route table does not have).
 //!
 //! # What is decided rather than measured
 //! Each of these is a rule someone chose; `compare` gives the source of

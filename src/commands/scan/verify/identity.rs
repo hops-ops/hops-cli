@@ -29,8 +29,15 @@
 //! - [`Rule::AssignedAs`]: assigned in the same way, so equally unfindable
 //!   without the annotation, but the identifier is a function of the
 //!   resource's fields, so the check can say which live resource the
-//!   import is missing ([`needed`]). `RolePolicyAttachment.iam` is the one
-//!   case: `<role>/<policy ARN>` (the comment above its line, 1772-1773).
+//!   import is missing ([`needed`]). `RolePolicyAttachment.iam` is one:
+//!   `<role>/<policy ARN>` (the comment above its line, 1772-1773). The other
+//!   is `VPCEndpointSecurityGroupAssociation.ec2`, which the Network package
+//!   names `<endpoint id>/<security group id>`; that is a name of its own
+//!   choosing, since the provider reads such an association by its two
+//!   fields and not by its id
+//!   (`internal/service/ec2/vpc_endpoint_security_group_association.go:120-142`
+//!   of upbound/terraform-provider-aws at 582d6d5ef287), and would name one it
+//!   makes itself otherwise.
 //! - [`Rule::Named`]: the annotation is a name the user chooses, and without
 //!   one Crossplane's name initializer uses the object's `metadata.name`
 //!   (`config.NameAsIdentifier`, `ParameterAsIdentifier`, a
@@ -49,7 +56,11 @@
 //! - [`Rule::Derived`]: the provider computes the identifier from the
 //!   resource's parameters and ignores the annotation
 //!   (`FormattedIdentifierFromProvider`, a `TemplatedStringAsIdentifier`
-//!   whose template uses only `.parameters`).
+//!   whose template uses only `.parameters`). So does
+//!   `vpcEndpointAssociationIdentifier` (3852-3872), for the route table and
+//!   the subnet of a VPC endpoint: the Terraform id is a hash of the two
+//!   fields, and the external name it keeps is `<endpoint id>/<child id>`,
+//!   which is what a synthesizer is given.
 //! - [`Rule::AnnotationOr`]: the annotation when there is one, else computed
 //!   from the parameters (`route()`, `ecrRepositoryCreationTemplate()`,
 //!   `PermissionSetIdAsExternalName()`).
@@ -168,6 +179,11 @@ pub const TABLE: &[Entry] = &[
     Entry { service: "ec2", kind: "Subnet", terraform: "aws_subnet", line: 1379, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "ec2", kind: "TransitGatewayVPCAttachment", terraform: "aws_ec2_transit_gateway_vpc_attachment", line: 1319, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "ec2", kind: "VPC", terraform: "aws_vpc", line: 1381, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
+    Entry { service: "ec2", kind: "VPCEndpoint", terraform: "aws_vpc_endpoint", line: 1388, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
+    Entry { service: "ec2", kind: "VPCEndpointRouteTableAssociation", terraform: "aws_vpc_endpoint_route_table_association", line: 1398, how: "vpcEndpointAssociationIdentifier(\"route_table_id\")", rule: Rule::Derived(|p| join(p, "/", &["vpcEndpointId", "routeTableId"])) },
+    Entry { service: "ec2", kind: "VPCEndpointSecurityGroupAssociation", terraform: "aws_vpc_endpoint_security_group_association", line: 1402, how: "config.IdentifierFromProvider", rule: Rule::AssignedAs(|p| join(p, "/", &["vpcEndpointId", "securityGroupId"])) },
+    Entry { service: "ec2", kind: "VPCEndpointSubnetAssociation", terraform: "aws_vpc_endpoint_subnet_association", line: 1400, how: "vpcEndpointAssociationIdentifier(\"subnet_id\")", rule: Rule::Derived(|p| join(p, "/", &["vpcEndpointId", "subnetId"])) },
+    Entry { service: "ec2", kind: "VPCIPv4CidrBlockAssociation", terraform: "aws_vpc_ipv4_cidr_block_association", line: 1414, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "ec2", kind: "VPCIpam", terraform: "aws_vpc_ipam", line: 1404, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "ec2", kind: "VPCIpamPool", terraform: "aws_vpc_ipam_pool", line: 1406, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
     Entry { service: "ec2", kind: "VPCIpamPoolCidr", terraform: "aws_vpc_ipam_pool_cidr", line: 1408, how: "config.IdentifierFromProvider", rule: Rule::Assigned },
@@ -365,6 +381,34 @@ mod tests {
         // A field it is made of is missing, or the kind is not one of these.
         assert_eq!(needed(&managed("iam.aws.m.upbound.io", "RolePolicyAttachment", None, json!({ "role": "node" }))), None);
         assert_eq!(needed(&managed(EC2, "VPC", None, json!({}))), None);
+    }
+
+    #[test]
+    fn what_a_vpc_endpoint_is_attached_to_is_found_by_the_two_ids() {
+        let table = json!({ "vpcEndpointId": "vpce-1", "routeTableId": "rtb-1" });
+        for name in [None, Some("vpce-1/rtb-other")] {
+            assert_eq!(
+                identify(&managed(EC2, "VPCEndpointRouteTableAssociation", name, table.clone())),
+                Identity::Found("vpce-1/rtb-1".into())
+            );
+        }
+        assert_eq!(
+            identify(&managed(EC2, "VPCEndpointSubnetAssociation", None, json!({ "vpcEndpointId": "vpce-1", "subnetId": "subnet-1" }))),
+            Identity::Found("vpce-1/subnet-1".into())
+        );
+        assert!(matches!(
+            identify(&managed(EC2, "VPCEndpointSubnetAssociation", None, json!({ "subnetId": "subnet-1" }))),
+            Identity::Unknown(why) if why.contains("`vpcEndpointId` is not set")
+        ));
+        // A security group's is assigned: without a name nothing is looked for.
+        let group = json!({ "vpcEndpointId": "vpce-1", "securityGroupId": "sg-1" });
+        let unnamed = managed(EC2, "VPCEndpointSecurityGroupAssociation", None, group.clone());
+        assert_eq!(identify(&unnamed), Identity::Unfindable);
+        assert_eq!(needed(&unnamed).as_deref(), Some("vpce-1/sg-1"));
+        assert_eq!(
+            identify(&managed(EC2, "VPCEndpointSecurityGroupAssociation", Some("vpce-1/sg-1"), group)),
+            Identity::Found("vpce-1/sg-1".into())
+        );
     }
 
     #[test]

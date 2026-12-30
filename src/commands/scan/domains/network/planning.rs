@@ -7,7 +7,7 @@
 //! block on as it is (`010-state-foundation-networks.yaml.gotmpl:157`,
 //! `500-networks.yaml.gotmpl:55-57`, at 682c812).
 //!
-//! What the package decides by itself there (Network package at 9f0997b,
+//! What the package decides by itself there (Network package at 01f3a1b,
 //! `functions/render`), and so what a pool must be like to be written there:
 //! - One pool per family, a child of the pool the VPC takes its own range
 //!   from, which has to be stated (`20-ipam-planning-pools.yaml.gotmpl:12`,
@@ -19,10 +19,10 @@
 //!   its CIDR has none: a VPC outside the home region is out.
 //! - One CIDR, the whole range of the VPC (`21:29`, `:76`).
 //! - Every subnet the layout has takes its range from the planning pool
-//!   (`007-state-network-subnets.yaml.gotmpl:111-116`). The listed form
+//!   (`007-state-network-subnets.yaml.gotmpl:142-147`). The listed form
 //!   states no pool for its subnets, and is left out here. So planning pools
-//!   are only ever written in the Foundation's networks: a VPC in the layout
-//!   form is one of those (`mod.rs`, "the form decides").
+//!   are only ever written where the network is in the layout form, which is
+//!   mostly the Foundation's networks (`mod.rs`, "Where a VPC is written").
 //! - A public IPv6 pool is given an AWS service and a public IP source
 //!   (`20:95-98`), so it must have both.
 //!

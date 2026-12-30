@@ -380,6 +380,26 @@ fn kinds_used(manifests: &[Manifest]) -> BTreeMap<String, usize> {
     kinds
 }
 
+/// What the files need of a provider beyond what the packages ask for.
+///
+/// One thing so far, from the Network package's README ("spec.vpcEndpoints[]",
+/// at 01f3a1b): its `upbound.yaml` asks for any v2 of provider-aws-ec2. Only a
+/// Network of its own holds endpoints, so the generated files are all there is
+/// to look at.
+fn provider_note(manifests: &[Manifest]) -> Option<String> {
+    let files = manifests
+        .iter()
+        .filter(|manifest| manifest.document["kind"] == "Network")
+        .filter(|manifest| manifest.document["spec"]["vpcEndpoints"].as_array().is_some_and(|endpoints| !endpoints.is_empty()))
+        .count();
+    (files > 0).then(|| {
+        format!(
+            "`provider-aws-ec2` has to be **v2.7.0 or later**: {} VPC endpoints (`spec.vpcEndpoints`). Up to v2.6.0 the provider changes the external name of an endpoint's route table and subnet associations on every reconcile, and once it may manage them deletes and recreates them.",
+            if files == 1 { "1 Network file imports".to_string() } else { format!("{files} Network files import") }
+        )
+    })
+}
+
 /// The section of the README and of the report, under a heading of its own
 /// that the caller writes. `requirements` is `None` for a scan without
 /// `--plan`. Holds no local path and nothing about who scanned.
@@ -392,6 +412,9 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
         );
         for (kind, files) in kinds_used(manifests) {
             let _ = writeln!(md, "- {kind}: {}", count(files, "file", "files"));
+        }
+        if let Some(note) = provider_note(manifests) {
+            let _ = writeln!(md, "\n{note}");
         }
         let _ = writeln!(
             md,
@@ -477,6 +500,9 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
         };
         let checked = provider.checked_with.as_deref().map_or("no version known to the checks".to_string(), |version| format!("`{version}`"));
         let _ = writeln!(md, "- `{}`: {checked}{asked}", provider.package);
+    }
+    if let Some(note) = provider_note(manifests) {
+        let _ = writeln!(md, "\n{note}");
     }
     let _ = writeln!(md, "\nFunctions the packages depend on (each package also brings the function that holds its own templates):\n");
     for function in &requirements.functions {
@@ -710,6 +736,28 @@ mod tests {
         assert!(md.contains("scan again with `--plan --packages-dir <DIR>`"), "{md}");
         // No version of anything is named.
         assert!(!md.contains("v2.11.0") && !md.contains("provider-"), "{md}");
+    }
+
+    #[test]
+    fn vpc_endpoints_ask_for_a_provider_that_leaves_their_associations_alone() {
+        let dir = temp_dir();
+        package(&dir, "network", "Network", "              vpcEndpoints:\n                type: array\n");
+        let packages = Packages::discover(&dir).unwrap();
+        let network = |path: &str, endpoints: Value| manifest(path, xr("Network", json!({ "vpcEndpoints": endpoints })));
+        let without = [network("networks/a.yaml", json!([])), manifest("networks/b.yaml", xr("Network", json!({})))];
+        let one = [network("networks/a.yaml", json!([{ "name": "s3" }])), manifest("networks/b.yaml", xr("Network", json!({})))];
+        let two = [network("networks/a.yaml", json!([{ "name": "s3" }])), network("networks/b.yaml", json!([{ "name": "s3" }]))];
+        for verified in [false, true] {
+            let said = |manifests: &[Manifest]| {
+                let requirements = verified.then(|| of(&packages, None, manifests, &[]));
+                markdown(requirements.as_ref(), manifests)
+            };
+            assert!(!said(&without).contains("v2.7.0"));
+            let wanted = "`provider-aws-ec2` has to be **v2.7.0 or later**: 1 Network file imports VPC endpoints";
+            assert!(said(&one).contains(wanted), "{}", said(&one));
+            assert!(said(&two).contains("2 Network files import VPC endpoints"), "{}", said(&two));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn run_git(dir: &Path, args: &[&str]) {

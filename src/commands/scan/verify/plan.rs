@@ -5,7 +5,7 @@
 use super::compare::{differences_at, Difference, Why, WriteOnly, OPENID_URL_ASSUMED, PROVIDER_TAGS};
 use super::expand::{label, Composed, Expansion};
 use super::identity::{self, identify, needed, rule_of, Identity};
-use super::live::{importers_of, kind_of, Kind, Live};
+use super::live::{importers_of, kind_of, part_of, Kind, Live};
 use super::packages::Packages;
 use super::references::{Rendered, Resolver};
 use super::packages::group_of;
@@ -72,7 +72,9 @@ pub struct ResourcePlan {
     pub differences: Vec<Difference>,
     /// The live resource this would import if the provider could find it:
     /// set for a would-not-find resource whose identifier is a function of
-    /// its fields. That live resource cannot count as proven meanwhile.
+    /// its fields. Or the live resource it would become a part of: set for a
+    /// would-create one that is a line of another (`live::part_of`). That
+    /// live resource cannot count as proven meanwhile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Resource>,
     /// Parameters it sets that no AWS API returns: not compared, listed.
@@ -314,11 +316,15 @@ fn imported(
     };
     match (known.live)(inventory, &external_name, resource) {
         Some(live) => Ok((external_name, live, known)),
-        None => Err(Missing::new(
-            Status::WouldCreate,
-            format!("the scan saw no live {kind} with the id `{external_name}`"),
-            Some(external_name),
-        )),
+        None => Err(Missing {
+            // A route in a table, say: with one more, the table is not as it is.
+            blocks: part_of(inventory, group, kind, &external_name, resource),
+            ..Missing::new(
+                Status::WouldCreate,
+                format!("the scan saw no live {kind} with the id `{external_name}`"),
+                Some(external_name),
+            )
+        }),
     }
 }
 
@@ -943,7 +949,7 @@ impl PlanReport {
 
         // Which live resource each one stands in the way of.
         let mut blocked: BTreeMap<(&str, &str), Vec<&ResourcePlan>> = BTreeMap::new();
-        for resource in self.with_status(Status::WouldNotFind) {
+        for resource in self.xrs.iter().flat_map(|xr| &xr.resources) {
             if let Some(live) = &resource.blocks {
                 blocked.entry((live.kind.as_str(), live.id.as_str())).or_default().push(resource);
             }

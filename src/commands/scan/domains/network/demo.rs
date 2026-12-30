@@ -237,6 +237,34 @@ impl Site {
         id
     }
 
+    /// One more IPv4 range on a VPC.
+    pub fn second_range(&mut self, vpc: &str, association: &str, cidr: &str) {
+        item(&mut self.vpcs, "VpcId", vpc)["CidrBlockAssociationSet"].as_array_mut().unwrap().push(json!({
+            "AssociationId": association,
+            "CidrBlock": cidr,
+            "CidrBlockState": { "State": "associated" },
+        }));
+    }
+
+    /// A VPC endpoint for an AWS service of the region (`s3`), attached to
+    /// nothing, with the fields of `more` put over these.
+    pub fn endpoint(&mut self, vpc: &str, id: &str, service: &str, more: Value) {
+        let mut endpoint = json!({
+            "VpcEndpointId": id,
+            "OwnerId": self.account,
+            "VpcId": vpc,
+            "ServiceName": format!("com.amazonaws.{}.{service}", self.region),
+            "State": "available",
+            "RequesterManaged": false,
+            "RouteTableIds": [],
+            "SubnetIds": [],
+            "Groups": [],
+            "Tags": [],
+        });
+        endpoint.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.endpoints.push(endpoint);
+    }
+
     /// A VPC exactly as the Network layout builds it: per zone a public /24
     /// and a private /20, one public route table, a private one per zone, an
     /// internet gateway, and NAT as asked. Ids are made from `tag`
@@ -644,9 +672,11 @@ fn from_ipam(site: &mut Site, tag: &str, source: &str, attribute: &str) {
 /// management account, two with the same name, one whose name is not
 /// Kubernetes-safe. Outside the layout, so written as
 /// Networks of their own: one with a public subnet in a single zone, one with
-/// two in one zone, one with ranges of its own choosing. Untidy: two VPCs
-/// that do not fit, each for a different reason, and adopted VPCs carrying
-/// pieces the package has no place for.
+/// two in one zone, one with ranges of its own choosing, one whose private
+/// subnets share a route table across zones. In the layout and written as one
+/// all the same: the one with VPC endpoints and a second flow log. Untidy: a
+/// VPC in an account the Foundation does not hold, and a route table nobody
+/// uses.
 ///
 /// What a Network only says when told, each somewhere: tags of every kind
 /// (none at all, AWS's own, the provider's own), public subnets that give no
@@ -741,14 +771,7 @@ pub fn demo(aws: &mut MemoryAws) {
     // rest through a transit gateway, carries a second IPv4 range, and shares
     // its private subnets with Storefront Prod.
     let core = network.layout("0a440001", "core", "10.40.0.0/16", ZONES, NatGateways::None);
-    item(&mut network.vpcs, "VpcId", &core)["CidrBlockAssociationSet"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "AssociationId": "vpc-cidr-assoc-0a440001second",
-            "CidrBlock": "100.64.0.0/16",
-            "CidrBlockState": { "State": "associated" },
-        }));
+    network.second_range(&core, "vpc-cidr-assoc-0a440001second", "100.64.0.0/16");
     network.attachments.push(json!({
         "TransitGatewayAttachmentId": "tgw-attach-0a440001",
         "TransitGatewayId": "tgw-0a440001",
@@ -812,9 +835,11 @@ pub fn demo(aws: &mut MemoryAws) {
     done.push(site);
     done.push(network);
 
-    // Data Prod: tidy and dual-stack, with an S3 gateway endpoint and two flow
-    // logs, one more than a Network holds: one to a log group, made by name,
-    // and one to a delivery stream.
+    // Data Prod: tidy and dual-stack, with VPC endpoints and two flow logs,
+    // neither of which a Foundation network can say. The endpoints: a gateway
+    // one for S3, an interface one for ECR, and one a service made for itself.
+    // The flow logs: one to a log group, made by name, and one to a delivery
+    // stream.
     // One public subnet does not assign addresses from its IPv6 range.
     let mut site = at("777777777777", "us-east-1");
     let vpc = site.layout("0a770001", "data-prod", "10.20.0.0/16", ZONES, NatGateways::Single);
@@ -833,6 +858,24 @@ pub fn demo(aws: &mut MemoryAws) {
     for zone in ZONES {
         site.add_route(&format!("rtb-0a770001pri{zone}"), "DestinationPrefixListId", "pl-63a5400a", "GatewayId", "vpce-0a770001s3");
     }
+    site.endpoint(
+        &vpc,
+        "vpce-0a770001ecr",
+        "ecr.api",
+        json!({
+            "VpcEndpointType": "Interface",
+            "SubnetIds": ["subnet-0a770001prib", "subnet-0a770001pria"],
+            "Groups": [{ "GroupId": "sg-0a770001ecr", "GroupName": "endpoints" }],
+            "PrivateDnsEnabled": true,
+            "Tags": name_tag("data-prod-ecr"),
+        }),
+    );
+    site.endpoint(
+        &vpc,
+        "vpce-0a770001db",
+        "rds",
+        json!({ "VpcEndpointType": "Interface", "SubnetIds": ["subnet-0a770001pric"], "RequesterManaged": true }),
+    );
     site.flow_logs.push(json!({
         "FlowLogId": "fl-0a770001",
         "ResourceId": vpc,
@@ -885,9 +928,10 @@ pub fn demo(aws: &mut MemoryAws) {
     from_ipam(&mut site, CHECKOUT, "none", "private");
     done.push(site);
 
-    // Dev: a second public subnet in one zone, which only a subnets list can
-    // say; and in Europe, private subnets that all share one route table,
-    // which nothing can.
+    // Dev: a second public subnet in one zone, and in Europe, private subnets
+    // of two zones that share one route table, and one with a table of its own
+    // that leads to a peered VPC and nowhere else: only a subnets list can say
+    // these.
     let mut site = at("999999999999", "us-east-1");
     let vpc = site.layout("0a990001", "dev", "10.90.0.0/16", ZONES, NatGateways::Single);
     site.subnet(&vpc, "subnet-0a990001dmz", "dev-dmz", "a", "10.90.200.0/24", true, "rtb-0a990001pub");
@@ -907,6 +951,9 @@ pub fn demo(aws: &mut MemoryAws) {
     site.layout("0e990001", "dev-eu", "10.91.0.0/16", &["a", "b"], NatGateways::Single);
     site.associate("subnet-0e990001prib", "rtb-0e990001pria");
     site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e990001prib");
+    site.route_table("vpc-0e990001", "rtb-0e990001db", "dev-eu-db", "10.91.0.0/16");
+    site.add_route("rtb-0e990001db", "DestinationCidrBlock", "10.90.0.0/16", "VpcPeeringConnectionId", "pcx-0e990001");
+    site.subnet("vpc-0e990001", "subnet-0e990001prix", "dev-eu-db", "a", "10.91.200.0/24", false, "rtb-0e990001db");
     done.push(site);
 
     // Sandbox: only a default VPC.

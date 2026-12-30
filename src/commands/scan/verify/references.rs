@@ -131,6 +131,14 @@ pub const TABLE: &[Reference] = &[
     Reference { service: "ec2", kind: "TransitGatewayVPCAttachment", reference: "transitgatewayid", field: "transitgatewayid", to_group: "ec2.aws.m.upbound.io", to_kind: "TransitGateway", extract: Extract::ExternalName, line: 6001 },
     Reference { service: "ec2", kind: "TransitGatewayVPCAttachment", reference: "vpcid", field: "vpcid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPC", extract: Extract::ExternalName, line: 6021 },
     Reference { service: "ec2", kind: "VPC", reference: "ipv4ipampoolid", field: "ipv4ipampoolid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCIpamPool", extract: Extract::Observed("id"), line: 6165 },
+    Reference { service: "ec2", kind: "VPCEndpoint", reference: "vpcid", field: "vpcid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPC", extract: Extract::ExternalName, line: 6391 },
+    Reference { service: "ec2", kind: "VPCEndpointRouteTableAssociation", reference: "routetableid", field: "routetableid", to_group: "ec2.aws.m.upbound.io", to_kind: "RouteTable", extract: Extract::Observed("id"), line: 6669 },
+    Reference { service: "ec2", kind: "VPCEndpointRouteTableAssociation", reference: "vpcendpointid", field: "vpcendpointid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCEndpoint", extract: Extract::Observed("id"), line: 6689 },
+    Reference { service: "ec2", kind: "VPCEndpointSecurityGroupAssociation", reference: "securitygroupid", field: "securitygroupid", to_group: "ec2.aws.m.upbound.io", to_kind: "SecurityGroup", extract: Extract::ExternalName, line: 6761 },
+    Reference { service: "ec2", kind: "VPCEndpointSecurityGroupAssociation", reference: "vpcendpointid", field: "vpcendpointid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCEndpoint", extract: Extract::Observed("id"), line: 6781 },
+    Reference { service: "ec2", kind: "VPCEndpointSubnetAssociation", reference: "subnetid", field: "subnetid", to_group: "ec2.aws.m.upbound.io", to_kind: "Subnet", extract: Extract::ExternalName, line: 6997 },
+    Reference { service: "ec2", kind: "VPCEndpointSubnetAssociation", reference: "vpcendpointid", field: "vpcendpointid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCEndpoint", extract: Extract::Observed("id"), line: 7017 },
+    Reference { service: "ec2", kind: "VPCIPv4CidrBlockAssociation", reference: "vpcid", field: "vpcid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPC", extract: Extract::ExternalName, line: 7089 },
     Reference { service: "ec2", kind: "VPCIpamPool", reference: "ipamscopeid", field: "ipamscopeid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCIpamScope", extract: Extract::ExternalName, line: 7233 },
     Reference { service: "ec2", kind: "VPCIpamPool", reference: "sourceipampoolid", field: "sourceipampoolid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPCIpamPool", extract: Extract::Observed("id"), line: 7253 },
     Reference { service: "ec2", kind: "VPCIpamPool", reference: "resourceid", field: "resourceid", to_group: "ec2.aws.m.upbound.io", to_kind: "VPC", extract: Extract::Observed("id"), line: 7274 },
@@ -453,7 +461,7 @@ struct From<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::scan::verify::testing::demo_organization;
+    use crate::commands::scan::verify::testing::{demo, demo_organization};
     use serde_json::json;
 
     const EC2: &str = "ec2.aws.m.upbound.io/v1beta1";
@@ -505,6 +513,30 @@ mod tests {
         );
         // Which makes the route's own identifier derivable.
         assert_eq!(identify(&resolved.resource), Identity::Found("rtb-1_0.0.0.0/0".to_string()));
+    }
+
+    #[test]
+    fn what_a_vpc_endpoint_is_attached_to_is_known_by_two_references() {
+        // The provider copies the observed ids of the two, so both have to be live.
+        let scan = demo();
+        let region = json!({ "region": "us-east-1" });
+        let pool = [
+            managed(EC2, "VPCEndpoint", "s3", Some("vpce-0a770001s3"), region.clone()),
+            managed(EC2, "RouteTable", "private", Some("rtb-0a770001pria"), region.clone()),
+            managed(EC2, "Subnet", "a", Some("subnet-0a770001pria"), region),
+        ];
+        for (kind, field, target, external_name) in [
+            ("VPCEndpointRouteTableAssociation", "routeTableId", "private", "vpce-0a770001s3/rtb-0a770001pria"),
+            ("VPCEndpointSubnetAssociation", "subnetId", "a", "vpce-0a770001s3/subnet-0a770001pria"),
+        ] {
+            let mut fields = json!({ "vpcEndpointIdRef": { "name": "s3" } });
+            fields[format!("{field}Ref")] = json!({ "name": target });
+            let rendered: Vec<Rendered> = pool.iter().map(|resource| Rendered { owner: "Network/core", resource }).collect();
+            let association = managed(EC2, kind, "s3.a", None, fields);
+            let resolved = Resolver { inventory: &scan.inventory, pool: &rendered }.resolve(&association, "Network/core");
+            assert_eq!(resolved.unresolved, BTreeMap::new(), "{kind}");
+            assert_eq!(identify(&resolved.resource), Identity::Found(external_name.to_string()), "{kind}");
+        }
     }
 
     #[test]

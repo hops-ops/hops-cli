@@ -2,17 +2,18 @@
 //!
 //! The package has two forms. The *layout* form (`subnetLayout`) computes the
 //! subnets. The *listed* form (an explicit `subnets` list) takes each subnet
-//! as written. A VPC is tried against the layout first, and the form it gets
-//! decides where it is written (`mod.rs`).
+//! as written. A VPC is tried against the layout first.
 //!
 //! The rules are read from the Network package as it is on its branch
-//! `feat/scan-import-network` (`xrs/aws/network`, head 9f0997b, on the
+//! `feat/scan-import-network-shapes` (`xrs/aws/network`, head 01f3a1b, on the
 //! released `origin/main` 83f4e72; `functions/render`, the file each rule
 //! comes from is named with it), and what a Foundation network can say from
 //! the Foundation package on `feat/scan-import-all` (head 682c812). What the
 //! released Network
 //! package renders differently is marked "branch only": a manifest that uses
-//! it plans changes, or imports nothing, under the released package.
+//! it plans changes, or imports nothing, under the released package. Rules 15
+//! to 17 and L3 are branch only as a whole, and need that branch at 01f3a1b:
+//! its earlier head (9f0997b) knows none of them.
 //!
 //! Next to each external name the branch has a `forProvider` pass-through
 //! (branch only): each key in it is rendered after the template's own and
@@ -80,15 +81,19 @@
 //! 9. One private route table per zone that has a private subnet, each
 //!    private subnet associated with its zone's table explicitly (008, 80).
 //! 10. With an IPv6 range of any kind on the VPC and private subnets: one
-//!     egress-only internet gateway, and `::/0` to it in every private route
-//!     table. Without: none (008, 61).
+//!     egress-only internet gateway, always, and `::/0` to it in every private
+//!     route table. Without: none (008, 61).
 //! 11. NAT only with both tiers. It is off, or `SingleAz` (one public NAT
 //!     gateway with one elastic IP in a public subnet, every private route
 //!     table sending `0.0.0.0/0` to it; it sits in the first zone unless
 //!     `nat.singleAzSuffix` names another, and `nat.additionalAzSuffixes`
-//!     adds gateways in other zones that no route table uses), or
+//!     adds gateways in other zones that no default route uses), or
 //!     `HighlyAvailable` (one per zone, each private route table using its
-//!     own zone's gateway) (008, 70). Every NAT gateway is rendered with an
+//!     own zone's gateway) (008, 70). So at most one NAT gateway per zone can
+//!     be said, and which one a table uses is free: a table that does not use
+//!     the one it would get by default states its own route (rule 15). The scan
+//!     takes the strategy that gets the most tables right. Every NAT gateway
+//!     is rendered with an
 //!     elastic IP and `connectivityType: public`, every elastic IP with
 //!     `domain: vpc`; the scan states both from live (`nat.forProvider`,
 //!     `nat.eipForProvider`), and a private NAT gateway, which has no
@@ -96,7 +101,8 @@
 //! 12. External names exist for the VPC, each subnet (`public-a`), each route
 //!     table (`public`, `private-a`), each association (`public-a`), the two
 //!     gateways, each NAT gateway and elastic IP by zone letter, the transit
-//!     gateway attachment and the flow log. There are none for routes.
+//!     gateway attachment and the flow log. There are none for the default
+//!     routes (8, 10, 11); the provider finds those by table and destination.
 //! 13. With `transitGateway.enabled` and `config.tgwId`, one attachment of
 //!     the VPC to that transit gateway, in every private subnet unless
 //!     `transitGateway.forProvider.subnetIdRefs` names the subnet resources
@@ -104,27 +110,56 @@
 //!     observed ready (008, 90). A second attachment of the VPC has no place.
 //! 14. With `flowLogs.enabled` and `config.logDestinationArn`, one flow log
 //!     of the whole VPC, to CloudWatch Logs (`config.destination:
-//!     cloudwatch`, with `config.iamRoleArn` when given) or to S3 (`s3`),
-//!     recording `config.trafficType` (008, 91). The rest is said in its
-//!     `forProvider`: a delivery stream (`logDestinationType:
-//!     kinesis-data-firehose`; `config.destination` has no word for it and is
-//!     left out), the role of a flow log that is not to CloudWatch Logs, the
+//!     cloudwatch`), to S3 (`s3`) or to a delivery stream
+//!     (`kinesis-data-firehose`; branch only), recording `config.trafficType`,
+//!     with the role `config.iamRoleArn` unless it goes to S3; and one more
+//!     for each item of `additionalFlowLogs`, which has a name and no
+//!     `enabled` (branch only) (008, 91). The rest is said in its
+//!     `forProvider`: the role of a flow log to S3, that the first one goes to
+//!     a delivery stream ([`flow_log_config`]), the
 //!     role of another account it delivers to (`deliverCrossAccountRole`), and
 //!     `maxAggregationInterval`. That last one always, when it was read:
 //!     unstated, the provider takes 600 seconds (`vpc_flow_log.go`, a schema
 //!     default on a field that forces a new resource) and would replace a flow
-//!     log that has 60. A second flow log of the VPC and one of a subnet have
-//!     no place.
+//!     log that has 60. A flow log of a subnet has no place.
+//! 15. Routes next to the default ones: `routeTables.routes.<table key>`, each
+//!     with its destination, the id of its target as EC2 reports it and its
+//!     external name, `<route table id>_<destination>`. One for `0.0.0.0/0` or
+//!     `::/0` replaces the table's default route for it. A table that has no
+//!     default route where the package would add one says
+//!     `routeTables.defaultRoutes.<table key>: false`, which leaves out both,
+//!     and then the one it does have is stated like any other (008, 81). The
+//!     kinds of target there are words for are [`ROUTE_TARGETS`]; a route to
+//!     an instance by its id alone is not among them. What AWS puts
+//!     into a table and takes out again is not stated: `local` routes, the
+//!     prefix list route of a gateway endpoint, and propagated routes.
+//! 16. Each item of `vpc.secondaryCidrs` is one more IPv4 range on the VPC,
+//!     found by the id of its association (006, 11). The layout computes
+//!     every subnet from the primary range, so a VPC with a subnet in another
+//!     one has its subnets listed.
+//! 17. Each item of `vpcEndpoints` is one VPC endpoint, and one association
+//!     each for its route tables (gateway endpoints, by table key), subnets
+//!     (the other types, by subnet name, or `<tier>-<zone>` in the layout
+//!     form) and security groups (interface endpoints, by id). The package
+//!     names the associations after the ids of the two ends, so every end must
+//!     be a resource of this network, and the types are gateway, interface and
+//!     gateway load balancer (008, 92).
 //!
 //! A VPC fits the layout when its subnets fill exactly those slots. NAT
 //! gateways that do not match rule 11 do not stop the VPC from fitting: the
-//! network is written with NAT off, which renders none, and the gateways are
-//! reported one by one.
+//! network is written with NAT off, which renders none, the gateways are
+//! reported one by one, and the routes to them are stated.
+//!
+//! What a Foundation network can say of these: all of it but
+//! `additionalFlowLogs` and `vpcEndpoints`. Its XRD has neither
+//! (`apis/foundations/definition.yaml`, `spec.networks[]`), and it passes the
+//! blocks it knows down one by one (`500-networks.yaml.gotmpl`). A VPC that
+//! needs one of the two is a Network of its own, in whichever form.
 //!
 //! What the listed form renders instead. It is chosen by a written-out
 //! `vpc.cidr` together with a non-empty `subnets` list; `ipam.ipv4` always
 //! means the layout (005). Rules 1, 3, 5, 6 (the VPC's own range), 7 to 10
-//! and 12 to 14 hold as they are, and:
+//! and 12 to 17 hold as they are, and:
 //!
 //! - L1. One subnet per item, with the IPv4 range, zone and tier (`public`)
 //!   the item gives; an item without a range renders nothing. Zones need not
@@ -140,6 +175,16 @@
 //!   VPC's range is from a private pool and under `amazonProvidedCidr`
 //!   otherwise (Amazon-provided, or a public pool, which the layout treats
 //!   alike), and always says whether the subnet assigns.
+//! - L3. A subnet names its route table with `routeTable: <key>`: the table is
+//!   then `<tier>-<key>`. Without it a public subnet uses `public` and a
+//!   private one `private-<its zone>` (rules 8 and 9), so any subnets can
+//!   share a table and any can have one of their own. The scan calls a table
+//!   after the first subnet listed that uses it (`private-a`; `private-a-2`
+//!   for a table only the second private subnet of zone a uses; `public` for
+//!   the first public table), and writes `routeTable` only where the subnet
+//!   would get another table without it. Every key thus starts with the
+//!   letter of the zone of its first subnet, which is the zone whose NAT
+//!   gateway a private table uses with `HighlyAvailable` (008).
 //! - L6. NAT as in rule 11. Gateways go in public subnets, so
 //!   `HighlyAvailable` is one per zone that has a public subnet; the private
 //!   route table of a zone without one then gets no NAT route. A zone's
@@ -150,9 +195,7 @@
 //!   Branch only: the subnet's name is looked up before that key, so a
 //!   second subnet of a tier in one zone can import its own association. The
 //!   scan writes `<tier>-<zone>` for the first subnet of a tier in a zone and
-//!   the subnet's name for any further one. All private subnets of a zone
-//!   share the zone's one route table (rule 9), and all public subnets the
-//!   public one (80).
+//!   the subnet's name for any further one (80).
 //! - L8. The item's name is used bare for the subnet resource and its `Name`
 //!   tag, with no network name in front (007, 50). The scan writes
 //!   `<network>-<tier>-<zone>`, which is what the layout would call it, and
@@ -165,15 +208,14 @@
 //! IPv6 range and the provider does not read either back, so a stated range
 //! describes the live VPC or subnet exactly; the pool keeps its allocation.
 //!
-//! What neither form can say stays a misfit: private subnets of one zone on
-//! separate route tables or of several zones on one (rule 9), more than one
-//! public route table (rule 8), a default route the package renders missing
-//! from a live table (rules 8 and 10; routes have no external name and no
-//! pass-through, so the package would add it), and a subnet with more than
-//! one IPv6 range or without an IPv4 one.
+//! What neither form can say stays a misfit: a VPC with an IPv6 range and
+//! private subnets but no egress-only gateway (rule 10: the package would
+//! make one), a subnet without a route table association of its own (rules 8
+//! and 9: it would make one), and a subnet with more than one IPv6 range or
+//! without an IPv4 one.
 
 use super::pools::{Holder, Pools, Source};
-use super::{FlowLog, Gateway, NatGateway, RegionScan, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
+use super::{Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
@@ -183,6 +225,11 @@ const ANY_IPV6: &str = "::/0";
 /// What `describe-vpcs` gives as the `Ipv6Pool` of a range from an IPAM pool,
 /// whichever pool that is.
 const IPAM_MANAGED: &str = "IPAM Managed";
+
+/// How the ids of the route targets a Network has a field for start (rule 15,
+/// `81-routes.yaml.gotmpl`). A Cloud WAN core network and an ODB network are
+/// named by ARN.
+const ROUTE_TARGETS: &[&str] = &["tgw-", "pcx-", "vpce-", "eni-", "nat-", "igw-", "vgw-", "eigw-", "lgw-", "cagw-"];
 
 /// A VPC with the pieces that belong to it.
 pub struct Bundle<'a> {
@@ -198,6 +245,8 @@ pub struct Bundle<'a> {
     pub attachments: Vec<&'a TransitGatewayAttachment>,
     /// The flow logs of the VPC itself (not of a subnet in it), by id.
     pub flow_logs: Vec<&'a FlowLog>,
+    /// Its VPC endpoints, by id.
+    pub endpoints: Vec<&'a Endpoint>,
 }
 
 impl<'a> Bundle<'a> {
@@ -214,6 +263,8 @@ impl<'a> Bundle<'a> {
         let mut flow_logs: Vec<&FlowLog> =
             scan.flow_logs.iter().filter(|flow_log| flow_log.resource_id == vpc.id).collect();
         flow_logs.sort_by_key(|flow_log| &flow_log.id);
+        let mut endpoints: Vec<&Endpoint> = scan.endpoints.iter().filter(|endpoint| endpoint.vpc_id == vpc.id).collect();
+        endpoints.sort_by_key(|endpoint| &endpoint.id);
         Self {
             account: &scan.account,
             vpc,
@@ -224,6 +275,7 @@ impl<'a> Bundle<'a> {
             nats: scan.nat_gateways.iter().filter(|nat| nat.vpc_id == vpc.id).collect(),
             attachments,
             flow_logs,
+            endpoints,
         }
     }
 }
@@ -300,6 +352,9 @@ pub enum Form {
 /// How a live VPC fills a Network.
 pub struct Plan<'a> {
     pub form: Form,
+    /// Whether this is written as a Network of its own rather than among the
+    /// Foundation's networks (`mod.rs`, "Where a VPC is written").
+    pub own: bool,
     /// Letters of every zone that holds a subnet, sorted.
     pub zones: Vec<String>,
     /// Zone letter -> the tier's subnet in that zone; where the listed form
@@ -319,13 +374,6 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// Whether this is written as a Network of its own rather than among the
-    /// Foundation's networks: the form decides, and nothing else (`mod.rs`,
-    /// "Where a VPC is written").
-    pub fn own(&self) -> bool {
-        matches!(self.form, Form::Listed)
-    }
-
     /// Every subnet in the order a list holds them, with its tier (`public`,
     /// `private`), zone letter and key: `<tier>-<zone>`, and
     /// `<tier>-<zone>-<n>` from 2 up for a further subnet of a tier in a zone.
@@ -343,45 +391,153 @@ impl<'a> Plan<'a> {
         slots
     }
 
-    /// Every route table under its external-name key (`public`, `private-a`).
+    /// Every route table a subnet uses, once, under its key in `routeTables`
+    /// (L3): `public`, `private-a`, or the key of the first subnet that uses it.
     pub fn tables(&self) -> Vec<(String, &'a RouteTable)> {
-        let public = self.public.values().next().map(|slot| ("public".to_string(), slot.table));
-        let private = self
-            .private
-            .iter()
-            .map(|(zone, slot)| (format!("private-{zone}"), slot.table));
-        public.into_iter().chain(private).collect()
+        let mut tables: Vec<(String, &'a RouteTable)> = Vec::new();
+        for (tier, _, key, slot) in self.slots() {
+            if tables.iter().any(|(_, table)| table.id == slot.table.id) {
+                continue;
+            }
+            let first_public = tier == "public" && tables.is_empty();
+            tables.push((if first_public { "public".to_string() } else { key }, slot.table));
+        }
+        tables
     }
 
     pub fn table_key(&self, id: &str) -> Option<String> {
         self.tables().into_iter().find(|(_, table)| table.id == id).map(|(key, _)| key)
     }
 
-    /// The routes the package renders into a route table: (destination, target).
-    pub fn routes(&self, table_key: &str) -> Vec<(String, String)> {
+    /// The `routeTable` a listed subnet has to state (L3): its table's key
+    /// without the tier. `None` when it gets that table without saying so.
+    pub fn stated_table(&self, tier: &str, zone: &str, slot: &Slot) -> Option<String> {
+        let key = self.table_key(&slot.table.id)?;
+        let unstated = if tier == "public" { tier.to_string() } else { format!("{tier}-{zone}") };
+        if key == unstated {
+            return None;
+        }
+        key.split_once('-').map(|(_, key)| key.to_string())
+    }
+
+    /// The routes the package renders into a route table by itself:
+    /// (destination, target).
+    fn default_routes(&self, table_key: &str) -> Vec<(&'static str, &'a str)> {
         let mut routes = Vec::new();
         match table_key.strip_prefix("private-") {
             None => {
                 if let Some(igw) = self.igw {
-                    routes.push((ANY_IPV4.to_string(), igw.id.clone()));
+                    routes.push((ANY_IPV4, igw.id.as_str()));
                     if !matches!(self.ipv6, Ipv6::None) {
-                        routes.push((ANY_IPV6.to_string(), igw.id.clone()));
+                        routes.push((ANY_IPV6, igw.id.as_str()));
                     }
                 }
             }
-            Some(zone) => {
+            Some(key) => {
                 if let Nat::Placed { single, by_zone, .. } = &self.nat {
-                    if let Some(nat) = by_zone.get(single.as_deref().unwrap_or(zone)) {
-                        routes.push((ANY_IPV4.to_string(), nat.id.clone()));
-                    }
+                    // The key starts with the letter of the table's zone (L3).
+                    let zone = single.as_deref().or(key.split('-').next()).unwrap_or_default();
+                    routes.extend(by_zone.get(zone).map(|nat| (ANY_IPV4, nat.id.as_str())));
                 }
-                if let Some(eigw) = self.eigw {
-                    routes.push((ANY_IPV6.to_string(), eigw.id.clone()));
-                }
+                routes.extend(self.eigw.map(|eigw| (ANY_IPV6, eigw.id.as_str())));
             }
         }
         routes
     }
+
+    /// Rule 15: what the network says of the routes of one of its tables.
+    pub fn routes(&self, table_key: &str, table: &'a RouteTable, endpoints: &[&Endpoint]) -> Routes<'a> {
+        let mut routes = Routes::default();
+        for route in &table.routes {
+            // A gateway endpoint adds and removes its own routes, to a prefix
+            // list. The only endpoint one can route to by hand is that of a
+            // gateway load balancer.
+            let by_endpoint = route.target.starts_with("vpce-")
+                && route.destination.starts_with("pl-")
+                && !endpoints.iter().any(|endpoint| endpoint.id == route.target && endpoint.kind == "GatewayLoadBalancer");
+            if route.target == "local" || by_endpoint {
+                continue;
+            }
+            match unstatable(route) {
+                None => routes.stated.push(route),
+                Some(why) => routes.left_out.push((route, why)),
+            }
+        }
+        let defaults = self.default_routes(table_key);
+        routes.no_defaults = defaults
+            .iter()
+            .any(|(destination, _)| !routes.stated.iter().any(|route| route.destination == *destination));
+        if !routes.no_defaults {
+            routes.stated.retain(|route| !defaults.contains(&(route.destination.as_str(), route.target.as_str())));
+        }
+        routes
+    }
+
+    /// Rule 17: why this network cannot hold a VPC endpoint, if it cannot.
+    /// Phrased to follow nothing: the reason stands alone.
+    pub fn refuses(&self, endpoint: &Endpoint) -> Option<String> {
+        let what = format!("this VPC endpoint for {}", endpoint.service);
+        let gateway = match endpoint.kind.as_str() {
+            "Gateway" => true,
+            "Interface" | "GatewayLoadBalancer" => false,
+            "" => return Some(format!("the scan got no type for {what}, and what a Network says of an endpoint depends on it")),
+            other => {
+                return Some(format!(
+                    "{what} is of type {other}; a Network has gateway, interface and gateway load balancer endpoints (92-vpc-endpoints)"
+                ));
+            }
+        };
+        if endpoint.service.is_empty() {
+            return Some("the scan got no service name for this VPC endpoint, and a Network states it".to_string());
+        }
+        if !endpoint.state.eq_ignore_ascii_case("available") {
+            return Some(format!("{what} is in state \"{}\", not available", endpoint.state));
+        }
+        let elsewhere = if gateway {
+            endpoint.route_table_ids.iter().find(|id| self.table_key(id).is_none()).map(|id| {
+                format!("is associated with route table {id}, which no subnet uses and the Network therefore does not have")
+            })
+        } else {
+            let known = |id: &String| self.slots().iter().any(|(.., slot)| slot.subnet.id == *id);
+            endpoint
+                .subnet_ids
+                .iter()
+                .find(|id| !known(id))
+                .map(|id| format!("is in subnet {id}, which the scan does not know as a subnet of this VPC"))
+        };
+        elsewhere.map(|elsewhere| {
+            format!("{what} {elsewhere}; a Network names what an endpoint is attached to among its own resources (92-vpc-endpoints)")
+        })
+    }
+}
+
+/// What a network says of the routes of one route table (rule 15).
+#[derive(Default)]
+pub struct Routes<'a> {
+    /// The table lacks a default route the package would render:
+    /// `routeTables.defaultRoutes.<table key>: false`.
+    pub no_defaults: bool,
+    /// `routeTables.routes.<table key>`: every route the package does not
+    /// render by itself.
+    pub stated: Vec<&'a Route>,
+    /// The routes a network cannot say, each with the reason, phrased to
+    /// follow a semicolon.
+    pub left_out: Vec<(&'a Route, &'static str)>,
+}
+
+fn unstatable(route: &Route) -> Option<&'static str> {
+    // `RouteOrigin` of the EC2 API: by a virtual private gateway, and by a
+    // VPC route server.
+    if ["EnableVgwRoutePropagation", "Advertisement"].contains(&route.origin.as_str()) {
+        return Some("AWS propagates it into the table and takes it out again, and a Network states only the routes somebody made");
+    }
+    let by_id = ROUTE_TARGETS.iter().any(|prefix| route.target.starts_with(prefix));
+    let by_arn = route.target.starts_with("arn:")
+        && [":networkmanager:", ":odb:"].iter().any(|service| route.target.contains(service));
+    if !by_id && !by_arn {
+        return Some("a Network's route has no field for a target of that kind (81-routes)");
+    }
+    route.destination.is_empty().then_some("the scan got no destination for it")
 }
 
 fn target<'t>(table: &'t RouteTable, destination: &str) -> Option<&'t str> {
@@ -438,8 +594,9 @@ type Slots<'a> = BTreeMap<String, Slot<'a>>;
 
 /// Decides whether the VPC fits, and in which form. `Err` is the reason,
 /// written for its owner and phrased to follow the VPC's id ("vpc-1 has ...").
-pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<Plan<'a>, String> {
+pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Result<Plan<'a>, String> {
     let vpc = bundle.vpc;
+    let region = scan.region.as_str();
 
     // Rule 1: both DNS settings are written as they are, so both must be known.
     if vpc.dns_support.is_none() || vpc.dns_hostnames.is_none() {
@@ -455,7 +612,7 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         None => Ipv4::Stated,
     };
 
-    // Rule 6, L3.
+    // Rule 6.
     let names_its_pool = "a Network names the pool it takes its range from";
     let ipv6 = match vpc.ipv6.as_slice() {
         [] => Ipv6::None,
@@ -501,7 +658,6 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
             return Err(format!("has {} IPv6 ranges; a Network holds one", blocks.len()));
         }
     };
-    let dual_stack = !matches!(ipv6, Ipv6::None);
 
     // Rules 3, 8, 9: put every subnet in a slot. A subnet is public when its
     // route table sends 0.0.0.0/0 to an internet gateway.
@@ -558,100 +714,34 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
     let public: Slots<'a> = first("public", public);
     let private: Slots<'a> = first("private", private);
 
-    // Rule 8, L4.
-    let public_table = public.values().next().map(|slot| slot.table);
-    let public_tables: Vec<&str> = {
-        let mut ids: Vec<&str> = of_tier("public", &public, &more).map(|slot| slot.table.id.as_str()).collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    };
-    if public_tables.len() > 1 {
-        return Err(format!(
-            "its public subnets use {} route tables ({}); a Network holds one public route table for all of them",
-            public_tables.len(),
-            public_tables.join(", ")
-        ));
-    }
-    // Rule 9, L5.
-    let mut private_tables: BTreeMap<&str, &str> = BTreeMap::new();
-    for (zone, slot) in &private {
-        if let Some(other) = private_tables.insert(slot.table.id.as_str(), zone.as_str()) {
-            return Err(format!(
-                "the private subnets in {region}{other} and {region}{zone} share route table {}; a Network holds one private route table per zone",
+    // Rules 7 and 8. A public table routes to an internet gateway by definition.
+    let mut igw = None;
+    if let Some(slot) = public.values().next() {
+        let id = target(slot.table, ANY_IPV4).unwrap_or_default();
+        igw = Some(bundle.igws.iter().copied().find(|igw| igw.id == id).ok_or_else(|| {
+            format!(
+                "its public route table {} routes to internet gateway {id}, which is not attached to this VPC",
                 slot.table.id
-            ));
-        }
+            )
+        })?);
     }
 
-    for (_, zone, slot) in more.iter().filter(|(tier, _, _)| *tier == "private") {
-        let table = private[zone].table;
-        if slot.table.id != table.id {
-            return Err(format!(
-                "the private subnets in {region}{zone} use different route tables ({} and {}); a Network holds one private route table per zone, used by every private subnet there",
-                table.id, slot.table.id
-            ));
-        }
-    }
-
-    // Rules 7 and 8, L4. A public table routes to an internet gateway by definition.
-    let igw = match public_table {
-        None => None,
-        Some(table) => {
-            let id = target(table, ANY_IPV4).unwrap_or_default();
-            let igw = bundle.igws.iter().copied().find(|igw| igw.id == id).ok_or_else(|| {
-                format!(
-                    "its public route table {} routes to internet gateway {id}, which is not attached to this VPC",
-                    table.id
-                )
-            })?;
-            if dual_stack && target(table, ANY_IPV6) != Some(id) {
-                return Err(format!(
-                    "has an IPv6 range, but its public route table {} does not send ::/0 to the internet gateway; a Network always adds that route",
-                    table.id
-                ));
-            }
-            Some(igw)
-        }
-    };
-
-    // Rule 10, L5.
+    // Rule 10: the one the private route tables use, else the one there is.
     let mut eigw = None;
-    if dual_stack {
-        for (zone, slot) in &private {
-            let found = target(slot.table, ANY_IPV6)
-                .and_then(|id| bundle.eigws.iter().copied().find(|eigw| eigw.id == id));
-            match (found, eigw) {
-                (Some(found), None) => eigw = Some(found),
-                (Some(found), Some(first)) if found.id == first.id => {}
-                (Some(_), Some(_)) => {
-                    return Err("its private route tables use more than one egress-only internet gateway; a Network has one".to_string());
-                }
-                (None, _) => {
-                    return Err(format!(
-                        "has an IPv6 range, but the private route table in {region}{zone} ({}) does not send ::/0 to an egress-only internet gateway of this VPC; a Network always adds that route",
-                        slot.table.id
-                    ));
-                }
-            }
+    if !matches!(ipv6, Ipv6::None) && !private.is_empty() {
+        let used = of_tier("private", &private, &more)
+            .filter_map(|slot| target(slot.table, ANY_IPV6))
+            .find_map(|id| bundle.eigws.iter().copied().find(|eigw| eigw.id == id));
+        eigw = used.or_else(|| bundle.eigws.iter().copied().min_by_key(|eigw| &eigw.id));
+        if eigw.is_none() {
+            return Err("has an IPv6 range and private subnets, but no egress-only internet gateway; a Network always makes one for them (008-state-network-routing)".to_string());
         }
     }
-
-    let form = match layout_form(region, bundle, pools, &public, &private, &more, &ipv6) {
-        Ok(form) => form,
-        Err(layout) => match listed_form(&public, &private, &more) {
-            Ok(()) => Form::Listed,
-            Err(listed) => {
-                return Err(format!(
-                    "{layout}. A Network with an explicit subnets list cannot hold this VPC either: {listed}"
-                ));
-            }
-        },
-    };
 
     let zones: BTreeSet<&String> = public.keys().chain(private.keys()).collect();
     let mut plan = Plan {
-        form,
+        form: Form::Listed,
+        own: true,
         zones: zones.into_iter().cloned().collect(),
         public,
         private,
@@ -662,6 +752,18 @@ pub fn classify<'a>(region: &str, bundle: &Bundle<'a>, pools: &Pools) -> Result<
         eigw,
         nat: Nat::Off,
     };
+    match layout_form(region, bundle, pools, &plan) {
+        Ok(form) => {
+            plan.form = form;
+            // A Foundation network passes neither of these two on.
+            let flow_logs = bundle.flow_logs.iter().filter(|flow_log| flow_log_config(scan, flow_log, false).is_ok()).count();
+            let endpoints = |endpoint: &&Endpoint| !endpoint.requester_managed && plan.refuses(endpoint).is_none();
+            plan.own = flow_logs > 1 || bundle.endpoints.iter().any(endpoints);
+        }
+        Err(layout) => listed_form(&plan).map_err(|listed| {
+            format!("{layout}. A Network with an explicit subnets list cannot hold this VPC either: {listed}")
+        })?,
+    }
     plan.nat = place_nat(region, &plan, &bundle.nats);
     Ok(plan)
 }
@@ -677,16 +779,9 @@ fn of_tier<'s, 'a>(
 }
 
 /// Rules 2, 4 and 6: do the subnets sit where the layout form puts them?
-fn layout_form(
-    region: &str,
-    bundle: &Bundle,
-    pools: &Pools,
-    public: &Slots,
-    private: &Slots,
-    more: &[(&'static str, String, Slot)],
-    ipv6: &Ipv6,
-) -> Result<Form, String> {
+fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Result<Form, String> {
     let vpc = bundle.vpc;
+    let Plan { public, private, more, ipv6, .. } = plan;
 
     // Rule 2. A tier with no subnet at all is one the layout leaves out.
     if let Some((tier, zone, _)) = more.first() {
@@ -702,6 +797,16 @@ fn layout_form(
                 ));
             }
         }
+    }
+    // Rules 8 and 9: only a listed subnet can name its route table.
+    if let Some((tier, zone, _, slot)) =
+        plan.slots().into_iter().find(|(tier, zone, _, slot)| plan.stated_table(tier, zone, slot).is_some())
+    {
+        return Err(format!(
+            "its {tier} subnet in {region}{zone} uses route table {}, and the Network layout has {}",
+            slot.table.id,
+            if tier == "public" { "one route table for all public subnets" } else { "a route table of its own for the private subnet of each zone" }
+        ));
     }
     let zones: Vec<&String> = if public.is_empty() { private.keys().collect() } else { public.keys().collect() };
 
@@ -835,9 +940,9 @@ fn layout_form(
 /// L1 and L2: can an explicit `subnets` list say each subnet as it is? What
 /// the list does not constrain (zones, tiers, ranges) needs no check, and the
 /// rest of the listed form is what `classify` checks for both forms.
-fn listed_form(public: &Slots, private: &Slots, more: &[(&'static str, String, Slot)]) -> Result<(), String> {
-    for (tier, firsts) in [("public", public), ("private", private)] {
-        for subnet in of_tier(tier, firsts, more).map(|slot| slot.subnet) {
+fn listed_form(plan: &Plan) -> Result<(), String> {
+    for (tier, firsts) in [("public", &plan.public), ("private", &plan.private)] {
+        for subnet in of_tier(tier, firsts, &plan.more).map(|slot| slot.subnet) {
             if subnet.cidr.is_empty() {
                 return Err(format!(
                     "{tier} subnet {} has no IPv4 range, and a Network renders nothing for a listed subnet without one",
@@ -862,15 +967,19 @@ fn listed_form(public: &Slots, private: &Slots, more: &[(&'static str, String, S
     Ok(())
 }
 
-/// Rule 14: `flowLogs.config` for a flow log of the VPC, and next to it the
-/// `flowLogs.forProvider` fields for what `config` has no word for (all but
-/// the tags); or why a Network cannot state it. Phrased to follow nothing: the
-/// reason stands alone.
-pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog) -> Result<(Value, Map<String, Value>), String> {
+/// Rule 14: `config` for a flow log of the VPC, and next to it the
+/// `forProvider` fields for what `config` has no word for (all but the tags);
+/// or why a Network cannot state it. Phrased to follow nothing: the reason
+/// stands alone.
+///
+/// `first` is the one that goes to `flowLogs`. When that one delivers to Data
+/// Firehose, `forProvider` says so and `config.destination` is left out: that
+/// is how it was written before the package had a word for it, it renders the
+/// same, and a scan does not rewrite a file about a VPC that did not change.
+pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog, first: bool) -> Result<(Value, Map<String, Value>), String> {
     let destination = match flow_log.destination_type.as_str() {
-        "cloud-watch-logs" => Some("cloudwatch"),
-        "s3" => Some("s3"),
-        "kinesis-data-firehose" => None,
+        "cloud-watch-logs" => "cloudwatch",
+        own_word @ ("s3" | "kinesis-data-firehose") => own_word,
         "" => return Err("the scan got no destination type for this flow log, and a Network states where its flow log delivers".to_string()),
         other => {
             return Err(format!(
@@ -889,18 +998,18 @@ pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog) -> Result<(Value, 
     }
     let mut config = json!({ "logDestinationArn": arn, "trafficType": flow_log.traffic_type });
     let mut for_provider = Map::new();
-    match destination {
-        Some(destination) => config["destination"] = json!(destination),
-        None => {
-            for_provider.insert("logDestinationType".to_string(), json!(flow_log.destination_type));
-        }
+    let spelled_out = first && destination == "kinesis-data-firehose";
+    if spelled_out {
+        for_provider.insert("logDestinationType".to_string(), json!(destination));
+    } else {
+        config["destination"] = json!(destination);
     }
     if !flow_log.role_arn.is_empty() {
-        // `config` has the role of a flow log to CloudWatch Logs only.
-        if destination == Some("cloudwatch") {
-            config["iamRoleArn"] = json!(flow_log.role_arn);
-        } else {
+        // The package leaves `config.iamRoleArn` out of a flow log to S3.
+        if spelled_out || destination == "s3" {
             for_provider.insert("iamRoleArn".to_string(), json!(flow_log.role_arn));
+        } else {
+            config["iamRoleArn"] = json!(flow_log.role_arn);
         }
     }
     if !flow_log.cross_account_role_arn.is_empty() {
@@ -965,33 +1074,35 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
         }
     }
 
-    let default_route = |zone: &str| target(plan.private[zone].table, ANY_IPV4);
-    // One gateway that every private route table uses is SingleAz, wherever it
-    // sits; gateways beside it that no route table uses are its "additional"
-    // ones. With one zone this is also what HighlyAvailable renders; SingleAz
-    // is the default.
-    let single = by_zone
-        .iter()
-        .find(|(_, nat)| plan.private.keys().all(|zone| default_route(zone) == Some(nat.id.as_str())))
-        .map(|(zone, _)| zone.clone());
-    if single.is_some() {
-        return Nat::Placed { strategy: "SingleAz", single, by_zone };
+    // One gateway for every private route table, wherever it sits (with those
+    // beside it as "additional" ones), or in every zone with a public subnet
+    // one for the tables of that zone, and none for a table whose zone has no
+    // public subnet (only the listed form has such zones).
+    let mut arrangements: Vec<Option<String>> = by_zone.keys().cloned().map(Some).collect();
+    if by_zone.len() == plan.public.len() {
+        arrangements.push(None);
     }
-    // HighlyAvailable puts a gateway in every zone with a public subnet. A
-    // private route table uses the one in its own zone, and none at all where
-    // its zone has no public subnet (only the listed form has such zones).
-    let uses_its_own = |zone: &String| match by_zone.get(zone) {
-        Some(nat) => default_route(zone) == Some(nat.id.as_str()),
-        None => !default_route(zone).is_some_and(|target| target.starts_with("nat-")),
+    // How many private tables get the NAT gateway they use, or none when they
+    // use none. The others state their own route (rule 15).
+    let tables = plan.tables();
+    let right = |single: &Option<String>| {
+        let private = tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("private-")?, table)));
+        private
+            .filter(|(key, table)| {
+                let live = target(table, ANY_IPV4).filter(|target| target.starts_with("nat-"));
+                let zone = single.as_deref().or(key.split('-').next()).unwrap_or_default();
+                live == by_zone.get(zone).map(|nat| nat.id.as_str())
+            })
+            .count()
     };
-    if by_zone.len() == plan.public.len() && plan.private.keys().all(uses_its_own) {
-        return Nat::Placed { strategy: "HighlyAvailable", single: None, by_zone };
+    // The first of the best, so that one gateway for all is `SingleAz`, the
+    // package's default, also where there is only one zone.
+    let single = arrangements.into_iter().rev().max_by_key(right).flatten();
+    Nat::Placed {
+        strategy: if single.is_some() { "SingleAz" } else { "HighlyAvailable" },
+        single,
+        by_zone,
     }
-    Nat::Unplaced(format!(
-        "there {} for {} zone(s), and the private route tables neither all send 0.0.0.0/0 to the same one nor each to the one in their own zone; a Network has either one NAT gateway that every private route table uses or one in every zone, each used by its zone's route table",
-        if by_zone.len() == 1 { "is 1 NAT gateway".to_string() } else { format!("are {} NAT gateways", by_zone.len()) },
-        plan.zones.len()
-    ))
 }
 
 #[cfg(test)]

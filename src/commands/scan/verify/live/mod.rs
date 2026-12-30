@@ -240,6 +240,8 @@ mod ipam;
 mod network;
 mod organization;
 
+pub(super) use network::part_of;
+
 use crate::commands::scan::core::{MapCtx, Resource};
 use crate::commands::scan::domains::{self, Inventory};
 use serde_json::Value;

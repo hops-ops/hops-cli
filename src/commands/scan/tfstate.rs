@@ -111,8 +111,9 @@ const TABLE: &[Row] = &[
     is("aws_default_route_table", "ec2:route-table", &["{id}"]),
     is("aws_route_table_association", "ec2:route-table-association", &["{id}"]),
     is("aws_main_route_table_association", "ec2:route-table-association", &["{id}"]),
-    // The ledger has a route of its own only when it does not fit; every
-    // other route is a line of its table. Exactly one destination is set.
+    // The ledger has a route of its own when a Network states it or it does
+    // not fit; the default routes a Network renders by itself are lines of
+    // their table. Exactly one destination is set.
     is(
         "aws_route",
         "ec2:route",
@@ -128,6 +129,9 @@ const TABLE: &[Row] = &[
     is("aws_nat_gateway", "ec2:nat-gateway", &["{id}"]),
     is("aws_eip", "ec2:elastic-ip", &["{allocation_id}", "{id}"]),
     is("aws_vpc_endpoint", "ec2:vpc-endpoint", &["{id}"]),
+    part("aws_vpc_endpoint_route_table_association", "ec2:vpc-endpoint", &["{vpc_endpoint_id}"]),
+    part("aws_vpc_endpoint_subnet_association", "ec2:vpc-endpoint", &["{vpc_endpoint_id}"]),
+    part("aws_vpc_endpoint_security_group_association", "ec2:vpc-endpoint", &["{vpc_endpoint_id}"]),
     is("aws_ec2_transit_gateway_vpc_attachment", "ec2:transit-gateway-vpc-attachment", &["{id}"]),
     is("aws_flow_log", "ec2:flow-log", &["{id}"]),
     is("aws_vpc_ipam", "ec2:ipam", &["{id}"]),
@@ -2069,6 +2073,10 @@ mod tests {
             resource("", "aws_route_table", "misfit", one(json!({ "id": "rtb-misfit" }))),
             resource("", "aws_route", "of_misfit", one(route("rtb-misfit", "0.0.0.0/0"))),
             resource("", "aws_route", "of_unseen", one(route("rtb-unseen", "0.0.0.0/0"))),
+            resource("", "aws_vpc_endpoint", "s3", one(json!({ "id": "vpce-1" }))),
+            resource("", "aws_vpc_endpoint_route_table_association", "s3", one(json!({ "id": "a-vpce-11080289494", "vpc_endpoint_id": "vpce-1", "route_table_id": "rtb-adopted" }))),
+            resource("", "aws_vpc_endpoint_subnet_association", "s3", one(json!({ "id": "a-vpce-12750132062", "vpc_endpoint_id": "vpce-1", "subnet_id": "subnet-1" }))),
+            resource("", "aws_vpc_endpoint_security_group_association", "s3", one(json!({ "id": "a-vpce-1395834", "vpc_endpoint_id": "vpce-1", "security_group_id": "sg-1" }))),
             resource("", "aws_kms_key", "this", one(json!({ "id": "1234", "arn": key }))),
             resource("", "aws_kms_alias", "this", one(json!({ "id": "alias/prod", "name": "alias/prod", "target_key_id": "1234", "target_key_arn": key }))),
             // The same role name in two accounts, each through its own provider configuration.
@@ -2090,6 +2098,7 @@ mod tests {
 
         let mut ledger = adopted(&[
             ("ec2:route-table", "rtb-adopted"),
+            ("ec2:vpc-endpoint", "vpce-1"),
             ("kms:key", key),
             ("iam:role", "arn:aws:iam::222222222222:role/node"),
             ("eks:access-entry", entry),
@@ -2104,6 +2113,10 @@ mod tests {
             [
                 "aws_route_table.adopted",
                 "aws_route.default",
+                "aws_vpc_endpoint.s3",
+                "aws_vpc_endpoint_route_table_association.s3",
+                "aws_vpc_endpoint_subnet_association.s3",
+                "aws_vpc_endpoint_security_group_association.s3",
                 "aws_kms_key.this",
                 "aws_kms_alias.this",
                 "aws_iam_role.node",
@@ -2141,7 +2154,7 @@ mod tests {
         let lone = load(&[self::state(json!([resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0")))]))]).unwrap();
         let plan = lone.leave_plan(&ledger, None);
         assert_eq!(plan.files[0].removed, ["aws_route.default"]);
-        assert_eq!(plan.not_in_state, 4, "none of the four adopted resources themselves");
+        assert_eq!(plan.not_in_state, 5, "none of the five adopted resources themselves");
 
         // A role name used twice under one provider configuration names no one role.
         let twice = load(&[self::state(json!([
@@ -2377,12 +2390,6 @@ mod tests {
     /// the ledger id from that must give the ledger's own id.
     #[test]
     fn every_spelling_gives_the_ledger_id_from_what_the_provider_observes() {
-        /// Kinds the registry cannot vouch for, and why.
-        const NOT_VOUCHED: &[(&str, &str)] = &[
-            ("ec2:route", "the ledger has a route of its own only when it does not fit, and nothing imports those"),
-            ("ec2:vpc-endpoint", "no package imports one, so the registry has no kind for it"),
-            ("ec2:vpc-cidr-block-association", "no package imports one, so the registry has no kind for it"),
-        ];
         let result = demo();
         let mut vouched: BTreeMap<&str, usize> = BTreeMap::new();
         for entry in &result.ledger.entries {
@@ -2404,8 +2411,13 @@ mod tests {
                 format!("{}:{name}", segment(&wanted.id, 1)),
                 format!("{},arn:aws:sso:::instance/{}", wanted.id, segment(&wanted.id, 1)),
                 wanted.id.split(',').next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string(),
+                wanted.id.replacen('/', "_", 1),
             ];
-            let rendered = json!({ "spec": { "forProvider": { "region": wanted.region, "clusterName": segment(&wanted.id, 1) } } });
+            let rendered = json!({
+                // Rendered with a name of its own, as what a network states is.
+                "metadata": { "annotations": { "crossplane.io/external-name": "stated" } },
+                "spec": { "forProvider": { "region": wanted.region, "clusterName": segment(&wanted.id, 1) } },
+            });
             let observed = live::kinds()
                 .filter(|known| known.ledger == row.kind)
                 .filter(|known| {
@@ -2438,8 +2450,7 @@ mod tests {
             *vouched.entry(row.kind).or_default() += 1;
         }
         for (kind, count) in vouched {
-            let excused = NOT_VOUCHED.iter().any(|(excused, why)| *excused == kind && !why.is_empty());
-            assert_eq!(count == 0, excused, "{kind}: {count} of its demo resources vouch for its spelling");
+            assert!(count > 0, "{kind}: none of its demo resources vouches for its spelling");
         }
     }
 }
