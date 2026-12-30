@@ -322,8 +322,8 @@ mod tests {
         let no_account = json!({ "spec": { "forProvider": { "region": "us-east-1" } } });
         assert!(rule(inventory, prefix, &no_account).is_none());
 
-        // Legacy App is not in the Foundation: no provider config reaches it.
-        assert!(rule(inventory, "quay", &rendered("us-east-1", "legacy-app")).is_none());
+        // Partner Lab is not in the Foundation: no provider config reaches it.
+        assert!(rule(inventory, "quay", &rendered("us-east-1", "partner-lab")).is_none());
         assert!(rule(inventory, "quay", &rendered("us-east-1", "default")).is_none());
     }
 

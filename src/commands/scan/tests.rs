@@ -113,7 +113,8 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
     );
 
     // Parents come before children. The OU with a space has a key of its
-    // own; the one nested too deep to name is left out.
+    // own, and the one nested too deep to be written under its path one
+    // that stands alone.
     let paths: Vec<&str> = spec["organizationalUnits"]
         .as_array()
         .unwrap()
@@ -133,7 +134,16 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
             "Mergers-and-Acquisitions/Northwind-Traders-International",
             "Mergers-and-Acquisitions/Northwind-Traders-International/Europe-Middle-East-and-Africa",
             "Mergers-and-Acquisitions/Northwind-Traders-International/Europe-Middle-East-and-Africa/Legacy-Line-of-Business-Applications",
+            "ou-demo-awaiting",
         ]
+    );
+    assert_eq!(
+        spec["organizationalUnits"][10],
+        json!({
+            "path": "ou-demo-awaiting",
+            "externalName": "ou-demo-awaiting",
+            "forProvider": { "name": "Awaiting-Migration", "parentId": "ou-demo-lob", "tags": {} },
+        })
     );
     assert_eq!(
         spec["organizationalUnits"][3],
@@ -152,7 +162,7 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
 
     // An account's name is a key; its name and tags in AWS are stated.
     let accounts = spec["accounts"].as_array().unwrap();
-    assert_eq!(accounts.len(), 9);
+    assert_eq!(accounts.len(), 10);
     let account = |id: &str| accounts.iter().find(|account| account["externalName"] == id).unwrap();
     assert_eq!(
         account("666666666666"),
@@ -169,6 +179,19 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
     );
     assert_eq!(account("222222222222")["forProvider"], json!({ "name": "Log Archive", "tags": {} }));
     assert_eq!(account("121212121212")["ou"], "Sandbox-Area");
+    // In the unit nested too deep, and read through a role of its own.
+    assert_eq!(
+        account("131313131313"),
+        &json!({
+            "name": "legacy-app",
+            "email": "aws+legacy@acme.example",
+            "ou": "ou-demo-awaiting",
+            "externalName": "131313131313",
+            "roleName": "LegacyReadOnly",
+            "forProvider": { "name": "Legacy App", "tags": {} },
+        })
+    );
+    assert_eq!(accounts.iter().filter(|account| account.get("roleName").is_some()).count(), 1);
 
     // An account of the Foundation by its key, any other by its id.
     assert_eq!(
@@ -211,11 +234,16 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
         policy("p-demo0003")["attachments"],
         json!({ "root": true, "organizationalUnits": ["Workloads/Prod"], "accounts": ["dev"] })
     );
-    // What the Foundation does not hold, by id: the management account, the
-    // account and the unit that do not fit, the closed account.
+    // The unit nested too deep, by the key it is written under. What the
+    // Foundation does not hold, by id: the management account, the closed
+    // account, the account that does not fit.
     assert_eq!(
         policy("p-demo0004")["attachments"],
-        json!({ "targetIds": ["111111111111", "131313131313", "141414141414", "ou-demo-awaiting"] })
+        json!({
+            "organizationalUnits": ["ou-demo-awaiting"],
+            "accounts": ["legacy-app"],
+            "targetIds": ["111111111111", "141414141414", "151515151515"],
+        })
     );
     // The same key twice over: the second has its id after it. Its document
     // is written as AWS holds it, tabs and line breaks and all.
@@ -228,8 +256,9 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
     // A pair is stated once: nothing goes the Account package's own way.
     assert!(!spec.to_string().contains("policyAttachments"));
 
-    // One account joined by invitation and has no access role: the report says so.
-    let note = "1 of the member accounts has no role named `OrganizationAccountAccessRole`: 131313131313 (Legacy App). The ProviderConfig the Foundation creates";
+    // One account joined by invitation and has no access role: the report
+    // says so, and which role is stated for it.
+    let note = "The scan read 1 of the member accounts through a role of the account's own, and found no role named `OrganizationAccountAccessRole` there: 131313131313 (Legacy App) through `LegacyReadOnly`. The Foundation names that role in `accounts[].roleName`";
     assert_eq!(result.notes.len(), 1);
     assert!(result.notes[0].starts_with(note), "{:?}", result.notes);
     assert!(report::markdown(&result).contains(&format!("\n## Notes\n\nWhat to know before applying the generated manifests that is not the fate of one resource.\n\n- {note}")));
@@ -273,7 +302,7 @@ fn every_provider_config_a_file_names_is_made_in_its_namespace_or_asked_for() {
         assert_eq!(spec["kubernetesProviderConfigRef"], json!({ "name": "default", "kind": "ProviderConfig" }));
         // What the Foundation makes: one provider config per account, named after its key.
         let made: Vec<&str> = spec["accounts"].as_array().unwrap().iter().map(|account| account["name"].as_str().unwrap()).collect();
-        assert_eq!(made.len(), 9);
+        assert_eq!(made.len(), 10);
         // What the README asks the reader for, and where.
         let asked_aws = "- An AWS provider config named `default` with credentials for the management account `111111111111`";
         let asked_kubernetes = format!("- A Kubernetes provider config named `default` in the namespace `{namespace}`, allowed to create AWS provider configs in `{namespace}`");
@@ -370,8 +399,8 @@ fn the_report_counts_each_operation_the_scan_can_make_once() {
 fn every_resource_is_accounted_for_once_with_a_reason() {
     let result = scan(&synth::acme(), &options()).unwrap();
     // Organization kinds only; other domains test their own resources.
-    // 1 organization + 11 units + 12 accounts + 3 delegations + 7 policies
-    // + the 10 things the owner's 6 are attached to
+    // 1 organization + 11 units + 13 accounts + 3 delegations + 7 policies
+    // + the 11 things the owner's 6 are attached to
     let mut counts = (0, 0, 0);
     for entry in &result.ledger.entries {
         if entry.resource.kind.starts_with("organizations:") {
@@ -382,7 +411,7 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
             }
         }
     }
-    assert_eq!(counts, (39, 2, 3));
+    assert_eq!(counts, (42, 1, 3));
 
     assert!(matches!(disposition(&result, "111111111111"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "141414141414"), Disposition::OutOfScope { .. }));
@@ -395,21 +424,17 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
         "p-demo0001",
         "p-demo0002",
         "r-demo:p-demo0001",
-        // On an account that is not in the Foundation, and on the unit it is in.
+        // Nested too deep to be written under its path, and the account in it.
+        "ou-demo-awaiting",
+        "131313131313",
         "131313131313:p-demo0004",
         "ou-demo-awaiting:p-demo0004",
+        // On an account that is not in the Foundation.
+        "151515151515:p-demo0004",
     ] {
         assert!(matches!(disposition(&result, id), Disposition::Adopted { .. }), "{id}");
     }
-    for (id, fragment) in [
-        ("ou-demo-awaiting", "nested too deep, under names too long, to be written: even with its id for a key, the Organization package would give a Kubernetes object for it a name of 284 characters, and a name holds 253"),
-        ("131313131313", "organizational unit does not fit"),
-    ] {
-        match disposition(&result, id) {
-            Disposition::Misfit { reason } => assert!(reason.contains(fragment), "{id}: {reason}"),
-            other => panic!("{id} should be a misfit, got {other:?}"),
-        }
-    }
+    assert_eq!(reason(&result, "151515151515"), "AWS listed it without an email address, which a Foundation account must have");
 }
 
 #[test]
@@ -734,20 +759,27 @@ fn units_whose_paths_would_render_one_resource_name_get_keys_that_do_not() {
 }
 
 #[test]
-fn a_unit_nested_deep_is_keyed_by_its_id_until_no_name_can_hold_it() {
+fn a_unit_nested_deep_is_keyed_by_its_id_and_past_that_stands_alone() {
     let mut org = OrgBuilder::new("o-test", "100000000001");
     let mut parent = org.root();
     for depth in 1..=7 {
         parent = org.unit(&parent, &format!("ou-{depth}"), &"x".repeat(50));
     }
-    org.account(&parent, "100000000002", "App", "app@example.com", "ACTIVE");
+    org.account("ou-6", "100000000002", "App", "app@example.com", "ACTIVE");
+    org.account("ou-7", "100000000003", "Deeper", "deeper@example.com", "ACTIVE");
+    org.policy("p-guard", "guard", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
+    for target in ["ou-6", "ou-7", "100000000003"] {
+        org.attach("p-guard", target);
+    }
     let result = organization_of(&org.build());
 
     // The Organization package names the Usage that orders a unit's deletion
     // `delete-ou-<its path>-before-ou-<its parent's path>`: 253 characters
-    // hold two levels of these names, and three more by their ids.
+    // hold two levels of these names, and three more by their ids. The sixth
+    // is written as if it sat under the root, and the seventh below it.
     let x = "x".repeat(50);
-    let units = foundation(&result)["spec"]["organizationalUnits"].as_array().unwrap().clone();
+    let spec = &foundation(&result)["spec"];
+    let units = spec["organizationalUnits"].as_array().unwrap().clone();
     let paths: Vec<&str> = units.iter().map(|unit| unit["path"].as_str().unwrap()).collect();
     assert_eq!(
         paths,
@@ -757,13 +789,75 @@ fn a_unit_nested_deep_is_keyed_by_its_id_until_no_name_can_hold_it() {
             format!("{x}/{x}/ou-3"),
             format!("{x}/{x}/ou-3/ou-4"),
             format!("{x}/{x}/ou-3/ou-4/ou-5"),
+            "ou-6".to_string(),
+            format!("ou-6/{x}"),
         ]
     );
-    assert!(units[1]["forProvider"].get("name").is_none());
-    assert_eq!(units[2]["forProvider"]["name"], x);
-    assert!(reason(&result, "ou-6").contains("even with its id for a key, the Organization package would give a Kubernetes object for it a name of 258 characters"));
-    assert_eq!(reason(&result, "ou-7"), "its parent organizational unit does not fit");
-    assert_eq!(reason(&result, "100000000002"), "its organizational unit does not fit");
+    // What each states of its name and its parent: only what its path does not say.
+    assert_eq!(units[1]["forProvider"], json!({ "tags": {} }));
+    assert_eq!(units[2]["forProvider"], json!({ "name": x, "tags": {} }));
+    assert_eq!(units[4]["forProvider"], json!({ "name": x, "tags": {} }));
+    assert_eq!(units[5], json!({ "path": "ou-6", "externalName": "ou-6", "forProvider": { "name": x, "parentId": "ou-5", "tags": {} } }));
+    assert_eq!(units[6]["forProvider"], json!({ "tags": {} }));
+    // The accounts and the policy name those paths.
+    assert_eq!(spec["accounts"][0]["ou"], "ou-6");
+    assert_eq!(spec["accounts"][1]["ou"], format!("ou-6/{x}"));
+    assert_eq!(spec["policies"][0]["attachments"], json!({ "accounts": ["deeper"], "organizationalUnits": ["ou-6", format!("ou-6/{x}")] }));
+    assert_eq!(result.ledger.counts().1, 0);
+}
+
+#[test]
+fn a_unit_that_stands_alone_keeps_its_key_whatever_is_next_to_it() {
+    // The path of the unit four down, with `more` directly under the root.
+    let path = |more: &[(&str, &str)], more_first: bool| {
+        let mut org = OrgBuilder::new("o-test", "100000000001");
+        let root = org.root();
+        let mut deep = root.clone();
+        if more_first {
+            for (id, name) in more {
+                org.unit(&root, id, name);
+            }
+        }
+        for depth in 1..=4 {
+            deep = org.unit(&deep, &format!("ou-ab12-level{depth}"), &"x".repeat(50));
+        }
+        if !more_first {
+            for (id, name) in more {
+                org.unit(&root, id, name);
+            }
+        }
+        let result = organization_of(&org.build());
+        assert_eq!(result.ledger.counts().1, 0);
+        let units = foundation(&result)["spec"]["organizationalUnits"].as_array().unwrap().clone();
+        let unit = units.iter().find(|unit| unit["externalName"] == deep.as_str()).unwrap().clone();
+        assert_eq!(unit["forProvider"]["parentId"], "ou-ab12-level3");
+        // No two units share a resource name, which the package makes of the path.
+        let names: std::collections::BTreeSet<String> = units.iter().map(|unit| unit["path"].as_str().unwrap().replace('/', "-").to_lowercase()).collect();
+        assert_eq!(names.len(), units.len());
+        unit["path"].as_str().unwrap().to_string()
+    };
+    for more_first in [true, false] {
+        assert_eq!(path(&[], more_first), "ou-ab12-level4");
+        assert_eq!(path(&[("ou-ab12-other", "Other"), ("ou-ab12-long", "x")], more_first), "ou-ab12-level4");
+        // A unit that somebody named like the id of this one, plainly under
+        // the root, has the key; this one then has both its name and its id.
+        assert_eq!(path(&[("ou-ab12-other", "OU-ab12-level4")], more_first), format!("{}-ou-ab12-level4", "x".repeat(50)));
+    }
+}
+
+#[test]
+fn a_foundation_whose_own_name_leaves_no_room_says_so() {
+    let mut org = OrgBuilder::new("o-test", "100000000001");
+    let root = org.root();
+    org.unit(&root, "ou-ab12-apps", "Apps");
+    let name = "f".repeat(235);
+    let options = ScanOptions { name: &name, only: vec!["organization alone".to_string()], ..options() };
+    let result = scan(&org.build(), &options).unwrap();
+    // `delete-ou-<path>-before-<the Foundation's name>`.
+    assert_eq!(
+        reason(&result, "ou-ab12-apps"),
+        "the Foundation's name is too long for it: even with its id for a path, the Organization package would give a Kubernetes object for it a name of 257 characters, and a name holds 253"
+    );
 }
 
 #[test]
@@ -1032,6 +1126,77 @@ fn accounts_without_the_role_the_provider_configs_assume_are_named() {
 
     let result = organization_of(&one_member().build());
     assert_eq!(domains::organization::access_role_note(&result.inventory.organization), None);
+}
+
+#[test]
+fn an_account_states_a_role_of_its_own_only_when_the_scan_knows_one() {
+    const ID: &str = "100000000002";
+    const STATED: &str = "OrganizationAccountAccessRole";
+    let get_role = |name: &str| AwsCall::new("iam", "get-role").account(ID).arg("--role-name", name);
+    // One member account, read as `arn`: (what the Foundation says of its
+    // role, the scan). `role` is the one `arn` is a session of, by its path.
+    let read_as = |arn: Option<&str>, has_stated: bool, role: Option<(&str, &str)>| {
+        let mut org = one_member();
+        if !has_stated {
+            org.without_access_role(ID);
+        }
+        let mut aws = org.build();
+        if let Some(arn) = arn {
+            aws.answer(AwsCall::new("sts", "get-caller-identity").account(ID), json!({ "Account": arn.split(':').nth(4), "Arn": arn }));
+        }
+        if let Some((path, name)) = role {
+            aws.answer(get_role(name), json!({ "Role": { "Path": path, "RoleName": name } }));
+        }
+        let result = organization_of(&aws);
+        (foundation(&result)["spec"]["accounts"][0].get("roleName").cloned(), result)
+    };
+    let session = |role: &str| format!("arn:aws:sts::{ID}:assumed-role/{role}/someone");
+
+    // Not the role stated for all, which is not there: the one it was read
+    // through, with the path a session does not show.
+    let (role, result) = read_as(Some(&session("Auditor")), false, Some(("/security/", "Auditor")));
+    assert_eq!(role, Some(json!("security/Auditor")));
+    assert_eq!(foundation(&result)["spec"]["memberAccountsProviderConfigs"]["roleName"], STATED);
+    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    assert_eq!(result.notes.len(), 1);
+    assert!(result.notes[0].contains("found no role named `OrganizationAccountAccessRole` there: 100000000002 (App) through `security/Auditor`."), "{:?}", result.notes);
+
+    // The role stated for all is there too: that one, whatever the scan used.
+    let (role, result) = read_as(Some(&session("Auditor")), true, Some(("/", "Auditor")));
+    assert_eq!((role, result.notes.len()), (None, 0));
+
+    // Read as nothing a provider config could assume: a user, a role that
+    // only IAM Identity Center signs in to, or nobody knows what.
+    let sso = "AWSReservedSSO_Admin_0123456789abcdef";
+    for (arn, own) in [
+        (Some(format!("arn:aws:iam::{ID}:user/someone")), None),
+        (Some(session(sso)), Some(("/aws-reserved/sso.amazonaws.com/", sso))),
+        (None, None),
+    ] {
+        let (role, result) = read_as(arn.as_deref(), false, own);
+        assert_eq!(role, None, "{arn:?}");
+        assert!(result.notes[0].starts_with("1 of the member accounts has no role named `OrganizationAccountAccessRole`: 100000000002 (App)."), "{:?}", result.notes);
+        let readme = super::readme::markdown(&result);
+        assert!(readme.contains("- No role is known for `100000000002` (App): the scan found no such role there"), "{readme}");
+        // Who it was is nobody's business but the report's.
+        assert!(!readme.contains("someone") && !readme.contains(sso), "{readme}");
+    }
+
+    // A session of the role stated for all is proof of it, IAM or not.
+    let mut aws = one_member().build();
+    aws.answer(AwsCall::new("sts", "get-caller-identity").account(ID), json!({ "Account": ID, "Arn": session(STATED) }));
+    aws.fail(get_role(STATED), "AccessDenied", "not authorized to perform: iam:GetRole");
+    let result = organization_of(&aws);
+    assert_eq!(result.inventory.organization.accounts[1].access_role, Some(true));
+    assert!(result.unread.is_empty() && result.notes.is_empty());
+
+    // Credentials for another account say nothing about this one, and
+    // everything read with them is that other account's.
+    let (role, result) = read_as(Some("arn:aws:sts::100000000009:assumed-role/Auditor/someone"), false, Some(("/", "Auditor")));
+    assert_eq!(role, None);
+    assert_eq!(result.unread.len(), 1);
+    assert_eq!(result.unread[0].call, "sts get-caller-identity [account 100000000002]");
+    assert!(result.unread[0].message.contains("are for account 100000000009"), "{:?}", result.unread);
 }
 
 #[test]

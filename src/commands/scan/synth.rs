@@ -98,12 +98,11 @@ impl OrgBuilder {
             .push(principal.to_string());
     }
 
-    /// A unit the Foundation cannot hold, so an active account in it stays
-    /// outside the Foundation: five units down (as deep as AWS lets units
-    /// nest), under names so long that the Organization package would have
-    /// to give a Kubernetes object a name of more than 253 characters, even
-    /// with the unit's id for a key. The four units above it fit. Returns
-    /// its id.
+    /// A unit that cannot be written under its parent's path: five units
+    /// down (as deep as AWS lets units nest), under names so long that the
+    /// Organization package would have to give a Kubernetes object a name of
+    /// more than 253 characters, even with the unit's id for a key. The four
+    /// units above it fit. Returns its id.
     pub fn unit_too_deep_to_name(&mut self) -> String {
         let mut parent = self.root();
         for (id, name) in [
@@ -349,7 +348,8 @@ impl OrgBuilder {
 
 /// The `--demo` organization: mostly tidy, with the untidy corners real
 /// organizations have (an account under the root, an OU name with a space,
-/// units nested too deep to name, a closed account, tags on some units and
+/// a unit nested too deep to be written under its path, a closed account, an
+/// account AWS lists without an e-mail address, tags on some units and
 /// accounts and none on others, an account that joined by invitation, a
 /// service still delegated to the closed account, which is not in the
 /// Foundation, and policies named and attached every way there is).
@@ -377,14 +377,19 @@ pub fn acme() -> MemoryAws {
     // under a key of its own, with its name stated.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
     org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
-    // Legacy App stays outside the Foundation: it came with a company that
-    // was bought, at the bottom of a tree of units too deep to name. So every
-    // domain has a case of "an account nothing generated can reach".
+    // Legacy App came with a company that was bought, at the bottom of a tree
+    // of units, the last of them too deep to be written under its path.
     let awaiting = org.unit_too_deep_to_name();
     org.account(&awaiting, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
     org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
     // It was invited into the organization, so AWS made no access role in it.
     org.without_access_role("131313131313");
+    // Partner Lab stays outside the Foundation, which cannot hold an account
+    // without its e-mail address, and AWS gave none. It is what the domains
+    // have for "an active account nothing generated can reach": neither a
+    // closed account nor one the scan was denied in would do, because the
+    // scan reads no resource in those.
+    org.account(&nonprod, "151515151515", "Partner Lab", "", "ACTIVE");
 
     // Tags as people write them. Most units and accounts have none.
     org.tag(&workloads, "Owner", "Team: Platform");
@@ -446,9 +451,9 @@ pub fn acme() -> MemoryAws {
     for target in [root.as_str(), prod.as_str(), "999999999999"] {
         org.attach(&root_user, target);
     }
-    // Two names that make the same key. The first is on what the Foundation
-    // does not hold: the unit too deep to name, the account in it, the
-    // closed account and the management account.
+    // Two names that make the same key. The first is on the unit nested too
+    // deep and the account in it, and on what the Foundation does not hold:
+    // Partner Lab, the closed account and the management account.
     let guardrail = org.policy(
         "p-demo0004",
         "Region Guardrail",
@@ -456,7 +461,7 @@ pub fn acme() -> MemoryAws {
         "",
         &statement("DenyOtherRegions", json!("*"), json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "eu-west-1"] } } })),
     );
-    for target in [awaiting.as_str(), "131313131313", "141414141414", "111111111111"] {
+    for target in [awaiting.as_str(), "131313131313", "141414141414", "151515151515", "111111111111"] {
         org.attach(&guardrail, target);
     }
     // The second as an editor left it: indented with tabs, keys in no
@@ -475,6 +480,26 @@ pub fn acme() -> MemoryAws {
     org.attach(&cost_center, &root);
 
     let mut aws = org.build();
+    // Legacy App is read through a profile of its own, which is a session of
+    // a role somebody made there by hand.
+    aws.answer(
+        AwsCall::new("sts", "get-caller-identity").account("131313131313"),
+        json!({
+            "UserId": "AROADEMOLEGACY:hops-scan",
+            "Account": "131313131313",
+            "Arn": "arn:aws:sts::131313131313:assumed-role/LegacyReadOnly/hops-scan",
+        }),
+    );
+    aws.answer(
+        AwsCall::new("iam", "get-role").account("131313131313").arg("--role-name", "LegacyReadOnly"),
+        json!({ "Role": {
+            "Path": "/",
+            "RoleName": "LegacyReadOnly",
+            "RoleId": "AROADEMOLEGACY",
+            "Arn": "arn:aws:iam::131313131313:role/LegacyReadOnly",
+            "CreateDate": "2023-09-12T09:00:00+00:00",
+        }}),
+    );
     // Each scanned domain adds its own made-up resources.
     super::domains::ecr::demo(&mut aws);
     super::domains::ipam::demo(&mut aws);

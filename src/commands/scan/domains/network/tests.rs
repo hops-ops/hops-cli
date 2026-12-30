@@ -1172,17 +1172,17 @@ fn a_region_without_vpcs_reads_nothing_more_and_reports_nothing() {
     }
 }
 
-/// Management account 100000000001; `owner` and `guest` in one unit; `stray`
-/// directly under the root, so it is not a Foundation account.
+/// Management account 100000000001; `owner` and `guest` in one unit; `stray`,
+/// which is not a Foundation account.
 fn small_org() -> MemoryAws {
     let mut org = OrgBuilder::new("o-test", ACCOUNT);
     let root = org.root();
     let unit = org.unit(&root, "ou-work", "Workloads");
     org.account(&unit, "200000000002", "Owner", "owner@example.com", "ACTIVE");
     org.account(&unit, "300000000003", "Guest", "guest@example.com", "ACTIVE");
-    // A unit nested too deep to name keeps Stray outside the Foundation.
-    let deep = org.unit_too_deep_to_name();
-    org.account(&deep, "400000000004", "Stray", "stray@example.com", "ACTIVE");
+    // Without an e-mail address, which AWS did not give, Stray cannot be in
+    // the Foundation.
+    org.account(&root, "400000000004", "Stray", "", "ACTIVE");
     org.build()
 }
 
@@ -2886,6 +2886,7 @@ fn demo_networks_are_adopted_or_explained() {
         row("storefront-prod", Some("storefront-prod"), "us-east-1", "HighlyAvailable"),
         row("data-prod", Some("data-prod"), "us-east-1", "SingleAz"),
         row("storefront-staging-eu", Some("storefront-staging"), "eu-west-1", "SingleAz"),
+        row("legacy-app", Some("legacy-app"), "us-east-1", "SingleAz"),
     ];
     let mut found = summary.clone();
     found.sort();
@@ -3223,14 +3224,14 @@ fn demo_networks_are_adopted_or_explained() {
                 .map(|manifest| manifest.document["spec"]["vpc"]["externalName"].as_str().unwrap().to_string()),
         )
         .collect();
-    assert_eq!(written.len(), 13);
+    assert_eq!(written.len(), 14);
     written.sort();
     written.dedup();
-    assert_eq!(written.len(), 13);
+    assert_eq!(written.len(), 14);
 
     for (vpc, wanted) in [
         ("vpc-0e990001", "share route table rtb-0e990001pria"),
-        ("vpc-0a130001", "is in account 131313131313, which is not one of the Foundation's accounts"),
+        ("vpc-0a150001", "is in account 151515151515, which is not one of the Foundation's accounts"),
     ] {
         let reason = misfit(&result, vpc);
         assert!(reason.contains(wanted), "{vpc}: {reason}");
@@ -3255,9 +3256,10 @@ fn demo_networks_are_adopted_or_explained() {
     );
 
     // Adopted: tools 20, log-archive 18, audit-private 8, platform 21, core 19,
-    // core (eu) 16, storefront-prod 24, data-prod 22, staging 15, edge 14; and
+    // core (eu) 16, storefront-prod 24, data-prod 22, staging 15, edge 14,
+    // legacy-app 20; and
     // on their own analytics 14, dev 23, shared 21.
-    assert_eq!(counts(&result), (235, 41, 29));
+    assert_eq!(counts(&result), (255, 22, 30));
 }
 
 #[test]
@@ -3273,7 +3275,7 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     assert!(networks(&result).iter().all(|network| network.get("ipam").is_none()));
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
     // "platform" with its 20 pieces and "edge" with its 13 are misfits now.
-    assert_eq!(counts(&result), (200, 76, 29));
+    assert_eq!(counts(&result), (220, 57, 30));
 }
 
 #[test]
@@ -3288,7 +3290,7 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (235, 41, 29));
+    assert_eq!(counts(&replayed), (255, 22, 30));
     assert_eq!(standalone(&replayed).len(), 3);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();

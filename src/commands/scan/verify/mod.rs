@@ -436,16 +436,16 @@ mod tests {
         let report = check_fixed(&demo_scan(), every_outcome());
         let markdown = report.markdown();
         for expected in [
-            "Of 41 live resources of kinds Hops models, the scan adopted 39 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.9% of the 41.",
+            "Of 43 live resources of kinds Hops models, the scan adopted 42 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.7% of the 43.",
             "| Adopted, but its rendered import is not exact | 2 |",
-            "| Adopted, but nothing rendered is known to import it | 35 |",
+            "| Adopted, but nothing rendered is known to import it | 38 |",
             "| Adopted, with differences | 1 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 3 | 0 |",
             "### Not observe-only",
             "- 1 `Account`, for example `audit` in Foundation/acme: managementPolicies is [*]",
             "### Imports nothing the scan saw",
             "- 1 `DelegatedAdministrator`, for example `delegated-admin-0` in Foundation/acme: its identifier is not known: the provider derives the identifier of a DelegatedAdministrator from its fields, and `accountId` is not set",
-            "| organizations:account | `Foundation/acme` | 7 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none known to be this one: 4 with another id |",
+            "| organizations:account | `Foundation/acme` | 8 | `444444444444` (Network) at `spec.accounts` | Foundation/acme rendered 4 Account.organizations.aws.m.upbound.io, none known to be this one: 4 with another id |",
 "| organizations:delegated-administrator | `Foundation/acme` | 3 | `141414141414/cloudtrail.amazonaws.com` at `spec.delegatedAdministrators` | Foundation/acme rendered 1 DelegatedAdministrator.organizations.aws.m.upbound.io, none known to be this one: 1 whose identifier could not be worked out |",
             "| `Account` | `spec.forProvider.name` | 1 | `log-archive` | `\"log-archive\"` | `\"Log Archive\"` |",
             "| `Account` | `spec.forProvider.tags[hops.ops.com.ai/managed]` | 1 | `log-archive` | `\"true\"` | no live value |",
@@ -733,7 +733,7 @@ mod tests {
     fn the_three_figures_add_up() {
         let report = check_fixed(&demo_scan(), every_outcome());
         let headline = &report.headline;
-        assert_eq!((headline.modeled, headline.adopted, headline.exact), (41, 39, 2));
+        assert_eq!((headline.modeled, headline.adopted, headline.exact), (43, 42, 2));
         assert_eq!(headline.adopted, headline.exact + headline.not_exact + headline.not_imported);
         assert_eq!(headline.not_imported, report.adopted_but_not_imported.len());
     }
@@ -788,7 +788,7 @@ mod tests {
         result.plan = Some(check_fixed(&result, every_outcome()));
         let markdown = report::markdown(&result);
         assert!(!markdown.contains("Not yet checked"));
-        assert!(markdown.contains("### Plan check\n\nOf 41 live resources of kinds Hops models, the scan adopted 39"), "{markdown}");
+        assert!(markdown.contains("### Plan check\n\nOf 43 live resources of kinds Hops models, the scan adopted 42"), "{markdown}");
         assert!(markdown.contains("| Proven: its rendered import plans no change | 2 |"));
         // The findings are in plan.md, not repeated here.
         assert!(!markdown.contains("### Differences"));

@@ -404,6 +404,7 @@ pub(crate) fn scan_with(
     manifests.extend(out.manifests);
 
     let mut notes: Vec<String> = domains::organization::member_role_note(&inventory.organization).into_iter().collect();
+    notes.extend(domains::organization::own_role_note(&inventory.organization));
     notes.extend(domains::organization::access_role_note(&inventory.organization));
     notes.extend(cluster::limits::notes(&out.ledger));
     Ok(ScanResult {

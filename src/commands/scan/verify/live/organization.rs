@@ -247,8 +247,12 @@ fn policy_attachment(inventory: &Inventory, external_name: &str, _: &Value) -> O
 mod tests {
     use super::*;
     use crate::commands::scan::synth::OrgBuilder;
-    use crate::commands::scan::verify::testing::{demo, demo_organization, plan_of, under, Status};
-    use crate::commands::scan::{scan, ScanOptions};
+    use crate::commands::scan::verify::packages::Package;
+    use crate::commands::scan::verify::render::{Rendered, Renderer};
+    use crate::commands::scan::verify::testing::{demo, demo_organization, package_overrides, packages_dir, plan_of, under, PlanReport, Status};
+    use crate::commands::scan::verify::{check_with, Checker};
+    use crate::commands::scan::{scan, ScanOptions, ScanResult};
+    use std::sync::Mutex;
 
     // The pure pattern: an inventory in, a `Live` out. No Docker, no packages.
     #[test]
@@ -391,15 +395,15 @@ mod tests {
         let report = plan_of(&demo_organization(), &["Foundation"]);
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
         let resources = under(&report, "Organization");
-        // What the scan adopted: the organization, 10 units, 9 accounts, 3
-        // delegations, 6 policies and the 10 things they are attached to.
+        // What the scan adopted: the organization, 11 units, 10 accounts, 3
+        // delegations, 6 policies and the 11 things they are attached to.
         for (kind, adopted) in [
             ("Organization", 1),
-            ("OrganizationalUnit", 10),
-            ("Account", 9),
+            ("OrganizationalUnit", 11),
+            ("Account", 10),
             ("DelegatedAdministrator", 3),
             ("Policy", 6),
-            ("PolicyAttachment", 10),
+            ("PolicyAttachment", 11),
         ] {
             let of_kind: Vec<_> = resources.iter().filter(|resource| resource.kind == kind).collect();
             assert_eq!(of_kind.len(), adopted, "{kind}");
@@ -427,6 +431,165 @@ mod tests {
         let found: Vec<_> = under(&report, "Organization").iter().map(|resource| (resource.kind.as_str(), resource.status)).collect();
         assert_eq!(found, [("Organization", Status::AdoptedExact)]);
         assert_eq!((report.headline.adopted, report.headline.exact), (1, 1));
+    }
+
+    /// Units with names of 100 characters, as deep as AWS nests them, an
+    /// account in each of the lower three, and a policy on each of those
+    /// units and on the account at the bottom. The first two units are
+    /// written under their paths; the third stands alone, the fourth is
+    /// written below it, and the fifth stands alone again.
+    fn deep_organization() -> ScanResult {
+        let mut org = OrgBuilder::new("o-test", "100000000001");
+        let mut parent = org.root();
+        org.policy("p-ab12cdef", "guard", "SERVICE_CONTROL_POLICY", "", r#"{"Version":"2012-10-17","Statement":[]}"#);
+        for level in 1..=5 {
+            parent = org.unit(&parent, &format!("ou-ab12-level00{level}"), &level.to_string().repeat(100));
+            org.tag(&parent, "Level", &level.to_string());
+            if level > 2 {
+                org.account(&parent, &format!("10000000001{level}"), &format!("App {level}"), &format!("app{level}@example.com"), "ACTIVE");
+                org.attach("p-ab12cdef", &parent);
+            }
+        }
+        org.attach("p-ab12cdef", "100000000015");
+        let options = ScanOptions { name: "acme", namespace: "default", provider_config: "default", regions: Vec::new(), only: vec!["organization alone".to_string()] };
+        let result = scan(&org.build(), &options).unwrap();
+        let paths: Vec<&str> = units(&result).iter().map(|unit| unit["path"].as_str().unwrap()).collect();
+        let name = |level: usize| level.to_string().repeat(100);
+        assert_eq!(
+            paths,
+            [
+                name(1),
+                format!("{}/ou-ab12-level002", name(1)),
+                "ou-ab12-level003".to_string(),
+                format!("ou-ab12-level003/{}", name(4)),
+                "ou-ab12-level005".to_string(),
+            ]
+        );
+        assert_eq!(result.ledger.counts().1, 0);
+        result
+    }
+
+    fn units(result: &ScanResult) -> &Vec<Value> {
+        result.manifests[0].document["spec"]["organizationalUnits"].as_array().unwrap()
+    }
+
+    /// (kind, live id, status), for everything of the organization that
+    /// imports something the scan saw.
+    fn outcomes(report: &PlanReport) -> Vec<(&str, &str, Status)> {
+        let mut found: Vec<_> = under(report, "Organization")
+            .into_iter()
+            .filter_map(|resource| Some((resource.kind.as_str(), resource.live.as_ref()?.id.as_str(), resource.status)))
+            .collect();
+        found.sort_by_key(|found| (found.0, found.1));
+        found
+    }
+
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn units_too_deep_for_their_paths_and_all_in_them_are_proven_exact() {
+        let (report, rendered) = plan_and_objects(&deep_organization());
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let exact = Status::AdoptedExact;
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("Account", "100000000013", exact),
+                ("Account", "100000000014", exact),
+                ("Account", "100000000015", exact),
+                ("Organization", "o-test", exact),
+                ("OrganizationalUnit", "ou-ab12-level001", exact),
+                ("OrganizationalUnit", "ou-ab12-level002", exact),
+                ("OrganizationalUnit", "ou-ab12-level003", exact),
+                ("OrganizationalUnit", "ou-ab12-level004", exact),
+                ("OrganizationalUnit", "ou-ab12-level005", exact),
+                ("Policy", "p-ab12cdef", exact),
+                ("PolicyAttachment", "100000000015:p-ab12cdef", exact),
+                ("PolicyAttachment", "ou-ab12-level003:p-ab12cdef", exact),
+                ("PolicyAttachment", "ou-ab12-level004:p-ab12cdef", exact),
+                ("PolicyAttachment", "ou-ab12-level005:p-ab12cdef", exact),
+            ]
+        );
+        assert_eq!((report.headline.adopted, report.headline.exact), (14, 14));
+        // And no object of any kind has a name Kubernetes would refuse. The
+        // longest are the Usages': one for each unit, account and attachment.
+        let names = |kind: &str| -> std::collections::BTreeSet<&str> {
+            rendered.iter().filter(|object| object["kind"] == kind).map(|object| object["metadata"]["name"].as_str().unwrap()).collect()
+        };
+        assert_eq!(names("Usage").len(), 5 + 3 + 4, "{:?}", names("Usage"));
+        assert!(names("Usage").contains("delete-ou-ou-ab12-level003-before-acme"), "{:?}", names("Usage"));
+        for object in &rendered {
+            let name = object["metadata"]["name"].as_str().unwrap();
+            assert!(name.len() <= 253, "{name} has {} characters", name.len());
+        }
+    }
+
+    // The same with imports that are wrong on purpose.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_unit_that_stands_alone_is_exact_only_with_its_own_parent_and_id() {
+        let mut result = deep_organization();
+        let units = result.manifests[0].document["spec"]["organizationalUnits"].as_array_mut().unwrap();
+        // The third is said to be in the first, and the fifth has an id no unit has.
+        units[2]["forProvider"]["parentId"] = json!("ou-ab12-level001");
+        units[4]["externalName"] = json!("ou-ab12-level999");
+        let report = plan_of(&result, &["Foundation"]);
+        assert_eq!(report.xrs[0].problems, Vec::<String>::new());
+        let resources = under(&report, "Organization");
+        let named = |name: &str| resources.iter().find(|resource| resource.name == name).unwrap_or_else(|| panic!("no {name}"));
+
+        let other_parent = named("ou-ou-ab12-level003");
+        assert_eq!(other_parent.status, Status::AdoptedWithDifferences);
+        let differs: Vec<_> = other_parent.differences.iter().map(|found| (found.path.as_str(), &found.rendered, &found.live)).collect();
+        assert_eq!(differs, [("spec.forProvider.parentId", &json!("ou-ab12-level001"), &Some(json!("ou-ab12-level002")))]);
+        // What is below it finds it by its path, and is right all the same.
+        let below = outcomes(&report);
+        for right in [("OrganizationalUnit", "ou-ab12-level004"), ("Account", "100000000013"), ("Account", "100000000014")] {
+            assert!(below.contains(&(right.0, right.1, Status::AdoptedExact)), "{right:?}: {below:?}");
+        }
+
+        let other_id = named("ou-ou-ab12-level005");
+        println!("{:?} {}", other_id.status, other_id.detail);
+        assert_eq!(other_id.status, Status::WouldCreate);
+        // Neither it nor the account in it counts as imported.
+        for id in ["ou-ab12-level005", "100000000015"] {
+            assert!(report.adopted_but_not_imported.iter().any(|missing| missing.live.id == id), "{id}");
+        }
+    }
+
+    /// Renders as `0` does, and keeps every composed resource it saw.
+    struct Keeping<'r>(&'r dyn Renderer, Mutex<Vec<Value>>);
+
+    impl Renderer for Keeping<'_> {
+        fn render(&self, package: &Package, xr: &Value, observed: &[Value]) -> Result<Rendered, String> {
+            let rendered = self.0.render(package, xr, observed)?;
+            self.1.lock().unwrap().extend(rendered.resources.iter().cloned());
+            Ok(rendered)
+        }
+    }
+
+    /// The plan of the Foundation, and everything rendered for it at any
+    /// depth, whether or not the check judges it.
+    fn plan_and_objects(result: &ScanResult) -> (PlanReport, Vec<Value>) {
+        let checker = Checker::new(Some(&packages_dir()), &package_overrides()).unwrap();
+        let keeping = Keeping(&checker.renderer, Mutex::default());
+        let report = check_with(result, &checker.packages, &keeping, &|xr| xr["kind"] == "Foundation");
+        (report, keeping.1.into_inner().unwrap())
+    }
+
+    // A provider config is no AWS resource, so the check does not judge it.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn the_provider_config_of_an_account_assumes_the_role_stated_for_it() {
+        let (_, rendered) = plan_and_objects(&demo_organization());
+        let mut roles = std::collections::BTreeMap::new();
+        for object in rendered.iter().filter(|resource| resource["kind"] == "Object") {
+            let manifest = &object["spec"]["forProvider"]["manifest"];
+            let name = manifest["metadata"]["name"].as_str().unwrap().to_string();
+            roles.insert(name, manifest["spec"]["assumeRoleChain"][0]["roleARN"].clone());
+        }
+        assert_eq!(roles.len(), 10);
+        assert_eq!(roles["legacy-app"], "arn:aws:iam::131313131313:role/LegacyReadOnly");
+        assert_eq!(roles["dev"], "arn:aws:iam::999999999999:role/OrganizationAccountAccessRole");
     }
 
     // The same render with imports that are wrong on purpose.

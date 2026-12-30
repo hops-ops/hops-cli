@@ -400,7 +400,7 @@ mod tests {
         // Any other name is the Foundation's own, which reaches the management account.
         assert_eq!(named("default").as_deref(), Some("111111111111"));
         // An account outside the Foundation has no provider config: its name is just another name.
-        assert_eq!(named("legacy-app").as_deref(), Some("111111111111"));
+        assert_eq!(named("partner-lab").as_deref(), Some("111111111111"));
         // Without a kind it is a ProviderConfig; a ClusterProviderConfig is nobody's member config.
         let account = account_of(inventory, &resource(serde_json::json!({ "name": "network" })));
         assert_eq!(account.as_deref(), Some("444444444444"));

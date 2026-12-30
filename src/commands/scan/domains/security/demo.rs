@@ -29,6 +29,7 @@ const ACCOUNTS: &[&str] = &[
     DEV,
     SANDBOX,
     LEGACY,
+    "151515151515",
 ];
 
 pub fn demo(aws: &mut MemoryAws) {
