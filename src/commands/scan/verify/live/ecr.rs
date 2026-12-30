@@ -198,6 +198,7 @@ mod tests {
     use crate::commands::scan::domains::ecr::Rule;
     use crate::commands::scan::verify::compare::{differences, Why};
     use crate::commands::scan::verify::testing::{demo, plan_of, under, Status};
+    use std::collections::BTreeSet;
 
     const SHARED: &str = "555555555555";
 
@@ -274,7 +275,7 @@ mod tests {
                 "resourceTags": { "team": "platform", "source": "registry.k8s.io" },
             })
         );
-        // A template the scan saw but did not adopt is still the live one.
+        // A template of no rule's prefix.
         assert!(template(inventory, "ROOT", &virginia).is_some());
         assert!(template(inventory, "ghcr", &ireland).is_none());
 
@@ -299,7 +300,7 @@ mod tests {
                 ],
             })
         );
-        // Enhanced with no rule is live too; that it does not fit is the map's finding.
+        // Enhanced with no rule is live too.
         assert_eq!(scanning(inventory, SHARED, &ireland).unwrap().at_provider["rule"], json!([]));
         assert!(scanning(inventory, "999999999999", &virginia).is_none());
     }
@@ -422,11 +423,12 @@ mod tests {
         for resource in &resources {
             println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
         }
-        // Nothing but the three kinds, one per adopted resource: 6 rules, 3 templates, 1 scanning.
-        assert_eq!(resources.len(), 10);
+        // Nothing but the three kinds, one per adopted resource: 6 rules,
+        // 5 templates (2 of no rule's prefix), 2 scanning (1 with no rule).
+        assert_eq!(resources.len(), 13);
         assert_eq!(of_kind("PullThroughCacheRule").len(), 6);
-        assert_eq!(of_kind("RepositoryCreationTemplate").len(), 3);
-        assert_eq!(of_kind("RegistryScanningConfiguration").len(), 1);
+        assert_eq!(of_kind("RepositoryCreationTemplate").len(), 5);
+        assert_eq!(of_kind("RegistryScanningConfiguration").len(), 2);
 
         for resource in of_kind("PullThroughCacheRule").into_iter().chain(of_kind("RegistryScanningConfiguration")) {
             assert_eq!(resource.status, Status::AdoptedExact, "{}/{}", resource.kind, resource.name);
@@ -454,5 +456,51 @@ mod tests {
             .filter(|missing| ecr(&missing.live.kind))
             .collect();
         assert!(not_imported.is_empty(), "{not_imported:?}");
+    }
+
+    /// The same files with something wrong in them: each wrong import is
+    /// reported, and every other one stays exact.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn demo_imports_with_something_wrong_are_not_exact() {
+        let mut result = demo();
+        for manifest in &mut result.manifests {
+            let spec = &mut manifest.document["spec"];
+            if spec["accountId"] != SHARED {
+                continue;
+            }
+            if spec["region"] == "us-east-1" {
+                // A template for another scenario, one of a prefix that has
+                // none, and no scanning rule where there are two.
+                let templates = spec["repositoryCreationTemplates"].as_array_mut().unwrap();
+                assert_eq!((&templates[0]["prefix"], &templates[1]["prefix"]), (&json!("apps"), &json!("ROOT")));
+                templates[0]["appliedFor"] = json!(["REPLICATION"]);
+                templates[1]["prefix"] = json!("root");
+                spec["enhancedScanning"] = json!({ "enabled": true, "defaultRule": false });
+            } else {
+                // The rule the package makes when it is not told not to.
+                spec["enhancedScanning"] = json!({ "enabled": true });
+            }
+        }
+        let report = plan_of(&result, &["ECRRegistryCache"]);
+        let found: BTreeSet<(String, String, String)> = under(&report, "ECRRegistryCache")
+            .into_iter()
+            .filter(|resource| resource.status != Status::AdoptedExact)
+            .map(|resource| {
+                println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
+                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
+                (resource.name.clone(), format!("{:?}", resource.status), paths.join(" "))
+            })
+            .collect();
+        let differs = |name: &str, path: &str| (name.to_string(), "AdoptedWithDifferences".to_string(), format!("spec.forProvider.{path}"));
+        assert_eq!(
+            found,
+            BTreeSet::from([
+                differs("shared-services-us-east-1-template-apps", "appliedFor"),
+                ("shared-services-us-east-1-template-root".to_string(), "WouldCreate".to_string(), String::new()),
+                differs("shared-services-us-east-1", "rule"),
+                differs("shared-services-eu-west-1", "rule"),
+            ])
+        );
     }
 }
