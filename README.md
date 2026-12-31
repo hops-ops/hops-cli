@@ -430,7 +430,7 @@ scripts/scan-check.sh offline --kubeconfig "$CHECK" --output acme-org
 scripts/scan-check.sh run --kubeconfig "$CHECK" --output acme-org \
   --credentials acme-read-only.ini --member-role AcmeReadOnly \
   --region us-east-1 --region eu-west-1 \
-  -- --profile acme-management --member-role AcmeReadOnly
+  -- --profile acme-management
 
 # 4) Delete the cluster and its kubeconfig
 scripts/scan-check.sh down --kubeconfig "$CHECK"
@@ -473,8 +473,10 @@ Name a role that is read-only itself.
   `report/cluster.md`.
 - `mutations` looks for writes in CloudTrail, in every scanned account, and fails when the
   scan or the check made one. It also fails when it could not read an account and region
-  in full, so give it a way into the member accounts: that is what the flags after `--` are
-  for. Writes by another Crossplane or Terraform are listed and not counted.
+  in full, so it needs a way into the member accounts. The script passes it the
+  `--member-role` you give; the flags after `--` are for it alone, for example `--profile`,
+  `--account-profile`, or another `--member-role` for it to use instead. Writes by another
+  Crossplane or Terraform are listed and not counted.
 - `mutations` looks in the region of global services and in every region that has a scanned
   resource. Name the other regions you scanned with `--region`.
 - CloudTrail can take about 15 minutes to hold an event. The script waits for that. By hand,

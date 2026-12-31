@@ -22,6 +22,11 @@
 # down     deletes the cluster and FILE. Nothing else. When it cannot, it
 #          says so, keeps FILE, and fails: run it again.
 #
+# --member-role is the role in the member accounts: the providers assume it
+# with the credentials file's `[default]`, and `mutations` with the caller's
+# own credentials, to read CloudTrail there. Give another one after `--` for
+# `mutations` to read through that one instead.
+#
 # A write is the scan's or the check's by who made it: the scan's caller,
 # the scan's and the check's session names, the role in --member-role, and
 # the access keys in the credentials file, whose ids (never the secret
@@ -238,10 +243,16 @@ run() {
   # Whatever happens from here, the providers do not stay up.
   trap stop EXIT
   local start=("$HOPS" scan check start "${target[@]}" --output "$output" --credentials "$credentials")
-  local principals=()
+  local role_flags=()
   if [ -n "$member_role" ]; then
     start+=(--member-role "$member_role")
-    principals=(--principal "$member_role")
+    role_flags=(--principal "$member_role")
+    # CloudTrail in the member accounts is read through it too, unless the
+    # flags after `--` name a role: `mutations` takes one.
+    case " ${mutation_flags[*]-} " in
+      *" --member-role "* | *" --member-role="*) ;;
+      *) role_flags+=(--member-role "$member_role") ;;
+    esac
   fi
   "${start[@]}"
   "$HOPS" scan check cluster "${target[@]}" --output "$output" --settle-minutes "${settle_minutes:-30}" || status=$?
@@ -251,7 +262,7 @@ run() {
   trap - EXIT
   local ended; ended=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   "$HOPS" scan check mutations --output "$output" --start "$started" --end "$ended" --wait \
-    ${regions[@]+"${regions[@]}"} ${principals[@]+"${principals[@]}"} ${mutation_flags[@]+"${mutation_flags[@]}"} || status=$?
+    ${regions[@]+"${regions[@]}"} ${role_flags[@]+"${role_flags[@]}"} ${mutation_flags[@]+"${mutation_flags[@]}"} || status=$?
   echo "scan-check: read $output/report/cluster.md and $output/report/mutations.md"
   return "$status"
 }

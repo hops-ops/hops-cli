@@ -226,7 +226,7 @@ scripts/scan-check.sh offline --kubeconfig "$CHECK" --output acme-org
 scripts/scan-check.sh run --kubeconfig "$CHECK" --output acme-org \
   --credentials acme-read-only.ini --member-role AcmeReadOnly \
   --region us-east-1 --region eu-west-1 \
-  -- --profile acme-management --member-role AcmeReadOnly
+  -- --profile acme-management
 
 scripts/scan-check.sh down --kubeconfig "$CHECK"
 ```
@@ -249,9 +249,10 @@ The script calls these steps, which also work on their own:
   of a session that expires. `--member-role` is assumed from `[default]` with
   **everything that role allows**: unlike in the scan, nothing caps it. Name a
   read-only role.
-- **Two member roles.** The one before `--` is for the providers. The one after `--` is
-  for reading CloudTrail in the member accounts; without it (or `--account-profile`)
-  those accounts are not read and the check fails.
+- **The member role is used twice.** The providers assume it, and `mutations` reads
+  CloudTrail in the member accounts through it. Give `--member-role` again after `--` only
+  to have `mutations` use another role. Without a role or `--account-profile` those
+  accounts are not read and the check fails.
 - **`cluster` fails** when an AWS resource is not observe-only or the cluster could not
   be read. It does not fail on differences: read `report/cluster.md`.
 - **`mutations` fails** when it finds a write by the scan or the check, when an account

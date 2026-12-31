@@ -1491,6 +1491,60 @@ fn from_a_delegated_administrator_the_scan_writes_what_it_writes_from_the_manage
     assert_eq!(from_member.len(), from_management.len());
 }
 
+/// `scripts/scan-check.sh run` with a stand-in for `hops` and `kubectl`, and
+/// nothing else on PATH that could reach a cluster or AWS: the flags it
+/// gives `hops scan check mutations`.
+#[cfg(unix)]
+fn mutation_flags(flags: &[&str]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    for (name, script) in [
+        ("hops", format!("#!/bin/bash\n[ \"$3\" = mutations ] && printf '%s\\n' \"${{@:4}}\" > '{}'\nexit 0\n", path("flags"))),
+        ("kubectl", "#!/bin/bash\necho kind-hops-scan-check-test\n".to_string()),
+    ] {
+        std::fs::write(dir.join(name), script).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir(dir.join("report")).unwrap();
+    for file in ["report/report.json", "kubeconfig", "credentials"] {
+        std::fs::write(dir.join(file), "{}").unwrap();
+    }
+    let output = std::process::Command::new("/bin/bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/scan-check.sh"))
+        .args(["run", "--kubeconfig", &path("kubeconfig"), "--output", &path(""), "--credentials", &path("credentials")])
+        .args(flags)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("HOME", &dir)
+        .env("HOPS", path("hops"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let given = std::fs::read_to_string(dir.join("flags")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    given.lines().map(str::to_string).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_check_script_reads_cloudtrail_through_the_member_role_it_was_given_once() {
+    let roles = |flags: &[&str]| -> Vec<String> {
+        let given = mutation_flags(flags);
+        // They are flags `mutations` takes, as often as it takes them.
+        let command = <super::ScanCli as clap::Args>::augment_args(clap::Command::new("scan"));
+        command.try_get_matches_from([&["scan", "check", "mutations"], &given.iter().map(String::as_str).collect::<Vec<_>>()[..]].concat()).unwrap();
+        given.windows(2).filter(|pair| ["--member-role", "--principal"].contains(&pair[0].as_str())).map(|pair| pair.join(" ")).collect()
+    };
+    assert_eq!(roles(&["--member-role", "Reader"]), ["--principal Reader", "--member-role Reader"]);
+    assert_eq!(roles(&["--member-role", "Reader", "--", "--profile", "acme"]), ["--principal Reader", "--member-role Reader"]);
+    // Given for `mutations` too, that one alone, as before.
+    assert_eq!(roles(&["--member-role", "Reader", "--", "--member-role", "Auditor"]), ["--principal Reader", "--member-role Auditor"]);
+    assert!(mutation_flags(&["--member-role", "Reader", "--", "--member-role=Auditor"]).iter().all(|flag| flag != "--member-role"));
+    assert_eq!(roles(&["--", "--member-role", "Auditor"]), ["--member-role Auditor"]);
+    assert!(roles(&["--", "--profile", "acme"]).is_empty());
+}
+
 #[test]
 fn an_account_outside_an_organization_yields_no_foundation() {
     let mut aws = MemoryAws::default();
