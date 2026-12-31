@@ -69,7 +69,7 @@ the process is started, and refuses it unless all of this holds:
 2. It is not on the denied list (below).
 3. A part of the scan has registered it.
 
-98 operations pass. That is the number of distinct entries in the `OPERATIONS` lists
+99 operations pass. That is the number of distinct entries in the `OPERATIONS` lists
 under `src/commands/scan/`, and every report prints it. One of them, `cloudtrail
 lookup-events`, is used only by `hops scan check mutations`.
 
@@ -321,10 +321,10 @@ before it goes.
   a package does not fit.
 - **In no count at all:**
   - services the scan does not read, such as S3 buckets
-  - security groups and log groups
-  - IAM roles for service accounts that neither an EKS add-on names nor Karpenter uses
+  - security groups other than the ingress rules of a cluster's own group, and log groups
+  - IAM roles for service accounts of a cluster the scan did not read, or in another
+    account than the cluster
   - Identity Center access control attributes, applications and trusted token issuers
-  - organization policies of a type that is not enabled on the root
   - what lives inside a cluster (NodePools, Helm releases, StorageClasses)
   - regions and accounts that were not scanned, and every read that failed
 - **Partitions.** Without `--region`, regions are looked up in `us-east-1`, which works

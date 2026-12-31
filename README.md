@@ -226,7 +226,7 @@ the operation and refuses it, without starting a process, unless all of this hol
   secrets, credentials or stored data;
 - a part of the scan has registered it.
 
-98 operations pass this check. That is the number of distinct entries in the
+99 operations pass this check. That is the number of distinct entries in the
 `OPERATIONS` lists under `src/commands/scan/`, and every report prints it. One of
 them, `cloudtrail lookup-events`, is used only by `hops scan check mutations`.
 
@@ -555,14 +555,12 @@ says more about this, and about how to move a file from observe-only to managed.
   the packages do not fit.
 - Some things are in no count at all, neither adopted nor "did not fit":
   - services the scan does not read, such as S3 buckets
-  - security groups and log groups
-  - IAM roles for service accounts, unless an EKS add-on names the role or it is Karpenter's
+  - security groups other than the ingress rules of a cluster's own group, and log groups
+  - IAM roles for service accounts of a cluster the scan did not read, or in another
+    account than the cluster
   - access control attributes, applications and trusted token issuers of Identity Center
-  - organization policies of a type that is not enabled
   - what lives inside a cluster, such as NodePools, Helm releases and StorageClasses
   - regions and accounts that were not scanned, and whatever a failed read would have shown
-- With `--only`, "What this scan covers" in the report still says "scanned" for the parts
-  that were left out.
 - Without `--region`, the regions are looked up in `us-east-1`. That works only in AWS's
   commercial partition; name the regions in GovCloud and China. An EKS cluster there does
   not fit in any case.
