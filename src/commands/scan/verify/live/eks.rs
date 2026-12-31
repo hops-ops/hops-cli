@@ -2372,6 +2372,27 @@ mod tests {
         }
     }
 
+    // A role that says what is attached to it says all of it: the provider
+    // detaches the rest (`internal/service/iam/role.go:433-486`). One that
+    // says nothing leaves them be, which is why the scan has to.
+    #[test]
+    fn what_a_role_says_of_its_policies_is_all_or_a_difference() {
+        let result = demo();
+        let live = role(&result.inventory, "data-node", &rendered("eu-west-1", "data-prod")).unwrap();
+        let about = |stated: Value| -> Vec<(String, Why)> {
+            let found = differences(&stated, &live, kind("Role").sets).into_iter();
+            found.map(|difference| (difference.path, difference.why)).filter(|(path, _)| path.contains("Polic")).collect()
+        };
+        let attached = live.at_provider["managedPolicyArns"].as_array().unwrap().clone();
+        assert_eq!(attached.len(), 4);
+        let backwards: Vec<&Value> = attached.iter().rev().collect();
+        assert_eq!(about(json!({ "managedPolicyArns": backwards })), []);
+        assert_eq!(about(json!({ "managedPolicyArns": attached[..3] })), [at("managedPolicyArns", Why::Differs)]);
+        assert_eq!(about(json!({})), []);
+        let inline = json!([{ "name": "bucket", "policy": "{}" }]);
+        assert_eq!(about(json!({ "inlinePolicy": inline })), [at("inlinePolicy", Why::Differs)]);
+    }
+
     // Run with the packages the generated specs target (see `testing.rs`):
     //
     //   HOPS_PACKAGES_DIR=<dir> HOPS_PACKAGE_OVERRIDES=<dir>:<dir> \
@@ -2563,14 +2584,14 @@ mod tests {
         assert_eq!(under_edge("AutoEKSCluster/moved"), 12);
     }
 
-    /// Changes the spec of the generated cluster `name`.
+    /// Changes the spec of the generated cluster, node group or IRSA `name`.
     fn mistake(result: &mut crate::commands::scan::ScanResult, name: &str, wrong: impl Fn(&mut Value)) {
         let manifests = result
             .manifests
             .iter_mut()
-            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster" | "IRSA")));
+            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster" | "EKSNodeGroup" | "IRSA")));
         let mut named = manifests.filter(|manifest| manifest.document["metadata"]["name"] == name);
-        let spec = &mut named.next().unwrap_or_else(|| panic!("no cluster or IRSA {name}")).document["spec"];
+        let spec = &mut named.next().unwrap_or_else(|| panic!("no manifest {name}")).document["spec"];
         let before = spec.clone();
         wrong(spec);
         assert_ne!(*spec, before, "{name}: no mistake");
@@ -2836,9 +2857,18 @@ mod tests {
             spec["addons"]["ebsCsi"]["forProvider"]["serviceAccountRoleArn"] = json!("arn:aws:iam::131313131313:role/another");
             remove(&mut spec["forProvider"], "encryptionConfig");
         });
+        // One policy fewer than is attached: on a node role, on the driver's
+        // role and on that of a node group.
+        let forget = |role: &mut Value| drop(role["forProvider"]["managedPolicyArns"].as_array_mut().unwrap().pop());
+        spec_of("dev", &|spec| {
+            forget(&mut spec["iam"]["nodeRole"]);
+            forget(&mut spec["addons"]["ebsCsi"]["irsa"]["role"]);
+        });
+        spec_of("dev-general", &|spec| forget(&mut spec["nodeRole"]));
 
         let report = plan_of(&result, &XRS);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
+        let policies = || vec!["managedPolicyArns"];
         let (tools, irsa) = ("EKSCluster/tools", "EKSCluster/tools > IRSA/tools-ebs-csi");
         let auto_nodes = |cluster: &str, role: &str| format!("{cluster}#{role}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy");
         let lab_nodes = auto_nodes("lab", "arn:aws:iam::121212121212:role/lab-auto-nodes");
@@ -2860,6 +2890,8 @@ mod tests {
                 ("EKSCluster/archive", "Addon", "archive:aws-ebs-csi-driver", differs, vec!["serviceAccountRoleArn"]),
                 ("EKSCluster/archive", "Cluster", "archive", differs, vec!["encryptionConfig"]),
                 ("EKSCluster/billing", "Addon", "billing:aws-ebs-csi-driver", differs, vec!["podIdentityAssociation"]),
+                ("EKSCluster/dev", "Role", "dev-eks-nodes", differs, policies()),
+                ("EKSCluster/dev > IRSA/dev-ebs-csi", "Role", "dev-ebs-csi-driver", differs, policies()),
                 (tools, "Addon", "tools:vpc-cni", differs, vec!["serviceAccountRoleArn"]),
                 (tools, "Alias", "tools-secrets", creates, vec![]),
                 (tools, "Key", "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d", differs, vec!["description", "tags.Name", "tags.team", hops[0], hops[1]]),
@@ -2869,6 +2901,7 @@ mod tests {
                 (irsa, "Policy", "tools-ebs-csi", creates, vec![]),
                 (irsa, "Role", driver, differs, vec!["tags.Name", eksctl, hops[0], "tags[hops.ops.com.ai/irsa]", hops[1]]),
                 (irsa, "RolePolicyAttachment", own_policy.as_str(), creates, vec![]),
+                ("EKSNodeGroup/dev-general", "Role", "dev-general-node", differs, policies()),
             ]
         );
         assert_eq!(

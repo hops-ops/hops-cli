@@ -21,6 +21,12 @@
 //! (`unstated:`), and the plan check reports one that is neither stated nor
 //! at it.
 //!
+//! A role's inline policies are stated always, its attached ones when it has
+//! more than its manifest attaches (`whole_role`). The provider takes neither
+//! away for not being said, so the plan check would not miss them; the reader
+//! of the file would. A role that states its attached policies holds to them:
+//! once it is managed, the provider detaches one that somebody adds by hand.
+//!
 //! Tags are stated whole on every tagged resource, `{}` for none: the live
 //! map without the keys nobody can state (`stated_tags`). `spec.tags` is
 //! never written, and a manifest's name no longer has to repeat a Hops tag;
@@ -322,7 +328,10 @@ fn role_import(role: &Role) -> Result<Value, String> {
 
 /// [`role_import`] of a role whose manifest renders `rendered` of its policy
 /// attachments: when it has more, all are stated on the role, as `PodIdentity`
-/// states them, and so are its inline policies.
+/// states them, and so are its inline policies. The provider leaves alone what
+/// is not stated (`internal/service/iam/role.go:111-164` of upbound/
+/// terraform-provider-aws at 582d6d5ef287: both are optional and computed), so
+/// without this a file would say less than there is and nobody would be told.
 fn whole_role(role: &Role, rendered: usize) -> Result<Value, String> {
     let mut import = role_import(role)?;
     if let Some(attached) = role.attached_policies.as_ref().filter(|attached| attached.len() > rendered) {
@@ -1224,13 +1233,6 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     continue;
                 }
             };
-            let mut import = match role_import(role) {
-                Ok(import) => import,
-                Err(reason) => {
-                    why.push(reason);
-                    continue;
-                }
-            };
             used.insert(&role.arn);
             adopted.push((role_resource(role), format!("spec.iam.{key}")));
             // The customer managed policy the composition renders for this
@@ -1256,6 +1258,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     format!("{}, {}", at("20-iam-policies.yaml.gotmpl:10"), at("30-iam-attachments.yaml.gotmpl:15")),
                 )),
                 _ => None,
+            };
+            let policies = if key == "nodeRole" { &node_policies } else { &cluster_policies };
+            let mut import = match whole_role(role, policies.len() + usize::from(rendered.is_some())) {
+                Ok(import) => import,
+                Err(reason) => {
+                    why.push(reason);
+                    continue;
+                }
             };
             if let Some((policy_key, default_name, lines)) = rendered {
                 match self.own_policy(role, &default_name, &used) {
@@ -1622,9 +1632,8 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let mut controllers: Vec<&String> = cluster.karpenter.role_arns.iter().filter(|_| has_provider).collect();
         controllers.sort_by_key(|arn| (short(arn) != object, arn.as_str()));
         let controller = controllers.into_iter().find_map(|arn| {
-            let (role, policy, mut irsa) = self.nested_irsa(cluster, arn, &object, used)?;
+            let (role, policy, irsa) = self.nested_irsa(cluster, arn, &object, used)?;
             let (namespace, _) = irsa_subject(role, cluster).ok()?;
-            irsa["role"] = whole_role(role, 1).ok()?;
             Some((role, policy, irsa, namespace))
         });
         let controlled = controller.is_some();
@@ -1918,7 +1927,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             return None;
         }
         let (policy, policy_import) = self.own_policy(role, policy_name, used).ok()?;
-        Some((role, policy, json!({ "role": role_import(role).ok()?, "policy": policy_import })))
+        Some((role, policy, json!({ "role": whole_role(role, 1).ok()?, "policy": policy_import })))
     }
 
     /// Imports the service account roles of a cluster's add-ons and of
@@ -2093,7 +2102,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             } else {
                 self.claim_role_name(&format!("{name}-node"))
                     .map_err(|reason| format!("EKSNodeGroup would name its Role resource {name}-node, and {reason}"))
-                    .and_then(|()| role_import(role))
+                    .and_then(|()| whole_role(role, 0))
             };
             match import {
                 Ok(import) => {

@@ -137,6 +137,19 @@ fn stated_role(trust: Value, tags: Value) -> Value {
     json!({ "assumeRolePolicy": trust.to_string(), "tags": tags })
 }
 
+/// The same for a role that has more policies than its manifest attaches,
+/// which are then all stated. `policies` are names of AWS's own.
+fn stated_role_with(trust: Value, tags: Value, policies: &[&str]) -> Value {
+    let mut stated = stated_role(trust, tags);
+    stated["managedPolicyArns"] = policies.iter().map(|name| aws_policy(name)).collect();
+    stated
+}
+
+const NODE_POLICIES: [&str; 3] = ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodePolicy", "AmazonEKS_CNI_Policy"];
+/// The three EKSCluster attaches to a node role, and one more.
+const NODE_POLICIES_AND_SSM: [&str; 4] =
+    ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodePolicy", "AmazonEKS_CNI_Policy", "AmazonSSMManagedInstanceCore"];
+
 #[test]
 fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     let run = demo_run();
@@ -446,7 +459,7 @@ fn a_standard_cluster_becomes_an_observe_only_ekscluster() {
                     },
                     "nodeRole": {
                         "externalName": "data-node",
-                        "forProvider": stated_role(node_trust(), tags("data-node")),
+                        "forProvider": stated_role_with(node_trust(), tags("data-node"), &NODE_POLICIES_AND_SSM),
                         "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
                     },
                 },
@@ -555,7 +568,7 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
         spec["iam"]["nodeRole"],
         json!({
             "externalName": "dev-eks-nodes",
-            "forProvider": stated_role(node_trust(), json!({})),
+            "forProvider": stated_role_with(node_trust(), json!({}), &NODE_POLICIES_AND_SSM),
             "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
         })
     );
@@ -624,6 +637,13 @@ fn a_cluster_hops_did_not_make_is_imported_as_it_is() {
     assert_eq!(irsa["role"]["forProvider"]["path"], "/platform/");
     assert_eq!(irsa["role"]["forProvider"]["description"], "EBS CSI driver of dev");
     assert_eq!(irsa["role"]["forProvider"]["maxSessionDuration"], 14400);
+    assert_eq!(
+        irsa["role"]["forProvider"]["managedPolicyArns"],
+        json!([
+            "arn:aws:iam::999999999999:policy/platform/dev-ebs-kms",
+            "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy",
+        ])
+    );
     assert_eq!(irsa["policy"]["externalName"], "dev-ebs-kms");
     assert_eq!(irsa["policy"]["forProvider"]["path"], "/platform/");
     assert_eq!(irsa["policy"]["forProvider"]["description"], "Volumes of dev: grants on the account's keys");
@@ -713,7 +733,8 @@ fn managed_node_groups_become_their_own_xrs() {
             "create": false,
             "arn": "arn:aws:iam::777777777777:role/data-batch-node",
             "externalName": "data-batch-node",
-            "forProvider": stated_role(node_trust(), json!({})),
+            // `create: false` attaches nothing, so the role says what it has.
+            "forProvider": stated_role_with(node_trust(), json!({}), &NODE_POLICIES),
         })
     );
     assert_eq!(
@@ -1762,6 +1783,7 @@ fn what_hops_did_not_make_is_stated_as_it_is() {
                 "tags": { "owner": "me" },
                 "path": "/nodes/",
                 "permissionsBoundary": boundary,
+                "managedPolicyArns": NODE_POLICIES_AND_SSM.map(aws_policy),
             },
             "accessEntry": { "forProvider": { "type": "EC2_LINUX", "tags": {} } },
         })
@@ -1772,6 +1794,82 @@ fn what_hops_did_not_make_is_stated_as_it_is() {
     // the node role's boundary, which nothing imports.
     assert_eq!(run.out.ledger.counts(), (4, 1, 0));
     assert!(run.misfit("iam:policy", "boundary").starts_with("it is the permissions boundary of the role app-node, whose manifest does not render it"));
+}
+
+/// A policy attached by hand and an inline one, on a role of every kind a
+/// cluster, a node group or an association brings: the manifest that imports
+/// the role states both. With nothing but what the manifest attaches, the
+/// role says nothing of its policies.
+#[test]
+fn what_else_a_role_may_do_is_stated_whichever_manifest_imports_it() {
+    let document = json!({
+        "Version": "2012-10-17",
+        "Statement": [{ "Effect": "Allow", "Action": "s3:GetObject", "Resource": "*" }],
+    });
+    let own = |name: &str| format!("arn:aws:iam::{ACCOUNT}:policy/{name}");
+    let scan = |more: bool| {
+        run(|fake| {
+            let issuer = issuer(REGION, "app");
+            let irsa = |account: &str| irsa_trust(ACCOUNT, &issuer, "kube-system", account);
+            let roles = [
+                ("app-controlplane", cluster_trust(), vec![aws_policy("AmazonEKSClusterPolicy")]),
+                ("app-node", node_trust(), standard_node_policies()),
+                ("app-ebs-csi", irsa("ebs-csi-controller-sa"), vec![own("app-ebs-csi")]),
+                ("app-karpenter", irsa("karpenter"), vec![own("app-karpenter")]),
+                ("app-fargate", fargate_trust(ACCOUNT, REGION, "app"), vec![aws_policy("AmazonEKSFargatePodExecutionRolePolicy")]),
+                ("auto-controlplane", cluster_trust(), [auto_cluster_policies(), vec![own("auto-resource-tagging")]].concat()),
+                (
+                    "auto-node",
+                    node_trust(),
+                    ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodeMinimalPolicy"].map(aws_policy).to_vec(),
+                ),
+            ];
+            let mut ebs_csi = addon("aws-ebs-csi-driver", "v1.44.0-eksbuild.1");
+            ebs_csi["serviceAccountRoleArn"] = json!(role_arn(ACCOUNT, "app-ebs-csi"));
+            standard(fake, REGION, "app", |_, parts| {
+                parts.addons = vec![ebs_csi];
+                parts.profiles = vec![profile("default", &role_arn(ACCOUNT, "app-fargate"), &["subnet-1"], &[("default", Value::Null)])];
+            });
+            fake.oidc_provider(ACCOUNT, &issuer, (&["sts.amazonaws.com"], &[THUMBPRINT]), &[]);
+            auto(fake, REGION, "auto", |_, _| {});
+            for (name, trust, mut policies) in roles {
+                if more {
+                    policies.push(aws_policy("AmazonSSMManagedInstanceCore"));
+                }
+                fake.role(ACCOUNT, name, trust, &policies, json!({}));
+                if more {
+                    fake.inline_policy(ACCOUNT, name, "bucket", document.clone());
+                }
+            }
+        })
+    };
+    let imports = |run: &Run| -> Vec<Value> {
+        run.clean();
+        let app = run.spec(&cluster_path("app"));
+        let auto = run.spec(&cluster_path("auto"));
+        [
+            &app["iam"]["controlPlaneRole"],
+            &app["iam"]["nodeRole"],
+            &app["addons"]["ebsCsi"]["irsa"]["role"],
+            &app["karpenter"]["irsa"]["role"],
+            &app["fargate"]["podExecutionRole"],
+            &auto["iam"]["controlPlaneRole"],
+            &auto["iam"]["nodeRole"],
+        ]
+        .map(|role| role["forProvider"].clone())
+        .to_vec()
+    };
+    for (index, stated) in imports(&scan(false)).iter().enumerate() {
+        assert!(stated["assumeRolePolicy"].is_string(), "role {index} is not imported");
+        assert!(stated.get("managedPolicyArns").is_none() && stated.get("inlinePolicy").is_none(), "{stated}");
+    }
+    let run = scan(true);
+    for (stated, attached) in imports(&run).iter().zip([2, 4, 2, 2, 2, 7, 3]) {
+        let policies = stated["managedPolicyArns"].as_array().unwrap_or_else(|| panic!("{stated}"));
+        assert_eq!(policies.len(), attached, "{stated}");
+        assert!(policies.contains(&json!(aws_policy("AmazonSSMManagedInstanceCore"))), "{stated}");
+        assert_eq!(stated["inlinePolicy"], json!([{ "name": "bucket", "policy": document.to_string() }]));
+    }
 }
 
 type Change = Box<dyn FnOnce(&mut Fake)>;
