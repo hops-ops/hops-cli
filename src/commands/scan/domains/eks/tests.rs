@@ -201,12 +201,12 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.inventory.policies.len(), 6);
     assert_eq!(run.inventory.queues.len(), 1);
     assert_eq!(run.inventory.rules.len(), 5);
-    // 92 adopted, 4 out of scope, and 15 that no manifest can import as they
+    // 92 adopted, 4 out of scope, and 17 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 111);
+    assert_eq!(entries.iter().filter(own).count(), 113);
     assert_eq!(entries.iter().filter(own).filter(adopted).count(), 92);
     let mut misfits: Vec<&str> = entries
         .iter()
@@ -231,7 +231,9 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "arn:aws:iam::777777777777:role/platform-admin",
             "arn:aws:iam::888888888888:role/staging-admin",
             "arn:aws:kms:eu-west-1:555555555555:key/0b9a8c7d-6e5f-4d3c-8b2a-1f0e9d8c7b6a",
+            "arn:aws:kms:eu-west-1:777777777777:alias/data-platform",
             "arn:aws:kms:us-east-1:555555555555:key/7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d",
+            "default/Karpenter-tools-ScheduledChangeRule-Q1W8/audit",
             "lt-0d3v9pu0000000001",
         ]
     );
@@ -2450,6 +2452,12 @@ fn the_secrets_key_is_imported_with_one_of_its_aliases() {
         })
     );
     assert_eq!(adopted(own.state("kms:key", &key)), ("AutoEKSCluster/auto", "spec.kms"));
+    // The alias that is imported is the key's; any other nothing imports.
+    assert_eq!(own.count("kms:alias"), 1);
+    assert_eq!(
+        own.misfit("kms:alias", &format!("arn:aws:kms:{REGION}:{ACCOUNT}:alias/zeta")),
+        "its key is imported with alias/other, and AutoEKSCluster renders one Alias for a Key (auto-eks-cluster functions/render/40-kms.yaml.gotmpl:37) and has no list of further ones"
+    );
 
     // Any other key is stated by ARN with neither Key nor Alias, and not
     // imported: `kind` (standard or not) of cluster, encrypted with `arn`.
@@ -3995,10 +4003,11 @@ fn a_second_queue_and_a_second_cluster_say_who_has_it() {
     assert!(two_queues.misfit("sqs:queue", "aaa").contains("EKSCluster renders one interruption queue, and that is app"));
     adopted(two_queues.state("events:rule", "both"));
     assert!(two_queues.misfit("events:rule", "other").contains("the queue it sends to is not imported either"));
-    // The rule says what it does besides.
-    let both = two_queues.out.ledger.entries.iter().find(|entry| entry.resource.name.as_deref() == Some("both")).unwrap();
-    let note = both.note.as_deref().unwrap();
-    assert!(note.contains(&format!("The rule also sends to {}.", queue_arn("aaa"))), "{note}");
+    // Where the rule sends besides is a target nothing imports.
+    let reason = two_queues.misfit("events:target", "default/both/aaa");
+    assert!(reason.starts_with(&format!("it sends the events of the rule both to {}, and EKSCluster renders one target for a rule", queue_arn("aaa"))), "{reason}");
+    // One of a rule that is not imported is that rule's.
+    assert_eq!(two_queues.count("events:target"), 1);
     let rules = &two_queues.spec(&cluster_path("app"))["karpenter"]["interruptionQueue"]["rules"];
     assert_eq!(rules["spot-interruption"]["target"]["forProvider"], json!({ "targetId": "app" }));
     all_accounted_for(&two_queues);

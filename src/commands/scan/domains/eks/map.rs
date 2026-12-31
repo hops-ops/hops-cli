@@ -117,7 +117,7 @@
 //!   gets an `IRSA` of its own or is a misfit;
 //! - one interruption queue and its policy (`88-karpenter-interruption:10`,
 //!   `:38`);
-//! - the rules that send to it, each with the target that does (`:102`,
+//! - the rules that send to it, each with the one target that does (`:102`,
 //!   `:129`). The four the package always has are known by their event
 //!   pattern, any other goes under a name of its own;
 //! - the service-linked role of EC2 Spot (`25-iam-service-linked-roles:13`),
@@ -153,9 +153,10 @@
 //! names a ledger entry of its own: a misfit, because it is in use. Out of
 //! scope are only what a cluster, node group or Fargate profile that does not
 //! run uses, roles AWS makes, and what is in an account outside the
-//! organization. Attachments and inline policies are part of their role, a
-//! queue's policy of the queue and the targets of a rule of the rule, adopted
-//! or not, and have no entry.
+//! organization. Attachments and inline policies are part of their role and a
+//! queue's policy of the queue, adopted or not, and have no entry. So are
+//! the alias of a key and the target of a rule that are imported with it;
+//! any other alias and target of an imported key or rule is a misfit.
 //!
 //! Where a template writes a value unquoted, a name that YAML reads as a
 //! number or keyword cannot be stated (`plain`): role external names
@@ -607,6 +608,14 @@ pub(crate) fn rule_resource(rule: &Rule) -> Resource {
     Resource::new("events:rule", &rule.arn).named(&rule.name).in_account(&rule.account).in_region(&rule.region)
 }
 
+/// A target of `rule` that no manifest imports; one that is imported is part
+/// of its rule. The id is what Terraform imports a target by, and repeats per
+/// account and region.
+fn target_resource(rule: &Rule, target: &Target) -> Resource {
+    let id = format!("default/{}/{}", rule.name, target.id);
+    Resource::new("events:target", &id).named(&target.id).in_account(&rule.account).in_region(&rule.region)
+}
+
 pub(crate) fn role_resource(role: &Role) -> Resource {
     Resource::new("iam:role", &role.arn).named(&role.name).in_account(&role.account)
 }
@@ -617,6 +626,13 @@ pub(crate) fn policy_resource(policy: &Policy) -> Resource {
 
 pub(crate) fn key_resource(key: &Key) -> Resource {
     Resource::new("kms:key", &key.arn).in_account(&key.account).in_region(&key.region)
+}
+
+/// An alias of `key` that no manifest imports; the one that is imported with
+/// it is part of it.
+fn alias_resource(key: &Key, alias: &str) -> Resource {
+    let arn = format!("arn:aws:kms:{}:{}:{alias}", key.region, key.account);
+    Resource::new("kms:alias", &arn).named(alias).in_account(&key.account).in_region(&key.region)
 }
 
 pub(crate) fn provider_resource(provider: &OidcProvider) -> Resource {
@@ -649,8 +665,6 @@ struct Plan {
     /// (ARN of a role or key the cluster only refers to, why it does not
     /// import it)
     unowned: Vec<(String, String)>,
-    /// Id of an adopted resource -> what its owner should know of it.
-    notes: BTreeMap<String, String>,
     /// Names the composition gives `FargateProfile` and `Role` resources next
     /// to the ones it gives in every cluster.
     profile_names: Vec<String>,
@@ -864,10 +878,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 self.out.ledger.adopted(resource, &xr, "spec");
                 for (resource, path) in plan.adopted {
                     self.accounted.insert(resource.id.clone());
-                    match plan.notes.remove(&resource.id) {
-                        Some(note) => self.out.ledger.adopted_noting(resource, &xr, &path, note),
-                        None => self.out.ledger.adopted(resource, &xr, &path),
-                    }
+                    self.out.ledger.adopted(resource, &xr, &path);
                 }
                 self.profile_names.extend(plan.profile_names);
                 self.role_names.extend(plan.role_names);
@@ -1088,6 +1099,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 match self.key_fit(cluster, kind, &one.key_arn) {
                     Ok((key, kms)) => {
                         own_key = true;
+                        let taken = &kms["alias"]["externalName"];
+                        for other in key.aliases.iter().flatten().filter(|other| taken != other.as_str()) {
+                            rejected.push((
+                                alias_resource(key, other),
+                                format!(
+                                    "its key is imported with {}, and {kind} renders one Alias for a Key ({}) and has no list of further ones",
+                                    taken.as_str().unwrap_or_default(),
+                                    at("40-kms.yaml.gotmpl:37")
+                                ),
+                            ));
+                        }
                         spec.insert("kms".to_string(), kms);
                         adopted.push((key_resource(key), "spec.kms".to_string()));
                     }
@@ -1747,18 +1769,15 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     continue;
                 }
             };
-            let others: Vec<&str> = rule
-                .targets
-                .iter()
-                .flatten()
-                .filter(|other| other.id != target.id)
-                .map(|other| if other.arn.is_empty() { other.id.as_str() } else { other.arn.as_str() })
-                .collect();
-            if !others.is_empty() {
-                plan.notes.insert(
-                    rule.arn.clone(),
-                    format!("The rule also sends to {}. EKSCluster renders the one target that is the queue, and leaves the others alone.", others.join(", ")),
-                );
+            for other in rule.targets.iter().flatten().filter(|other| other.id != target.id) {
+                plan.rejected.push((
+                    target_resource(rule, other),
+                    format!(
+                        "it sends the events of the rule {} to {}, and EKSCluster renders one target for a rule, the queue (eks-cluster functions/render/88-karpenter-interruption.yaml.gotmpl:129), with no list of further ones",
+                        rule.name,
+                        or_none(&other.arn)
+                    ),
+                ));
             }
             let name = known_rule(rule)
                 .filter(|name| rules[*name] == json!({ "enabled": false }))

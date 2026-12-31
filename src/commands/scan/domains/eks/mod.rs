@@ -69,9 +69,10 @@
 //! - Not read in this version: launch templates. A node group that uses one
 //!   states the reference EKS reports (id and version) and leaves the template
 //!   itself alone.
-//! - A queue's policy and a rule's targets have no ledger entry of their own:
-//!   they belong to the queue and the rule, as a policy attachment belongs to
-//!   its role.
+//! - A queue's policy, the alias a key is imported with and the target a rule
+//!   is imported with have no ledger entry of their own: they belong to the
+//!   queue, the key and the rule, as a policy attachment belongs to its role.
+//!   The other aliases and targets of these have one each.
 //! - Security groups and log groups are in no count: no Hops package has one.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
 //!   so a cluster in another partition is a misfit.

@@ -1940,8 +1940,12 @@ fn tools(fake: &mut Fake) {
         ("CapacityReservationRule-D6FG", "aws.ec2", "EC2 Capacity Reservation Instance Interruption Warning"),
     ] {
         let rule = format!("Karpenter-tools-{rule}");
-        let target = to("KarpenterInterruptionQueueTarget", &queue_arn);
-        fake.rule((account, region, &rule), pattern(source, event), vec![target], &karpenter(""));
+        let mut targets = vec![to("KarpenterInterruptionQueueTarget", &queue_arn)];
+        // Somebody also wants to read these.
+        if event == "AWS Health Event" {
+            targets.push(to("audit", &format!("arn:aws:logs:{region}:{account}:log-group:/aws/events/health")));
+        }
+        fake.rule((account, region, &rule), pattern(source, event), targets, &karpenter(""));
     }
     fake.role(
         account,
