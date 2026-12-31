@@ -129,10 +129,11 @@
 //!
 //! `AutoEKSCluster` renders none of this: a queue and its rules are misfits.
 //!
-//! # The roles of add-ons
-//! An add-on's service account role is stated by ARN in the cluster's
-//! manifest, and imported by an `IRSA` (`irsa/100-role:3`) when its trust
-//! policy is for one service account of the cluster's OIDC provider. A
+//! # The roles of service accounts
+//! A role that a service account gets through the cluster's OIDC provider is
+//! imported by an `IRSA` (`irsa/100-role:3`) when its trust policy is for one
+//! service account; one for several, or for a pattern, is a misfit. An
+//! add-on's is stated by ARN in the cluster's manifest too. A
 //! customer managed policy it has is imported with it (`200-policy:4`,
 //! `300-attachment:4`); what else it has, further policies attached and
 //! inline ones, is stated on the role. A role with only policies AWS manages,
@@ -1935,9 +1936,10 @@ impl<'a, 'o> Mapper<'a, 'o> {
         Some((role, policy, json!({ "role": whole_role(role, 1).ok()?, "policy": policy_import })))
     }
 
-    /// Imports the service account roles of a cluster's add-ons and of
-    /// Karpenter that nothing above owns, each with an `IRSA`, or says why that
-    /// cannot be. Whether the cluster fits does not matter to it.
+    /// Imports the service account roles of a cluster that nothing above
+    /// owns, of its add-ons, of Karpenter and of anything else, each with an
+    /// `IRSA`, or says why that cannot be. Whether the cluster fits does not
+    /// matter to it.
     fn service_account_roles(&mut self, cluster: &'a Cluster) {
         let Some(provider_config) = self.out.provider_config_for(&cluster.account) else { return };
         if self.blocked.contains_key(cluster.arn.as_str()) {
@@ -1945,7 +1947,18 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
         let of_addons = cluster.addons.iter().filter_map(|addon| Some((addon.name.as_str(), service_role(addon)?)));
         let of_karpenter = cluster.karpenter.role_arns.iter().map(|arn| ("karpenter-controller", arn.as_str()));
-        for (label, arn) in of_addons.chain(of_karpenter) {
+        let known: Vec<(&str, &str)> = of_addons.chain(of_karpenter).collect();
+        // A workload's are called after the service account.
+        let others: Vec<(String, &str)> = cluster
+            .service_account_role_arns
+            .iter()
+            .filter(|arn| known.iter().all(|(_, of_known)| of_known != arn))
+            .map(|arn| {
+                let subject = self.role(&cluster.account, arn).and_then(|role| irsa_subject(role, cluster).ok());
+                (subject.map_or_else(String::new, |(namespace, name)| format!("{namespace}.{name}")), arn.as_str())
+            })
+            .collect();
+        for (label, arn) in known.into_iter().chain(others.iter().map(|(label, arn)| (label.as_str(), *arn))) {
             // `leftovers` says of a role that it could not be read.
             let Some(role) = self.role(&cluster.account, arn).filter(|role| !self.accounted.contains(&role.arn)) else {
                 continue;
@@ -1953,7 +1966,10 @@ impl<'a, 'o> Mapper<'a, 'o> {
             if let Err(why) = self.irsa(cluster, label, role, &provider_config) {
                 let user = match self.addon_users.get(arn) {
                     Some(users) => format!("the service account role of the add-on {}", users.join(", ")),
-                    None => format!("the role of Karpenter's service account in the cluster {}", cluster.name),
+                    None if cluster.karpenter.role_arns.iter().any(|of_karpenter| of_karpenter == arn) => {
+                        format!("the role of Karpenter's service account in the cluster {}", cluster.name)
+                    }
+                    None => format!("a role for service accounts of the cluster {}", cluster.name),
                 };
                 self.unowned.entry(role.arn.clone()).or_insert(format!("it is {user}, and no manifest imports it: {why}"));
             }
@@ -2017,12 +2033,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.accounted.insert(resource.id.clone());
             self.out.ledger.adopted(resource, &xr, path);
         }
-        let path = format!(
-            "{}/{}/irsas/{}.yaml",
-            self.directory(cluster),
-            segment(&cluster.name),
-            segment(label)
-        );
+        let path = |file: &str| format!("{}/{}/irsas/{}.yaml", self.directory(cluster), segment(&cluster.name), segment(file));
+        // Two roles may be for one service account. The name of an XR is its
+        // own.
+        let taken = self.out.manifests.iter().any(|manifest| manifest.path == path(label));
+        let path = path(if taken { &name } else { label });
         self.manifest(path, "IRSA", &name, spec);
         Ok(())
     }

@@ -161,6 +161,7 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
         paths,
         [
             "clusters/data-prod/eu-west-1/data.yaml",
+            "clusters/data-prod/eu-west-1/data/irsas/reports.exporter.yaml",
             "clusters/data-prod/eu-west-1/data/node-groups/Spot_Batch.yaml",
             "clusters/data-prod/eu-west-1/data/node-groups/workers.yaml",
             "clusters/dev/eu-west-1/dev.yaml",
@@ -189,24 +190,24 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.count("sqs:queue"), 1);
     assert_eq!(run.count("events:rule"), 5);
     // Three of the roles and a key are only known by ARN.
-    assert_eq!(run.count("iam:role"), 37);
-    assert_eq!(run.count("iam:policy"), 5);
+    assert_eq!(run.count("iam:role"), 39);
+    assert_eq!(run.count("iam:policy"), 6);
     assert_eq!(run.count("kms:key"), 4);
     assert_eq!(run.count("ec2:launch-template"), 1);
     assert_eq!(run.count("iam:oidc-provider"), 3);
     // Everything read is in the ledger: nothing dropped, nothing twice.
     assert_eq!(run.inventory.clusters.len(), 7);
-    assert_eq!(run.inventory.roles.len(), 34);
-    assert_eq!(run.inventory.policies.len(), 5);
+    assert_eq!(run.inventory.roles.len(), 36);
+    assert_eq!(run.inventory.policies.len(), 6);
     assert_eq!(run.inventory.queues.len(), 1);
     assert_eq!(run.inventory.rules.len(), 5);
-    // 90 adopted, 4 out of scope, and 14 that no manifest can import as they
+    // 92 adopted, 4 out of scope, and 15 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 108);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 90);
+    assert_eq!(entries.iter().filter(own).count(), 111);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 92);
     let mut misfits: Vec<&str> = entries
         .iter()
         .filter(own)
@@ -224,6 +225,7 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "arn:aws:iam::555555555555:role/eksctl-tools-nodegroup-runners-NodeInstanceRole-2HG5L8YF3J0S",
             "arn:aws:iam::555555555555:role/platform-admin",
             "arn:aws:iam::777777777777:role/data-cloudwatch-agent",
+            "arn:aws:iam::777777777777:role/data-team-readers",
             "arn:aws:iam::777777777777:role/data-vpc-cni",
             "arn:aws:iam::777777777777:role/orders-reader",
             "arn:aws:iam::777777777777:role/platform-admin",
@@ -1022,7 +1024,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 17);
+    assert_eq!(documents(&live).len(), 18);
 }
 
 /// A recording made before the scan asked for a key's rotation has no answer
@@ -3605,7 +3607,7 @@ fn what_karpenter_has_is_found_from_its_service_account() {
         fake.policy(ACCOUNT, "orders", karpenter_policy((ACCOUNT, REGION, "app"), &queue_arn("orders"), "*"), &[]);
     });
     run.clean();
-    assert_eq!(run.paths(), [cluster_path("app")]);
+    assert_eq!(run.paths(), [cluster_path("app"), irsa_path("app", "shop.orders")]);
     let karpenter = &run.inventory.clusters[0].karpenter;
     assert_eq!(karpenter.role_arns, [role_arn(ACCOUNT, "app-karpenter")]);
     assert_eq!(karpenter.queue_arns, [queue_arn("app")]);
@@ -3741,16 +3743,17 @@ fn karpenters_role_is_the_one_its_service_account_gets() {
         statement["Condition"] = json!({ "StringLike": statement["Condition"]["StringEquals"] });
         statement
     };
+    // Whether it is Karpenter's, and whether it is a service account's at all.
     let cases = [
-        (trust(json!([base("kube-system", "karpenter")])), true),
-        (trust(base("any", "karpenter")), true),
-        (trust(json!([node_trust()["Statement"][0], like()])), true),
-        (trust(json!([base("karpenter", "karpenter-webhook")])), false),
-        (trust(json!([base("karpenter", "*")])), false),
-        (irsa_trust(ACCOUNT, &issuer_of("web"), "kube-system", "karpenter"), false),
-        (irsa_trust("999999999999", &issuer_of("app"), "kube-system", "karpenter"), false),
-        (node_trust(), false),
-        (Value::Null, false),
+        (trust(json!([base("kube-system", "karpenter")])), (true, true)),
+        (trust(base("any", "karpenter")), (true, true)),
+        (trust(json!([node_trust()["Statement"][0], like()])), (true, true)),
+        (trust(json!([base("karpenter", "karpenter-webhook")])), (false, true)),
+        (trust(json!([base("karpenter", "*")])), (false, true)),
+        (irsa_trust(ACCOUNT, &issuer_of("web"), "kube-system", "karpenter"), (false, false)),
+        (irsa_trust("999999999999", &issuer_of("app"), "kube-system", "karpenter"), (false, false)),
+        (node_trust(), (false, false)),
+        (Value::Null, (false, false)),
     ];
     let found = |trust: &Value| {
         let run = run(|fake| {
@@ -3758,18 +3761,58 @@ fn karpenters_role_is_the_one_its_service_account_gets() {
             fake.role(ACCOUNT, "controller", trust.clone(), &[], json!({}));
         });
         run.clean();
-        let found = !run.inventory.clusters[0].karpenter.role_arns.is_empty();
-        // Nobody else names it, so otherwise it is not read and in no count.
+        let cluster = &run.inventory.clusters[0];
+        let found = !cluster.service_account_role_arns.is_empty();
+        // Nothing else names it, so otherwise it is not read and in no count.
         assert_eq!(run.inventory.roles.iter().any(|role| role.name == "controller"), found, "{trust}");
         assert_eq!(run.out.ledger.entries.iter().any(|entry| entry.resource.name.as_deref() == Some("controller")), found, "{trust}");
-        found
+        (!cluster.karpenter.role_arns.is_empty(), found)
     };
     for (trust, expected) in cases {
         assert_eq!(found(&trust), expected, "{trust}");
     }
     let mut refused = base("kube-system", "karpenter");
     refused["Effect"] = json!("Deny");
-    assert!(!found(&trust(refused)));
+    assert_eq!(found(&trust(refused)), (false, false));
+}
+
+/// Any role the trust policy of which is for the cluster's service accounts
+/// is in the count, whoever uses it: imported when it is for one of them.
+#[test]
+fn the_role_of_any_service_account_becomes_an_irsa_or_a_misfit() {
+    let trust = |namespace: &str, account: &str| irsa_trust(ACCOUNT, &issuer(REGION, "app"), namespace, account);
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, _| {});
+        // One Hops made, one it did not, and a second for the same account.
+        fake.role(ACCOUNT, "app-orders", trust("shop", "orders"), &[own_policy("app-orders")], role_tags(&hops_tags("app-orders", "IRSA", "orders", &[])));
+        fake.role(ACCOUNT, "exporter", trust("reports", "exporter.v2"), &[aws_policy("AmazonS3ReadOnlyAccess")], json!({}));
+        fake.role(ACCOUNT, "exporter-old", trust("reports", "exporter.v2"), &[], json!({}));
+        let mut many = trust("shop", "a");
+        many["Statement"][0]["Condition"]["StringEquals"] = json!({ format!("{}:aud", issuer(REGION, "app").trim_start_matches("https://")): "sts.amazonaws.com" });
+        fake.role(ACCOUNT, "anyone", many, &[own_policy("anyone")], json!({}));
+        // Not this cluster's.
+        fake.role(ACCOUNT, "ci", irsa_trust(ACCOUNT, "https://token.actions.example", "a", "b"), &[], json!({}));
+    });
+    run.clean();
+    let (orders, exporter) = (irsa_path("app", "shop.orders"), irsa_path("app", "reports.exporter.v2"));
+    let old = irsa_path("app", "app-reports-exporter-v2-er-old");
+    assert_eq!(run.paths(), [cluster_path("app"), orders.clone(), exporter.clone(), old.clone()]);
+    assert_eq!(run.document(&orders)["metadata"]["name"], "orders");
+    assert_eq!(run.document(&exporter)["metadata"]["name"], "app-reports-exporter-v2");
+    assert_eq!(run.document(&old)["metadata"]["name"], "app-reports-exporter-v2-er-old");
+    assert_eq!(run.spec(&exporter)["serviceAccount"], json!({ "name": "exporter.v2", "namespace": "reports" }));
+    assert_eq!(run.spec(&exporter)["role"]["forProvider"]["managedPolicyArns"], json!([aws_policy("AmazonS3ReadOnlyAccess")]));
+    assert_eq!(adopted(run.state("iam:role", "app-orders")), ("IRSA/orders", "spec.role"));
+    assert_eq!(adopted(run.state("iam:policy", "app-orders")), ("IRSA/orders", "spec.policy"));
+    assert_eq!(adopted(run.state("iam:role", "exporter-old")), ("IRSA/app-reports-exporter-v2-er-old", "spec.role"));
+    let reason = run.misfit("iam:role", "anyone");
+    assert!(
+        reason.starts_with("it is a role for service accounts of the cluster app, and no manifest imports it: its trust policy does not name one"),
+        "{reason}"
+    );
+    assert!(run.misfit("iam:policy", "anyone").contains("no manifest imports either of them"));
+    assert!(run.inventory.roles.iter().all(|role| role.name != "ci"));
+    all_accounted_for(&run);
 }
 
 #[test]

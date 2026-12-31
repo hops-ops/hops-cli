@@ -1411,7 +1411,8 @@ fn storefront(fake: &mut Fake) {
 
 /// Data Prod, eu-west-1: a standard private cluster Hops created, with two
 /// managed node groups and six add-ons, one of which EKSCluster has no field
-/// for and takes by name. Fits.
+/// for and takes by name. One workload has a role for its service account.
+/// Fits, but for a role that is for many of them.
 fn data(fake: &mut Fake) {
     let (account, region, name) = ("777777777777", "eu-west-1", "data");
     let custom = [("cost-center", "data-platform"), ("environment", "prod")];
@@ -1482,6 +1483,25 @@ fn data(fake: &mut Fake) {
     );
 
     fake.policy(account, "data-ebs-csi", ebs_csi(), &ebs_tags);
+    // A workload's role, made with an IRSA named "reports", and one somebody
+    // made for whatever runs in the namespaces of the teams.
+    let exporter_tags = hops_tags("data-reports", "IRSA", "reports", &[("team", "analytics")]);
+    fake.role(
+        account,
+        "data-reports",
+        irsa_trust(account, &issuer, "reports", "exporter"),
+        &[aws_policy("AmazonAthenaFullAccess"), format!("arn:aws:iam::{account}:policy/data-reports")],
+        role_tags(&exporter_tags),
+    );
+    let exports = json!({
+        "Version": "2012-10-17",
+        "Statement": [{ "Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::acme-reports/*" }],
+    });
+    fake.policy(account, "data-reports", exports, &exporter_tags);
+    let mut teams = irsa_trust(account, &issuer, "team-*", "*");
+    let subjects = teams["Statement"][0]["Condition"]["StringEquals"].take();
+    teams["Statement"][0]["Condition"] = json!({ "StringLike": subjects });
+    fake.role(account, "data-team-readers", teams, &[aws_policy("AmazonS3ReadOnlyAccess")], json!({}));
 
     // Made through an EKSNodeGroup named "data-workers".
     let mut workers = nodegroup("workers", &role_arn(account, "data-node"), "ON_DEMAND");

@@ -142,7 +142,7 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
         // account without clusters costs one call per region.
         let mut read = Inventory::default();
         if !clusters.is_empty() {
-            karpenter_roles(ctx, &account, &mut clusters);
+            service_account_roles(ctx, &account, &mut clusters);
             let mut asked = BTreeSet::new();
             read.roles = existing(roles(ctx, &account, &clusters, &mut asked), &mut read.gone);
             read.policies = policies(ctx, &account, &read.roles, &mut asked);
@@ -686,16 +686,23 @@ fn oidc_providers(ctx: &Ctx, account: &str) -> Vec<OidcProvider> {
     providers
 }
 
+/// The statements of `trust` that let somebody in through the OIDC provider
+/// with this ARN: a cluster's service accounts, whichever they are.
+fn trusting<'t>(trust: &'t Value, provider: &'t str) -> impl Iterator<Item = &'t Value> {
+    any_of(&trust["Statement"]).filter(move |statement| {
+        statement["Effect"] == "Allow" && any_of(&statement["Principal"]["Federated"]).any(|principal| principal == provider)
+    })
+}
+
 /// Whether `trust` lets the service account `karpenter`, in any one
 /// namespace, in through the OIDC provider with this ARN.
 fn trusts_karpenter(trust: &Value, provider: &str, issuer: &str) -> bool {
     let subject = format!("{issuer}:sub");
-    any_of(&trust["Statement"]).any(|statement| {
-        let federated = any_of(&statement["Principal"]["Federated"]).any(|principal| principal == provider);
+    trusting(trust, provider).any(|statement| {
         let tests = ["StringEquals", "StringLike"].map(|test| &statement["Condition"][test][&subject]);
         let accounts = tests.into_iter().flat_map(any_of).filter_map(Value::as_str);
         let karpenter = |account: &str| account.starts_with("system:serviceaccount:") && account.ends_with(":karpenter");
-        statement["Effect"] == "Allow" && federated && accounts.into_iter().any(karpenter)
+        accounts.into_iter().any(karpenter)
     })
 }
 
@@ -710,26 +717,32 @@ fn any_of(value: &Value) -> impl Iterator<Item = &Value> {
     .iter()
 }
 
-/// Finds the roles that the service account `karpenter` of each cluster
-/// gets, through the cluster's OIDC provider or a pod identity association,
-/// and the role of EC2 Spot for the clusters that have one.
-fn karpenter_roles(ctx: &Ctx, account: &str, clusters: &mut [Cluster]) {
+/// Finds the roles that the service accounts of each cluster get through its
+/// OIDC provider; which of them are Karpenter's, that is of the service
+/// account `karpenter`, as are the ones a pod identity association gives it;
+/// and the role of EC2 Spot for the clusters that have one of those.
+fn service_account_roles(ctx: &Ctx, account: &str, clusters: &mut [Cluster]) {
     // With their trust policies. A failed read is noted.
     let roles = list(ctx, call("iam", "list-roles", account, None), "Roles").unwrap_or_default();
     let spot = roles.iter().filter_map(|role| some_text(role, "Arn")).find(|arn| arn.ends_with(SPOT_ROLE));
     for cluster in clusters {
         let issuer = cluster.oidc_issuer.trim_start_matches("https://");
         let provider = format!("arn:aws:iam::{account}:oidc-provider/{issuer}");
-        let trusted = roles
+        let trust = |role: &Value| role["AssumeRolePolicyDocument"].clone();
+        let trusted: Vec<&Value> = roles
             .iter()
-            .filter(|role| !issuer.is_empty() && trusts_karpenter(&role["AssumeRolePolicyDocument"], &provider, issuer))
-            .filter_map(|role| some_text(role, "Arn"));
+            .filter(|role| !issuer.is_empty() && trusting(&trust(role), &provider).next().is_some())
+            .collect();
+        cluster.service_account_role_arns = trusted.iter().filter_map(|role| some_text(role, "Arn")).collect();
+        cluster.service_account_role_arns.sort();
+        let of_karpenter = trusted.into_iter().filter(|role| trusts_karpenter(&trust(role), &provider, issuer));
+        let of_karpenter = of_karpenter.filter_map(|role| some_text(role, "Arn"));
         let associated = cluster
             .pod_identities
             .iter()
             .filter(|association| association.service_account == "karpenter" && !association.role_arn.is_empty())
             .map(|association| association.role_arn.clone());
-        let arns: BTreeSet<String> = trusted.chain(associated).collect();
+        let arns: BTreeSet<String> = of_karpenter.chain(associated).collect();
         cluster.karpenter = Karpenter {
             spot_role_arn: spot.clone().filter(|_| !arns.is_empty()),
             role_arns: arns.into_iter().collect(),

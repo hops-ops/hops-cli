@@ -1208,7 +1208,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 90);
+        assert_eq!(adopted, 92);
     }
 
     #[test]
@@ -2470,16 +2470,16 @@ mod tests {
         // groups, three of them with their own role, and the role and policy
         // of an add-on. Two clusters have no node role, two a key that is not
         // theirs, two no tagging policy, one no IRSA for its EBS CSI driver:
-        // none of those is rendered. One has two Fargate profiles with a role
+        // none of those is rendered. A workload has a role and a policy. One has two Fargate profiles with a role
         // and its attachment and access entry; one has Karpenter: its role and
         // policy, its queue with a policy and five rules, and EC2 Spot's role.
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
             ("Cluster", 7),
-            ("Role", 24),
-            ("Policy", 5),
-            ("RolePolicyAttachment", 37),
+            ("Role", 25),
+            ("Policy", 6),
+            ("RolePolicyAttachment", 38),
             ("Key", 2),
             ("Alias", 2),
             ("OpenIDConnectProvider", 3),
@@ -2941,6 +2941,11 @@ mod tests {
             spec["role"]["forProvider"]["managedPolicyArns"] = json!([format!("arn:aws:iam::aws:policy/{policy}")]);
         };
         mistake(&mut result, "lab-amazon-cloudwatch-observability", |spec| has(spec, "AWSXrayWriteOnlyAccess"));
+        // The role of a workload, for another service account.
+        mistake(&mut result, "reports", |spec| {
+            spec["serviceAccount"]["name"] = json!("importer");
+            assert!(spec["role"]["forProvider"].as_object_mut().unwrap().remove("assumeRolePolicy").is_some());
+        });
         mistake(&mut result, "tools-aws-ebs-csi-driver", |spec| {
             spec["policy"] = json!({ "document": "{}", "externalName": "ebs-csi" });
         });
@@ -2960,6 +2965,7 @@ mod tests {
                 (archive, "Role", "archive-cluster", differs, trust_and_more),
                 (archive, "RolePolicyAttachment", "archive-cluster/arn:aws:iam::131313131313:policy/archive-buckets", creates, vec![]),
                 ("IRSA/lab-amazon-cloudwatch-observability", "Role", "lab-cloudwatch", differs, vec!["managedPolicyArns"]),
+                ("IRSA/reports", "Role", "data-reports", differs, vec!["assumeRolePolicy"]),
                 (ebs, "Policy", "ebs-csi", creates, vec![]),
                 (ebs, "RolePolicyAttachment", ebs_attached.as_str(), creates, vec![]),
                 (tools, "Policy", "tools-cni-metrics", creates, vec![]),
