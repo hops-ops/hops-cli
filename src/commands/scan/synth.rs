@@ -126,7 +126,8 @@ impl OrgBuilder {
     }
 
     /// The policy types enabled on the root. Service control policies only,
-    /// unless this says otherwise.
+    /// unless this says otherwise. A policy of another type is there all the
+    /// same, and attached to nothing.
     pub fn policy_types(&mut self, types: &[&'static str]) {
         self.policy_types = types.to_vec();
     }
@@ -239,7 +240,7 @@ impl OrgBuilder {
         };
         // Each policy type has the policy AWS makes with it, where it makes
         // one, and then the owner's.
-        for kind in &self.policy_types {
+        for kind in &super::domains::organization::POLICY_TYPES {
             let full_access = json!({
                 "Id": "p-FullAWSAccess",
                 "Arn": "arn:aws:organizations::aws:policy/service_control_policy/p-FullAWSAccess",
@@ -248,7 +249,7 @@ impl OrgBuilder {
                 "Type": "SERVICE_CONTROL_POLICY",
                 "AwsManaged": true,
             });
-            let mut policies = if *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
+            let mut policies = if self.policy_types.contains(kind) && *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
             for policy in self.policies.iter().filter(|policy| policy.kind == *kind) {
                 let summary = json!({
                     "Id": policy.id,
@@ -478,6 +479,14 @@ pub fn acme() -> MemoryAws {
         &json!({ "tags": { "CostCenter": { "tag_key": { "@@assign": "CostCenter" } } } }).to_string(),
     );
     org.attach(&cost_center, &root);
+    // One of a type that is not enabled any more.
+    org.policy(
+        "p-demo0007",
+        "daily-backups",
+        "BACKUP_POLICY",
+        "",
+        &json!({ "plans": { "daily": { "regions": { "@@assign": ["us-east-1"] } } } }).to_string(),
+    );
 
     let mut aws = org.build();
     // Legacy App is read through a profile of its own, which is a session of

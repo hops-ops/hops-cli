@@ -314,8 +314,8 @@ mod tests {
                 adopted += 1;
             }
         }
-        // The organization, 11 units, 10 accounts, 3 delegations, 6 policies and their 11 attachments.
-        assert_eq!(adopted, 42);
+        // The organization, 11 units, 10 accounts, 3 delegations, 7 policies and their 11 attachments.
+        assert_eq!(adopted, 43);
     }
 
     #[test]
@@ -426,13 +426,13 @@ mod tests {
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
         let resources = under(&report, "Organization");
         // What the scan adopted: the organization, 11 units, 10 accounts, 3
-        // delegations, 6 policies and the 11 things they are attached to.
+        // delegations, 7 policies and the 11 things they are attached to.
         for (kind, adopted) in [
             ("Organization", 1),
             ("OrganizationalUnit", 11),
             ("Account", 10),
             ("DelegatedAdministrator", 3),
-            ("Policy", 6),
+            ("Policy", 7),
             ("PolicyAttachment", 11),
         ] {
             let of_kind: Vec<_> = resources.iter().filter(|resource| resource.kind == kind).collect();
@@ -642,6 +642,8 @@ mod tests {
         let other_meaning = change("p-demo0003", "content", json!(content));
         // The unit next to the one it is attached to.
         let other_target = change("p-demo0005", "attachments", json!({ "organizationalUnits": ["Security"] }));
+        // One of a type that is not enabled, as one of a type that is.
+        let other_type = change("p-demo0007", "type", json!("TAG_POLICY"));
 
         let report = plan_of(&result, &["Foundation"]);
         assert_eq!(report.xrs[0].problems, Vec::<String>::new());
@@ -654,12 +656,15 @@ mod tests {
             (format!("attach-{other_meaning}-to-root"), Status::AdoptedExact),
             (format!("policy-{other_target}"), Status::AdoptedExact),
             (format!("attach-{other_target}-to-ou-security"), Status::WouldCreate),
+            (format!("policy-{other_type}"), Status::AdoptedWithDifferences),
         ] {
             println!("{name}: {:?} {}", named(&name).status, named(&name).detail);
             assert_eq!(named(&name).status, status, "{name}");
         }
-        let differs: Vec<&str> = named(&format!("policy-{other_meaning}")).differences.iter().map(|found| found.path.as_str()).collect();
-        assert_eq!(differs, ["spec.forProvider.content"]);
+        for (key, path) in [(other_meaning, "spec.forProvider.content"), (other_type, "spec.forProvider.type")] {
+            let differs: Vec<&str> = named(&format!("policy-{key}")).differences.iter().map(|found| found.path.as_str()).collect();
+            assert_eq!(differs, [path]);
+        }
         // What they should have imported is said to be imported by nothing.
         for id in ["p-demo0001", "r-demo:p-demo0001", "ou-demo-sandbox:p-demo0005"] {
             assert!(report.adopted_but_not_imported.iter().any(|missing| missing.live.id == id), "{id}");
