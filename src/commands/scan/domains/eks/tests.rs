@@ -2263,7 +2263,7 @@ fn an_auto_mode_node_role_is_imported_without_the_entry_it_has_not() {
     assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], off);
     assert!(spec.get("accessEntries").is_none());
 
-    // No policy at all, another policy, or the policy for a namespace only.
+    // No policy at all, the policy for a namespace only, or one more.
     for (change, policies) in [
         ((|parts| parts.entries[0].1.clear()) as fn(&mut Parts), Value::Null),
         (
@@ -2275,6 +2275,17 @@ fn an_auto_mode_node_role_is_imported_without_the_entry_it_has_not() {
                 "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy",
                 "accessScope": { "type": "namespace", "namespaces": ["a"] },
             }]),
+        ),
+        (
+            |parts| {
+                let node = role_arn(ACCOUNT, "auto-node");
+                let policies = [("AmazonEKSAutoNodePolicy", "cluster", &[] as &[&str]), ("AmazonEKSViewPolicy", "cluster", &[])];
+                parts.entries = vec![entry(&node, "EC2", &[], &policies)]
+            },
+            json!([
+                { "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy", "accessScope": { "type": "cluster" } },
+                { "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy", "accessScope": { "type": "cluster" } },
+            ]),
         ),
     ] {
         let run = with(change);
@@ -2291,6 +2302,33 @@ fn an_auto_mode_node_role_is_imported_without_the_entry_it_has_not() {
     let spec = whole.spec(&cluster_path("auto"));
     assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "forProvider": { "type": "EC2", "tags": {} } }));
     assert!(spec.get("accessEntries").is_none() && spec.get("addons").is_none());
+}
+
+/// The same for EKSCluster, whose node entry comes with no policy.
+#[test]
+fn a_node_role_whose_entry_has_a_policy_is_listed_with_it() {
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            parts.entries = vec![entry(&role_arn(ACCOUNT, "app-node"), "EC2_LINUX", &["nodes"], &[("AmazonEKSViewPolicy", "cluster", &[])])];
+        })
+    });
+    run.clean();
+    let spec = run.spec(&cluster_path("app"));
+    assert_eq!(spec["iam"]["nodeRole"]["externalName"], "app-node");
+    assert_eq!(spec["iam"]["nodeRole"]["accessEntry"], json!({ "enabled": false }));
+    assert_eq!(
+        spec["accessEntries"],
+        json!([{
+            "principalArn": role_arn(ACCOUNT, "app-node"),
+            "type": "EC2_LINUX",
+            "forProvider": { "tags": {} },
+            "kubernetesGroups": ["nodes"],
+            "accessPolicies": [{
+                "policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy",
+                "accessScope": { "type": "cluster" },
+            }],
+        }])
+    );
 }
 
 #[test]

@@ -68,8 +68,9 @@
 //!   self-managed nodes use is then a misfit of its own; without an entry no
 //!   API the scan reads names it.
 //! - The node role of an `AutoEKSCluster` without an access entry, or whose
-//!   entry lacks `AmazonEKSAutoNodePolicy`: that entry goes into
-//!   `spec.accessEntries`.
+//!   entry has other policies than `AmazonEKSAutoNodePolicy` alone: that
+//!   entry goes into `spec.accessEntries`, which lists them. So does the
+//!   entry of an `EKSCluster`'s node role that has any policy.
 //! - The KMS key, when it is not the cluster's own: it is in another account
 //!   or region, has no alias, or several clusters use it and it has not the
 //!   alias Hops gives this one's (`alias/<cluster>-secrets`). It is stated in
@@ -1208,17 +1209,21 @@ impl<'a, 'o> Mapper<'a, 'o> {
             }
         }
         // The node role's access entry, when it is as the composition renders
-        // it: AutoEKSCluster's comes with a policy. Any other goes into
-        // spec.accessEntries.
+        // it: AutoEKSCluster's comes with one policy, EKSCluster's with none.
+        // Any other goes into spec.accessEntries, which lists what it has.
         let node_entry = node_role.as_ref().and_then(|role| role.as_ref().ok()).and_then(|role| {
-            let auto_node_policy = |policy: &AccessPolicy| {
-                policy.policy_arn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy" && policy.scope == "cluster"
+            let as_rendered = |policies: &[AccessPolicy]| match policies {
+                [] => !auto,
+                [one] => {
+                    auto && one.policy_arn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy" && one.scope == "cluster"
+                }
+                _ => false,
             };
             cluster
                 .access_entries
                 .iter()
                 .find(|entry| entry.principal_arn == role.arn)
-                .filter(|entry| !auto || entry.policies.iter().flatten().any(auto_node_policy))
+                .filter(|entry| entry.policies.as_deref().is_some_and(as_rendered))
         });
         let mut iam = Map::new();
         for (key, role) in [("controlPlaneRole", Some(cluster_role)), ("nodeRole", node_role)] {

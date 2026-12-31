@@ -950,8 +950,9 @@ fn boundary(account: &str) -> Value {
 /// Storefront Prod, eu-west-1: an Auto Mode cluster nobody made with Hops.
 /// Its private endpoint is off and it has two node pools, which the template
 /// fixes; its key has an alias of its own; its roles and tagging policy sit
-/// under IAM paths with a permissions boundary; one pod identity role has an
-/// inline policy whose name YAML reads as a number.
+/// under IAM paths with a permissions boundary; its nodes' access entry has a
+/// second policy; one pod identity role has an inline policy whose name YAML
+/// reads as a number.
 #[cfg(test)]
 fn edge_auto(fake: &mut Fake) {
     let (account, region, name) = ("666666666666", "eu-west-1", "checkout");
@@ -1009,7 +1010,12 @@ fn edge_auto(fake: &mut Fake) {
         region,
         cluster,
         Parts {
-            entries: vec![entry(&node_role, "EC2", &[], &[("AmazonEKSAutoNodePolicy", "cluster", &[])])],
+            entries: vec![entry(
+                &node_role,
+                "EC2",
+                &[],
+                &[("AmazonEKSAutoNodePolicy", "cluster", &[]), ("AmazonEKSViewPolicy", "namespace", &["payments"])],
+            )],
             associations: vec![association(
                 "a-0checkout1ledger",
                 "payments",

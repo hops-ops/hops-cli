@@ -2558,8 +2558,8 @@ mod tests {
         let resources = all_right(&report);
         let under_edge = |xr: &str| resources.iter().filter(|resource| resource.owner.contains(xr)).count();
         // Cluster, key and alias, two roles with eight attachments, the
-        // tagging policy, the node access entry and its policy.
-        assert_eq!(under_edge("AutoEKSCluster/checkout"), 16);
+        // tagging policy, the node access entry and its two policies.
+        assert_eq!(under_edge("AutoEKSCluster/checkout"), 17);
         // Cluster, two roles with four attachments, the CNI policy, two
         // access entries and one add-on; two Fargate profiles, each with its
         // role and the one attachment.
@@ -2865,6 +2865,8 @@ mod tests {
             forget(&mut spec["addons"]["ebsCsi"]["irsa"]["role"]);
         });
         spec_of("dev-general", &|spec| forget(&mut spec["nodeRole"]));
+        // The second policy of a node access entry, for the whole cluster.
+        spec_of("checkout", &|spec| spec["accessEntries"][0]["accessPolicies"][1]["accessScope"] = json!({ "type": "cluster" }));
 
         let report = plan_of(&result, &XRS);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
@@ -2878,9 +2880,13 @@ mod tests {
         let own_policy = format!("{driver}/arn:aws:iam::555555555555:policy/tools-ebs-csi");
         let hops = ["tags[hops.ops.com.ai/ekscluster]", "tags[hops.ops.com.ai/managed]"];
         let eksctl = "tags[alpha.eksctl.io/cluster-name]";
+        let checkout_view =
+            "checkout#arn:aws:iam::666666666666:role/checkout-auto-nodes#arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy";
+        let scope = vec!["accessScope.namespaces", "accessScope.type"];
         assert_eq!(
             not_exact(&report),
             [
+                ("AutoEKSCluster/checkout", "AccessPolicyAssociation", checkout_view, differs, scope),
                 ("AutoEKSCluster/lab", "AccessPolicyAssociation", lab_nodes.as_str(), creates, vec![]),
                 ("AutoEKSCluster/lab", "Addon", "lab:amazon-cloudwatch-observability", differs, vec!["serviceAccountRoleArn"]),
                 ("AutoEKSCluster/lab", "Addon", "lab:metrics", creates, vec![]),
