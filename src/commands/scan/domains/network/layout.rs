@@ -509,16 +509,7 @@ impl<'a> Plan<'a> {
     /// Rule 15: what the network says of the routes of one of its tables.
     pub fn routes(&self, table_key: &str, table: &'a RouteTable, endpoints: &[&Endpoint]) -> Routes<'a> {
         let mut routes = Routes::default();
-        for route in &table.routes {
-            // A gateway endpoint adds and removes its own routes, to a prefix
-            // list. The only endpoint one can route to by hand is that of a
-            // gateway load balancer.
-            let by_endpoint = route.target.starts_with("vpce-")
-                && route.destination.starts_with("pl-")
-                && !endpoints.iter().any(|endpoint| endpoint.id == route.target && endpoint.kind == "GatewayLoadBalancer");
-            if route.target == "local" || by_endpoint {
-                continue;
-            }
+        for route in table.routes.iter().filter(|route| !comes_with(route, endpoints)) {
             match unstatable(route) {
                 None => routes.stated.push(route),
                 Some(why) => routes.left_out.push((route, why)),
@@ -584,6 +575,26 @@ pub struct Routes<'a> {
     /// The routes a network cannot say, each with the reason, phrased to
     /// follow a semicolon.
     pub left_out: Vec<(&'a Route, &'static str)>,
+}
+
+/// Whether nobody made `route`: every table has the one inside the VPC, and a
+/// gateway endpoint adds and removes its own, to a prefix list. The only
+/// endpoint one can route to by hand is that of a gateway load balancer.
+fn comes_with(route: &Route, endpoints: &[&Endpoint]) -> bool {
+    let by_hand = |endpoint: &&Endpoint| endpoint.id == route.target && endpoint.kind == "GatewayLoadBalancer";
+    route.target == "local"
+        || (route.target.starts_with("vpce-") && route.destination.starts_with("pl-") && !endpoints.iter().any(by_hand))
+}
+
+/// The routes of a table no network has that a network would have stated one
+/// by one. A default route to a gateway is one the package renders with the
+/// table, and is part of it here too.
+pub fn made_routes<'t>(table: &'t RouteTable, endpoints: &'t [&Endpoint]) -> impl Iterator<Item = &'t Route> {
+    let default = |route: &Route| {
+        [ANY_IPV4, ANY_IPV6].contains(&route.destination.as_str())
+            && ["igw-", "nat-", "eigw-"].iter().any(|gateway| route.target.starts_with(gateway))
+    };
+    table.routes.iter().filter(move |route| !comes_with(route, endpoints) && !default(route))
 }
 
 fn unstatable(route: &Route) -> Option<&'static str> {

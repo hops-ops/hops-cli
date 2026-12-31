@@ -731,6 +731,82 @@ fn the_pieces_of_a_misfit_vpc_are_misfits_that_point_at_it() {
     assert!(misfit(&scan_site(&site), "rtb-1main").contains("its VPC vpc-1 does not fit"));
 }
 
+/// The package has a resource for every route but the local one and those a
+/// gateway endpoint puts there, so a route in a table that is not adopted is
+/// counted too. The default routes to a gateway stay part of their table, as
+/// they are in one that is adopted.
+#[test]
+fn the_routes_somebody_made_are_counted_in_a_table_that_is_not_adopted() {
+    let made = |site: &mut Site, table: &str| {
+        site.add_route(table, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", "igw-1");
+        site.add_route(table, "DestinationPrefixListId", "pl-1", "GatewayId", "vpce-1");
+        site.add_route(table, "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-1");
+    };
+    let counted = |result: &ScanResult| -> Vec<String> {
+        let routes = result.ledger.entries.iter().filter(|entry| entry.resource.kind == "ec2:route");
+        routes.map(|entry| entry.resource.id.clone()).collect()
+    };
+
+    // The VPC does not fit: a subnet has no route table of its own.
+    let mut site = tidy(NatGateways::None);
+    item(&mut site.route_tables, "RouteTableId", "rtb-1prib")["Associations"] = json!([]);
+    made(&mut site, "rtb-1pria");
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(counted(&result), ["rtb-1pria/10.0.0.0/8"]);
+    assert!(misfit(&result, "rtb-1pria/10.0.0.0/8").contains("its VPC vpc-1 does not fit a Network"));
+
+    // The VPC is adopted, without its main table and one a gateway uses.
+    let mut site = tidy(NatGateways::None);
+    made(&mut site, "rtb-1main");
+    site.route_table("vpc-1", "rtb-edge", "", "10.9.0.0/16");
+    item(&mut site.route_tables, "RouteTableId", "rtb-edge")["Associations"] = json!([{
+        "RouteTableAssociationId": "rtbassoc-edge", "RouteTableId": "rtb-edge", "GatewayId": "igw-1", "Main": false,
+    }]);
+    made(&mut site, "rtb-edge");
+    // And the default VPC, which is nobody's.
+    site.default_vpc("d");
+    made(&mut site, "rtb-dmain");
+    let result = scan_site(&site);
+    clean(&result);
+    assert_eq!(counted(&result), ["rtb-1main/10.0.0.0/8", "rtb-edge/10.0.0.0/8", "rtb-dmain/10.0.0.0/8"]);
+    assert!(out_of_scope(&result, "rtb-1main").contains("main route table"));
+    for table in ["rtb-1main", "rtb-edge"] {
+        assert_eq!(
+            misfit(&result, &format!("{table}/10.0.0.0/8")),
+            format!("this route is in route table {table}, which the Network does not have (see that table's entry). VPC vpc-1 is adopted without it.")
+        );
+    }
+    assert!(out_of_scope(&result, "rtb-dmain/10.0.0.0/8").contains("belongs to the default VPC vpc-d"));
+}
+
+/// The package renders an elastic IP with a NAT gateway only, and an address
+/// is in no VPC: it is there whether or not the region has one to import.
+#[test]
+fn an_elastic_ip_of_no_nat_gateway_is_a_misfit_unless_a_service_made_it() {
+    let with_addresses = |mut site: Site| {
+        site.address("eipalloc-host", "bastion", json!({ "InstanceId": "i-1", "NetworkInterfaceId": "eni-1" }));
+        site.address("eipalloc-card", "", json!({ "NetworkInterfaceId": "eni-2" }));
+        site.address("eipalloc-idle", "", json!({}));
+        site.address("eipalloc-alb", "", json!({ "NetworkInterfaceId": "eni-3", "ServiceManaged": "alb" }));
+        scan_site(&site)
+    };
+    let mut default_only = site();
+    default_only.default_vpc("d");
+    let expected = [(site(), (0, 3, 1)), (default_only, (0, 3, 2)), (tidy(NatGateways::Single), (20, 3, 2))];
+    for (site, count) in expected {
+        let result = with_addresses(site);
+        clean(&result);
+        assert_eq!(counts(&result), count);
+        let only = "and a Network renders one for each NAT gateway only (70-nat-gateways)";
+        assert_eq!(misfit(&result, "eipalloc-host"), format!("this elastic IP is on i-1, {only}"));
+        assert_eq!(entry(&result, "eipalloc-host").resource.name.as_deref(), Some("bastion"));
+        assert_eq!(misfit(&result, "eipalloc-card"), format!("this elastic IP is on eni-2, {only}"));
+        assert_eq!(misfit(&result, "eipalloc-idle"), format!("nothing uses this elastic IP, {only}"));
+        assert!(out_of_scope(&result, "eipalloc-alb").contains("for a service of its own (`alb`)"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pieces the layout has no place for
 // ---------------------------------------------------------------------------
@@ -774,7 +850,8 @@ fn nat_gateways_outside_the_layout_are_misfits_and_the_vpc_is_adopted_without_th
         item(&mut site.nat_gateways, "NatGatewayId", "nat-x")["NatGatewayAddresses"] = json!([{ "PrivateIp": "10.9.0.5" }]);
     });
     assert!(misfit(&result, "nat-x").contains("is a private NAT gateway"));
-    assert!(entries(&result, "eipalloc-x").is_empty());
+    // No NAT gateway has the address: it is on a network interface.
+    assert!(misfit(&result, "eipalloc-x").contains("this elastic IP is on eni-x"));
 
     let result = unplaced(&|site| {
         site.nat_gateway("vpc-1", "x", "nat", "subnet-1pria");
@@ -817,7 +894,7 @@ fn nat_gateways_outside_the_layout_are_misfits_and_the_vpc_is_adopted_without_th
         item(&mut site.nat_gateways, "NatGatewayId", "nat-x")["State"] = json!("deleted");
     });
     assert!(entries(&result, "nat-x").is_empty());
-    assert!(entries(&result, "eipalloc-x").is_empty());
+    assert!(misfit(&result, "eipalloc-x").contains("this elastic IP is on eni-x"));
 }
 
 #[test]
@@ -1609,7 +1686,8 @@ fn the_main_route_table_is_adopted_when_the_layout_uses_it() {
 
 #[test]
 fn a_default_vpc_is_out_of_scope_and_its_pieces_are_not_read_for_it_alone() {
-    // Only the VPC list has an answer: any other read would show up as unread.
+    // Only the VPCs and the elastic IPs, which are in no VPC, have an answer:
+    // any other read would show up as unread.
     let mut alone = site();
     alone.default_vpc("d");
     let mut aws = lone_account();
@@ -1617,6 +1695,7 @@ fn a_default_vpc_is_out_of_scope_and_its_pieces_are_not_read_for_it_alone() {
         AwsCall::new("ec2", "describe-vpcs").account(ACCOUNT).region(REGION),
         json!({ "Vpcs": alone.vpcs }),
     );
+    aws.answer(AwsCall::new("ec2", "describe-addresses").account(ACCOUNT).region(REGION), json!({ "Addresses": [] }));
     let result = scan(&aws, &options(&[REGION])).unwrap();
     clean(&result);
     assert_eq!(counts(&result), (0, 0, 1));
@@ -1639,11 +1718,12 @@ fn a_default_vpc_is_out_of_scope_and_its_pieces_are_not_read_for_it_alone() {
 }
 
 #[test]
-fn a_region_without_vpcs_reads_nothing_more_and_reports_nothing() {
+fn a_region_without_vpcs_reads_only_its_elastic_ips_and_reports_nothing() {
     // An empty list, and an answer with no list at all, both mean no VPCs.
     for answer in [json!({ "Vpcs": [] }), json!({})] {
         let mut aws = lone_account();
         aws.answer(AwsCall::new("ec2", "describe-vpcs").account(ACCOUNT).region(REGION), answer);
+        aws.answer(AwsCall::new("ec2", "describe-addresses").account(ACCOUNT).region(REGION), json!({}));
         let result = scan(&aws, &options(&[REGION])).unwrap();
         clean(&result);
         assert_eq!(counts(&result), (0, 0, 0));
@@ -4464,8 +4544,13 @@ fn demo_networks_are_adopted_or_explained() {
     // core (eu) 16, storefront-prod 24, staging 16, edge 14, legacy-app 20,
     // checkout 8, billing 5, data-prod 25, legacy-app (eu) 16; and on their
     // own analytics 14, dev 23, dev-eu 18, shared 21, v6-only 5, v6-mixed 25.
-    // Planning pools are the IPAM domain's to count. Left: Partner Lab's VPC.
-    assert_eq!(counts(&result), (347, 1, 36));
+    // Planning pools are the IPAM domain's to count. Left: Partner Lab's VPC
+    // with the route in it, and two elastic IPs that no NAT gateway uses.
+    assert_eq!(counts(&result), (347, 4, 37));
+    assert!(misfit(&result, "rtb-0a150001main/10.0.0.0/8").contains("its VPC vpc-0a150001 does not fit"));
+    assert!(misfit(&result, "eipalloc-0a3d0001").contains("nothing uses this elastic IP"));
+    assert!(misfit(&result, "eipalloc-0a660001ssh").contains("is on i-0a660001ssh"));
+    assert!(out_of_scope(&result, "eipalloc-0a660001alb").contains("(`alb`)"));
 }
 
 #[test]
@@ -4482,7 +4567,7 @@ fn the_demo_scanned_without_ipam_does_not_guess_at_pools() {
     assert!(standalone(&result).iter().all(|manifest| manifest.document["spec"].get("ipam").is_none()));
     // "platform" with its 23 pieces, "edge" with its 13, "checkout" with its
     // 7 and "billing" with its 4 are misfits now.
-    assert_eq!(counts(&result), (292, 52, 36));
+    assert_eq!(counts(&result), (292, 55, 37));
 }
 
 #[test]
@@ -4497,7 +4582,7 @@ fn a_recorded_demo_scan_replays_to_the_same_networks() {
     clean(&live);
     clean(&replayed);
     assert_eq!(outcome(&live), outcome(&replayed));
-    assert_eq!(counts(&replayed), (347, 1, 36));
+    assert_eq!(counts(&replayed), (347, 4, 37));
     assert_eq!(standalone(&replayed).len(), 6);
     // The inventory is what gets written next to the report.
     let inventory = serde_json::to_value(&live.inventory).unwrap();

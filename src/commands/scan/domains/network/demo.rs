@@ -251,6 +251,20 @@ impl Site {
         id
     }
 
+    /// An elastic IP that is no NAT gateway's; `extra` says whose it is.
+    pub fn address(&mut self, allocation: &str, name: &str, extra: Value) {
+        let mut address = json!({
+            "AllocationId": allocation,
+            "Domain": "vpc",
+            "PublicIp": "203.0.113.20",
+            "PublicIpv4Pool": "amazon",
+            "NetworkBorderGroup": self.region,
+            "Tags": name_tag(name),
+        });
+        address.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.addresses.push(address);
+    }
+
     /// One more IPv4 range on a VPC.
     pub fn second_range(&mut self, vpc: &str, association: &str, cidr: &str) {
         item(&mut self.vpcs, "VpcId", vpc)["CidrBlockAssociationSet"].as_array_mut().unwrap().push(json!({
@@ -732,11 +746,13 @@ pub fn demo(aws: &mut MemoryAws) {
     }
     done.push(site);
 
-    // Audit: only the default VPC here, and in Europe a VPC on dedicated
-    // hardware with only the private subnets of the layout
+    // Audit: only the default VPC and a forgotten elastic IP here, and in
+    // Europe a VPC on dedicated hardware with only the private subnets of
+    // the layout
     // (`subnetLayout.public.enabled: false`) and a flow log to S3.
     let mut site = at("333333333333", "us-east-1");
     site.default_vpc("0a3d0001");
+    site.address("eipalloc-0a3d0001", "vpn-2023", json!({}));
     done.push(site);
     let mut site = at("333333333333", "eu-west-1");
     let vpc = site.vpc("0e330001", "audit-private", "10.3.0.0/16");
@@ -890,6 +906,10 @@ pub fn demo(aws: &mut MemoryAws) {
     site.layout("0a660001", "storefront-prod", "10.10.0.0/16", ZONES, NatGateways::PerZone);
     site.tag_everything("env", "prod");
     site.tag_everything("team", "storefront");
+    // Next to the elastic IPs of the NAT gateways: a bastion host's, and one
+    // of those a load balancer has.
+    site.address("eipalloc-0a660001ssh", "bastion", json!({ "AssociationId": "eipassoc-0a660001ssh", "InstanceId": "i-0a660001ssh", "NetworkInterfaceId": "eni-0a660001ssh" }));
+    site.address("eipalloc-0a660001alb", "", json!({ "AssociationId": "eipassoc-0a660001alb", "NetworkInterfaceId": "eni-0a660001alb", "ServiceManaged": "alb" }));
     site.default_vpc("0a6d0001");
     site.share_from(&network, &core, &["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"]);
     done.push(site);
@@ -1138,6 +1158,7 @@ pub fn demo(aws: &mut MemoryAws) {
     // has no Foundation account to live under.
     let mut site = at("151515151515", "us-east-1");
     site.vpc("0a150001", "partner-lab", "10.150.0.0/16");
+    site.add_route("rtb-0a150001main", "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-0a440001");
     done.push(site);
 
     // Every account and region left has no VPC at all.

@@ -210,7 +210,10 @@
 //!   it is not dropped silently. It does not make the route table differ from
 //!   what the package renders, since the package never lists routes inside a
 //!   route table. `local` routes and routes a gateway VPC endpoint put there
-//!   are skipped (the endpoint's own entry stands for them).
+//!   are skipped (the endpoint's own entry stands for them). The routes of a
+//!   table that is not adopted are counted the same way, and are misfits, also
+//!   where the table is the main one that AWS made: the routes in it somebody
+//!   added.
 //! - A route table nothing is associated with is adopted with its routes
 //!   (`routeTables.additionalKeys`; `layout.rs`, rule 18), so that Hops can
 //!   manage it, or remove it. It is not in use, and its ledger entry has a
@@ -233,13 +236,15 @@
 //!   `describe-flow-logs` answers carry no owner. They are taken to list only
 //!   the account's own resources; should one show up in a second account, it
 //!   is still counted once (first account wins).
-//! - An elastic IP is counted only through the NAT gateway that uses it.
-//!   `describe-addresses` is read for what it says about those (their tags
-//!   and domain, which the plan check compares); addresses on instances or
-//!   lying unused are in the inventory and nowhere else. A failed read leaves
-//!   the addresses unknown and stops nothing: no VPC fits or misfits by them.
-//!   Answer shape, from the CLI reference: `Addresses[]`, each with
-//!   `AllocationId`, `Domain` and `Tags`.
+//! - The package renders an elastic IP with a NAT gateway and nowhere else
+//!   (`70-nat-gateways:14`). One on an instance or a network interface, or that
+//!   nothing uses, is a misfit; one AWS made for a service of its own
+//!   (`ServiceManaged`) is out of scope. They are read in every region, also
+//!   one with no VPC but the default one. A failed read leaves them unknown
+//!   and stops nothing: no VPC fits or misfits by them. Answer shape, from the
+//!   CLI reference: `Addresses[]`, each with `AllocationId`, `Domain`, `Tags`,
+//!   and `InstanceId`, `NetworkInterfaceId` and `ServiceManaged` where it has
+//!   them.
 //! - Nothing else adds `networkDefaults` or `tags` to the Foundation. Either
 //!   would complete every network this writes: what a network states wins,
 //!   `false`, `""` and `{}` included (its 010, `foundation.fillDefaults`), but
@@ -490,6 +495,12 @@ pub struct Address {
     /// The pool of an Outpost's own addresses it is from. Empty for any other.
     #[serde(default)]
     pub customer_owned_pool: String,
+    /// Id of the instance, else of the network interface it is on.
+    #[serde(default)]
+    pub attached_to: String,
+    /// The AWS service that made it for itself (`alb`, `nlb`, `rnat`, `rds`).
+    #[serde(default)]
+    pub service_managed: String,
     pub tags: Tags,
 }
 
@@ -972,15 +983,9 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
             .collect(),
         ..RegionScan::default()
     };
-    let buildable = |vpc: &Vpc| !vpc.is_default && (vpc.owner_id.is_empty() || vpc.owner_id == account);
-    if !scan.vpcs.iter().any(buildable) {
-        scan.unread = unread;
-        return Some(scan);
-    }
-    scan.pieces_read = true;
-
-    // Not through `pieces`: nothing is decided by an address, so a failed
-    // read (noted by `read`) must not leave the region's VPCs unjudged.
+    // Wherever there are VPCs or none, for an elastic IP is in no VPC. Not
+    // through `pieces`: nothing is decided by an address, so a failed read
+    // (noted by `read`) must not leave the region's VPCs unjudged.
     scan.addresses = ctx.read(call("describe-addresses")).map(|answer| {
         list(&answer, "Addresses")
             .iter()
@@ -989,10 +994,23 @@ fn collect_region(ctx: &Ctx, account: &str, region: &str) -> Option<RegionScan> 
                 allocation_id: text(address, "AllocationId"),
                 domain: text(address, "Domain"),
                 customer_owned_pool: text(address, "CustomerOwnedIpv4Pool"),
+                attached_to: ["InstanceId", "NetworkInterfaceId"]
+                    .map(|on| text(address, on))
+                    .into_iter()
+                    .find(|id| !id.is_empty())
+                    .unwrap_or_default(),
+                service_managed: text(address, "ServiceManaged"),
                 tags: tags(address),
             })
             .collect()
     });
+    let buildable = |vpc: &Vpc| !vpc.is_default && (vpc.owner_id.is_empty() || vpc.owner_id == account);
+    if !scan.vpcs.iter().any(buildable) {
+        scan.unread = unread;
+        return Some(scan);
+    }
+    scan.pieces_read = true;
+
     let mut pieces = |operation: &str, key: &str, id_key: &str| -> Vec<Value> {
         read_list(ctx, call(operation), key, id_key, &mut unread).unwrap_or_default()
     };
@@ -1944,6 +1962,10 @@ fn adopt<'a>(
             };
             books.misfit(piece, format!("{why}.{} {without}", twin_of(table)));
         }
+        let because = format!("this route is in route table {}, which the Network does not have (see that table's entry). {without}", table.id);
+        for route in layout::made_routes(table, &bundle.endpoints) {
+            books.misfit(Piece::new(scan, "ec2:route", &format!("{}/{}", table.id, route.destination)), &because);
+        }
         edge_associations(books, scan, table, &without);
     }
     // A gateway no route of the VPC points at carries no traffic.
@@ -2093,6 +2115,9 @@ fn reject(books: &mut Books, scan: &RegionScan, bundle: &Bundle, reason: &str) {
         } else {
             books.misfit(piece, &because);
         }
+        for route in layout::made_routes(table, &bundle.endpoints) {
+            books.misfit(Piece::new(scan, "ec2:route", &format!("{}/{}", table.id, route.destination)), &because);
+        }
         for association in table.associations.iter().filter(|association| !association.main) {
             books.misfit(Piece::new(scan, "ec2:route-table-association", &association.id), &because);
         }
@@ -2157,6 +2182,9 @@ fn default_vpc(books: &mut Books, scan: &RegionScan, bundle: &Bundle) {
     }
     for table in &bundle.route_tables {
         books.out_of_scope(Piece::new(scan, "ec2:route-table", &table.id).tagged(&table.tags), &because);
+        for route in layout::made_routes(table, &bundle.endpoints) {
+            books.out_of_scope(Piece::new(scan, "ec2:route", &format!("{}/{}", table.id, route.destination)), &because);
+        }
         for association in table.associations.iter().filter(|association| !association.main) {
             books.out_of_scope(Piece::new(scan, "ec2:route-table-association", &association.id), &because);
         }
@@ -2276,6 +2304,25 @@ fn strays(books: &mut Books, scan: &RegionScan, scanned: &BTreeSet<&str>) {
         stray(books, scanned, piece, "", &gateway.vpc_id);
         for allocation in &gateway.allocation_ids {
             stray(books, scanned, address_piece(scan, allocation), "", &gateway.vpc_id);
+        }
+    }
+    // Those of NAT gateways are entered already.
+    for address in scan.addresses.iter().flatten() {
+        if books.entered(scan, &address.allocation_id) {
+            continue;
+        }
+        let piece = address_piece(scan, &address.allocation_id);
+        let place = match address.attached_to.as_str() {
+            "" => "nothing uses this elastic IP".to_string(),
+            on => format!("this elastic IP is on {on}"),
+        };
+        if address.service_managed.is_empty() {
+            books.misfit(piece, format!("{place}, and a Network renders one for each NAT gateway only (70-nat-gateways)"));
+        } else {
+            books.out_of_scope(
+                piece,
+                format!("AWS made this elastic IP for a service of its own (`{}`) and gives it back with what it is for", address.service_managed),
+            );
         }
     }
     for endpoint in &scan.endpoints {
