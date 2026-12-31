@@ -87,9 +87,12 @@
 //!   type and attaches it to everything by default, nobody can change it,
 //!   and Terraform refuses to import it
 //!   (`internal/service/organizations/policy.go:217-219`). Where it is
-//!   attached is not read;
-//! - policies of a type that is not enabled on the root are not read: they
-//!   can be attached to nothing.
+//!   attached is not read.
+//!
+//! A policy of a type that is not enabled on the root is attached to nothing
+//! (AWS detaches them all when the type is disabled), and is written like any
+//! other: the package makes a `Policy` of whatever `policies[].type` says, and
+//! wants the type enabled only to attach it.
 //!
 //! The management account is not an `Account`: the Foundation reaches it
 //! through its own provider config.
@@ -165,6 +168,25 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("organizations", "describe-policy"),
     ("organizations", "list-targets-for-policy"),
     ("iam", "get-role"),
+];
+
+/// The policy types the provider takes: `PolicyType` of the SDK it is built
+/// with (`organizations` v1.62.2, `types/enums.go:646-659`).
+pub const POLICY_TYPES: [&str; 14] = [
+    "SERVICE_CONTROL_POLICY",
+    "RESOURCE_CONTROL_POLICY",
+    "TAG_POLICY",
+    "BACKUP_POLICY",
+    "AISERVICES_OPT_OUT_POLICY",
+    "CHATBOT_POLICY",
+    "DECLARATIVE_POLICY_EC2",
+    "SECURITYHUB_POLICY",
+    "INSPECTOR_POLICY",
+    "UPGRADE_ROLLOUT_POLICY",
+    "BEDROCK_POLICY",
+    "S3_POLICY",
+    "NETWORK_SECURITY_DIRECTOR_POLICY",
+    "GUARDDUTY_POLICY",
 ];
 
 /// The role the Foundation's provider config for a member account assumes
@@ -415,8 +437,18 @@ fn read_way_in(ctx: &Ctx, account: &str, stated: &str) -> (Option<bool>, Option<
 
 /// The policies of one type. Each one that is not AWS's own with its
 /// document, its tags and what it is attached to.
-fn read_policies(ctx: &Ctx, kind: String) -> Vec<Policy> {
-    let listed = ctx.read(AwsCall::new("organizations", "list-policies").arg("--filter", &kind));
+fn read_policies(ctx: &Ctx, kind: String, enabled: bool) -> Vec<Policy> {
+    let call = AwsCall::new("organizations", "list-policies").arg("--filter", &kind);
+    let listed = match ctx.try_read(&call) {
+        Ok(answer) => Some(answer),
+        // Not a type AWS has here (`INVALID_ENUM_POLICY_TYPE`), so there is
+        // no policy of it.
+        Err(error) if !enabled && error.code == "InvalidInputException" => None,
+        Err(error) => {
+            ctx.note_unread(&call, &error);
+            None
+        }
+    };
     let listed: Vec<Policy> = items(&listed, "Policies")
         .iter()
         .map(|policy| Policy {
@@ -606,8 +638,13 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         .delegated_admins
         .sort_by(|a, b| (&a.service_principal, &a.account_id).cmp(&(&b.service_principal, &b.account_id)));
 
-    let policy_types = inventory.roots.first().map(|root| root.policy_types.clone()).unwrap_or_default();
-    let policies = ctx.for_each_parallel(policy_types, |ctx, kind| read_policies(ctx, kind));
+    let enabled = inventory.roots.first().map(|root| root.policy_types.clone()).unwrap_or_default();
+    // The enabled ones too, for AWS may have one this list does not know yet.
+    let types: BTreeSet<String> = POLICY_TYPES.map(String::from).into_iter().chain(enabled.iter().cloned()).collect();
+    let policies = ctx.for_each_parallel(types.into_iter().collect::<Vec<_>>(), |ctx, kind| {
+        let enabled = enabled.contains(&kind);
+        read_policies(ctx, kind, enabled)
+    });
     inventory.policies = policies.into_iter().flatten().collect();
     inventory.policies.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
 

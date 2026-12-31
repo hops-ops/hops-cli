@@ -443,9 +443,9 @@ mod tests {
         let report = check_fixed(&demo_scan(), every_outcome());
         let markdown = report.markdown();
         for expected in [
-            "Of 43 live resources of kinds Hops models, the scan adopted 42 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.7% of the 43.",
+            "Of 44 live resources of kinds Hops models, the scan adopted 43 (wrote an import), and 2 of those are proven to plan no change once rendered: 4.5% of the 44.",
             "| Adopted, but its rendered import is not exact | 2 |",
-            "| Adopted, but nothing rendered is known to import it | 38 |",
+            "| Adopted, but nothing rendered is known to import it | 39 |",
             "| Adopted, with differences | 2 |",
             "| `Foundation/acme` | `foundation/acme.yaml` | 9 | 2 | 0 |",
             "### Not observe-only",
@@ -890,7 +890,7 @@ mod tests {
     fn the_three_figures_add_up() {
         let report = check_fixed(&demo_scan(), every_outcome());
         let headline = &report.headline;
-        assert_eq!((headline.modeled, headline.adopted, headline.exact), (43, 42, 2));
+        assert_eq!((headline.modeled, headline.adopted, headline.exact), (44, 43, 2));
         assert_eq!(headline.adopted, headline.exact + headline.not_exact + headline.not_imported);
         assert_eq!(headline.not_imported, report.adopted_but_not_imported.len());
     }
@@ -945,7 +945,7 @@ mod tests {
         result.plan = Some(check_fixed(&result, every_outcome()));
         let markdown = report::markdown(&result);
         assert!(!markdown.contains("Not yet checked"));
-        assert!(markdown.contains("### Plan check\n\nOf 43 live resources of kinds Hops models, the scan adopted 42"), "{markdown}");
+        assert!(markdown.contains("### Plan check\n\nOf 44 live resources of kinds Hops models, the scan adopted 43"), "{markdown}");
         assert!(markdown.contains("| Proven: its rendered import plans no change | 2 |"));
         // The findings are in plan.md, not repeated here.
         assert!(!markdown.contains("### Differences"));

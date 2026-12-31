@@ -209,8 +209,11 @@ fn demo_organization_maps_to_an_observe_only_foundation() {
     let policy = |id: &str| policies.iter().find(|policy| policy["externalName"] == id).unwrap();
     assert_eq!(
         policies.iter().map(|policy| policy["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["deny-leaving-the-organization", "region-guardrail-draft", "deny-root-user", "region-guardrail", "region-guardrail-mo0005", "require-cost-center"]
+        ["daily-backups", "deny-leaving-the-organization", "region-guardrail-draft", "deny-root-user", "region-guardrail", "region-guardrail-mo0005", "require-cost-center"]
     );
+    // Of a type that is not enabled, so it can be attached to nothing.
+    assert_eq!(policy("p-demo0007")["type"], "BACKUP_POLICY");
+    assert!(policy("p-demo0007").get("attachments").is_none());
     assert_eq!(
         policy("p-demo0001"),
         &json!({
@@ -399,8 +402,8 @@ fn the_report_counts_each_operation_the_scan_can_make_once() {
 fn every_resource_is_accounted_for_once_with_a_reason() {
     let result = scan(&synth::acme(), &options()).unwrap();
     // Organization kinds only; other domains test their own resources.
-    // 1 organization + 11 units + 13 accounts + 3 delegations + 7 policies
-    // + the 11 things the owner's 6 are attached to
+    // 1 organization + 11 units + 13 accounts + 3 delegations + 8 policies
+    // + the 11 things the owner's 7 are attached to
     let mut counts = (0, 0, 0);
     for entry in &result.ledger.entries {
         if entry.resource.kind.starts_with("organizations:") {
@@ -411,7 +414,7 @@ fn every_resource_is_accounted_for_once_with_a_reason() {
             }
         }
     }
-    assert_eq!(counts, (42, 1, 3));
+    assert_eq!(counts, (43, 1, 3));
 
     assert!(matches!(disposition(&result, "111111111111"), Disposition::OutOfScope { .. }));
     assert!(matches!(disposition(&result, "141414141414"), Disposition::OutOfScope { .. }));
@@ -925,17 +928,21 @@ fn a_policy_is_written_with_everything_it_is_attached_to() {
 }
 
 #[test]
-fn policies_of_every_enabled_type_are_read_and_no_other() {
+fn policies_of_every_type_are_read_whether_it_is_enabled_or_not() {
     let mut org = one_member();
     let root = org.root();
     org.policy_types(&["BACKUP_POLICY", "TAG_POLICY"]);
     org.policy("p-tags", "tags", "TAG_POLICY", "", r#"{"tags":{}}"#);
     org.policy("p-backup", "backup", "BACKUP_POLICY", "", r#"{"plans":{}}"#);
     org.attach("p-backup", &root);
-    // Its type is not enabled: AWS is not asked for it.
+    // Its type is not enabled: it is there, and attached to nothing.
     org.policy("p-scp", "scp", "SERVICE_CONTROL_POLICY", "", ALLOW_ALL);
     let mut aws = org.build();
     aws.quiet = false;
+    // One type AWS does not have here, which is an answer, and one that could
+    // not be read.
+    let of_type = |kind: &str| AwsCall::new("organizations", "list-policies").arg("--filter", kind);
+    aws.fail(of_type("S3_POLICY"), "InvalidInputException", "You specified an invalid value.");
     let result = organization_of(&aws);
     assert!(result.unread.is_empty(), "{:?}", result.unread);
     assert_eq!(
@@ -943,10 +950,18 @@ fn policies_of_every_enabled_type_are_read_and_no_other() {
         json!([
             { "name": "backup", "externalName": "p-backup", "type": "BACKUP_POLICY", "content": r#"{"plans":{}}"#,
               "forProvider": { "name": "backup", "tags": {} }, "attachments": { "root": true } },
+            { "name": "scp", "externalName": "p-scp", "type": "SERVICE_CONTROL_POLICY", "content": ALLOW_ALL,
+              "forProvider": { "name": "scp", "tags": {} } },
             { "name": "tags", "externalName": "p-tags", "type": "TAG_POLICY", "content": r#"{"tags":{}}"#,
               "forProvider": { "name": "tags", "tags": {} } },
         ])
     );
+    assert_eq!(foundation(&result)["spec"]["organization"]["enabledPolicyTypes"], json!(["BACKUP_POLICY", "TAG_POLICY"]));
+
+    aws.fail(of_type("S3_POLICY"), "AccessDeniedException", "not authorized");
+    aws.fail(of_type("TAG_POLICY"), "InvalidInputException", "You specified an invalid value.");
+    let unread: Vec<String> = organization_of(&aws).unread.iter().map(|unread| unread.code.clone()).collect();
+    assert_eq!(unread, ["AccessDeniedException", "InvalidInputException"]);
 }
 
 #[test]

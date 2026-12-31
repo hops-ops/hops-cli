@@ -157,6 +157,7 @@ const TABLE: &[Row] = &[
     },
     is("aws_eks_pod_identity_association", "eks:pod-identity-association", &["{association_arn}"]),
     is("aws_eks_fargate_profile", "eks:fargate-profile", &["{arn}"]),
+    is("aws_vpc_security_group_ingress_rule", "ec2:security-group-rule", &["{id}"]),
     is("aws_iam_role", "iam:role", &["{arn}"]),
     is("aws_iam_service_linked_role", "iam:role", &["{arn}"]),
     // The attachment has its role's name, not its ARN.
@@ -169,6 +170,9 @@ const TABLE: &[Row] = &[
     is("aws_iam_policy", "iam:policy", &["{arn}"]),
     is("aws_iam_openid_connect_provider", "iam:oidc-provider", &["{arn}"]),
     is("aws_kms_key", "kms:key", &["{arn}"]),
+    // The ledger has an alias of its own when no manifest imports it; the one
+    // that is imported with its key is part of the key.
+    is("aws_kms_alias", "kms:alias", &["{arn}"]),
     part("aws_kms_alias", "kms:key", &["{target_key_arn}"]),
     is("aws_sqs_queue", "sqs:queue", &["{arn}"]),
     // The policy has its queue's URL, which is the queue's `id`.
@@ -179,9 +183,9 @@ const TABLE: &[Row] = &[
         forms: &["{queue_url}"],
     },
     is("aws_cloudwatch_event_rule", "events:rule", &["{arn}"]),
-    // The target has its rule's name and event bus. Every target of a rule
-    // goes where the rule goes, also one the ledger's note on the rule says
-    // no manifest has.
+    // As with a route and an alias. The target has its rule's name and event
+    // bus.
+    is("aws_cloudwatch_event_target", "events:target", &["{event_bus_name}/{rule}/{target_id}"]),
     Row {
         tf_type: "aws_cloudwatch_event_target",
         kind: "events:rule",
@@ -215,16 +219,18 @@ const NO_TERRAFORM: &[(&str, &str)] = &[(
 )];
 
 /// Kinds whose ledger id repeats per account and region (an ECR prefix, a
-/// registry's account id). For these the account and region of the resource
+/// registry's account id, the names of a rule and its target). For these the account and region of the resource
 /// are read from state too, to tell the repeats apart.
 const SCOPED: &[&str] = &[
     "ecr:pull-through-cache-rule",
     "ecr:repository-creation-template",
     "ecr:registry-scanning-configuration",
+    "events:target",
 ];
 /// Where a [`SCOPED`] resource's account and region are in its state
-/// attributes. `region` exists from AWS provider 6; before that the state
-/// does not say which region a resource is in.
+/// attributes. A target's state does not say its account, and `region` exists
+/// from AWS provider 6; before that the state does not say which region a
+/// resource is in.
 const SCOPE_ACCOUNT: &str = "registry_id";
 const SCOPE_REGION: &str = "region";
 
@@ -1519,10 +1525,13 @@ mod tests {
             ("aws_iam_service_linked_role", json!({ "id": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "arn": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "name": "AWSServiceRoleForEC2Spot", "aws_service_name": "spot.amazonaws.com" }), "iam:role", "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot".into()),
             ("aws_sqs_queue", json!({ "id": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "url": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "name": "prod", "arn": "arn:aws:sqs:us-east-1:222222222222:prod" }), "sqs:queue", "arn:aws:sqs:us-east-1:222222222222:prod".into()),
             ("aws_cloudwatch_event_rule", json!({ "id": "prod-spot", "name": "prod-spot", "event_bus_name": "default", "arn": "arn:aws:events:us-east-1:222222222222:rule/prod-spot" }), "events:rule", "arn:aws:events:us-east-1:222222222222:rule/prod-spot".into()),
+            ("aws_vpc_security_group_ingress_rule", json!({ "id": "sgr-0a1", "security_group_rule_id": "sgr-0a1", "security_group_id": "sg-0a1", "ip_protocol": "tcp" }), "ec2:security-group-rule", "sgr-0a1".into()),
             ("aws_iam_role", json!({ "id": "prod-cluster", "name": "prod-cluster", "arn": role, "unique_id": "AROAEXAMPLE" }), "iam:role", role.into()),
             ("aws_iam_policy", json!({ "id": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "arn": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "name": "prod-ebs-csi", "policy": "{}" }), "iam:policy", "arn:aws:iam::222222222222:policy/prod-ebs-csi".into()),
             ("aws_iam_openid_connect_provider", json!({ "id": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD", "arn": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD" }), "iam:oidc-provider", "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD".into()),
             ("aws_kms_key", json!({ "id": "1234abcd-12ab", "key_id": "1234abcd-12ab", "arn": "arn:aws:kms:us-east-1:222222222222:key/1234abcd-12ab" }), "kms:key", "arn:aws:kms:us-east-1:222222222222:key/1234abcd-12ab".into()),
+            ("aws_kms_alias", json!({ "id": "alias/prod", "name": "alias/prod", "arn": "arn:aws:kms:us-east-1:222222222222:alias/prod" }), "kms:alias", "arn:aws:kms:us-east-1:222222222222:alias/prod".into()),
+            ("aws_cloudwatch_event_target", json!({ "id": "prod-spot-log", "rule": "prod-spot", "event_bus_name": "default", "target_id": "log", "region": "us-east-1" }), "events:target", "default/prod-spot/log".into()),
             ("aws_ecr_pull_through_cache_rule", json!({ "id": "ecr-public", "ecr_repository_prefix": "ecr-public", "registry_id": "222222222222", "upstream_registry_url": "public.ecr.aws" }), "ecr:pull-through-cache-rule", "ecr-public".into()),
             ("aws_ecr_repository_creation_template", json!({ "id": "ecr-public", "prefix": "ecr-public", "registry_id": "222222222222" }), "ecr:repository-creation-template", "ecr-public".into()),
             ("aws_ecr_registry_scanning_configuration", json!({ "id": "222222222222", "registry_id": "222222222222", "scan_type": "ENHANCED" }), "ecr:registry-scanning-configuration", "222222222222".into()),
@@ -2090,11 +2099,13 @@ mod tests {
         };
         let route = |table: &str, destination: &str| json!({ "id": "r-1", "route_table_id": table, "destination_cidr_block": destination });
         let key = "arn:aws:kms:us-east-1:222222222222:key/1234";
+        let alias = |name: &str| format!("arn:aws:kms:us-east-1:222222222222:alias/{name}");
         let entry = "arn:aws:eks:us-east-1:222222222222:access-entry/prod/role/222222222222/admin/5cb3";
         let principal = "arn:aws:iam::222222222222:role/admin";
         let (queue, url) = ("arn:aws:sqs:us-east-1:222222222222:prod", "https://sqs.us-east-1.amazonaws.com/222222222222/prod");
         let rule = |bus: &str, arn: &str| json!({ "id": "spot", "name": "spot", "event_bus_name": bus, "arn": format!("arn:aws:events:us-east-1:222222222222:rule/{arn}") });
         let target = |bus: &str| json!({ "id": "spot-queue", "rule": "spot", "event_bus_name": bus, "target_id": "queue", "arn": queue });
+        let log = json!({ "id": "spot-log", "rule": "spot", "event_bus_name": "default", "target_id": "log", "arn": "arn:aws:logs:us-east-1:222222222222:log-group:x" });
         let state = load(&[state(json!([
             resource("", "aws_route_table", "adopted", one(json!({ "id": "rtb-adopted" }))),
             resource("", "aws_route", "default", one(route("rtb-adopted", "0.0.0.0/0"))),
@@ -2107,7 +2118,8 @@ mod tests {
             resource("", "aws_vpc_endpoint_subnet_association", "s3", one(json!({ "id": "a-vpce-12750132062", "vpc_endpoint_id": "vpce-1", "subnet_id": "subnet-1" }))),
             resource("", "aws_vpc_endpoint_security_group_association", "s3", one(json!({ "id": "a-vpce-1395834", "vpc_endpoint_id": "vpce-1", "security_group_id": "sg-1" }))),
             resource("", "aws_kms_key", "this", one(json!({ "id": "1234", "arn": key }))),
-            resource("", "aws_kms_alias", "this", one(json!({ "id": "alias/prod", "name": "alias/prod", "target_key_id": "1234", "target_key_arn": key }))),
+            resource("", "aws_kms_alias", "this", one(json!({ "id": "alias/prod", "name": "alias/prod", "arn": alias("prod"), "target_key_id": "1234", "target_key_arn": key }))),
+            resource("", "aws_kms_alias", "further", one(json!({ "id": "alias/old", "name": "alias/old", "arn": alias("old"), "target_key_id": "1234", "target_key_arn": key }))),
             // The same role name in two accounts, each through its own provider configuration.
             resource("", "aws_iam_role", "node", one(role("node", "222222222222"))),
             resource("", "aws_iam_role_policy_attachment", "node", one(attachment("node"))),
@@ -2123,6 +2135,7 @@ mod tests {
             // Two rules with one name, on two event buses.
             resource("", "aws_cloudwatch_event_rule", "spot", one(rule("default", "spot"))),
             resource("", "aws_cloudwatch_event_target", "spot", one(target("default"))),
+            resource("", "aws_cloudwatch_event_target", "log", one(log)),
             resource("", "aws_cloudwatch_event_rule", "on_a_bus", one(rule("orders", "orders/spot"))),
             resource("", "aws_cloudwatch_event_target", "on_a_bus", one(target("orders"))),
         ]))])
@@ -2144,6 +2157,8 @@ mod tests {
         ]);
         ledger.misfit(at("ec2:route", "rtb-adopted/10.0.0.0/8"), "sends 10.0.0.0/8 to a peering connection");
         ledger.misfit(at("ec2:route-table", "rtb-misfit"), "has a route to a virtual private gateway");
+        ledger.misfit(at("kms:alias", &alias("old")), "a second alias");
+        ledger.misfit(at("events:target", "default/spot/log"), "a second target");
         let plan = state.leave_plan(&ledger, None);
         let file = &plan.files[0];
         assert_eq!(plan.not_in_state, 0);
@@ -2175,6 +2190,7 @@ mod tests {
             .collect();
         let stray = Why::DidNotFit("sends 10.0.0.0/8 to a peering connection".into());
         let misfit = Why::DidNotFit("has a route to a virtual private gateway".into());
+        let (old, second) = (Why::DidNotFit("a second alias".into()), Why::DidNotFit("a second target".into()));
         assert_eq!(
             kept,
             [
@@ -2183,13 +2199,16 @@ mod tests {
                 ("aws_route_table.misfit", Some("rtb-misfit"), false, &misfit),
                 ("aws_route.of_misfit", Some("rtb-misfit"), true, &misfit),
                 ("aws_route.of_unseen", Some("rtb-unseen/0.0.0.0/0"), false, &Why::NotSeen),
+                // Nor does an alias or a target.
+                ("aws_kms_alias.further", Some("arn:aws:kms:us-east-1:222222222222:alias/old"), false, &old),
                 ("aws_iam_role.other_node", Some("arn:aws:iam::333333333333:role/node"), false, &Why::NotSeen),
                 // Its own role was not adopted; the adopted role of the same name is another account's.
                 ("aws_iam_role_policy_attachment.other_node", Some("arn:aws:iam::333333333333:role/node"), true, &Why::NotSeen),
                 ("aws_iam_role_policy_attachment.foreign", None, true, &Why::NotSeen),
                 ("aws_sqs_queue_policy.foreign", None, true, &Why::NotSeen),
+                ("aws_cloudwatch_event_target.log", Some("default/spot/log"), false, &second),
                 ("aws_cloudwatch_event_rule.on_a_bus", Some("arn:aws:events:us-east-1:222222222222:rule/orders/spot"), false, &Why::NotSeen),
-                ("aws_cloudwatch_event_target.on_a_bus", Some("arn:aws:events:us-east-1:222222222222:rule/orders/spot"), true, &Why::NotSeen),
+                ("aws_cloudwatch_event_target.on_a_bus", Some("orders/spot/queue"), false, &Why::NotSeen),
             ]
         );
         let text = plan.markdown();
@@ -2469,18 +2488,19 @@ mod tests {
                 "metadata": { "annotations": { "crossplane.io/external-name": "stated" } },
                 "spec": { "forProvider": { "region": wanted.region, "clusterName": segment(&wanted.id, 1) } },
             });
+            // An alias and a target are observed as the key and the rule they
+            // are part of once imported; the spelling below says which it was.
             let observed = live::kinds()
-                .filter(|known| known.ledger == row.kind)
                 .filter(|known| {
                     identity::rule_of(known.group, known.kind).is_some_and(|rule| {
-                        TABLE.iter().any(|row| row.tf_type == rule.terraform && matches!(row.tie, Tie::Is))
+                        TABLE.iter().any(|own| own.tf_type == rule.terraform && own.kind == row.kind && matches!(own.tie, Tie::Is))
                     })
                 })
                 .find_map(|known| {
                     names
                         .iter()
                         .filter_map(|name| (known.live)(&result.inventory, name, &rendered))
-                        .find(|found| found.resource.kind == wanted.kind && found.resource.id == wanted.id)
+                        .find(|found| known.ledger != row.kind || (found.resource.kind == wanted.kind && found.resource.id == wanted.id))
                 });
             let Some(observed) = observed else { continue };
             let attributes: Map<String, Value> = observed

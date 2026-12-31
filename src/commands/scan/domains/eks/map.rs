@@ -21,6 +21,12 @@
 //! (`unstated:`), and the plan check reports one that is neither stated nor
 //! at it.
 //!
+//! A role's inline policies are stated always, its attached ones when it has
+//! more than its manifest attaches (`whole_role`). The provider takes neither
+//! away for not being said, so the plan check would not miss them; the reader
+//! of the file would. A role that states its attached policies holds to them:
+//! once it is managed, the provider detaches one that somebody adds by hand.
+//!
 //! Tags are stated whole on every tagged resource, `{}` for none: the live
 //! map without the keys nobody can state (`stated_tags`). `spec.tags` is
 //! never written, and a manifest's name no longer has to repeat a Hops tag;
@@ -62,8 +68,9 @@
 //!   self-managed nodes use is then a misfit of its own; without an entry no
 //!   API the scan reads names it.
 //! - The node role of an `AutoEKSCluster` without an access entry, or whose
-//!   entry lacks `AmazonEKSAutoNodePolicy`: that entry goes into
-//!   `spec.accessEntries`.
+//!   entry has other policies than `AmazonEKSAutoNodePolicy` alone: that
+//!   entry goes into `spec.accessEntries`, which lists them. So does the
+//!   entry of an `EKSCluster`'s node role that has any policy.
 //! - The KMS key, when it is not the cluster's own: it is in another account
 //!   or region, has no alias, or several clusters use it and it has not the
 //!   alias Hops gives this one's (`alias/<cluster>-secrets`). It is stated in
@@ -110,7 +117,7 @@
 //!   gets an `IRSA` of its own or is a misfit;
 //! - one interruption queue and its policy (`88-karpenter-interruption:10`,
 //!   `:38`);
-//! - the rules that send to it, each with the target that does (`:102`,
+//! - the rules that send to it, each with the one target that does (`:102`,
 //!   `:129`). The four the package always has are known by their event
 //!   pattern, any other goes under a name of its own;
 //! - the service-linked role of EC2 Spot (`25-iam-service-linked-roles:13`),
@@ -122,10 +129,20 @@
 //!
 //! `AutoEKSCluster` renders none of this: a queue and its rules are misfits.
 //!
-//! # The roles of add-ons
-//! An add-on's service account role is stated by ARN in the cluster's
-//! manifest, and imported by an `IRSA` (`irsa/100-role:3`) when its trust
-//! policy is for one service account of the cluster's OIDC provider. A
+//! # What the cluster's security group lets in
+//! `AutoEKSCluster` renders ingress rules of the security group EKS makes for
+//! a cluster (`85-security-group-rules:12`); each one there is an entry of
+//! `spec.securityGroupRules.ingress`. `EKSCluster` has no template for one, so
+//! there it is a misfit. Two sorts are neither the package's nor anybody's
+//! to state: the rule by which EKS lets the cluster reach itself, which is
+//! out of scope as the roles AWS makes are, and those that a load balancer
+//! controller in the cluster makes and removes, which are misfits.
+//!
+//! # The roles of service accounts
+//! A role that a service account gets through the cluster's OIDC provider is
+//! imported by an `IRSA` (`irsa/100-role:3`) when its trust policy is for one
+//! service account; one for several, or for a pattern, is a misfit. An
+//! add-on's is stated by ARN in the cluster's manifest too. A
 //! customer managed policy it has is imported with it (`200-policy:4`,
 //! `300-attachment:4`); what else it has, further policies attached and
 //! inline ones, is stated on the role. A role with only policies AWS manages,
@@ -145,9 +162,10 @@
 //! names a ledger entry of its own: a misfit, because it is in use. Out of
 //! scope are only what a cluster, node group or Fargate profile that does not
 //! run uses, roles AWS makes, and what is in an account outside the
-//! organization. Attachments and inline policies are part of their role, a
-//! queue's policy of the queue and the targets of a rule of the rule, adopted
-//! or not, and have no entry.
+//! organization. Attachments and inline policies are part of their role and a
+//! queue's policy of the queue, adopted or not, and have no entry. So are
+//! the alias of a key and the target of a rule that are imported with it;
+//! any other alias and target of an imported key or rule is a misfit.
 //!
 //! Where a template writes a value unquoted, a name that YAML reads as a
 //! number or keyword cannot be stated (`plain`): role external names
@@ -173,7 +191,7 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    aws_made, role_name, AccessEntry, AccessPolicy, Addon, Cluster, FargateProfile, Inventory, Key, NodeGroup, OidcProvider,
+    aws_made, role_name, AccessEntry, AccessPolicy, Addon, Cluster, FargateProfile, IngressRule, Inventory, Key, NodeGroup, OidcProvider,
     PodIdentityAssociation, Policy, Queue, Reference, Role, Rule, Tags, Target,
 };
 use crate::commands::scan::core::{observe_only, Manifest, MapCtx, Names, Resource};
@@ -322,7 +340,10 @@ fn role_import(role: &Role) -> Result<Value, String> {
 
 /// [`role_import`] of a role whose manifest renders `rendered` of its policy
 /// attachments: when it has more, all are stated on the role, as `PodIdentity`
-/// states them, and so are its inline policies.
+/// states them, and so are its inline policies. The provider leaves alone what
+/// is not stated (`internal/service/iam/role.go:111-164` of upbound/
+/// terraform-provider-aws at 582d6d5ef287: both are optional and computed), so
+/// without this a file would say less than there is and nobody would be told.
 fn whole_role(role: &Role, rendered: usize) -> Result<Value, String> {
     let mut import = role_import(role)?;
     if let Some(attached) = role.attached_policies.as_ref().filter(|attached| attached.len() > rendered) {
@@ -475,6 +496,34 @@ fn profile_slug(profile: &FargateProfile) -> String {
     profile.name.replace('_', "-").to_ascii_lowercase()
 }
 
+/// How the descriptions start of the ingress rules a controller in the
+/// cluster makes and removes by itself: the AWS Load Balancer Controller, in
+/// Auto Mode too (`pkg/networking/networking_manager.go:28` of
+/// kubernetes-sigs/aws-load-balancer-controller), and the one in Kubernetes
+/// (`pkg/providers/v1/aws_loadbalancer.go:71` of
+/// kubernetes/cloud-provider-aws).
+const CONTROLLER_RULES: [&str; 2] = ["elbv2.k8s.aws/", "kubernetes.io/rule/nlb/"];
+
+/// An entry of AutoEKSCluster's `spec.securityGroupRules.ingress`. Its
+/// template (`85-security-group-rules:12`) writes the values unquoted, no
+/// port 0 and no prefix list: what it cannot write as it is goes into
+/// `forProvider`.
+fn ingress_import(rule: &IngressRule) -> Value {
+    let mut import = json!({ "externalName": rule.id });
+    let mut stated = json!({ "tags": stated_tags(&rule.tags) });
+    for (field, value) in rule.settings.as_object().into_iter().flatten() {
+        let written = value.as_str().map_or(value != 0, plain) && field != "prefixListId";
+        (if written { &mut import } else { &mut stated })[field] = value.clone();
+    }
+    // The XRD requires these two, whatever `forProvider` says.
+    if import["description"].is_null() {
+        import["description"] = json!("");
+    }
+    import["ipProtocol"] = rule.settings["ipProtocol"].clone();
+    import["forProvider"] = stated;
+    import
+}
+
 /// What an import states for a rule and for its target that sends to
 /// `queue`, or why it cannot be stated.
 fn rule_import<'r>(rule: &'r Rule, queue: &Queue) -> Result<(Value, &'r Target), String> {
@@ -588,12 +637,25 @@ pub(crate) fn profile_resource(cluster: &Cluster, profile: &FargateProfile) -> R
     child("eks:fargate-profile", &profile.arn, &name, cluster)
 }
 
+/// By the name of its cluster: a rule has none, and often no description.
+pub(crate) fn ingress_resource(cluster: &Cluster, rule: &IngressRule) -> Resource {
+    child("ec2:security-group-rule", &rule.id, &cluster.name, cluster)
+}
+
 pub(crate) fn queue_resource(queue: &Queue) -> Resource {
     Resource::new("sqs:queue", &queue.arn).named(&queue.name).in_account(&queue.account).in_region(&queue.region)
 }
 
 pub(crate) fn rule_resource(rule: &Rule) -> Resource {
     Resource::new("events:rule", &rule.arn).named(&rule.name).in_account(&rule.account).in_region(&rule.region)
+}
+
+/// A target of `rule` that no manifest imports; one that is imported is part
+/// of its rule. The id is what Terraform imports a target by, and repeats per
+/// account and region.
+fn target_resource(rule: &Rule, target: &Target) -> Resource {
+    let id = format!("default/{}/{}", rule.name, target.id);
+    Resource::new("events:target", &id).named(&target.id).in_account(&rule.account).in_region(&rule.region)
 }
 
 pub(crate) fn role_resource(role: &Role) -> Resource {
@@ -606,6 +668,13 @@ pub(crate) fn policy_resource(policy: &Policy) -> Resource {
 
 pub(crate) fn key_resource(key: &Key) -> Resource {
     Resource::new("kms:key", &key.arn).in_account(&key.account).in_region(&key.region)
+}
+
+/// An alias of `key` that no manifest imports; the one that is imported with
+/// it is part of it.
+fn alias_resource(key: &Key, alias: &str) -> Resource {
+    let arn = format!("arn:aws:kms:{}:{}:{alias}", key.region, key.account);
+    Resource::new("kms:alias", &arn).named(alias).in_account(&key.account).in_region(&key.region)
 }
 
 pub(crate) fn provider_resource(provider: &OidcProvider) -> Resource {
@@ -638,8 +707,6 @@ struct Plan {
     /// (ARN of a role or key the cluster only refers to, why it does not
     /// import it)
     unowned: Vec<(String, String)>,
-    /// Id of an adopted resource -> what its owner should know of it.
-    notes: BTreeMap<String, String>,
     /// Names the composition gives `FargateProfile` and `Role` resources next
     /// to the ones it gives in every cluster.
     profile_names: Vec<String>,
@@ -810,6 +877,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let (kind, label) = manifest_of(cluster);
         let resource = cluster_resource(cluster);
 
+        for rule in &cluster.ingress_rules {
+            let from = |field: &str, value: &str| rule.settings[field] == value;
+            if from("ipProtocol", "-1") && from("referencedSecurityGroupId", &cluster.cluster_security_group_id) {
+                let reason = "EKS makes this rule with the cluster, so that its nodes and control plane reach each other, and puts it back when it is gone";
+                self.leave(ingress_resource(cluster, rule), true, reason);
+            }
+        }
+
         let Some(provider_config) = self.out.provider_config_for(&cluster.account) else {
             let reason = "its AWS account is not one of the Foundation's accounts, so no generated manifest can reach it";
             self.out.ledger.misfit(resource, reason);
@@ -853,10 +928,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 self.out.ledger.adopted(resource, &xr, "spec");
                 for (resource, path) in plan.adopted {
                     self.accounted.insert(resource.id.clone());
-                    match plan.notes.remove(&resource.id) {
-                        Some(note) => self.out.ledger.adopted_noting(resource, &xr, &path, note),
-                        None => self.out.ledger.adopted(resource, &xr, &path),
-                    }
+                    self.out.ledger.adopted(resource, &xr, &path);
                 }
                 self.profile_names.extend(plan.profile_names);
                 self.role_names.extend(plan.role_names);
@@ -892,14 +964,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
     }
 
-    /// Leaves out the add-ons, access entries and Fargate profiles, which only
-    /// a cluster XR could have imported.
+    /// Leaves out the add-ons, access entries, ingress rules and Fargate
+    /// profiles, which only a cluster XR could have imported.
     fn leave_parts(&mut self, cluster: &Cluster, out_of_scope: bool, reason: &str) {
         for addon in &cluster.addons {
             self.leave(addon_resource(cluster, addon), out_of_scope, reason);
         }
         for entry in &cluster.access_entries {
             self.leave(entry_resource(cluster, entry), out_of_scope, reason);
+        }
+        for rule in cluster.ingress_rules.iter().filter(|rule| !self.accounted.contains(&rule.id)).collect::<Vec<_>>() {
+            self.leave(ingress_resource(cluster, rule), out_of_scope, reason);
         }
         // One that is not active is left out already.
         for profile in cluster.fargate_profiles.iter().filter(|profile| !self.accounted.contains(&profile.arn)).collect::<Vec<_>>() {
@@ -1077,6 +1152,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 match self.key_fit(cluster, kind, &one.key_arn) {
                     Ok((key, kms)) => {
                         own_key = true;
+                        let taken = &kms["alias"]["externalName"];
+                        for other in key.aliases.iter().flatten().filter(|other| taken != other.as_str()) {
+                            rejected.push((
+                                alias_resource(key, other),
+                                format!(
+                                    "its key is imported with {}, and {kind} renders one Alias for a Key ({}) and has no list of further ones",
+                                    taken.as_str().unwrap_or_default(),
+                                    at("40-kms.yaml.gotmpl:37")
+                                ),
+                            ));
+                        }
                         spec.insert("kms".to_string(), kms);
                         adopted.push((key_resource(key), "spec.kms".to_string()));
                     }
@@ -1199,17 +1285,21 @@ impl<'a, 'o> Mapper<'a, 'o> {
             }
         }
         // The node role's access entry, when it is as the composition renders
-        // it: AutoEKSCluster's comes with a policy. Any other goes into
-        // spec.accessEntries.
+        // it: AutoEKSCluster's comes with one policy, EKSCluster's with none.
+        // Any other goes into spec.accessEntries, which lists what it has.
         let node_entry = node_role.as_ref().and_then(|role| role.as_ref().ok()).and_then(|role| {
-            let auto_node_policy = |policy: &AccessPolicy| {
-                policy.policy_arn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy" && policy.scope == "cluster"
+            let as_rendered = |policies: &[AccessPolicy]| match policies {
+                [] => !auto,
+                [one] => {
+                    auto && one.policy_arn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy" && one.scope == "cluster"
+                }
+                _ => false,
             };
             cluster
                 .access_entries
                 .iter()
                 .find(|entry| entry.principal_arn == role.arn)
-                .filter(|entry| !auto || entry.policies.iter().flatten().any(auto_node_policy))
+                .filter(|entry| entry.policies.as_deref().is_some_and(as_rendered))
         });
         let mut iam = Map::new();
         for (key, role) in [("controlPlaneRole", Some(cluster_role)), ("nodeRole", node_role)] {
@@ -1221,13 +1311,6 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 }
                 None => {
                     iam.insert(key.to_string(), json!({ "enabled": false }));
-                    continue;
-                }
-            };
-            let mut import = match role_import(role) {
-                Ok(import) => import,
-                Err(reason) => {
-                    why.push(reason);
                     continue;
                 }
             };
@@ -1256,6 +1339,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     format!("{}, {}", at("20-iam-policies.yaml.gotmpl:10"), at("30-iam-attachments.yaml.gotmpl:15")),
                 )),
                 _ => None,
+            };
+            let policies = if key == "nodeRole" { &node_policies } else { &cluster_policies };
+            let mut import = match whole_role(role, policies.len() + usize::from(rendered.is_some())) {
+                Ok(import) => import,
+                Err(reason) => {
+                    why.push(reason);
+                    continue;
+                }
             };
             if let Some((policy_key, default_name, lines)) = rendered {
                 match self.own_policy(role, &default_name, &used) {
@@ -1473,6 +1564,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             spec.insert("nodeConfig".to_string(), off);
         }
         let mut plan = Plan { spec, adopted, rejected, unowned, ..Plan::default() };
+        self.ingress(cluster, auto, &mut plan);
         let profiles = cluster.fargate_profiles.iter().filter(|profile| profile.status == "ACTIVE");
         if auto {
             for profile in profiles {
@@ -1494,6 +1586,30 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.karpenter(cluster, provider.is_some(), &mut used, &mut plan);
         }
         Ok(plan)
+    }
+
+    /// `spec.securityGroupRules` for what else than the cluster itself its
+    /// security group lets in.
+    fn ingress(&self, cluster: &Cluster, auto: bool, plan: &mut Plan) {
+        let mut ingress = Vec::new();
+        // EKS's own is left out already.
+        for rule in cluster.ingress_rules.iter().filter(|rule| !self.accounted.contains(&rule.id)) {
+            let resource = ingress_resource(cluster, rule);
+            let description = rule.settings["description"].as_str().unwrap_or_default();
+            if CONTROLLER_RULES.iter().any(|marker| description.starts_with(marker)) {
+                let reason = format!("the load balancer controller of the cluster made it (its description is {description}) and removes it with the last load balancer that needs it; a manifest that has it would put it back");
+                plan.rejected.push((resource, reason));
+            } else if auto {
+                plan.adopted.push((resource, format!("spec.securityGroupRules.ingress[{}]", ingress.len())));
+                ingress.push(ingress_import(rule));
+            } else {
+                let reason = "EKSCluster has no field and no template for an ingress rule of the cluster's security group; AutoEKSCluster has both (auto-eks-cluster functions/render/85-security-group-rules.yaml.gotmpl:12)";
+                plan.rejected.push((resource, reason.to_string()));
+            }
+        }
+        if !ingress.is_empty() {
+            plan.spec.insert("securityGroupRules".to_string(), json!({ "enabled": true, "ingress": ingress }));
+        }
     }
 
     /// `spec.fargate` for the active profiles of a cluster.
@@ -1622,9 +1738,8 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let mut controllers: Vec<&String> = cluster.karpenter.role_arns.iter().filter(|_| has_provider).collect();
         controllers.sort_by_key(|arn| (short(arn) != object, arn.as_str()));
         let controller = controllers.into_iter().find_map(|arn| {
-            let (role, policy, mut irsa) = self.nested_irsa(cluster, arn, &object, used)?;
+            let (role, policy, irsa) = self.nested_irsa(cluster, arn, &object, used)?;
             let (namespace, _) = irsa_subject(role, cluster).ok()?;
-            irsa["role"] = whole_role(role, 1).ok()?;
             Some((role, policy, irsa, namespace))
         });
         let controlled = controller.is_some();
@@ -1732,18 +1847,15 @@ impl<'a, 'o> Mapper<'a, 'o> {
                     continue;
                 }
             };
-            let others: Vec<&str> = rule
-                .targets
-                .iter()
-                .flatten()
-                .filter(|other| other.id != target.id)
-                .map(|other| if other.arn.is_empty() { other.id.as_str() } else { other.arn.as_str() })
-                .collect();
-            if !others.is_empty() {
-                plan.notes.insert(
-                    rule.arn.clone(),
-                    format!("The rule also sends to {}. EKSCluster renders the one target that is the queue, and leaves the others alone.", others.join(", ")),
-                );
+            for other in rule.targets.iter().flatten().filter(|other| other.id != target.id) {
+                plan.rejected.push((
+                    target_resource(rule, other),
+                    format!(
+                        "it sends the events of the rule {} to {}, and EKSCluster renders one target for a rule, the queue (eks-cluster functions/render/88-karpenter-interruption.yaml.gotmpl:129), with no list of further ones",
+                        rule.name,
+                        or_none(&other.arn)
+                    ),
+                ));
             }
             let name = known_rule(rule)
                 .filter(|name| rules[*name] == json!({ "enabled": false }))
@@ -1918,12 +2030,13 @@ impl<'a, 'o> Mapper<'a, 'o> {
             return None;
         }
         let (policy, policy_import) = self.own_policy(role, policy_name, used).ok()?;
-        Some((role, policy, json!({ "role": role_import(role).ok()?, "policy": policy_import })))
+        Some((role, policy, json!({ "role": whole_role(role, 1).ok()?, "policy": policy_import })))
     }
 
-    /// Imports the service account roles of a cluster's add-ons and of
-    /// Karpenter that nothing above owns, each with an `IRSA`, or says why that
-    /// cannot be. Whether the cluster fits does not matter to it.
+    /// Imports the service account roles of a cluster that nothing above
+    /// owns, of its add-ons, of Karpenter and of anything else, each with an
+    /// `IRSA`, or says why that cannot be. Whether the cluster fits does not
+    /// matter to it.
     fn service_account_roles(&mut self, cluster: &'a Cluster) {
         let Some(provider_config) = self.out.provider_config_for(&cluster.account) else { return };
         if self.blocked.contains_key(cluster.arn.as_str()) {
@@ -1931,7 +2044,18 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
         let of_addons = cluster.addons.iter().filter_map(|addon| Some((addon.name.as_str(), service_role(addon)?)));
         let of_karpenter = cluster.karpenter.role_arns.iter().map(|arn| ("karpenter-controller", arn.as_str()));
-        for (label, arn) in of_addons.chain(of_karpenter) {
+        let known: Vec<(&str, &str)> = of_addons.chain(of_karpenter).collect();
+        // A workload's are called after the service account.
+        let others: Vec<(String, &str)> = cluster
+            .service_account_role_arns
+            .iter()
+            .filter(|arn| known.iter().all(|(_, of_known)| of_known != arn))
+            .map(|arn| {
+                let subject = self.role(&cluster.account, arn).and_then(|role| irsa_subject(role, cluster).ok());
+                (subject.map_or_else(String::new, |(namespace, name)| format!("{namespace}.{name}")), arn.as_str())
+            })
+            .collect();
+        for (label, arn) in known.into_iter().chain(others.iter().map(|(label, arn)| (label.as_str(), *arn))) {
             // `leftovers` says of a role that it could not be read.
             let Some(role) = self.role(&cluster.account, arn).filter(|role| !self.accounted.contains(&role.arn)) else {
                 continue;
@@ -1939,7 +2063,10 @@ impl<'a, 'o> Mapper<'a, 'o> {
             if let Err(why) = self.irsa(cluster, label, role, &provider_config) {
                 let user = match self.addon_users.get(arn) {
                     Some(users) => format!("the service account role of the add-on {}", users.join(", ")),
-                    None => format!("the role of Karpenter's service account in the cluster {}", cluster.name),
+                    None if cluster.karpenter.role_arns.iter().any(|of_karpenter| of_karpenter == arn) => {
+                        format!("the role of Karpenter's service account in the cluster {}", cluster.name)
+                    }
+                    None => format!("a role for service accounts of the cluster {}", cluster.name),
                 };
                 self.unowned.entry(role.arn.clone()).or_insert(format!("it is {user}, and no manifest imports it: {why}"));
             }
@@ -2003,12 +2130,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.accounted.insert(resource.id.clone());
             self.out.ledger.adopted(resource, &xr, path);
         }
-        let path = format!(
-            "{}/{}/irsas/{}.yaml",
-            self.directory(cluster),
-            segment(&cluster.name),
-            segment(label)
-        );
+        let path = |file: &str| format!("{}/{}/irsas/{}.yaml", self.directory(cluster), segment(&cluster.name), segment(file));
+        // Two roles may be for one service account. The name of an XR is its
+        // own.
+        let taken = self.out.manifests.iter().any(|manifest| manifest.path == path(label));
+        let path = path(if taken { &name } else { label });
         self.manifest(path, "IRSA", &name, spec);
         Ok(())
     }
@@ -2093,7 +2219,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             } else {
                 self.claim_role_name(&format!("{name}-node"))
                     .map_err(|reason| format!("EKSNodeGroup would name its Role resource {name}-node, and {reason}"))
-                    .and_then(|()| role_import(role))
+                    .and_then(|()| whole_role(role, 0))
             };
             match import {
                 Ok(import) => {

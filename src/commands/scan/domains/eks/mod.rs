@@ -12,10 +12,11 @@
 //!   and EC2 Spot service-linked role -> the cluster's `EKSCluster`;
 //!   `AutoEKSCluster` renders neither
 //! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
-//! - the IAM role an add-on's or Karpenter's service account assumes through
-//!   the cluster's OIDC provider -> `IRSA` (`irsa`), with a policy of the
-//!   account's own that it has; `EKSCluster` renders the ones of the EBS CSI
-//!   driver and of Karpenter itself, when they have such a policy
+//! - the IAM role any one service account assumes through the cluster's OIDC
+//!   provider, be it an add-on's, Karpenter's or a workload's -> `IRSA`
+//!   (`irsa`), with a policy of the account's own that it has; `EKSCluster`
+//!   renders the ones of the EBS CSI driver and of Karpenter itself, when they
+//!   have such a policy
 //!
 //! Both cluster packages render much more than the cluster, and most of it
 //! unconditionally. A cluster is adopted when every AWS resource its
@@ -62,14 +63,20 @@
 //!   add-ons do: `fargate.enabled: false` would say that there are none. Roles
 //!   that cannot be listed do not: what the scan ties to Karpenter is never
 //!   all that a cluster may have, and the failed read is reported.
-//! - Not read in this version: launch templates, and IRSA roles that neither
-//!   an add-on names nor Karpenter's service account has. A node group that
-//!   uses a launch template states the reference EKS reports (id and version)
-//!   and leaves the template itself alone.
-//! - A queue's policy and a rule's targets have no ledger entry of their own:
-//!   they belong to the queue and the rule, as a policy attachment belongs to
-//!   its role.
-//! - Security groups and log groups are in no count: no Hops package has one.
+//! - The role of a service account is found by its trust policy, among the
+//!   roles of the cluster's own account. One in another account, which has an
+//!   OIDC provider of its own for the issuer, is not looked for.
+//! - Not read in this version: launch templates. A node group that uses one
+//!   states the reference EKS reports (id and version) and leaves the template
+//!   itself alone.
+//! - A queue's policy, the alias a key is imported with and the target a rule
+//!   is imported with have no ledger entry of their own: they belong to the
+//!   queue, the key and the rule, as a policy attachment belongs to its role.
+//!   The other aliases and targets of these have one each.
+//! - The ingress rules of the security group EKS makes for a cluster are read,
+//!   because `AutoEKSCluster` renders those. The group itself, its egress
+//!   rules, every other security group and log groups are in no count: no
+//!   Hops package has one.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
 //!   so a cluster in another partition is a misfit.
 //! - Tags: a manifest states the whole tag map of each resource it imports,
@@ -102,7 +109,7 @@ pub use demo::demo;
 pub(crate) use demo::demo_with_edge_cases;
 pub use map::map;
 pub(crate) use map::{
-    addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
+    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource, key_resource, nodegroup_resource,
     policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource,
 };
 
@@ -146,6 +153,7 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("events", "describe-rule"),
     ("events", "list-targets-by-rule"),
     ("events", "list-tags-for-resource"),
+    ("ec2", "describe-security-group-rules"),
 ];
 
 type Tags = BTreeMap<String, String>;
@@ -190,6 +198,8 @@ pub struct Cluster {
     pub subnet_ids: Vec<String>,
     /// The security group EKS made for the cluster.
     pub cluster_security_group_id: String,
+    /// What it lets in, by id.
+    pub ingress_rules: Vec<IngressRule>,
     /// `None` when the answer did not say; never assumed.
     pub endpoint_public_access: Option<bool>,
     pub endpoint_private_access: Option<bool>,
@@ -217,6 +227,10 @@ pub struct Cluster {
     pub access_entries: Vec<AccessEntry>,
     pub pod_identities: Vec<PodIdentityAssociation>,
     pub fargate_profiles: Vec<FargateProfile>,
+    /// ARNs of the roles of the account whose trust policy lets service
+    /// accounts in through the cluster's OIDC provider, sorted: those of
+    /// add-ons and of Karpenter among them.
+    pub service_account_role_arns: Vec<String>,
     pub karpenter: Karpenter,
     /// Kinds of children a read failed for ("access entries", ...). The lists
     /// above are then incomplete, and mapping must not read them as complete.
@@ -337,6 +351,18 @@ pub struct AccessPolicy {
     /// `cluster` or `namespace`.
     pub scope: String,
     pub namespaces: Vec<String>,
+}
+
+/// An ingress rule of a cluster's security group.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngressRule {
+    pub id: String,
+    /// What it lets in, under the names and in the types the provider gives
+    /// them: `ipProtocol`, one of four sources, and what else it has. Ports
+    /// that say "all" (-1) are left out, as the provider reads them.
+    pub settings: Value,
+    pub tags: Tags,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -611,6 +637,9 @@ impl Cluster {
         }
         for encryption in &self.encryption {
             found.push(Reference { kind: "kms:key", ..role(&encryption.key_arn, cluster(), None) });
+        }
+        for arn in &self.service_account_role_arns {
+            found.push(role(arn, format!("the trust policy for the cluster {name}"), None));
         }
         // An access entry can also be an IAM user's.
         found.retain(|one| !one.id.is_empty() && (one.kind != "iam:role" || one.id.contains(":role/")));
