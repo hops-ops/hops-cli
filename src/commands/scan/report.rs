@@ -9,7 +9,8 @@ use super::domains;
 use super::pricing;
 use super::requirements;
 use super::tfstate;
-use super::ScanResult;
+use super::verify::PlanReport;
+use super::{wanted, ScanResult, DOMAIN_NAMES};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -22,6 +23,37 @@ pub const PRICING_TEMPLATE: &str = "pricing.example.yaml";
 pub fn adoption_percent(adopted: usize, misfit: usize) -> Option<f64> {
     let modelled = adopted + misfit;
     (modelled > 0).then(|| adopted as f64 * 100.0 / modelled as f64)
+}
+
+/// The parts `--only` left out, as [`domains::coverage`] calls them.
+fn left_out(result: &ScanResult) -> Vec<&'static str> {
+    // The organization is first there and always read; the others are in the
+    // order of `DOMAIN_NAMES`.
+    let parts = domains::coverage().into_iter().skip(1).zip(DOMAIN_NAMES);
+    parts.filter(|(_, name)| !wanted(&result.only, name)).map(|((what, _), _)| what).collect()
+}
+
+/// For a scan of some parts only: which were left out, and that every
+/// figure is of the others. `None` for a scan of everything.
+pub fn left_out_note(result: &ScanResult) -> Option<String> {
+    let left_out = left_out(result);
+    (!left_out.is_empty()).then(|| {
+        format!(
+            "**This is a scan of some parts only.** `--only` left out: {}. Nothing here says what is in those, and every count and percentage is of the parts scanned.",
+            left_out.join("; ")
+        )
+    })
+}
+
+/// What follows a percentage of a scan of some parts only.
+pub fn of_the_parts(result: &ScanResult) -> &'static str {
+    if left_out(result).is_empty() { "" } else { " of the parts scanned" }
+}
+
+/// The plan check's figures in one sentence, for where no note is next to it.
+pub fn plan_sentence(result: &ScanResult, plan: &PlanReport) -> String {
+    let partial = if left_out(result).is_empty() { "" } else { " That is of the parts scanned: `--only` left out others." };
+    format!("{}{partial}", plan.headline.sentence())
 }
 
 fn by_kind(entries: &[Entry]) -> BTreeMap<&str, (usize, usize, usize)> {
@@ -67,12 +99,16 @@ pub fn markdown(result: &ScanResult) -> String {
     }
 
     let _ = writeln!(md, "\n## Result\n");
+    if let Some(note) = left_out_note(result) {
+        let _ = writeln!(md, "{note}\n");
+    }
     match adoption_percent(adopted, misfit) {
         Some(percent) => {
             let _ = writeln!(
                 md,
-                "{adopted} of {} resources Hops models were written as observe-only imports ({percent:.1}%). {misfit} did not fit. {out_of_scope} more were seen and left out of scope.",
-                adopted + misfit
+                "{adopted} of {} resources Hops models were written as observe-only imports ({percent:.1}%{}). {misfit} did not fit. {out_of_scope} more were seen and left out of scope.",
+                adopted + misfit,
+                of_the_parts(result)
             );
         }
         None => {
@@ -98,8 +134,13 @@ pub fn markdown(result: &ScanResult) -> String {
     }
 
     let _ = writeln!(md, "\n## What this scan covers\n");
+    let left_out = left_out(result);
     for (what, scanned) in domains::coverage() {
-        let state = if scanned { "scanned" } else { "not scanned yet" };
+        let state = match scanned {
+            _ if left_out.contains(&what) => "left out by `--only`, not scanned",
+            true => "scanned",
+            false => "not scanned yet",
+        };
         let _ = writeln!(md, "- {what}: {state}");
     }
     match &result.terraform {
@@ -107,7 +148,7 @@ pub fn markdown(result: &ScanResult) -> String {
             let _ = writeln!(md, "- Terraform state: {} read", tfstate::files(terraform.files.len()));
         }
         None => {
-            let _ = writeln!(md, "- Terraform state: not read yet");
+            let _ = writeln!(md, "- Terraform state: none read, no state file was given (`--terraform-state <FILE>`)");
         }
     }
     match &result.pricing {
@@ -125,7 +166,9 @@ pub fn markdown(result: &ScanResult) -> String {
         domains::operations().collect::<BTreeSet<_>>().len()
     );
 
-    if domains::security::SCANNED {
+    if !wanted(&result.only, "security") {
+        let _ = writeln!(md, "\n## Security score\n\nNo score: `--only` left the security posture out.");
+    } else if domains::security::SCANNED {
         let _ = writeln!(md, "\n{}", domains::security::score(&result.inventory).markdown().trim_end());
     }
 
@@ -215,11 +258,16 @@ pub fn markdown(result: &ScanResult) -> String {
         unread: result.unread.len(),
     };
     let _ = writeln!(md, "\n{}", pricing::price(&result.ledger, result.pricing.as_ref()).markdown(&counted, PRICING_TEMPLATE).trim_end());
+    // That section ends with a list of what a price does not cover.
+    if !left_out.is_empty() {
+        let _ = writeln!(md, "- Whatever is in the parts `--only` left out: {}.", left_out.join("; "));
+    }
     md
 }
 
 pub fn json(result: &ScanResult) -> Value {
     let (adopted, misfit, out_of_scope) = result.ledger.counts();
+    let left_out = left_out(result);
     let kinds: BTreeMap<&str, Value> = by_kind(&result.ledger.entries)
         .into_iter()
         .map(|(kind, (a, m, o))| (kind, json!({ "adopted": a, "misfit": m, "outOfScope": o })))
@@ -233,6 +281,9 @@ pub fn json(result: &ScanResult) -> Value {
             "outOfScope": out_of_scope,
             "adoptionPercent": adoption_percent(adopted, misfit),
             "planChecked": result.plan.is_some(),
+            // True when `--only` left parts out (see `coverage`): every
+            // count and percentage here is then of the parts scanned.
+            "partial": !left_out.is_empty(),
         },
         "plan": result.plan,
         // Null when no package was looked at (a scan without `--plan`).
@@ -241,10 +292,14 @@ pub fn json(result: &ScanResult) -> Value {
         // null when no pricing file was given.
         "price": pricing::price(&result.ledger, result.pricing.as_ref()),
         "kinds": kinds,
-        "securityScore": domains::security::score(&result.inventory),
+        // Null when `--only` left it out.
+        "securityScore": wanted(&result.only, "security").then(|| domains::security::score(&result.inventory)),
         "coverage": domains::coverage()
             .iter()
-            .map(|(what, scanned)| json!({ "what": what, "scanned": scanned }))
+            .map(|(what, scanned)| {
+                let left_out = left_out.contains(what);
+                json!({ "what": what, "scanned": *scanned && !left_out, "leftOutByOnly": left_out })
+            })
             .collect::<Vec<_>>(),
         "notes": result.notes,
         "resources": result.ledger.entries,

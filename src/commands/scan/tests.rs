@@ -1,7 +1,7 @@
-use super::aws::{ensure_read_only, parse_cli_error, AwsCall, AwsError, AwsReader, MemoryAws, ReplayAws};
+use super::aws::{ensure_read_only, parse_cli_error, record_flags, AwsCall, AwsError, AwsReader, MemoryAws, ReplayAws, ScanFlags};
 use super::core::{dns_label, Ctx, Disposition, Names};
 use super::synth::{self, OrgBuilder};
-use super::{domains, report, scan, scan_with, write_output, yaml, ScanOptions, ScanResult};
+use super::{domains, readme, report, run, scan, scan_with, write_output, yaml, ScanArgs, ScanOptions, ScanResult, DOMAIN_NAMES};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -291,7 +291,7 @@ fn provider_config_refs(value: &Value, at: &str, found: &mut Vec<(String, String
 fn every_provider_config_a_file_names_is_made_in_its_namespace_or_asked_for() {
     for namespace in ["platform", "default"] {
         let result = scan(&synth::acme(), &ScanOptions { namespace, ..options() }).unwrap();
-        let readme = super::readme::markdown(&result);
+        let readme = readme::markdown(&result);
         let spec = &foundation(&result)["spec"];
 
         // Stated, whatever the namespace: the package's own choice is `default`.
@@ -1176,7 +1176,7 @@ fn an_account_states_a_role_of_its_own_only_when_the_scan_knows_one() {
         let (role, result) = read_as(arn.as_deref(), false, own);
         assert_eq!(role, None, "{arn:?}");
         assert!(result.notes[0].starts_with("1 of the member accounts has no role named `OrganizationAccountAccessRole`: 100000000002 (App)."), "{:?}", result.notes);
-        let readme = super::readme::markdown(&result);
+        let readme = readme::markdown(&result);
         assert!(readme.contains("- No role is known for `100000000002` (App): the scan found no such role there"), "{readme}");
         // Who it was is nobody's business but the report's.
         assert!(!readme.contains("someone") && !readme.contains(sso), "{readme}");
@@ -1244,6 +1244,251 @@ fn a_recording_replays_with_the_role_it_was_read_through() {
     std::fs::remove_file(dir.join("member-role.txt")).unwrap();
     assert_eq!(role_of(&dir), "OrganizationAccountAccessRole");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What `hops scan` is run with when these are its flags.
+fn args(flags: &[&str]) -> ScanArgs {
+    let command = <ScanArgs as clap::Args>::augment_args(clap::Command::new("scan"));
+    let matches = command.try_get_matches_from([&["scan"], flags].concat()).unwrap();
+    <ScanArgs as clap::FromArgMatches>::from_arg_matches(&matches).unwrap()
+}
+
+/// Every file below `root`, by path, without the one thing `hops scan`
+/// writes that is the time of day.
+fn files(root: &Path) -> BTreeMap<String, String> {
+    fn read(root: &Path, dir: &Path, into: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read(root, &path, into);
+            } else {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let text: Vec<&str> = text.lines().filter(|line| !line.contains("\"scanned_at\"")).collect();
+                into.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), text.join("\n"));
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    read(root, root, &mut files);
+    files
+}
+
+#[test]
+fn a_replay_is_the_scan_that_was_recorded_unless_told_otherwise() {
+    let dir = temp_dir();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let recording = path("recording");
+    synth::acme().dump(&dir.join("recording")).unwrap();
+    // One of the two regions there are answers for, and parts in no order.
+    let flags = ScanFlags {
+        regions: vec!["eu-west-1".to_string()],
+        only: vec!["network".to_string(), "ecr".to_string()],
+        name: "beta".to_string(),
+        namespace: "platform".to_string(),
+        provider_config: "aws".to_string(),
+    };
+    record_flags(&dir.join("recording"), &flags).unwrap();
+    let recorded = ScanOptions { name: "beta", namespace: "platform", provider_config: "aws", regions: flags.regions.clone(), only: flags.only.clone() };
+    write_output(&dir.join("recorded"), &scan(&synth::acme(), &recorded).unwrap()).unwrap();
+    let recorded = files(&dir.join("recorded"));
+    assert!(recorded.contains_key("foundation/beta.yaml") && recorded.keys().any(|path| path.starts_with("registry-caches/")));
+
+    // Told nothing, and told the same in another order.
+    run(&args(&["--replay", &recording, "--output", &path("bare")])).unwrap();
+    assert!(files(&dir.join("bare")) == recorded);
+    run(&args(&["--replay", &recording, "--output", &path("same"), "--only", "ecr", "--only", "network", "--region", "eu-west-1", "--name", "beta"])).unwrap();
+    assert!(files(&dir.join("same")) == recorded);
+
+    // Told to read something else: refused by name, with nothing written.
+    for (told, says) in [
+        (["--region", "us-east-1"], "--region differs: the recording was made with --region eu-west-1, and this replay has --region us-east-1; leave --region out"),
+        (["--only", "eks"], "--only differs: the recording was made with --only network --only ecr, and this replay has --only eks; leave --only out"),
+    ] {
+        let error = run(&args(&[&["--replay", &recording, "--output", &path("other")], &told[..]].concat())).unwrap_err().to_string();
+        assert!(error.starts_with(says), "{error}");
+        assert!(!dir.join("other").exists());
+    }
+    // Every region an account has, or every part, is another scan too.
+    record_flags(&dir.join("recording"), &ScanFlags { regions: Vec::new(), ..flags.clone() }).unwrap();
+    let error = run(&args(&["--replay", &recording, "--output", &path("other"), "--region", "eu-west-1"])).unwrap_err().to_string();
+    assert!(error.contains("the recording was made without --region, and this replay has --region eu-west-1"), "{error}");
+
+    // What the files are called is not read from AWS: the flag is obeyed.
+    record_flags(&dir.join("recording"), &flags).unwrap();
+    run(&args(&["--replay", &recording, "--output", &path("renamed"), "--name", "foundation"])).unwrap();
+    let renamed = files(&dir.join("renamed"));
+    assert!(renamed["foundation/foundation.yaml"].contains("namespace: platform") && !renamed.contains_key("foundation/beta.yaml"));
+
+    // A recording that names a part there is no more, or says nothing sensible.
+    record_flags(&dir.join("recording"), &ScanFlags { only: vec!["vpc".to_string()], ..flags }).unwrap();
+    let error = run(&args(&["--replay", &recording, "--output", &path("other")])).unwrap_err().to_string();
+    assert!(error.starts_with("--only vpc: choose from "), "{error}");
+    std::fs::write(dir.join("recording/scan-flags.json"), "{}").unwrap();
+    let error = run(&args(&["--replay", &recording, "--output", &path("other")])).unwrap_err().to_string();
+    assert!(error.contains("scan-flags.json does not say which flags"), "{error}");
+    assert!(!dir.join("other").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_recording_that_does_not_say_its_flags_replays_with_the_ones_given() {
+    let dir = temp_dir();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    synth::acme().dump(&dir.join("recording")).unwrap();
+    assert!(!dir.join("recording/scan-flags.json").exists());
+    let given = ScanOptions { regions: vec!["us-east-1".to_string()], only: vec!["ecr".to_string()], ..options() };
+    write_output(&dir.join("scanned"), &scan(&synth::acme(), &given).unwrap()).unwrap();
+    run(&args(&["--replay", &path("recording"), "--output", &path("replayed"), "--region", "us-east-1", "--only", "ecr", "--name", "acme"])).unwrap();
+    assert!(files(&dir.join("replayed")) == files(&dir.join("scanned")));
+    // Left out, they are what they are for any scan.
+    run(&args(&["--replay", &path("recording"), "--output", &path("bare")])).unwrap();
+    assert!(dir.join("bare/foundation/foundation.yaml").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_directory_in_use_is_refused_before_anything_is_read() {
+    let dir = temp_dir();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::create_dir(dir.join("empty")).unwrap();
+    std::fs::create_dir(dir.join("used")).unwrap();
+    std::fs::write(dir.join("used/file"), "").unwrap();
+    // A profile nobody has: were a check to go missing, `aws` would fail on
+    // it before it sent anything. A recording with no answers fails likewise.
+    let profile = format!("hops-scan-test-{}", uuid::Uuid::new_v4());
+    let error = |flags: &[&str]| run(&args(flags)).unwrap_err().to_string();
+    let live = |flags: &[&str]| error(&[&["--profile", profile.as_str()], flags].concat());
+
+    let output_used = format!("{} already exists and is not empty; pass a new --output directory", path("used"));
+    assert_eq!(live(&["--output", &path("used")]), output_used);
+    assert_eq!(error(&["--replay", &path("empty"), "--output", &path("used")]), output_used);
+    assert_eq!(error(&["--demo", "--output", &path("used")]), output_used);
+
+    assert_eq!(
+        live(&["--output", &path("new"), "--record", &path("used")]),
+        format!("{} already exists and is not empty; pass a new --record directory", path("used"))
+    );
+    // A recording inside the output would have the output refused at the end.
+    for record in [path("new"), path("new/recording")] {
+        assert_eq!(live(&["--output", &path("new"), "--record", &record]), format!("--record {record} is inside --output {}; pass a directory outside it", path("new")));
+    }
+    // Nothing was made on the way to any of these.
+    assert_eq!(files(&dir).into_keys().collect::<Vec<_>>(), ["used/file"]);
+    assert!(!dir.join("new").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_scan_of_some_parts_says_which_and_that_its_figures_are_of_those() {
+    // Each part by the name `--only` has for it and the one the report has.
+    let parts = [
+        ("identity_center", "IAM Identity Center"),
+        ("ipam", "IPAM"),
+        ("network", "Networks (VPCs, subnets, routing, NAT)"),
+        ("eks", "EKS clusters"),
+        ("ecr", "ECR pull-through caches"),
+        ("security", "Security posture (for the score)"),
+    ];
+    assert_eq!(parts.map(|(name, _)| name), DOMAIN_NAMES);
+    let organization = "Organization, organizational units, accounts";
+    let of_the_parts = "% of the parts scanned)";
+    for (only, _) in parts {
+        let result = scan(&synth::acme(), &ScanOptions { only: vec![only.to_string()], ..options() }).unwrap();
+        let (markdown, json, readme) = (report::markdown(&result), report::json(&result), readme::markdown(&result));
+        assert!(markdown.contains(&format!("- {organization}: scanned\n")), "{markdown}");
+        assert_eq!(json["coverage"][0], json!({ "what": organization, "scanned": true, "leftOutByOnly": false }));
+        let mut left_out = Vec::new();
+        for (index, (name, what)) in parts.into_iter().enumerate() {
+            let scanned = name == only;
+            let state = if scanned { "scanned" } else { "left out by `--only`, not scanned" };
+            assert!(markdown.contains(&format!("- {what}: {state}\n")), "{markdown}");
+            assert_eq!(json["coverage"][index + 1], json!({ "what": what, "scanned": scanned, "leftOutByOnly": !scanned }));
+            if !scanned {
+                left_out.push(what);
+            }
+        }
+        let note = format!("**This is a scan of some parts only.** `--only` left out: {}. Nothing here", left_out.join("; "));
+        assert!(markdown.contains(&note) && readme.contains(&note), "{markdown}\n---\n{readme}");
+        assert!(markdown.contains(of_the_parts) && readme.contains(of_the_parts), "{markdown}\n---\n{readme}");
+        assert_eq!(json["summary"]["partial"], true);
+        // Nothing was read to score, so there is no score, least of all 100%.
+        let scored = only == "security";
+        assert_eq!(markdown.contains("## Security score\n\nNo score: `--only` left the security posture out.\n"), !scored, "{markdown}");
+        assert_eq!(json["securityScore"].is_null(), !scored);
+    }
+
+    // Everything, not asked for by name and asked for by name.
+    for only in [Vec::new(), DOMAIN_NAMES.iter().map(|name| name.to_string()).collect()] {
+        let result = scan(&synth::acme(), &ScanOptions { only, ..options() }).unwrap();
+        let (markdown, json, readme) = (report::markdown(&result), report::json(&result), readme::markdown(&result));
+        for text in [&markdown, &readme] {
+            assert!(!text.contains("--only") && !text.contains("parts scanned"), "{text}");
+        }
+        assert_eq!(json["summary"]["partial"], false);
+        assert!(json["coverage"].as_array().unwrap().iter().all(|part| part["scanned"] == true && part["leftOutByOnly"] == false));
+        assert!(json["securityScore"].is_object());
+    }
+}
+
+#[test]
+fn the_plan_check_of_a_scan_of_some_parts_says_so_wherever_it_gives_a_percentage() {
+    let mut result = scan(&synth::acme(), &ScanOptions { only: vec!["eks".to_string()], ..options() }).unwrap();
+    let plan = super::verify::plan::report(Vec::new(), &result.ledger);
+    assert!(plan.headline.sentence().contains("0.0% of the"), "{}", plan.headline.sentence());
+    result.plan = Some(plan);
+    let dir = temp_dir();
+    write_output(&dir, &result).unwrap();
+    let files = files(&dir);
+    assert!(files["report/plan.md"].starts_with("**This is a scan of some parts only.** `--only` left out: IAM Identity Center;"), "{}", files["report/plan.md"]);
+    assert!(files["report/plan.md"].contains("\n\n## Plan check\n"));
+    // Twice, in two sections far apart.
+    assert_eq!(files["README.md"].matches("That is of the parts scanned: `--only` left out others.").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn from_a_member_account_the_scan_stops_and_says_where_to_run_it() {
+    // What AWS answers a member account: which organization, and no more.
+    let mut aws = MemoryAws::default();
+    aws.answer(
+        AwsCall::new("sts", "get-caller-identity"),
+        json!({ "Account": "100000000002", "Arn": "arn:aws:iam::100000000002:user/dev" }),
+    );
+    aws.answer(
+        AwsCall::new("organizations", "describe-organization"),
+        json!({ "Organization": { "Id": "o-test", "FeatureSet": "ALL", "MasterAccountId": "100000000001" } }),
+    );
+    aws.fail(
+        AwsCall::new("organizations", "list-roots"),
+        "AccessDeniedException",
+        "You don't have permissions to access this resource.",
+    );
+    let error = scan(&aws, &options()).err().expect("nothing can be scanned").to_string();
+    assert_eq!(
+        error,
+        "account 100000000002 is a member account of organization o-test, and could not list the organization's accounts \
+         (organizations list-roots: AccessDeniedException You don't have permissions to access this resource). Nothing was scanned. \
+         Run the scan with credentials for the management account, 100000000001, or for a member account that is a delegated administrator of the organization"
+    );
+}
+
+/// AWS lets a delegated administrator make every read of the organization
+/// the scan makes. That such an account is not the management account
+/// changes nothing in what is written.
+#[test]
+fn from_a_delegated_administrator_the_scan_writes_what_it_writes_from_the_management_account() {
+    let mut aws = synth::acme();
+    let from_management = written(scan(&aws, &options()).unwrap());
+    aws.answer(
+        AwsCall::new("sts", "get-caller-identity"),
+        json!({ "Account": "333333333333", "Arn": "arn:aws:sts::333333333333:assumed-role/ReadOnly/scan" }),
+    );
+    let from_member = written(scan(&aws, &options()).unwrap());
+    assert!(from_management.len() > 20);
+    for (path, text) in from_management.iter().filter(|(path, _)| !path.starts_with("report/")) {
+        assert!(from_member.get(path) == Some(text), "{path} differs");
+    }
+    assert_eq!(from_member.len(), from_management.len());
 }
 
 #[test]
@@ -1460,24 +1705,10 @@ fn acme_with_regions() -> MemoryAws {
 }
 
 /// Every file `hops scan` writes for this result, by path.
-fn written(mut result: ScanResult) -> BTreeMap<String, String> {
-    fn read(root: &Path, dir: &Path, into: &mut BTreeMap<String, String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                read(root, &path, into);
-            } else {
-                let name = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
-                into.insert(name, std::fs::read_to_string(&path).unwrap());
-            }
-        }
-    }
-    // The one thing in the output that is the time of day.
-    result.inventory.security.scanned_at = 0;
+fn written(result: ScanResult) -> BTreeMap<String, String> {
     let dir = temp_dir();
     write_output(&dir, &result).unwrap();
-    let mut files = BTreeMap::new();
-    read(&dir, &dir, &mut files);
+    let files = files(&dir);
     std::fs::remove_dir_all(dir).unwrap();
     files
 }

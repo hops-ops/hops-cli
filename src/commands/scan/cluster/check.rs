@@ -299,6 +299,8 @@ pub struct ClusterReport {
     pub context: String,
     /// Provider controller pods that were running when the cluster was read.
     pub provider_pods: Vec<String>,
+    /// The scan was one of some parts only (`--only`), so the headline is too.
+    pub partial: bool,
     pub headline: Headline,
     pub outcomes: BTreeMap<String, usize>,
     pub xrs: Vec<XrFinding>,
@@ -964,6 +966,7 @@ pub fn check(cluster: &dyn Cluster, scan: &ScanOutput) -> Result<ClusterReport, 
     let mut report = ClusterReport {
         context: cluster.context().to_string(),
         provider_pods: provider_pods(cluster)?,
+        partial: scan.report["summary"]["partial"] == true,
         ..ClusterReport::default()
     };
     let mut composed = Vec::new();
@@ -1139,6 +1142,9 @@ impl ClusterReport {
         let mut md = format!("## Cluster check\n\nRead from the cluster `{}`.\n\n", self.context);
         let headline = &self.headline;
         let _ = writeln!(md, "{}", headline.sentence());
+        if self.partial {
+            let _ = writeln!(md, "\nThat is of the parts scanned: the scan's `--only` left out others, which `report.md` names.");
+        }
         if headline.modeled > 0 {
             let _ = writeln!(md, "\n| Live resources | |\n|---|---:|");
             for (what, count) in [
@@ -1631,6 +1637,18 @@ mod tests {
         resources.push(again);
         let report = check(&cluster_with(&result, resources), &scan).unwrap();
         assert_eq!(report.headline.observed_exact, 0);
+    }
+
+    #[test]
+    fn the_report_on_a_scan_of_some_parts_says_so() {
+        let result = demo();
+        let mut scan = output(&result);
+        for partial in [true, false] {
+            scan.report["summary"]["partial"] = json!(partial);
+            let report = check(&cluster_with(&result, every_outcome()), &scan).unwrap();
+            assert_eq!(serde_json::to_value(&report).unwrap()["partial"], partial);
+            assert_eq!(report.markdown().contains("%.\n\nThat is of the parts scanned: the scan's `--only` left out others"), partial, "{}", report.markdown());
+        }
     }
 
     #[test]

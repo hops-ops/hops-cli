@@ -2362,9 +2362,9 @@ mod tests {
             demo: true,
             only: Vec::new(),
             concurrency: 4,
-            name: "acme".to_string(),
-            namespace: "default".to_string(),
-            provider_config: "default".to_string(),
+            name: Some("acme".to_string()),
+            namespace: Some("default".to_string()),
+            provider_config: Some("default".to_string()),
             plan: false,
             packages_dir: None,
             packages: Vec::new(),
@@ -2412,7 +2412,7 @@ mod tests {
         run(&args(dir.join("without"), Vec::new())).unwrap();
         assert!(!dir.join("without/report/leave-terraform.md").exists());
         let report = read("without/report/report.md");
-        assert!(report.contains("- Terraform state: not read yet\n") && !report.contains("## Terraform state"), "{report}");
+        assert!(report.contains("- Terraform state: none read, no state file was given (`--terraform-state <FILE>`)\n") && !report.contains("## Terraform state"), "{report}");
         let json: Value = serde_json::from_str(&read("without/report/report.json")).unwrap();
         assert!(json.get("terraformState").is_none());
         fs::remove_dir_all(dir).unwrap();

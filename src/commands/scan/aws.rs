@@ -457,6 +457,45 @@ pub fn record_member_role(root: &Path, role: Option<&str>) -> std::io::Result<()
     fs::write(root.join(MEMBER_ROLE_FILE), role.unwrap_or_default())
 }
 
+/// Next to a recording's answers: the flags its scan ran with. A recording
+/// from before this file was written has none.
+const FLAGS_FILE: &str = "scan-flags.json";
+
+/// The flags a replay has to repeat to be the scan that was recorded: what
+/// was read, and what the files are called. The member role is in
+/// [`MEMBER_ROLE_FILE`]. `--profile` and `--account-profile` are not kept:
+/// they decide who asks for an account's answers, never which are asked for,
+/// and their names belong to one machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanFlags {
+    /// Empty: every region enabled in each account.
+    pub regions: Vec<String>,
+    /// Empty: every part.
+    pub only: Vec<String>,
+    pub name: String,
+    pub namespace: String,
+    pub provider_config: String,
+}
+
+pub fn record_flags(root: &Path, flags: &ScanFlags) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let text = serde_json::to_string_pretty(flags).map_err(std::io::Error::other)?;
+    fs::write(root.join(FLAGS_FILE), text + "\n")
+}
+
+/// `None` for a recording that does not say.
+pub fn recorded_flags(root: &Path) -> Result<Option<ScanFlags>, String> {
+    let path = root.join(FLAGS_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| format!("{} does not say which flags the recording was made with: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
 pub fn write_transcript(
     root: &Path,
     call: &AwsCall,

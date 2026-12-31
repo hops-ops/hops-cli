@@ -19,12 +19,12 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-use self::aws::{AwsCall, AwsReader, LiveAws, LiveAwsConfig, ReplayAws};
+use self::aws::{AwsCall, AwsReader, LiveAws, LiveAwsConfig, ReplayAws, ScanFlags};
 use self::core::{observe_only, Ctx, Manifest, MapCtx, Unread};
 use self::domains::{Caller, Inventory, Scope};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,12 +79,14 @@ pub struct ScanArgs {
     #[arg(long = "account-profile", value_name = "ACCOUNT_ID=PROFILE")]
     pub account_profiles: Vec<String>,
 
-    /// Also save every AWS answer to this directory, for --replay
+    /// Also save every AWS answer to this directory, for --replay. It must
+    /// be empty, or not exist.
     #[arg(long, value_name = "DIR")]
     pub record: Option<PathBuf>,
 
-    /// Read answers from a directory saved by --record instead of AWS. Give
-    /// the same --region flags as the scan that made the recording.
+    /// Read answers from a directory saved by --record instead of AWS.
+    /// --region, --only, --name, --namespace and --provider-config are the
+    /// recorded scan's when left out; another --region or --only is refused.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["profile", "member_role", "account_profiles", "record", "demo"])]
     pub replay: Option<PathBuf>,
 
@@ -102,17 +104,17 @@ pub struct ScanArgs {
     #[arg(long, value_name = "N", default_value_t = DEFAULT_CONCURRENCY, value_parser = clap::value_parser!(u8).range(1..=MAX_CONCURRENCY))]
     pub concurrency: u8,
 
-    /// Name of the generated Foundation
-    #[arg(long, default_value = "foundation")]
-    pub name: String,
+    /// Name of the generated Foundation [default: foundation]
+    #[arg(long)]
+    pub name: Option<String>,
 
-    /// Namespace of the generated manifests
-    #[arg(long, default_value = "default")]
-    pub namespace: String,
+    /// Namespace of the generated manifests [default: default]
+    #[arg(long)]
+    pub namespace: Option<String>,
 
-    /// Name of the AWS ProviderConfig the generated Foundation uses
-    #[arg(long, default_value = "default")]
-    pub provider_config: String,
+    /// Name of the AWS ProviderConfig the generated Foundation uses [default: default]
+    #[arg(long)]
+    pub provider_config: Option<String>,
 
     /// After the scan, render the generated manifests with the Hops packages
     /// and check that each import plans no change. Reads no AWS and no
@@ -152,6 +154,8 @@ pub struct ScanArgs {
 /// Everything one scan produced, before it is written anywhere.
 pub(crate) struct ScanResult {
     pub inventory: Inventory,
+    /// The parts `--only` asked for: see [`ScanOptions::only`].
+    pub only: Vec<String>,
     pub manifests: Vec<Manifest>,
     pub ledger: core::Ledger,
     pub unread: Vec<Unread>,
@@ -186,17 +190,70 @@ const MAX_CONCURRENCY: i64 = 64;
 
 const DOMAIN_NAMES: &[&str] = &["identity_center", "ipam", "network", "eks", "ecr", "security"];
 
-pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
-    if let Some(unknown) = args.only.iter().find(|name| !DOMAIN_NAMES.contains(&name.as_str())) {
-        return Err(format!("--only {unknown}: choose from {}", DOMAIN_NAMES.join(", ")).into());
+/// Whether `--only` (empty when it was not given) asks for the part called `name`.
+fn wanted(only: &[String], name: &str) -> bool {
+    only.is_empty() || only.iter().any(|only| only == name)
+}
+
+fn refuse_unknown_parts(only: &[String]) -> Result<(), String> {
+    match only.iter().find(|name| !DOMAIN_NAMES.contains(&name.as_str())) {
+        Some(unknown) => Err(format!("--only {unknown}: choose from {}", DOMAIN_NAMES.join(", "))),
+        None => Ok(()),
     }
-    let options = ScanOptions {
-        only: args.only.clone(),
-        name: &args.name,
-        namespace: &args.namespace,
-        provider_config: &args.provider_config,
-        regions: args.regions.clone(),
+}
+
+/// Fails when `dir`, given with `flag`, is there and holds anything.
+fn refuse_used(dir: &Path, flag: &str) -> Result<(), Box<dyn Error>> {
+    if dir.exists() && fs::read_dir(dir)?.next().is_some() {
+        return Err(format!("{} already exists and is not empty; pass a new {flag} directory", dir.display()).into());
+    }
+    Ok(())
+}
+
+/// The flags this scan runs with. A replay takes what it was not given from
+/// its recording. It has to read what the recorded scan read, or it finds
+/// less than is there and only the unread answers show it: another
+/// `--region` or `--only` is refused. Another name is not: no read depends
+/// on what the files are called.
+fn flags(args: &ScanArgs, recorded: Option<&ScanFlags>) -> Result<ScanFlags, String> {
+    let list = |flag: &str, given: &[String], recorded: Option<&Vec<String>>| -> Result<Vec<String>, String> {
+        let Some(recorded) = recorded else { return Ok(given.to_vec()) };
+        let set = |values: &[String]| values.iter().cloned().collect::<BTreeSet<_>>();
+        if given.is_empty() || set(given) == set(recorded) {
+            return Ok(recorded.clone());
+        }
+        let spelled = |values: &[String]| values.iter().map(|value| format!("{flag} {value}")).collect::<Vec<_>>().join(" ");
+        let made = if recorded.is_empty() { format!("without {flag}") } else { format!("with {}", spelled(recorded)) };
+        Err(format!(
+            "{flag} differs: the recording was made {made}, and this replay has {}; leave {flag} out to replay what was recorded",
+            spelled(given)
+        ))
     };
+    let name = |given: &Option<String>, recorded: Option<&String>, default: &str| -> String {
+        given.as_ref().or(recorded).map_or(default, String::as_str).to_string()
+    };
+    Ok(ScanFlags {
+        regions: list("--region", &args.regions, recorded.map(|flags| &flags.regions))?,
+        only: list("--only", &args.only, recorded.map(|flags| &flags.only))?,
+        name: name(&args.name, recorded.map(|flags| &flags.name), "foundation"),
+        namespace: name(&args.namespace, recorded.map(|flags| &flags.namespace), "default"),
+        provider_config: name(&args.provider_config, recorded.map(|flags| &flags.provider_config), "default"),
+    })
+}
+
+pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
+    refuse_unknown_parts(&args.only)?;
+
+    // Before the scan: a directory that is in use should not cost a scan.
+    refuse_used(&args.output, "--output")?;
+    if let Some(record) = &args.record {
+        // What an earlier scan left there would be replayed as this one's.
+        refuse_used(record, "--record")?;
+        // The recording would be in the way when the output is written.
+        if std::path::absolute(record)?.starts_with(std::path::absolute(&args.output)?) {
+            return Err(format!("--record {} is inside --output {}; pass a directory outside it", record.display(), args.output.display()).into());
+        }
+    }
 
     let concurrency = usize::from(args.concurrency);
 
@@ -225,6 +282,31 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         _ => None,
     };
 
+    let recorded = match &args.replay {
+        Some(root) if !root.is_dir() => return Err(format!("--replay {} is not a directory", root.display()).into()),
+        Some(root) => {
+            let recorded = aws::recorded_flags(root)?;
+            if recorded.is_none() {
+                log::warn!(
+                    "{} is from before recordings kept their flags: unless this replay is given the --region and --only flags it was made with, it finds less than is there",
+                    root.display()
+                );
+            }
+            recorded
+        }
+        None => None,
+    };
+    let flags = flags(args, recorded.as_ref())?;
+    // Those of a recording as well.
+    refuse_unknown_parts(&flags.only)?;
+    let options = ScanOptions {
+        only: flags.only.clone(),
+        name: &flags.name,
+        namespace: &flags.namespace,
+        provider_config: &flags.provider_config,
+        regions: flags.regions.clone(),
+    };
+
     let mut result = if args.demo {
         // The made-up organization only has answers for these regions.
         let options = ScanOptions {
@@ -233,9 +315,6 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         };
         scan_with(&synth::acme(), &options, concurrency)?
     } else if let Some(root) = &args.replay {
-        if !root.is_dir() {
-            return Err(format!("--replay {} is not a directory", root.display()).into());
-        }
         scan_with(&ReplayAws::new(root.clone()), &options, concurrency)?
     } else {
         let mut account_profiles = HashMap::new();
@@ -248,6 +327,7 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         }
         if let Some(root) = &args.record {
             aws::record_member_role(root, args.member_role.as_deref())?;
+            aws::record_flags(root, &flags)?;
         }
         let live = LiveAws::new(LiveAwsConfig {
             profile: args.profile.clone(),
@@ -255,7 +335,11 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
             member_role: args.member_role.clone(),
             record: args.record.clone(),
         });
-        scan_with(&live, &options, concurrency)?
+        scan_with(&live, &options, concurrency).map_err(|error| match &args.record {
+            // The same command, given again, is refused for it.
+            Some(root) => format!("{error}. {} holds this failed attempt: delete it before you scan into it again", root.display()).into(),
+            None => error,
+        })?
     };
 
     if let Some(checker) = &checker {
@@ -284,7 +368,7 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         );
     }
     if let Some(plan) = &result.plan {
-        log::info!("Plan check: {}", plan.headline.sentence());
+        log::info!("Plan check: {}", report::plan_sentence(&result, plan));
     }
     if let Some(terraform) = &result.terraform {
         let summary = terraform.summary();
@@ -331,7 +415,21 @@ pub(crate) fn scan_with(
         organization: &organization,
         ipam: None,
     };
-    let wanted = |name: &str| options.only.is_empty() || options.only.iter().any(|only| only == name);
+    // From a member account AWS says which organization it is in and no more.
+    // The scan would find nothing, not even what is in that account, and the
+    // refused reads alone would not say why.
+    if organization.present && organization.accounts.is_empty() && caller.account != organization.management_account_id {
+        let refused = ctx.unread().into_iter().find(|unread| unread.call.starts_with("organizations list-"));
+        return Err(format!(
+            "account {} is a member account of organization {}, and could not list the organization's accounts{}. Nothing was scanned. Run the scan with credentials for the management account, {}, or for a member account that is a delegated administrator of the organization",
+            caller.account,
+            organization.id,
+            refused.map_or(String::new(), |unread| format!(" ({}: {} {})", unread.call, unread.code, unread.message.trim_end_matches('.'))),
+            organization.management_account_id
+        )
+        .into());
+    }
+    let wanted = |name: &str| wanted(&options.only, name);
     // A domain that is not wanted reads nothing and keeps an empty inventory,
     // which its `map` turns into nothing.
     macro_rules! collect {
@@ -413,6 +511,7 @@ pub(crate) fn scan_with(
     notes.extend(cluster::limits::notes(&out.ledger));
     Ok(ScanResult {
         inventory,
+        only: options.only.clone(),
         manifests,
         ledger: out.ledger,
         unread: ctx.unread(),
@@ -459,13 +558,7 @@ fn yaml(document: &Value) -> Result<String, serde_yaml::Error> {
 fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> {
     // Never mix a new scan into an older one: a stale manifest left behind
     // would look like part of this scan's answer.
-    if root.exists() && fs::read_dir(root)?.next().is_some() {
-        return Err(format!(
-            "{} already exists and is not empty; pass a new --output directory",
-            root.display()
-        )
-        .into());
-    }
+    refuse_used(root, "--output")?;
     for manifest in &result.manifests {
         let path = root.join(&manifest.path);
         fs::create_dir_all(path.parent().unwrap_or(root))?;
@@ -487,7 +580,8 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
         serde_json::to_string_pretty(&report::json(result))? + "\n",
     )?;
     if let Some(plan) = &result.plan {
-        fs::write(report_dir.join("plan.md"), plan.markdown())?;
+        let note = report::left_out_note(result).map_or(String::new(), |note| format!("{note}\n\n"));
+        fs::write(report_dir.join("plan.md"), note + &plan.markdown())?;
     }
     if let Some(terraform) = &result.terraform {
         fs::write(report_dir.join("leave-terraform.md"), terraform.markdown())?;

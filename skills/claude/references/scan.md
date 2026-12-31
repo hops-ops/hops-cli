@@ -43,21 +43,21 @@ hops scan \
   --record acme-recording
 
 # 3. The same scan again from the recording. No AWS access.
-hops scan \
-  --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme \
-  --output acme-org-replayed
+hops scan --replay acme-recording --output acme-org-replayed
 ```
 
 Read `report/report.md` in the output directory first.
 
-- `--output` must be empty or not exist. This is checked when the output is written,
-  after everything was read, so check it before a long scan.
-- Give `--replay` the same `--region` flags as the recording. A recording made with
-  `--region` and replayed without it finds no regional resources. The missing answers
-  are listed as `NotRecorded` under "Could not read".
-- Use a new directory for `--record`. An old one is not refused, and its answers stay.
+- `--output` and `--record` must be empty or not exist, and `--record` cannot be inside
+  `--output`. This is checked before anything is read. A scan that stopped with an error
+  can leave files in `--record`: use a new directory for the next try.
+- A recording keeps its flags in `scan-flags.json`. A replay takes `--region`, `--only`,
+  `--name`, `--namespace` and `--provider-config` from there when they are left out, and
+  always the member role. A `--region` or `--only` that differs is refused, with the flag
+  named. Another name, namespace or provider config is used as given.
+- A recording without `scan-flags.json` is from an older version. The scan warns, and the
+  replay needs the same `--region` and `--only` flags as the recorded scan. Without them
+  the missing answers are listed as `NotRecorded` under "Could not read".
 
 ## What it can and cannot do in AWS
 
@@ -99,8 +99,10 @@ Credentials from `--profile` and `--account-profile` are used as they are, witho
 - `aws` CLI v2 on PATH. `--demo` and `--replay` do not need it.
 - Run it with credentials for the organization's **management account**. Without
   `--profile`, the `aws` CLI picks the credentials as it always does.
-  From a member account the scan sees which organization it is in, but may not list its
-  accounts, and then reads no account at all.
+  A member account that is a delegated administrator of the organization works too. The
+  management account is then entered like any other: it needs the member role or a profile.
+  From any other member account the scan stops, writes nothing, and names the management
+  account to use.
 - Every ACTIVE account of the organization is read. When the caller is in no
   organization, only the caller's own account is.
 - An account is reached through its `--account-profile`, else the caller's own
@@ -112,7 +114,8 @@ Credentials from `--profile` and `--account-profile` are used as they are, witho
 - An account that cannot be reached does not stop the scan. Its reads are listed under
   "Could not read", its resources are in no count, and its security checks are
   undecided. The account itself is still imported from the organization's list.
-- Only a failed `sts get-caller-identity` stops the scan.
+- Two things stop the scan: a failed `sts get-caller-identity`, and a member account that
+  may not list the organization's accounts.
 
 ## Flags
 
@@ -123,8 +126,8 @@ Credentials from `--profile` and `--account-profile` are used as they are, witho
 | `--region <REGION>` | every region enabled in each account | Region to scan (repeatable) |
 | `--member-role <ROLE>` | none | Role to assume in member accounts, capped at `ReadOnlyAccess` |
 | `--account-profile <ID=PROFILE>` | none | Profile for one member account (repeatable) |
-| `--record <DIR>` | none | Also save every AWS answer |
-| `--replay <DIR>` | none | Read answers from a recording instead of AWS |
+| `--record <DIR>` | none | Also save every AWS answer; must be empty or not exist |
+| `--replay <DIR>` | none | Read answers from a recording instead of AWS, with the flags it was made with |
 | `--demo` | off | Scan a built-in made-up organization; ignores `--region` |
 | `--only <PART>` | every part | `identity_center`, `ipam`, `network`, `eks`, `ecr`, `security` (repeatable); the organization is always read |
 | `--concurrency <N>` | `8` | AWS reads in flight at once, 1 to 64 |
@@ -140,8 +143,9 @@ Credentials from `--profile` and `--account-profile` are used as they are, witho
 `--demo` and `--replay` cannot be combined with each other or with `--profile`,
 `--member-role`, `--account-profile` or `--record`.
 
-With `--only`, "What this scan covers" in the report still says "scanned" for the parts
-that were left out. Do not read it as "nothing found there".
+With `--only`, the report and the generated README name the parts that were left out, and
+the percentages are of the parts scanned. In `report/report.json`, `summary.partial` is
+true and `coverage` has `leftOutByOnly` for each part. Say so when you report a percentage.
 
 ## Output
 
@@ -184,9 +188,7 @@ reads are in neither number. "Adopted" does not mean that the import is exact.
 ## Plan check (`--plan`)
 
 ```bash
-hops scan --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme --output acme-plan \
+hops scan --replay acme-recording --output acme-plan \
   --plan --packages-dir ~/hops-packages
 ```
 
@@ -268,9 +270,7 @@ The script calls these steps, which also work on their own:
 
 ```bash
 terraform state pull > network.tfstate
-hops scan --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme --output acme-terraform \
+hops scan --replay acme-recording --output acme-terraform \
   --terraform-state network.tfstate
 ```
 

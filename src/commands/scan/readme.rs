@@ -43,7 +43,7 @@
 
 use super::cluster::apply;
 use super::core::{Disposition, Manifest};
-use super::report::adoption_percent;
+use super::report::{adoption_percent, left_out_note, of_the_parts, plan_sentence};
 use super::requirements;
 use super::verify::plan::XrPlan;
 use super::verify::Status;
@@ -251,6 +251,9 @@ pub fn markdown(result: &ScanResult) -> String {
         md,
         "What `hops scan` read from {source}, written as Hops manifests: Crossplane composite resources (XRs), one in each file. Each is an import. It names resources that already exist in AWS and asks the control plane to observe them, so that Hops can show them and, later, manage them."
     );
+    if let Some(note) = left_out_note(result) {
+        let _ = writeln!(md, "\n{note}");
+    }
     let writable: Vec<String> = files
         .iter()
         .flat_map(|file| file.policies.writable.iter().map(move |at| format!("`{at}` in `{}`", file.manifest.path)))
@@ -279,7 +282,7 @@ pub fn markdown(result: &ScanResult) -> String {
     let _ = writeln!(md, "\n## What was adopted and what was not\n");
     let _ = writeln!(md, "| | |\n|---|---:|");
     let _ = writeln!(md, "| Resources found, of kinds Hops models | {} |", adopted + misfit);
-    let percent = adoption_percent(adopted, misfit).map_or(String::new(), |percent| format!(" ({percent:.1}%)"));
+    let percent = adoption_percent(adopted, misfit).map_or(String::new(), |percent| format!(" ({percent:.1}%{})", of_the_parts(result)));
     let _ = writeln!(md, "| Adopted: an observe-only import of it is in these files | {adopted}{percent} |");
     let _ = writeln!(md, "| Did not fit: seen, and in none of these files | {misfit} |");
     let _ = writeln!(md, "| Out of scope: seen and left alone | {out_of_scope} |");
@@ -298,7 +301,7 @@ pub fn markdown(result: &ScanResult) -> String {
     );
     match &result.plan {
         Some(plan) => {
-            let _ = writeln!(md, "\nAdopted means an import was written. The plan check of this scan says how many of them are exact: {}", plan.headline.sentence());
+            let _ = writeln!(md, "\nAdopted means an import was written. The plan check of this scan says how many of them are exact: {}", plan_sentence(result, plan));
         }
         None => {
             let _ = writeln!(
@@ -494,7 +497,7 @@ pub fn markdown(result: &ScanResult) -> String {
     );
     match &result.plan {
         Some(plan) => {
-            let _ = writeln!(md, "\nThis scan ran the plan check: {} The table below has it file by file.", plan.headline.sentence());
+            let _ = writeln!(md, "\nThis scan ran the plan check: {} The table below has it file by file.", plan_sentence(result, plan));
         }
         None => {
             let _ = writeln!(md, "\nThis scan ran neither. Nothing in these files has been rendered or applied yet.");

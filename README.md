@@ -245,10 +245,12 @@ are not capped in this way. The check of the operation applies to them all the s
 
 ### What access it needs
 
-Run the scan with credentials for the organization's **management account**. From a
-member account the scan sees which organization it is in, but may not list its accounts,
-and then reads no account at all. An AWS account that is in no organization can be
-scanned by itself.
+Run the scan with credentials for the organization's **management account**. A member
+account that is a delegated administrator of the organization works too; the management
+account is then entered like any other, so it needs the member role or a profile. From
+any other member account AWS does not list the organization's accounts: the scan stops,
+writes nothing, and says which account to use. An AWS account that is in no organization
+can be scanned by itself.
 
 The scan looks into every active account. It enters an account through the first of
 these that applies:
@@ -265,7 +267,8 @@ when the scan was given none.
 An account that cannot be entered does not stop the scan. The failed reads are listed in
 the report under "Could not read", what is in the account is in none of the counts, and
 its security checks are undecided. The same goes for any single read that AWS refuses.
-Only when AWS does not say who the caller is does the scan stop.
+The scan stops only when AWS does not say who the caller is, or when a member account may
+not list the organization's accounts.
 
 ### Scan for real
 
@@ -280,22 +283,21 @@ hops scan \
   --record acme-recording
 
 # 2) Scan the recording instead of AWS, for example with another flag added
-hops scan \
-  --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme \
-  --output acme-org-replayed
+hops scan --replay acme-recording --output acme-org-replayed
 ```
 
 Notes:
 
-- `--output` has to be empty or not exist. The scan checks this when it writes, after it
-  has read everything.
-- Give `--replay` the same `--region` flags as the scan that made the recording. When the
-  recording was made with `--region` and the replay has none, the replay finds no regional
-  resources.
-- Use a new directory for each recording. A directory that already holds one is not
-  refused, and its old answers stay in it.
+- `--output` and `--record` have to be empty or not exist, and `--record` cannot be inside
+  `--output`. This is checked before anything is read. A scan that stopped with an error can
+  leave files in `--record`: delete them, or name another directory.
+- A recording keeps the flags it was made with, in `scan-flags.json`. A replay takes
+  `--region`, `--only`, `--name`, `--namespace` and `--provider-config` from there when they
+  are left out, and always the member role. A `--region` or `--only` that differs from the
+  recording's is refused; another name, namespace or provider config is used as given.
+- A recording from before `scan-flags.json` replays too, and the scan says that it is one.
+  Give it the same `--region` and `--only` flags as the scan that made it. Without its
+  `--region` flags, the replay finds no regional resources.
 - A recording holds every AWS answer: account e-mail addresses, Identity Center users,
   policies. Keep it out of Git. The credentials of assumed roles are not in it.
 
@@ -303,15 +305,15 @@ Notes:
 
 | Flag | Default | What it is for |
 |---|---|---|
-| `--output <DIR>` | `hops-scan` | Directory to write into |
+| `--output <DIR>` | `hops-scan` | Directory to write into; must be empty or not exist |
 | `--profile <PROFILE>` | what the `aws` CLI picks | AWS CLI profile for the management account |
 | `--region <REGION>` | every region enabled in each account | Region to scan for regional resources; repeatable |
 | `--member-role <ROLE>` | none | Role to assume in member accounts, capped at `ReadOnlyAccess` |
 | `--account-profile <ACCOUNT_ID=PROFILE>` | none | AWS CLI profile for one member account; repeatable |
-| `--record <DIR>` | none | Also save every AWS answer to this directory |
-| `--replay <DIR>` | none | Read the answers from such a directory instead of AWS |
+| `--record <DIR>` | none | Also save every AWS answer to this directory, which must be empty or not exist |
+| `--replay <DIR>` | none | Read the answers from such a directory instead of AWS, with the flags it was recorded with |
 | `--demo` | off | Scan the built-in made-up organization. Its regions are fixed: `--region` is ignored |
-| `--only <PART>` | every part | Scan only this part; repeatable. The names are in the table above |
+| `--only <PART>` | every part | Scan only this part; repeatable. The names are in the table above. The report and the generated README say which parts were left out |
 | `--concurrency <N>` | `8` | How many AWS reads to keep in flight at once, 1 to 64 |
 | `--name <NAME>` | `foundation` | Name of the generated Foundation, and of its file |
 | `--namespace <NAMESPACE>` | `default` | Namespace of the generated manifests |
@@ -361,7 +363,8 @@ Every resource the scan saw is in one of three states:
   nobody can change it. The report gives the reason.
 
 The percentage in the report is adopted / (adopted + did not fit). What is out of scope,
-and what could not be read, is in neither number.
+and what could not be read, is in neither number. After a scan with `--only` it is a
+percentage of the parts scanned, and says so.
 
 Adopted means that an import was written. It does not mean that the import is exact. That
 is what the plan check is for.
@@ -375,8 +378,6 @@ not have to be read again:
 ```bash
 hops scan \
   --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme \
   --output acme-plan \
   --plan --packages-dir ~/hops-packages
 ```
@@ -494,8 +495,6 @@ terraform state pull > network.tfstate
 
 hops scan \
   --replay acme-recording \
-  --region us-east-1 --region eu-west-1 \
-  --name acme \
   --output acme-terraform \
   --terraform-state network.tfstate
 ```
