@@ -56,8 +56,11 @@
 //!   `verify/live/ecr.rs`).
 //!
 //! What still does not fit:
-//! - A template or scanning configuration of a registry none of whose rules
-//!   fits: an XR needs a rule.
+//! - A template or scanning configuration of a registry without a rule, or
+//!   none of whose rules fits: an XR needs one. The XRD has `rules` among its
+//!   required fields, with at least one (`definition.yaml:329` and `:144`);
+//!   without those two lines an empty list would do, for what is stated here
+//!   for the other two takes nothing from a rule.
 //! - Enhanced scanning with a rule that has no repository filter: the XRD
 //!   wants at least one filter in each.
 //! - Values outside the XRD's enums (a scan frequency, tag mutability, filter
@@ -65,13 +68,11 @@
 //! - Basic scanning is out of scope, as before: the package renders a scanning
 //!   configuration only for `enhancedScanning.enabled` and always as
 //!   `ENHANCED`. An XR without it renders none and leaves the registry's
-//!   configuration alone.
+//!   configuration alone. A registry that has nothing but basic scanning
+//!   without a rule is as AWS gives it to every account, and has no entry.
 //!
 //! Assumptions:
 //! - The AWS CLI returns complete lists (it pages by itself).
-//! - Templates and scanning are read only for registries that have a rule:
-//!   an `ECRRegistryCache` needs at least one rule, so without one there is
-//!   nothing they could be imported into.
 //! - An answer of `{}` (what a reader gives that has nothing recorded for a
 //!   call) is read as "no rules" and "no templates", the same as an empty
 //!   list. For the scanning configuration it is not an answer: every registry
@@ -102,8 +103,7 @@ const FOR_CACHE: &str = "PULL_THROUGH_CACHE";
 /// What the XRD lets a repository creation template apply to.
 const SCENARIOS: [&str; 3] = [FOR_CACHE, "REPLICATION", "CREATE_ON_PUSH"];
 
-/// Registries (one account and region) that have at least one pull-through
-/// cache rule.
+/// Registries (one account and region) that anything was ever set up in.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Inventory {
     pub registries: Vec<Registry>,
@@ -197,8 +197,9 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
     }
 }
 
-/// The registry of one account in one region. `None` when it has no
-/// pull-through cache rules, or they could not be read (noted as unread).
+/// The registry of one account in one region. `None` when there is nothing in
+/// it but what AWS puts there, or its rules could not be read (noted as
+/// unread).
 fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
     let call = |operation: &str| AwsCall::new("ecr", operation).account(account).region(region);
 
@@ -214,13 +215,10 @@ fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
             upstream_repository_prefix: optional(rule, "upstreamRepositoryPrefix"),
         })
         .collect();
-    if rules.is_empty() {
-        return None;
-    }
     rules.sort_by(|a, b| a.prefix.cmp(&b.prefix));
 
     let answer = ctx.read(call("describe-repository-creation-templates"));
-    let templates = answer
+    let templates: Vec<Template> = answer
         .iter()
         .flat_map(|answer| items(answer, "repositoryCreationTemplates"))
         .map(|template| Template {
@@ -267,6 +265,12 @@ fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
         })
     });
 
+    // `registry_scanning_configuration.go:144-147` of the provider writes the
+    // same two values to delete a configuration.
+    let as_aws_gives_it = |scanning: &Scanning| scanning.scan_type == "BASIC" && scanning.rules.is_empty();
+    if rules.is_empty() && templates.is_empty() && scanning.as_ref().is_none_or(as_aws_gives_it) {
+        return None;
+    }
     Some(Registry {
         account: account.to_string(),
         region: region.to_string(),
@@ -475,6 +479,11 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
         }
     }
 
+    let no_xr = if registry.rules.is_empty() {
+        "this registry has no pull-through cache rule, and an ECRRegistryCache needs one (its XRD requires `rules`, with at least one)"
+    } else {
+        "none of this registry's pull-through cache rules fit, so there is no ECRRegistryCache to hold it"
+    };
     // Templates of prefixes that have no rule.
     let mut templates = Vec::new();
     let mut template_names = Names::default();
@@ -495,10 +504,7 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
             out.ledger
                 .misfit(resource, "its pull-through cache rule does not fit");
         } else if rules.is_empty() {
-            out.ledger.misfit(
-                resource,
-                "none of this registry's pull-through cache rules fit, so there is no ECRRegistryCache to hold its repository creation templates",
-            );
+            out.ledger.misfit(resource, no_xr);
         } else {
             match namable(&template.prefix, "template").and_then(|()| template_spec(template)) {
                 Ok(fields) => {
@@ -527,10 +533,7 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
                 ),
             );
         } else if rules.is_empty() {
-            out.ledger.misfit(
-                resource,
-                "none of this registry's pull-through cache rules fit, so there is no ECRRegistryCache to hold its scanning configuration",
-            );
+            out.ledger.misfit(resource, no_xr);
         } else {
             match scanning_spec(scanning) {
                 Ok(spec) => {
@@ -628,19 +631,33 @@ fn demo_registry(aws: &mut MemoryAws, account: &str, region: &str, rules: Value,
 /// them) and two scanning rules (one filtering on `*`), and a second region
 /// with an ECR-to-ECR rule, a prefix that is not a Kubernetes name, whose
 /// template sets every field a template has, and enhanced scanning with no
-/// rule. What does not fit: a rule in an account outside the Foundation.
+/// rule. What does not fit: a rule in an account outside the Foundation, and a
+/// template and enhanced scanning in a registry of Data Prod without a rule.
 pub fn demo(aws: &mut MemoryAws) {
     for account in DEMO_ACCOUNTS {
         for region in crate::commands::scan::synth::DEMO_REGIONS {
-            answer(
-                aws,
-                account,
-                region,
-                "describe-pull-through-cache-rules",
-                json!({ "pullThroughCacheRules": [] }),
-            );
+            demo_registry(aws, account, region, json!([]), json!([]), json!({ "scanType": "BASIC", "rules": [] }));
         }
     }
+    demo_registry(
+        aws,
+        "777777777777",
+        "us-east-1",
+        json!([]),
+        json!([{
+            "prefix": "data",
+            "encryptionConfiguration": { "encryptionType": "AES256" },
+            "resourceTags": [],
+            "imageTagMutability": "IMMUTABLE",
+            "appliedFor": ["CREATE_ON_PUSH"],
+            "createdAt": "2025-03-09T16:00:00+00:00",
+            "updatedAt": "2025-03-09T16:00:00+00:00",
+        }]),
+        json!({
+            "scanType": "ENHANCED",
+            "rules": [{ "scanFrequency": "SCAN_ON_PUSH", "repositoryFilters": [{ "filter": "*", "filterType": "WILDCARD" }] }],
+        }),
+    );
 
     let shared = "555555555555";
     let secret = |name: &str| format!("arn:aws:secretsmanager:us-east-1:{shared}:secret:ecr-pullthroughcache/{name}");
@@ -1121,9 +1138,9 @@ mod tests {
             .filter(|entry| entry.resource.kind.starts_with("ecr:"))
             .cloned()
             .collect();
-        // 7 rules + 5 templates + 3 scanning configurations
-        assert_eq!(entries.len(), 15);
-        // Each of the 15 is checked below: 13 adopted, 1 that does not fit, 1 out of scope.
+        // 7 rules + 6 templates + 4 scanning configurations
+        assert_eq!(entries.len(), 17);
+        // Each of the 17 is checked below: 13 adopted, 3 that do not fit, 1 out of scope.
 
         let adopted = |kind: &str, id: &str, region: &str, path: &str| {
             assert_eq!(
@@ -1153,6 +1170,8 @@ mod tests {
         }
 
         assert_misfit(&entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
+        assert_misfit(&entries, TEMPLATE, "data", "us-east-1", "has no pull-through cache rule");
+        assert_misfit(&entries, SCANNING, "777777777777", "us-east-1", "has no pull-through cache rule");
         match entry(&entries, SCANNING, "151515151515", "us-east-1") {
             Disposition::OutOfScope { reason } => assert!(reason.contains("scan type is BASIC"), "{reason}"),
             other => panic!("basic scanning should be out of scope, got {other:?}"),
@@ -1547,23 +1566,36 @@ mod tests {
         }
     }
 
+    /// What there is in a registry without a rule is counted, and no XR can
+    /// hold it. What AWS gives every registry is nothing to count.
     #[test]
-    fn a_registry_without_rules_is_not_read_any_further() {
-        let mut aws = lone_account();
-        answer(
-            &mut aws,
-            "100000000001",
-            "us-east-1",
-            "describe-pull-through-cache-rules",
-            json!({ "pullThroughCacheRules": [] }),
-        );
-        let result = scan(&aws, &one_region()).unwrap();
-        // Templates and scanning have no answer: asking would show up as unread.
-        // (Other domains read too; only ECR reads count here.)
-        assert!(!result.unread.iter().any(|unread| unread.call.starts_with("ecr ")), "{:?}", result.unread);
+    fn a_registry_without_rules_has_an_entry_for_whatever_else_is_set_up_in_it() {
+        let scanned = |templates: Value, scanning: Value| {
+            let mut aws = lone_account();
+            demo_registry(&mut aws, "100000000001", "us-east-1", json!([]), templates, scanning);
+            let result = scan(&aws, &one_region()).unwrap();
+            assert!(!result.unread.iter().any(|unread| unread.call.starts_with("ecr ")), "{:?}", result.unread);
+            assert!(result.manifests.is_empty());
+            result
+        };
+        let basic = json!({ "scanType": "BASIC", "rules": [] });
+        let on_push = json!([{ "scanFrequency": "SCAN_ON_PUSH", "repositoryFilters": [{ "filter": "*", "filterType": "WILDCARD" }] }]);
+        let result = scanned(json!([]), basic.clone());
         assert!(result.inventory.ecr.registries.is_empty());
-        assert!(result.manifests.is_empty());
         assert!(result.ledger.entries.is_empty());
+
+        let needs_one = "this registry has no pull-through cache rule, and an ECRRegistryCache needs one";
+        let result = scanned(json!([]), json!({ "scanType": "ENHANCED", "rules": on_push.clone() }));
+        assert_eq!(result.ledger.counts(), (0, 1, 0));
+        assert_misfit(&result.ledger.entries, SCANNING, "100000000001", "us-east-1", needs_one);
+
+        // The template is counted, and basic scanning next to it as anywhere.
+        let result = scanned(json!([{ "prefix": "apps", "appliedFor": ["CREATE_ON_PUSH"] }]), basic);
+        assert_eq!(result.ledger.counts(), (0, 1, 1));
+        assert_misfit(&result.ledger.entries, TEMPLATE, "apps", "us-east-1", needs_one);
+
+        let result = scanned(json!([]), json!({ "scanType": "BASIC", "rules": on_push }));
+        assert_eq!(result.ledger.counts(), (0, 0, 1));
     }
 
     #[test]
@@ -1576,9 +1608,10 @@ mod tests {
             unread.map(|unread| format!("{} {}", unread.code, unread.call)).collect()
         };
 
+        let no_scanning = ["UnexpectedAnswer ecr get-registry-scanning-configuration [account 100000000001] [us-east-1]"];
         let result = scan(&aws, &one_region()).unwrap();
         assert!(result.inventory.ecr.registries.is_empty());
-        assert!(ecr_unread(&result).is_empty(), "{:?}", result.unread);
+        assert_eq!(ecr_unread(&result), no_scanning);
 
         answer(
             &mut aws,
@@ -1588,10 +1621,7 @@ mod tests {
             json!({ "pullThroughCacheRules": [{ "ecrRepositoryPrefix": "quay", "upstreamRegistryUrl": "quay.io" }] }),
         );
         let result = scan(&aws, &one_region()).unwrap();
-        assert_eq!(
-            ecr_unread(&result),
-            ["UnexpectedAnswer ecr get-registry-scanning-configuration [account 100000000001] [us-east-1]"]
-        );
+        assert_eq!(ecr_unread(&result), no_scanning);
         assert!(result.inventory.ecr.registries[0].templates.is_empty());
         assert_eq!(result.ledger.counts(), (1, 0, 0));
     }

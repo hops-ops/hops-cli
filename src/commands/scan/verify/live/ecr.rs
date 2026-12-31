@@ -465,10 +465,11 @@ mod tests {
     fn demo_imports_with_something_wrong_are_not_exact() {
         let mut result = demo();
         for manifest in &mut result.manifests {
-            let spec = &mut manifest.document["spec"];
-            if spec["accountId"] != SHARED {
+            // Other XRs name the account the same way.
+            if manifest.document["kind"] != "ECRRegistryCache" || manifest.document["spec"]["accountId"] != SHARED {
                 continue;
             }
+            let spec = &mut manifest.document["spec"];
             if spec["region"] == "us-east-1" {
                 // A template for another scenario, one of a prefix that has
                 // none, and no scanning rule where there are two.
