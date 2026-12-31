@@ -83,7 +83,9 @@
 
 use super::Scope;
 use crate::commands::scan::aws::{AwsCall, AwsError, MemoryAws};
-use crate::commands::scan::core::{dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource};
+use crate::commands::scan::core::{
+    dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -173,7 +175,10 @@ fn text(value: &Value, key: &str) -> String {
 
 /// A string that is there and not empty. The templates leave out empty values.
 fn optional(value: &Value, key: &str) -> Option<String> {
-    value[key].as_str().filter(|text| !text.is_empty()).map(str::to_string)
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 fn items<'v>(value: &'v Value, key: &str) -> &'v [Value] {
@@ -201,7 +206,11 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
 /// it but what AWS puts there, or its rules could not be read (noted as
 /// unread).
 fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
-    let call = |operation: &str| AwsCall::new("ecr", operation).account(account).region(region);
+    let call = |operation: &str| {
+        AwsCall::new("ecr", operation)
+            .account(account)
+            .region(region)
+    };
 
     let answer = ctx.read(call("describe-pull-through-cache-rules"))?;
     let mut rules: Vec<Rule> = items(&answer, "pullThroughCacheRules")
@@ -249,7 +258,10 @@ fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
             // Not an answer this code understands: unread, not "basic".
             ctx.note_unread(
                 &scanning_call,
-                &AwsError::new("UnexpectedAnswer", "the answer has no scanningConfiguration.scanType"),
+                &AwsError::new(
+                    "UnexpectedAnswer",
+                    "the answer has no scanningConfiguration.scanType",
+                ),
             );
             return None;
         };
@@ -267,7 +279,8 @@ fn registry(ctx: &Ctx, account: &str, region: &str) -> Option<Registry> {
 
     // `registry_scanning_configuration.go:144-147` of the provider writes the
     // same two values to delete a configuration.
-    let as_aws_gives_it = |scanning: &Scanning| scanning.scan_type == "BASIC" && scanning.rules.is_empty();
+    let as_aws_gives_it =
+        |scanning: &Scanning| scanning.scan_type == "BASIC" && scanning.rules.is_empty();
     if rules.is_empty() && templates.is_empty() && scanning.as_ref().is_none_or(as_aws_gives_it) {
         return None;
     }
@@ -307,7 +320,10 @@ fn rule_spec(rule: &Rule, names: &mut Names) -> Result<Map<String, Value>, Strin
     let mut spec = Map::new();
     spec.insert("name".to_string(), json!(key(names, &rule.prefix, "rule")));
     spec.insert("ecrRepositoryPrefix".to_string(), json!(rule.prefix));
-    spec.insert("upstreamRegistryUrl".to_string(), json!(rule.upstream_registry_url));
+    spec.insert(
+        "upstreamRegistryUrl".to_string(),
+        json!(rule.upstream_registry_url),
+    );
     for (key, value) in [
         ("credentialArn", &rule.credential_arn),
         ("customRoleArn", &rule.custom_role_arn),
@@ -344,13 +360,24 @@ fn template_spec(template: &Template) -> Result<Map<String, Value>, String> {
     let mut spec = Map::new();
     spec.insert("appliedFor".to_string(), json!(template.applied_for));
     if let Some(mutability) = &template.image_tag_mutability {
-        const KNOWN: [&str; 4] = ["MUTABLE", "IMMUTABLE", "IMMUTABLE_WITH_EXCLUSION", "MUTABLE_WITH_EXCLUSION"];
+        const KNOWN: [&str; 4] = [
+            "MUTABLE",
+            "IMMUTABLE",
+            "IMMUTABLE_WITH_EXCLUSION",
+            "MUTABLE_WITH_EXCLUSION",
+        ];
         if !KNOWN.contains(&mutability.as_str()) {
-            return Err(format!("image tag mutability {mutability} is not one an ECRRegistryCache offers"));
+            return Err(format!(
+                "image tag mutability {mutability} is not one an ECRRegistryCache offers"
+            ));
         }
         spec.insert("imageTagMutability".to_string(), json!(mutability));
     }
-    if let Some(filter) = template.exclusion_filters.iter().find(|filter| filter.filter_type != "WILDCARD") {
+    if let Some(filter) = template
+        .exclusion_filters
+        .iter()
+        .find(|filter| filter.filter_type != "WILDCARD")
+    {
         return Err(format!(
             "its tag mutability exclusion filter \"{}\" is of type {}; an ECRRegistryCache only has WILDCARD filters",
             filter.filter, filter.filter_type
@@ -412,7 +439,11 @@ fn scanning_spec(scanning: &Scanning) -> Result<Value, String> {
                 rule.frequency
             ));
         }
-        if let Some(filter) = rule.filters.iter().find(|filter| filter.filter_type != "WILDCARD") {
+        if let Some(filter) = rule
+            .filters
+            .iter()
+            .find(|filter| filter.filter_type != "WILDCARD")
+        {
             return Err(format!(
                 "its repository filter \"{}\" is of type {}; an ECRRegistryCache only has WILDCARD filters",
                 filter.filter, filter.filter_type
@@ -445,7 +476,9 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
     // a lone account outside any organization.
     let account_name = match out.accounts.get(&registry.account) {
         Some(name) => name.to_string(),
-        None if out.management_account.as_deref() == Some(registry.account.as_str()) => "management".to_string(),
+        None if out.management_account.as_deref() == Some(registry.account.as_str()) => {
+            "management".to_string()
+        }
         None => registry.account.clone(),
     };
     // The package puts the XR name into a label value: 63 characters at most.
@@ -489,18 +522,28 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
     let mut template_names = Names::default();
     for template in &registry.templates {
         let resource = at(TEMPLATE, &template.prefix);
-        if let Some((_, rule)) = rules.iter_mut().find(|(prefix, _)| *prefix == template.prefix) {
+        if let Some((_, rule)) = rules
+            .iter_mut()
+            .find(|(prefix, _)| *prefix == template.prefix)
+        {
             match template_spec(template) {
                 Ok(fields) => {
                     let mut spec = Map::from_iter([("enabled".to_string(), json!(true))]);
                     spec.extend(fields);
-                    rule.insert("repositoryCreationTemplate".to_string(), Value::Object(spec));
+                    rule.insert(
+                        "repositoryCreationTemplate".to_string(),
+                        Value::Object(spec),
+                    );
                     out.ledger
                         .adopted(resource, &xr, "spec.rules.repositoryCreationTemplate");
                 }
                 Err(reason) => out.ledger.misfit(resource, reason),
             }
-        } else if registry.rules.iter().any(|rule| rule.prefix == template.prefix) {
+        } else if registry
+            .rules
+            .iter()
+            .any(|rule| rule.prefix == template.prefix)
+        {
             out.ledger
                 .misfit(resource, "its pull-through cache rule does not fit");
         } else if rules.is_empty() {
@@ -509,12 +552,16 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
             match namable(&template.prefix, "template").and_then(|()| template_spec(template)) {
                 Ok(fields) => {
                     let mut spec = Map::from_iter([
-                        ("name".to_string(), json!(key(&mut template_names, &template.prefix, "template"))),
+                        (
+                            "name".to_string(),
+                            json!(key(&mut template_names, &template.prefix, "template")),
+                        ),
                         ("prefix".to_string(), json!(template.prefix)),
                     ]);
                     spec.extend(fields);
                     templates.push(Value::Object(spec));
-                    out.ledger.adopted(resource, &xr, "spec.repositoryCreationTemplates");
+                    out.ledger
+                        .adopted(resource, &xr, "spec.repositoryCreationTemplates");
                 }
                 Err(reason) => out.ledger.misfit(resource, reason),
             }
@@ -561,16 +608,25 @@ fn map_registry(registry: &Registry, xr_names: &mut Names, out: &mut MapCtx) {
     spec.insert("managementPolicies".to_string(), observe_only());
     spec.insert(
         "rules".to_string(),
-        rules.into_iter().map(|(_, rule)| Value::Object(rule)).collect(),
+        rules
+            .into_iter()
+            .map(|(_, rule)| Value::Object(rule))
+            .collect(),
     );
     if !templates.is_empty() {
-        spec.insert("repositoryCreationTemplates".to_string(), Value::Array(templates));
+        spec.insert(
+            "repositoryCreationTemplates".to_string(),
+            Value::Array(templates),
+        );
     }
     if let Some(enhanced_scanning) = enhanced_scanning {
         spec.insert("enhancedScanning".to_string(), enhanced_scanning);
     }
     out.manifests.push(Manifest {
-        path: format!("registry-caches/{account_name}/{}/{name}.yaml", registry.region),
+        path: format!(
+            "registry-caches/{account_name}/{}/{name}.yaml",
+            registry.region
+        ),
         document: json!({
             "apiVersion": "aws.hops.ops.com.ai/v1alpha1",
             "kind": "ECRRegistryCache",
@@ -597,11 +653,23 @@ const DEMO_ACCOUNTS: &[&str] = &[
 ];
 
 fn answer(aws: &mut MemoryAws, account: &str, region: &str, operation: &str, response: Value) {
-    aws.answer(AwsCall::new("ecr", operation).account(account).region(region), response);
+    aws.answer(
+        AwsCall::new("ecr", operation)
+            .account(account)
+            .region(region),
+        response,
+    );
 }
 
 /// One registry's three answers.
-fn demo_registry(aws: &mut MemoryAws, account: &str, region: &str, rules: Value, templates: Value, scanning: Value) {
+fn demo_registry(
+    aws: &mut MemoryAws,
+    account: &str,
+    region: &str,
+    rules: Value,
+    templates: Value,
+    scanning: Value,
+) {
     answer(
         aws,
         account,
@@ -636,7 +704,14 @@ fn demo_registry(aws: &mut MemoryAws, account: &str, region: &str, rules: Value,
 pub fn demo(aws: &mut MemoryAws) {
     for account in DEMO_ACCOUNTS {
         for region in crate::commands::scan::synth::DEMO_REGIONS {
-            demo_registry(aws, account, region, json!([]), json!([]), json!({ "scanType": "BASIC", "rules": [] }));
+            demo_registry(
+                aws,
+                account,
+                region,
+                json!([]),
+                json!([]),
+                json!({ "scanType": "BASIC", "rules": [] }),
+            );
         }
     }
     demo_registry(
@@ -660,7 +735,9 @@ pub fn demo(aws: &mut MemoryAws) {
     );
 
     let shared = "555555555555";
-    let secret = |name: &str| format!("arn:aws:secretsmanager:us-east-1:{shared}:secret:ecr-pullthroughcache/{name}");
+    let secret = |name: &str| {
+        format!("arn:aws:secretsmanager:us-east-1:{shared}:secret:ecr-pullthroughcache/{name}")
+    };
     demo_registry(
         aws,
         shared,
@@ -842,7 +919,10 @@ mod tests {
             name: "acme",
             namespace: "default",
             provider_config: "default",
-            regions: DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            regions: DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect(),
         }
     }
 
@@ -855,7 +935,9 @@ mod tests {
     /// Maps one registry of an account with no organization around it.
     fn map_one(registry: Registry) -> MapCtx {
         let inventory = crate::commands::scan::domains::Inventory {
-            ecr: Inventory { registries: vec![registry] },
+            ecr: Inventory {
+                registries: vec![registry],
+            },
             ..Default::default()
         };
         let mut out = MapCtx::new("acme", "default", "default");
@@ -884,7 +966,10 @@ mod tests {
     fn template(prefix: &str, applied_for: &[&str]) -> Template {
         Template {
             prefix: prefix.to_string(),
-            applied_for: applied_for.iter().map(|feature| feature.to_string()).collect(),
+            applied_for: applied_for
+                .iter()
+                .map(|feature| feature.to_string())
+                .collect(),
             ..Default::default()
         }
     }
@@ -944,10 +1029,17 @@ mod tests {
     fn demo_registry_maps_to_one_observe_only_xr_per_account_and_region() {
         let result = scan_demo();
         assert!(result.unread.is_empty(), "{:?}", result.unread);
-        assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
+        assert!(
+            result.ledger.errors.is_empty(),
+            "{:?}",
+            result.ledger.errors
+        );
 
         let manifests = ecr_manifests(&result);
-        let paths: Vec<&str> = manifests.iter().map(|manifest| manifest.path.as_str()).collect();
+        let paths: Vec<&str> = manifests
+            .iter()
+            .map(|manifest| manifest.path.as_str())
+            .collect();
         assert_eq!(
             paths,
             [
@@ -1159,21 +1251,56 @@ mod tests {
             adopted(RULE, prefix, "eu-west-1", "spec.rules");
         }
         for prefix in ["ghcr", "docker-hub"] {
-            adopted(TEMPLATE, prefix, "us-east-1", "spec.rules.repositoryCreationTemplate");
+            adopted(
+                TEMPLATE,
+                prefix,
+                "us-east-1",
+                "spec.rules.repositoryCreationTemplate",
+            );
         }
-        adopted(TEMPLATE, "mirrors/k8s.io", "eu-west-1", "spec.rules.repositoryCreationTemplate");
+        adopted(
+            TEMPLATE,
+            "mirrors/k8s.io",
+            "eu-west-1",
+            "spec.rules.repositoryCreationTemplate",
+        );
         for prefix in ["ROOT", "apps"] {
-            adopted(TEMPLATE, prefix, "us-east-1", "spec.repositoryCreationTemplates");
+            adopted(
+                TEMPLATE,
+                prefix,
+                "us-east-1",
+                "spec.repositoryCreationTemplates",
+            );
         }
         for region in ["us-east-1", "eu-west-1"] {
             adopted(SCANNING, "555555555555", region, "spec.enhancedScanning");
         }
 
-        assert_misfit(&entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
-        assert_misfit(&entries, TEMPLATE, "data", "us-east-1", "has no pull-through cache rule");
-        assert_misfit(&entries, SCANNING, "777777777777", "us-east-1", "has no pull-through cache rule");
+        assert_misfit(
+            &entries,
+            RULE,
+            "quay",
+            "us-east-1",
+            "not one of the Foundation's accounts",
+        );
+        assert_misfit(
+            &entries,
+            TEMPLATE,
+            "data",
+            "us-east-1",
+            "has no pull-through cache rule",
+        );
+        assert_misfit(
+            &entries,
+            SCANNING,
+            "777777777777",
+            "us-east-1",
+            "has no pull-through cache rule",
+        );
         match entry(&entries, SCANNING, "151515151515", "us-east-1") {
-            Disposition::OutOfScope { reason } => assert!(reason.contains("scan type is BASIC"), "{reason}"),
+            Disposition::OutOfScope { reason } => {
+                assert!(reason.contains("scan type is BASIC"), "{reason}")
+            }
             other => panic!("basic scanning should be out of scope, got {other:?}"),
         }
     }
@@ -1205,7 +1332,9 @@ mod tests {
     #[test]
     fn the_management_account_uses_the_foundations_provider_config() {
         let inventory = crate::commands::scan::domains::Inventory {
-            ecr: Inventory { registries: vec![registry(vec![rule("quay", "quay.io")])] },
+            ecr: Inventory {
+                registries: vec![registry(vec![rule("quay", "quay.io")])],
+            },
             ..Default::default()
         };
         let mut out = MapCtx::new("acme", "default", "org-root");
@@ -1215,16 +1344,24 @@ mod tests {
             out.manifests[0].path,
             "registry-caches/management/us-east-1/management-us-east-1.yaml"
         );
-        assert_eq!(out.manifests[0].document["spec"]["providerConfigRef"]["name"], "org-root");
+        assert_eq!(
+            out.manifests[0].document["spec"]["providerConfigRef"]["name"],
+            "org-root"
+        );
     }
 
     #[test]
     fn an_account_outside_the_foundation_gets_no_manifest() {
         let mut registry = registry(vec![rule("quay", "quay.io")]);
-        registry.templates = vec![template("quay", &[FOR_CACHE]), template("ROOT", &["CREATE_ON_PUSH"])];
+        registry.templates = vec![
+            template("quay", &[FOR_CACHE]),
+            template("ROOT", &["CREATE_ON_PUSH"]),
+        ];
         registry.scanning = enhanced(&[]);
         let inventory = crate::commands::scan::domains::Inventory {
-            ecr: Inventory { registries: vec![registry] },
+            ecr: Inventory {
+                registries: vec![registry],
+            },
             ..Default::default()
         };
         let mut out = MapCtx::new("acme", "default", "default");
@@ -1234,10 +1371,28 @@ mod tests {
         assert!(out.manifests.is_empty());
         assert_eq!(out.ledger.counts(), (0, 4, 0));
         let entries = &out.ledger.entries;
-        assert_misfit(entries, RULE, "quay", "us-east-1", "not one of the Foundation's accounts");
+        assert_misfit(
+            entries,
+            RULE,
+            "quay",
+            "us-east-1",
+            "not one of the Foundation's accounts",
+        );
         assert_misfit(entries, TEMPLATE, "quay", "us-east-1", "rule does not fit");
-        assert_misfit(entries, TEMPLATE, "ROOT", "us-east-1", "none of this registry's");
-        assert_misfit(entries, SCANNING, "100000000001", "us-east-1", "none of this registry's");
+        assert_misfit(
+            entries,
+            TEMPLATE,
+            "ROOT",
+            "us-east-1",
+            "none of this registry's",
+        );
+        assert_misfit(
+            entries,
+            SCANNING,
+            "100000000001",
+            "us-east-1",
+            "none of this registry's",
+        );
     }
 
     #[test]
@@ -1281,17 +1436,47 @@ mod tests {
     #[test]
     fn rule_names_fit_the_xrd_and_stay_distinct_while_prefixes_stay_as_they_are() {
         let long = format!("{}/{}", "a".repeat(22), "b".repeat(22));
-        let prefixes = ["ROOT", "root", "team-a", "team.a", "team/a", "team_a", "2024", long.as_str()];
-        let out = map_one(registry(prefixes.iter().map(|prefix| rule(prefix, "quay.io")).collect()));
+        let prefixes = [
+            "ROOT",
+            "root",
+            "team-a",
+            "team.a",
+            "team/a",
+            "team_a",
+            "2024",
+            long.as_str(),
+        ];
+        let out = map_one(registry(
+            prefixes
+                .iter()
+                .map(|prefix| rule(prefix, "quay.io"))
+                .collect(),
+        ));
 
-        let rules = out.manifests[0].document["spec"]["rules"].as_array().unwrap();
+        let rules = out.manifests[0].document["spec"]["rules"]
+            .as_array()
+            .unwrap();
         let written: Vec<&str> = rules
             .iter()
             .map(|rule| rule["ecrRepositoryPrefix"].as_str().unwrap())
             .collect();
         assert_eq!(written, prefixes);
-        let names: Vec<&str> = rules.iter().map(|rule| rule["name"].as_str().unwrap()).collect();
-        assert_eq!(names[..7], ["root", "root-root", "team-a", "team-a-team-a", "team-a-2", "team-a-3", "2024"]);
+        let names: Vec<&str> = rules
+            .iter()
+            .map(|rule| rule["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names[..7],
+            [
+                "root",
+                "root-root",
+                "team-a",
+                "team-a-team-a",
+                "team-a-2",
+                "team-a-3",
+                "2024"
+            ]
+        );
         assert!(names.iter().all(|name| is_rule_name(name)), "{names:?}");
         let distinct: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(distinct.len(), names.len(), "{names:?}");
@@ -1302,7 +1487,12 @@ mod tests {
 
     #[test]
     fn a_rule_aws_reports_without_a_usable_prefix_or_url_does_not_fit() {
-        let mut registry = registry(vec![rule("", "quay.io"), rule("//", "quay.io"), rule("ghcr", ""), rule("quay", "quay.io")]);
+        let mut registry = registry(vec![
+            rule("", "quay.io"),
+            rule("//", "quay.io"),
+            rule("ghcr", ""),
+            rule("quay", "quay.io"),
+        ]);
         // Its rule does not fit, so neither does the template.
         registry.templates = vec![template("ghcr", &[FOR_CACHE])];
         let out = map_one(registry);
@@ -1310,7 +1500,13 @@ mod tests {
         let entries = &out.ledger.entries;
         assert_misfit(entries, RULE, "", "us-east-1", "no letter or digit");
         assert_misfit(entries, RULE, "//", "us-east-1", "no letter or digit");
-        assert_misfit(entries, RULE, "ghcr", "us-east-1", "no upstream registry URL");
+        assert_misfit(
+            entries,
+            RULE,
+            "ghcr",
+            "us-east-1",
+            "no upstream registry URL",
+        );
         assert_misfit(entries, TEMPLATE, "ghcr", "us-east-1", "rule does not fit");
         assert_eq!(out.ledger.counts(), (1, 4, 0));
         assert_eq!(
@@ -1332,11 +1528,17 @@ mod tests {
         };
         let mut out = MapCtx::new("acme", "default", "default");
         out.management_account = Some("999999999999".to_string());
-        out.accounts.assign("100000000001", &"team-".repeat(12), "account");
+        out.accounts
+            .assign("100000000001", &"team-".repeat(12), "account");
         map(&inventory, &mut out);
-        let name = out.manifests[0].document["metadata"]["name"].as_str().unwrap();
+        let name = out.manifests[0].document["metadata"]["name"]
+            .as_str()
+            .unwrap();
         assert!(name.len() <= 63, "{name}");
-        assert!(name.ends_with("-ap-southeast-2") && !name.contains("--"), "{name}");
+        assert!(
+            name.ends_with("-ap-southeast-2") && !name.contains("--"),
+            "{name}"
+        );
     }
 
     #[test]
@@ -1357,7 +1559,9 @@ mod tests {
                     filter: "latest".to_string(),
                     filter_type: "WILDCARD".to_string(),
                 }],
-                repository_policy: Some("{\"Version\":\"2012-10-17\",\"Statement\":[]}".to_string()),
+                repository_policy: Some(
+                    "{\"Version\":\"2012-10-17\",\"Statement\":[]}".to_string(),
+                ),
                 resource_tags: BTreeMap::from([("team".to_string(), "platform".to_string())]),
                 ..template("ghcr", &["CREATE_ON_PUSH", FOR_CACHE, "REPLICATION"])
             },
@@ -1383,7 +1587,9 @@ mod tests {
         ];
         let out = map_one(registry);
 
-        let rules = out.manifests[0].document["spec"]["rules"].as_array().unwrap();
+        let rules = out.manifests[0].document["spec"]["rules"]
+            .as_array()
+            .unwrap();
         assert_eq!(
             rules[0]["repositoryCreationTemplate"],
             json!({
@@ -1416,16 +1622,34 @@ mod tests {
 
         let entries = &out.ledger.entries;
         assert_misfit(entries, TEMPLATE, "quay", "us-east-1", "SOMETHING_NEW");
-        assert_misfit(entries, TEMPLATE, "//", "us-east-1", "no letter or digit to name the template by");
-        assert_misfit(entries, TEMPLATE, "empty", "us-east-1", "nothing it applies to");
+        assert_misfit(
+            entries,
+            TEMPLATE,
+            "//",
+            "us-east-1",
+            "no letter or digit to name the template by",
+        );
+        assert_misfit(
+            entries,
+            TEMPLATE,
+            "empty",
+            "us-east-1",
+            "nothing it applies to",
+        );
         // 4 rules, their 3 templates and 5 of their own adopted; 3 templates do not fit.
         assert_eq!(out.ledger.counts(), (12, 3, 0));
 
         // Those of no rule's prefix, in the order AWS lists them, with no `enabled`.
         let own = &out.manifests[0].document["spec"]["repositoryCreationTemplates"];
         let own = own.as_array().unwrap();
-        assert_eq!(own[0], json!({ "name": "root", "prefix": "ROOT", "appliedFor": ["PULL_THROUGH_CACHE"] }));
-        assert_eq!(own[1], json!({ "name": "team", "prefix": "team", "appliedFor": ["REPLICATION", "PULL_THROUGH_CACHE"] }));
+        assert_eq!(
+            own[0],
+            json!({ "name": "root", "prefix": "ROOT", "appliedFor": ["PULL_THROUGH_CACHE"] })
+        );
+        assert_eq!(
+            own[1],
+            json!({ "name": "team", "prefix": "team", "appliedFor": ["REPLICATION", "PULL_THROUGH_CACHE"] })
+        );
         assert_eq!(
             own[2],
             json!({
@@ -1436,7 +1660,10 @@ mod tests {
                 "resourceTags": { "team": "platform" },
             })
         );
-        let names: std::collections::BTreeSet<&str> = own.iter().map(|template| template["name"].as_str().unwrap()).collect();
+        let names: std::collections::BTreeSet<&str> = own
+            .iter()
+            .map(|template| template["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names.len(), 5);
         assert!(names.iter().all(|name| is_rule_name(name)), "{names:?}");
     }
@@ -1444,7 +1671,10 @@ mod tests {
     #[test]
     fn a_template_applying_to_something_the_xrd_does_not_list_does_not_fit() {
         for (applied_for, fragment) in [
-            (&[FOR_CACHE, "SOMETHING_NEW"][..], "applies to SOMETHING_NEW"),
+            (
+                &[FOR_CACHE, "SOMETHING_NEW"][..],
+                "applies to SOMETHING_NEW",
+            ),
             // Left out, the package would say PULL_THROUGH_CACHE.
             (&[][..], "nothing it applies to"),
         ] {
@@ -1509,10 +1739,16 @@ mod tests {
         );
         assert_eq!(out.ledger.counts(), (2, 0, 0));
 
-        let mut regex = enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("SCAN_ON_PUSH", &["^prod"])]);
+        let mut regex = enhanced(&[
+            ("CONTINUOUS_SCAN", &["ghcr/*"]),
+            ("SCAN_ON_PUSH", &["^prod"]),
+        ]);
         regex.as_mut().unwrap().rules[1].filters[0].filter_type = "REGEX".to_string();
         for (scanning, fragment) in [
-            (enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("MANUAL", &["quay/*"])]), "scan frequency MANUAL"),
+            (
+                enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("MANUAL", &["quay/*"])]),
+                "scan frequency MANUAL",
+            ),
             (
                 enhanced(&[("CONTINUOUS_SCAN", &["ghcr/*"]), ("SCAN_ON_PUSH", &[])]),
                 "SCAN_ON_PUSH scanning rule has no repository filter",
@@ -1520,9 +1756,17 @@ mod tests {
             (regex, "is of type REGEX"),
         ] {
             let out = scanned(scanning);
-            assert_misfit(&out.ledger.entries, SCANNING, "100000000001", "us-east-1", fragment);
+            assert_misfit(
+                &out.ledger.entries,
+                SCANNING,
+                "100000000001",
+                "us-east-1",
+                fragment,
+            );
             // The rule is still imported, with scanning left alone.
-            assert!(out.manifests[0].document["spec"].get("enhancedScanning").is_none());
+            assert!(out.manifests[0].document["spec"]
+                .get("enhancedScanning")
+                .is_none());
             assert_eq!(out.ledger.counts(), (1, 1, 0));
         }
     }
@@ -1535,7 +1779,9 @@ mod tests {
             ..scanning
         });
         let out = map_one(registry);
-        assert!(out.manifests[0].document["spec"].get("enhancedScanning").is_none());
+        assert!(out.manifests[0].document["spec"]
+            .get("enhancedScanning")
+            .is_none());
         assert!(matches!(
             entry(&out.ledger.entries, SCANNING, "100000000001", "us-east-1"),
             Disposition::OutOfScope { .. }
@@ -1572,9 +1818,23 @@ mod tests {
     fn a_registry_without_rules_has_an_entry_for_whatever_else_is_set_up_in_it() {
         let scanned = |templates: Value, scanning: Value| {
             let mut aws = lone_account();
-            demo_registry(&mut aws, "100000000001", "us-east-1", json!([]), templates, scanning);
+            demo_registry(
+                &mut aws,
+                "100000000001",
+                "us-east-1",
+                json!([]),
+                templates,
+                scanning,
+            );
             let result = scan(&aws, &one_region()).unwrap();
-            assert!(!result.unread.iter().any(|unread| unread.call.starts_with("ecr ")), "{:?}", result.unread);
+            assert!(
+                !result
+                    .unread
+                    .iter()
+                    .any(|unread| unread.call.starts_with("ecr ")),
+                "{:?}",
+                result.unread
+            );
             assert!(result.manifests.is_empty());
             result
         };
@@ -1584,15 +1844,34 @@ mod tests {
         assert!(result.inventory.ecr.registries.is_empty());
         assert!(result.ledger.entries.is_empty());
 
-        let needs_one = "this registry has no pull-through cache rule, and an ECRRegistryCache needs one";
-        let result = scanned(json!([]), json!({ "scanType": "ENHANCED", "rules": on_push.clone() }));
+        let needs_one =
+            "this registry has no pull-through cache rule, and an ECRRegistryCache needs one";
+        let result = scanned(
+            json!([]),
+            json!({ "scanType": "ENHANCED", "rules": on_push.clone() }),
+        );
         assert_eq!(result.ledger.counts(), (0, 1, 0));
-        assert_misfit(&result.ledger.entries, SCANNING, "100000000001", "us-east-1", needs_one);
+        assert_misfit(
+            &result.ledger.entries,
+            SCANNING,
+            "100000000001",
+            "us-east-1",
+            needs_one,
+        );
 
         // The template is counted, and basic scanning next to it as anywhere.
-        let result = scanned(json!([{ "prefix": "apps", "appliedFor": ["CREATE_ON_PUSH"] }]), basic);
+        let result = scanned(
+            json!([{ "prefix": "apps", "appliedFor": ["CREATE_ON_PUSH"] }]),
+            basic,
+        );
         assert_eq!(result.ledger.counts(), (0, 1, 1));
-        assert_misfit(&result.ledger.entries, TEMPLATE, "apps", "us-east-1", needs_one);
+        assert_misfit(
+            &result.ledger.entries,
+            TEMPLATE,
+            "apps",
+            "us-east-1",
+            needs_one,
+        );
 
         let result = scanned(json!([]), json!({ "scanType": "BASIC", "rules": on_push }));
         assert_eq!(result.ledger.counts(), (0, 0, 1));
@@ -1604,8 +1883,13 @@ mod tests {
         let mut aws = lone_account();
         aws.quiet = true;
         let ecr_unread = |result: &ScanResult| -> Vec<String> {
-            let unread = result.unread.iter().filter(|unread| unread.call.starts_with("ecr "));
-            unread.map(|unread| format!("{} {}", unread.code, unread.call)).collect()
+            let unread = result
+                .unread
+                .iter()
+                .filter(|unread| unread.call.starts_with("ecr "));
+            unread
+                .map(|unread| format!("{} {}", unread.code, unread.call))
+                .collect()
         };
 
         let no_scanning = ["UnexpectedAnswer ecr get-registry-scanning-configuration [account 100000000001] [us-east-1]"];
@@ -1639,7 +1923,11 @@ mod tests {
         );
         let result = scan(&aws, &one_region()).unwrap();
         assert!(result.ledger.entries.is_empty());
-        let unread: Vec<_> = result.unread.iter().filter(|unread| unread.call.starts_with("ecr ")).collect();
+        let unread: Vec<_> = result
+            .unread
+            .iter()
+            .filter(|unread| unread.call.starts_with("ecr "))
+            .collect();
         assert_eq!(unread.len(), 1);
         assert!(unread[0].call.contains("describe-pull-through-cache-rules"));
 

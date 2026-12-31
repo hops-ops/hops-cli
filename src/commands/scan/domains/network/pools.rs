@@ -56,12 +56,21 @@ pub struct Allocation {
 }
 
 /// Reads the allocations of every pool whose locale is one of `regions`.
-pub fn collect(ctx: &Ctx, ipam: &ipam::Inventory, regions: &BTreeSet<&str>) -> Vec<PoolAllocations> {
-    let text = |value: &serde_json::Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
+pub fn collect(
+    ctx: &Ctx,
+    ipam: &ipam::Inventory,
+    regions: &BTreeSet<&str>,
+) -> Vec<PoolAllocations> {
+    let text =
+        |value: &serde_json::Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
     let mut asked = Vec::new();
     for owner in &ipam.ipams {
         for pool in owner.pools.iter().flatten() {
-            let Some(locale) = pool.locale.as_deref().filter(|locale| regions.contains(locale)) else {
+            let Some(locale) = pool
+                .locale
+                .as_deref()
+                .filter(|locale| regions.contains(locale))
+            else {
                 continue;
             };
             // A pool on its way out answers with an error, and gives nothing out.
@@ -154,11 +163,18 @@ impl<'a> Pools<'a> {
             for pool in owner.pools.iter().flatten() {
                 // An IPAM has exactly one public scope; every other scope is
                 // private. The same test the IPAM domain sorts pools by.
-                let public = pool.scope_type == "public" || pool.scope_id == owner.public_default_scope_id;
+                let public =
+                    pool.scope_type == "public" || pool.scope_id == owner.public_default_scope_id;
                 known.insert(pool.id.as_str(), Source { pool, public });
             }
         }
-        Self { scanned, ipam, known, read, names }
+        Self {
+            scanned,
+            ipam,
+            known,
+            read,
+            names,
+        }
     }
 
     /// The pool that gave `holder` its range, when a pool the scan read lists it.
@@ -166,8 +182,10 @@ impl<'a> Pools<'a> {
         let matches = |allocation: &Allocation| {
             allocation.resource_type == holder.kind
                 && allocation.resource_id == holder.id
-                && (allocation.resource_region.is_empty() || allocation.resource_region == holder.region)
-                && (allocation.resource_owner.is_empty() || allocation.resource_owner == holder.account)
+                && (allocation.resource_region.is_empty()
+                    || allocation.resource_region == holder.region)
+                && (allocation.resource_owner.is_empty()
+                    || allocation.resource_owner == holder.account)
                 && same_range(&allocation.cidr, holder.cidr)
         };
         self.read

@@ -50,7 +50,11 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "PullThroughCacheRule",
         ledger: RULE,
         // `internal/service/ecr/pull_through_cache_rule.go:136-141`.
-        sets: &["unstated:credentialArn", "unstated:customRoleArn", "unstated:upstreamRepositoryPrefix"],
+        sets: &[
+            "unstated:credentialArn",
+            "unstated:customRoleArn",
+            "unstated:upstreamRepositoryPrefix",
+        ],
         live: rule,
     },
     Kind {
@@ -86,7 +90,11 @@ pub(super) const KINDS: &[Kind] = &[
 
 /// The registry a rendered resource is in: of the registries in its region
 /// that `holds` accepts, the one its provider config reaches.
-fn registry<'i>(inventory: &'i Inventory, rendered: &Value, holds: impl Fn(&Registry) -> bool) -> Option<&'i Registry> {
+fn registry<'i>(
+    inventory: &'i Inventory,
+    rendered: &Value,
+    holds: impl Fn(&Registry) -> bool,
+) -> Option<&'i Registry> {
     let region = rendered["spec"]["forProvider"]["region"].as_str()?;
     let mut held = inventory
         .ecr
@@ -118,7 +126,13 @@ fn filters(filters: &[Filter]) -> Vec<Value> {
 }
 
 fn rule(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let find = |registry: &Registry| registry.rules.iter().find(|rule| rule.prefix == external_name).cloned();
+    let find = |registry: &Registry| {
+        registry
+            .rules
+            .iter()
+            .find(|rule| rule.prefix == external_name)
+            .cloned()
+    };
     let registry = registry(inventory, rendered, |registry| find(registry).is_some())?;
     let rule = find(registry)?;
     Some(Live {
@@ -140,7 +154,9 @@ fn rule(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<
 fn template(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
     let find = |registry: &Registry| {
         let mut templates = registry.templates.iter();
-        templates.find(|template| template.prefix == external_name).cloned()
+        templates
+            .find(|template| template.prefix == external_name)
+            .cloned()
     };
     let registry = registry(inventory, rendered, |registry| find(registry).is_some())?;
     let template = find(registry)?;
@@ -171,7 +187,9 @@ fn template(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
 }
 
 fn scanning(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let registry = registry(inventory, rendered, |registry| registry.account == external_name)?;
+    let registry = registry(inventory, rendered, |registry| {
+        registry.account == external_name
+    })?;
     // `None` is a configuration the scan could not read.
     let scanning = registry.scanning.as_ref()?;
     let rules: Vec<Value> = scanning
@@ -224,9 +242,15 @@ mod tests {
         let ireland = rendered("eu-west-1", "shared-services");
 
         let ghcr = rule(inventory, "ghcr", &virginia).expect("the ghcr rule");
-        assert_eq!(ghcr.resource, at(RULE, "ghcr", &inventory.ecr.registries[0]));
         assert_eq!(
-            (ghcr.resource.account.as_deref(), ghcr.resource.region.as_deref()),
+            ghcr.resource,
+            at(RULE, "ghcr", &inventory.ecr.registries[0])
+        );
+        assert_eq!(
+            (
+                ghcr.resource.account.as_deref(),
+                ghcr.resource.region.as_deref()
+            ),
             (Some(SHARED), Some("us-east-1"))
         );
         assert_eq!(
@@ -243,7 +267,10 @@ mod tests {
             })
         );
         let mirror = rule(inventory, "mirror", &ireland).expect("the ECR-to-ECR rule");
-        assert_eq!(mirror.at_provider["customRoleArn"], "arn:aws:iam::555555555555:role/ecr-pull-through");
+        assert_eq!(
+            mirror.at_provider["customRoleArn"],
+            "arn:aws:iam::555555555555:role/ecr-pull-through"
+        );
         assert_eq!(mirror.at_provider["upstreamRepositoryPrefix"], "ROOT");
         // By the live prefix, not by the name the rule has in the XR.
         assert!(rule(inventory, "mirrors/k8s.io", &ireland).is_some());
@@ -252,7 +279,8 @@ mod tests {
         assert!(rule(inventory, "ghcr", &ireland).is_none());
         assert!(rule(inventory, "ROOT", &virginia).is_none());
 
-        let full = template(inventory, "mirrors/k8s.io", &ireland).expect("the template with every field");
+        let full =
+            template(inventory, "mirrors/k8s.io", &ireland).expect("the template with every field");
         assert_eq!(full.resource.kind, TEMPLATE);
         assert_eq!(
             full.at_provider,
@@ -280,7 +308,10 @@ mod tests {
         assert!(template(inventory, "ghcr", &ireland).is_none());
 
         let scanned = scanning(inventory, SHARED, &virginia).expect("the scanning configuration");
-        assert_eq!(scanned.resource, at(SCANNING, SHARED, &inventory.ecr.registries[0]));
+        assert_eq!(
+            scanned.resource,
+            at(SCANNING, SHARED, &inventory.ecr.registries[0])
+        );
         assert_eq!(
             scanned.at_provider,
             json!({
@@ -301,7 +332,10 @@ mod tests {
             })
         );
         // Enhanced with no rule is live too.
-        assert_eq!(scanning(inventory, SHARED, &ireland).unwrap().at_provider["rule"], json!([]));
+        assert_eq!(
+            scanning(inventory, SHARED, &ireland).unwrap().at_provider["rule"],
+            json!([])
+        );
         assert!(scanning(inventory, "999999999999", &virginia).is_none());
     }
 
@@ -310,7 +344,10 @@ mod tests {
         let mut result = demo();
         let registries = &mut result.inventory.ecr.registries;
         let shared = registries[0].clone();
-        assert_eq!((shared.account.as_str(), shared.region.as_str()), (SHARED, "us-east-1"));
+        assert_eq!(
+            (shared.account.as_str(), shared.region.as_str()),
+            (SHARED, "us-east-1")
+        );
         // The same registry again in Dev and in the management account.
         for account in ["999999999999", "111111111111"] {
             let mut copy = shared.clone();
@@ -332,7 +369,14 @@ mod tests {
         assert_eq!(found("org-root").as_deref(), Some("111111111111"));
         // The templates and the scanning configuration go by the same account.
         let dev = rendered("us-east-1", "dev");
-        assert_eq!(template(inventory, "ghcr", &dev).unwrap().resource.account.as_deref(), Some("999999999999"));
+        assert_eq!(
+            template(inventory, "ghcr", &dev)
+                .unwrap()
+                .resource
+                .account
+                .as_deref(),
+            Some("999999999999")
+        );
         assert!(scanning(inventory, "999999999999", &dev).is_some());
         // A provider config that reaches another account imports nothing.
         assert!(scanning(inventory, SHARED, &dev).is_none());
@@ -362,7 +406,12 @@ mod tests {
         let live = rule(&inventory, "quay", &rendered("us-east-1", "default")).expect("the rule");
         assert_eq!(live.resource.account.as_deref(), Some("100000000001"));
         // Its scanning configuration could not be read, so there is none to import.
-        assert!(scanning(&inventory, "100000000001", &rendered("us-east-1", "default")).is_none());
+        assert!(scanning(
+            &inventory,
+            "100000000001",
+            &rendered("us-east-1", "default")
+        )
+        .is_none());
     }
 
     #[test]
@@ -372,7 +421,10 @@ mod tests {
         // Of what is stated: these state only the fields asked about.
         let paths = |kind: &Kind, live: &Live, for_provider: Value| -> Vec<String> {
             let found = differences(&for_provider, live, kind.sets).into_iter();
-            found.filter(|difference| difference.why != Why::Unstated).map(|difference| difference.path).collect()
+            found
+                .filter(|difference| difference.why != Why::Unstated)
+                .map(|difference| difference.path)
+                .collect()
         };
 
         let live = scanning(inventory, SHARED, &rendered("us-east-1", "shared-services")).unwrap();
@@ -389,20 +441,43 @@ mod tests {
         };
         // Rules and their filters in another order than live.
         let none: Vec<String> = Vec::new();
-        assert_eq!(paths(kind("RegistryScanningConfiguration"), &live, rules(["docker-hub/*", "ghcr/*"])), none);
         assert_eq!(
-            paths(kind("RegistryScanningConfiguration"), &live, rules(["docker-hub/*", "quay/*"])),
+            paths(
+                kind("RegistryScanningConfiguration"),
+                &live,
+                rules(["docker-hub/*", "ghcr/*"])
+            ),
+            none
+        );
+        assert_eq!(
+            paths(
+                kind("RegistryScanningConfiguration"),
+                &live,
+                rules(["docker-hub/*", "quay/*"])
+            ),
             ["spec.forProvider.rule"]
         );
 
-        let live = template(inventory, "mirrors/k8s.io", &rendered("eu-west-1", "shared-services")).unwrap();
+        let live = template(
+            inventory,
+            "mirrors/k8s.io",
+            &rendered("eu-west-1", "shared-services"),
+        )
+        .unwrap();
         let applied_for = json!({ "prefix": "mirrors/k8s.io", "appliedFor": ["PULL_THROUGH_CACHE", "REPLICATION"] });
-        assert_eq!(paths(kind("RepositoryCreationTemplate"), &live, applied_for), none);
+        assert_eq!(
+            paths(kind("RepositoryCreationTemplate"), &live, applied_for),
+            none
+        );
         // Tags the template does not set would be removed: the map is replaced whole.
-        let fewer = json!({ "appliedFor": ["PULL_THROUGH_CACHE"], "resourceTags": { "team": "platform" } });
+        let fewer =
+            json!({ "appliedFor": ["PULL_THROUGH_CACHE"], "resourceTags": { "team": "platform" } });
         assert_eq!(
             paths(kind("RepositoryCreationTemplate"), &live, fewer),
-            ["spec.forProvider.appliedFor", "spec.forProvider.resourceTags.source"]
+            [
+                "spec.forProvider.appliedFor",
+                "spec.forProvider.resourceTags.source"
+            ]
         );
     }
 
@@ -419,9 +494,21 @@ mod tests {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
         let resources = under(&report, "ECRRegistryCache");
-        let of_kind = |kind: &str| -> Vec<_> { resources.iter().filter(|resource| resource.kind == kind).collect() };
+        let of_kind = |kind: &str| -> Vec<_> {
+            resources
+                .iter()
+                .filter(|resource| resource.kind == kind)
+                .collect()
+        };
         for resource in &resources {
-            println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
+            println!(
+                "{}/{}: {:?} {} {:?}",
+                resource.kind,
+                resource.name,
+                resource.status,
+                resource.detail,
+                resource.differences
+            );
         }
         // Nothing but the three kinds, one per adopted resource: 6 rules,
         // 5 templates (2 of no rule's prefix), 2 scanning (1 with no rule).
@@ -430,15 +517,33 @@ mod tests {
         assert_eq!(of_kind("RepositoryCreationTemplate").len(), 5);
         assert_eq!(of_kind("RegistryScanningConfiguration").len(), 2);
 
-        for resource in of_kind("PullThroughCacheRule").into_iter().chain(of_kind("RegistryScanningConfiguration")) {
-            assert_eq!(resource.status, Status::AdoptedExact, "{}/{}", resource.kind, resource.name);
+        for resource in of_kind("PullThroughCacheRule")
+            .into_iter()
+            .chain(of_kind("RegistryScanningConfiguration"))
+        {
+            assert_eq!(
+                resource.status,
+                Status::AdoptedExact,
+                "{}/{}",
+                resource.kind,
+                resource.name
+            );
             assert!(resource.live.is_some());
         }
         // The package renders no external name for a template: the provider
         // takes `forProvider.prefix`, and so does the check.
         for resource in of_kind("RepositoryCreationTemplate") {
-            assert_eq!(resource.status, Status::AdoptedExact, "{}: {:?}", resource.name, resource.differences);
-            assert_eq!(resource.external_name.as_deref(), resource.live.as_ref().map(|live| live.id.as_str()));
+            assert_eq!(
+                resource.status,
+                Status::AdoptedExact,
+                "{}: {:?}",
+                resource.name,
+                resource.differences
+            );
+            assert_eq!(
+                resource.external_name.as_deref(),
+                resource.live.as_ref().map(|live| live.id.as_str())
+            );
         }
 
         let ecr = |kind: &str| kind.starts_with("ecr:");
@@ -466,7 +571,9 @@ mod tests {
         let mut result = demo();
         for manifest in &mut result.manifests {
             // Other XRs name the account the same way.
-            if manifest.document["kind"] != "ECRRegistryCache" || manifest.document["spec"]["accountId"] != SHARED {
+            if manifest.document["kind"] != "ECRRegistryCache"
+                || manifest.document["spec"]["accountId"] != SHARED
+            {
                 continue;
             }
             let spec = &mut manifest.document["spec"];
@@ -474,7 +581,10 @@ mod tests {
                 // A template for another scenario, one of a prefix that has
                 // none, and no scanning rule where there are two.
                 let templates = spec["repositoryCreationTemplates"].as_array_mut().unwrap();
-                assert_eq!((&templates[0]["prefix"], &templates[1]["prefix"]), (&json!("apps"), &json!("ROOT")));
+                assert_eq!(
+                    (&templates[0]["prefix"], &templates[1]["prefix"]),
+                    (&json!("apps"), &json!("ROOT"))
+                );
                 templates[0]["appliedFor"] = json!(["REPLICATION"]);
                 templates[1]["prefix"] = json!("root");
                 spec["enhancedScanning"] = json!({ "enabled": true, "defaultRule": false });
@@ -488,17 +598,42 @@ mod tests {
             .into_iter()
             .filter(|resource| resource.status != Status::AdoptedExact)
             .map(|resource| {
-                println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
-                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
-                (resource.name.clone(), format!("{:?}", resource.status), paths.join(" "))
+                println!(
+                    "{}/{}: {:?} {} {:?}",
+                    resource.kind,
+                    resource.name,
+                    resource.status,
+                    resource.detail,
+                    resource.differences
+                );
+                let paths: Vec<&str> = resource
+                    .differences
+                    .iter()
+                    .map(|difference| difference.path.as_str())
+                    .collect();
+                (
+                    resource.name.clone(),
+                    format!("{:?}", resource.status),
+                    paths.join(" "),
+                )
             })
             .collect();
-        let differs = |name: &str, path: &str| (name.to_string(), "AdoptedWithDifferences".to_string(), format!("spec.forProvider.{path}"));
+        let differs = |name: &str, path: &str| {
+            (
+                name.to_string(),
+                "AdoptedWithDifferences".to_string(),
+                format!("spec.forProvider.{path}"),
+            )
+        };
         assert_eq!(
             found,
             BTreeSet::from([
                 differs("shared-services-us-east-1-template-apps", "appliedFor"),
-                ("shared-services-us-east-1-template-root".to_string(), "WouldCreate".to_string(), String::new()),
+                (
+                    "shared-services-us-east-1-template-root".to_string(),
+                    "WouldCreate".to_string(),
+                    String::new()
+                ),
                 differs("shared-services-us-east-1", "rule"),
                 differs("shared-services-eu-west-1", "rule"),
             ])

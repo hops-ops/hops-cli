@@ -49,7 +49,8 @@
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::ipam::{
-    association_resource, cidr_resource, ipam_resource, pool_resource, scope_resource, share_resource, Ipam, Pool, Share,
+    association_resource, cidr_resource, ipam_resource, pool_resource, scope_resource,
+    share_resource, Ipam, Pool, Share,
 };
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
@@ -64,7 +65,12 @@ pub(super) const KINDS: &[Kind] = &[
         ledger: "ec2:ipam",
         // A set in the provider's schema; AWS lists the regions in its own order.
         // Silence: `internal/service/ec2/vpc_ipam.go:197-209`.
-        sets: &["operatingRegions", "unstated:description", "unstated:enablePrivateGua", "unstated:tier=advanced"],
+        sets: &[
+            "operatingRegions",
+            "unstated:description",
+            "unstated:enablePrivateGua",
+            "unstated:tier=advanced",
+        ],
         live: vpc_ipam,
     },
     Kind {
@@ -210,7 +216,8 @@ fn vpc_ipam_scope(inventory: &Inventory, external_name: &str, rendered: &Value) 
 }
 
 fn vpc_ipam_pool(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let (ipam, pool) = pool(inventory, external_name).filter(|(ipam, _)| reaches(inventory, rendered, &ipam.account))?;
+    let (ipam, pool) = pool(inventory, external_name)
+        .filter(|(ipam, _)| reaches(inventory, rendered, &ipam.account))?;
     let mut at_provider = json!({
         "id": pool.id,
         "arn": pool.arn,
@@ -224,14 +231,38 @@ fn vpc_ipam_pool(inventory: &Inventory, external_name: &str, rendered: &Value) -
         "tags": pool.tags,
         "state": pool.state,
     });
-    put(&mut at_provider, "sourceIpamPoolId", pool.source_pool_id.clone());
+    put(
+        &mut at_provider,
+        "sourceIpamPoolId",
+        pool.source_pool_id.clone(),
+    );
     put(&mut at_provider, "locale", pool.locale.clone());
-    put(&mut at_provider, "publicIpSource", pool.public_ip_source.clone());
+    put(
+        &mut at_provider,
+        "publicIpSource",
+        pool.public_ip_source.clone(),
+    );
     put(&mut at_provider, "awsService", pool.aws_service.clone());
-    put(&mut at_provider, "publiclyAdvertisable", pool.publicly_advertisable);
-    put(&mut at_provider, "allocationDefaultNetmaskLength", pool.allocation_default_netmask_length);
-    put(&mut at_provider, "allocationMinNetmaskLength", pool.allocation_min_netmask_length);
-    put(&mut at_provider, "allocationMaxNetmaskLength", pool.allocation_max_netmask_length);
+    put(
+        &mut at_provider,
+        "publiclyAdvertisable",
+        pool.publicly_advertisable,
+    );
+    put(
+        &mut at_provider,
+        "allocationDefaultNetmaskLength",
+        pool.allocation_default_netmask_length,
+    );
+    put(
+        &mut at_provider,
+        "allocationMinNetmaskLength",
+        pool.allocation_min_netmask_length,
+    );
+    put(
+        &mut at_provider,
+        "allocationMaxNetmaskLength",
+        pool.allocation_max_netmask_length,
+    );
     let source = pool.source_resource.as_ref().map(|source| {
         json!({
             "resourceId": source.id,
@@ -248,10 +279,15 @@ fn vpc_ipam_pool(inventory: &Inventory, external_name: &str, rendered: &Value) -
     })
 }
 
-fn vpc_ipam_pool_cidr(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn vpc_ipam_pool_cidr(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     // `<cidr>_<pool id>`: neither part holds an underscore.
     let (cidr, pool_id) = external_name.split_once('_')?;
-    let (ipam, pool) = pool(inventory, pool_id).filter(|(ipam, _)| reaches(inventory, rendered, &ipam.account))?;
+    let (ipam, pool) =
+        pool(inventory, pool_id).filter(|(ipam, _)| reaches(inventory, rendered, &ipam.account))?;
     let cidr = pool
         .cidrs
         .iter()
@@ -270,7 +306,8 @@ fn vpc_ipam_pool_cidr(inventory: &Inventory, external_name: &str, rendered: &Val
 }
 
 fn resource_share(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let share = share(inventory, external_name).filter(|share| reaches(inventory, rendered, &share.account))?;
+    let share = share(inventory, external_name)
+        .filter(|share| reaches(inventory, rendered, &share.account))?;
     Some(Live {
         resource: share_resource(share),
         at_provider: json!({
@@ -294,14 +331,25 @@ fn association<'i>(
     rendered: &Value,
     entities: fn(&Share) -> &Option<Vec<String>>,
 ) -> Option<(&'i Share, &'i String)> {
-    let (arn, entity) = external_name.split_once(',').filter(|(_, entity)| !entity.contains(','))?;
-    let share = share(inventory, arn).filter(|share| reaches(inventory, rendered, &share.account))?;
-    let entity = entities(share).iter().flatten().find(|known| *known == entity)?;
+    let (arn, entity) = external_name
+        .split_once(',')
+        .filter(|(_, entity)| !entity.contains(','))?;
+    let share =
+        share(inventory, arn).filter(|share| reaches(inventory, rendered, &share.account))?;
+    let entity = entities(share)
+        .iter()
+        .flatten()
+        .find(|known| *known == entity)?;
     Some((share, entity))
 }
 
-fn resource_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let (share, resource) = association(inventory, external_name, rendered, |share| &share.resources)?;
+fn resource_association(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
+    let (share, resource) =
+        association(inventory, external_name, rendered, |share| &share.resources)?;
     Some(Live {
         resource: association_resource(share, "ram:resource-association", resource),
         at_provider: json!({
@@ -314,8 +362,14 @@ fn resource_association(inventory: &Inventory, external_name: &str, rendered: &V
     })
 }
 
-fn principal_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let (share, principal) = association(inventory, external_name, rendered, |share| &share.principals)?;
+fn principal_association(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
+    let (share, principal) = association(inventory, external_name, rendered, |share| {
+        &share.principals
+    })?;
     Some(Live {
         resource: association_resource(share, "ram:principal-association", principal),
         at_provider: json!({
@@ -336,8 +390,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     const IPAM: &str = "ipam-0a1b2c3d4e5f6a7b0";
-    const POOLS_SHARE: &str = "arn:aws:ram:us-east-1:444444444444:resource-share/7ab63972-b505-4e2a-920d-6f5d3a1c0e11";
-    const CA_SHARE: &str = "arn:aws:ram:us-east-1:555555555555:resource-share/3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7";
+    const POOLS_SHARE: &str =
+        "arn:aws:ram:us-east-1:444444444444:resource-share/7ab63972-b505-4e2a-920d-6f5d3a1c0e11";
+    const CA_SHARE: &str =
+        "arn:aws:ram:us-east-1:555555555555:resource-share/3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7";
     const NOTHING: Value = Value::Null;
 
     fn pool_id(tail: &str) -> String {
@@ -374,7 +430,8 @@ mod tests {
     #[test]
     fn a_scope_names_its_ipam() {
         let result = demo();
-        let live = vpc_ipam_scope(&result.inventory, "ipam-scope-0a1b2c3d4e5f6a7b3", &NOTHING).expect("the lab scope");
+        let live = vpc_ipam_scope(&result.inventory, "ipam-scope-0a1b2c3d4e5f6a7b3", &NOTHING)
+            .expect("the lab scope");
         assert_eq!(live.resource.kind, "ec2:ipam-scope");
         assert_eq!(
             live.at_provider,
@@ -389,7 +446,9 @@ mod tests {
             })
         );
         // A default scope is live too; the ledger keeps it out of scope.
-        assert!(vpc_ipam_scope(&result.inventory, "ipam-scope-0a1b2c3d4e5f6a7b1", &NOTHING).is_some());
+        assert!(
+            vpc_ipam_scope(&result.inventory, "ipam-scope-0a1b2c3d4e5f6a7b1", &NOTHING).is_some()
+        );
         assert!(vpc_ipam_scope(&result.inventory, "ipam-scope-gone", &NOTHING).is_none());
     }
 
@@ -426,18 +485,29 @@ mod tests {
 
         // What a pool does not have is left out, not written empty.
         let top = vpc_ipam_pool(inventory, &pool_id("a"), &NOTHING).expect("the top pool");
-        for absent in ["sourceIpamPoolId", "locale", "publicIpSource", "awsService", "allocationDefaultNetmaskLength"] {
+        for absent in [
+            "sourceIpamPoolId",
+            "locale",
+            "publicIpSource",
+            "awsService",
+            "allocationDefaultNetmaskLength",
+        ] {
             assert!(top.at_provider.get(absent).is_none(), "{absent}");
         }
 
-        let public = vpc_ipam_pool(inventory, &pool_id("4"), &NOTHING).expect("the public IPv6 pool");
-        assert_eq!(public.at_provider["ipamScopeId"], "ipam-scope-0a1b2c3d4e5f6a7b2");
+        let public =
+            vpc_ipam_pool(inventory, &pool_id("4"), &NOTHING).expect("the public IPv6 pool");
+        assert_eq!(
+            public.at_provider["ipamScopeId"],
+            "ipam-scope-0a1b2c3d4e5f6a7b2"
+        );
         assert_eq!(public.at_provider["publicIpSource"], "amazon");
         assert_eq!(public.at_provider["awsService"], "ec2");
         assert_eq!(public.at_provider["addressFamily"], "ipv6");
 
         // A pool of the IPAM that is not adopted is live all the same.
-        let other = vpc_ipam_pool(inventory, "ipam-pool-0d0e0f0a0b0c0d0ea", &NOTHING).expect("the dev pool");
+        let other = vpc_ipam_pool(inventory, "ipam-pool-0d0e0f0a0b0c0d0ea", &NOTHING)
+            .expect("the dev pool");
         assert_eq!(other.resource.account.as_deref(), Some("999999999999"));
         assert_eq!(other.at_provider["region"], "eu-west-1");
         assert!(vpc_ipam_pool(inventory, "ipam-pool-gone", &NOTHING).is_none());
@@ -457,19 +527,42 @@ mod tests {
         );
         // IPv6: the colons are part of the CIDR.
         let v6 = format!("fd7a:c3e0:1200::/40_{}", pool_id("e"));
-        assert_eq!(vpc_ipam_pool_cidr(inventory, &v6, &NOTHING).expect("an IPv6 CIDR").at_provider["cidr"], "fd7a:c3e0:1200::/40");
+        assert_eq!(
+            vpc_ipam_pool_cidr(inventory, &v6, &NOTHING)
+                .expect("an IPv6 CIDR")
+                .at_provider["cidr"],
+            "fd7a:c3e0:1200::/40"
+        );
 
         // The second CIDR of the same pool.
         let second = format!("10.32.0.0/12_{}", pool_id("c"));
-        assert_eq!(vpc_ipam_pool_cidr(inventory, &second, &NOTHING).expect("a second CIDR").at_provider["cidr"], "10.32.0.0/12");
+        assert_eq!(
+            vpc_ipam_pool_cidr(inventory, &second, &NOTHING)
+                .expect("a second CIDR")
+                .at_provider["cidr"],
+            "10.32.0.0/12"
+        );
 
         // Not in the pool now: the provider does not find it.
-        assert!(vpc_ipam_pool_cidr(inventory, &format!("10.48.0.0/12_{}", pool_id("c")), &NOTHING).is_none());
+        assert!(vpc_ipam_pool_cidr(
+            inventory,
+            &format!("10.48.0.0/12_{}", pool_id("c")),
+            &NOTHING
+        )
+        .is_none());
         // Another pool's CIDR, an unknown pool, and names that are no CIDR id.
-        assert!(vpc_ipam_pool_cidr(inventory, &format!("10.16.0.0/12_{}", pool_id("a")), &NOTHING).is_none());
+        assert!(vpc_ipam_pool_cidr(
+            inventory,
+            &format!("10.16.0.0/12_{}", pool_id("a")),
+            &NOTHING
+        )
+        .is_none());
         assert!(vpc_ipam_pool_cidr(inventory, "10.16.0.0/12_ipam-pool-gone", &NOTHING).is_none());
         for odd in ["", "10.16.0.0/12", &pool_id("c"), "_", "10.16.0.0/12_"] {
-            assert!(vpc_ipam_pool_cidr(inventory, odd, &NOTHING).is_none(), "{odd:?}");
+            assert!(
+                vpc_ipam_pool_cidr(inventory, odd, &NOTHING).is_none(),
+                "{odd:?}"
+            );
         }
     }
 
@@ -495,7 +588,11 @@ mod tests {
         assert_eq!(live.unread, ["permissionArns"]);
 
         let deleted = "arn:aws:ram:eu-west-1:444444444444:resource-share/1c2d3e4f-0a1b-4c2d-8e3f-4a5b6c7d8e9f";
-        assert!(inventory.ipam.shares.iter().any(|share| share.arn == deleted));
+        assert!(inventory
+            .ipam
+            .shares
+            .iter()
+            .any(|share| share.arn == deleted));
         assert!(resource_share(inventory, deleted, &NOTHING).is_none());
         assert!(resource_share(inventory, "Private CA", &NOTHING).is_none());
     }
@@ -523,29 +620,69 @@ mod tests {
             account.at_provider,
             json!({ "id": name, "principal": "888888888888", "resourceShareArn": CA_SHARE, "region": "us-east-1" })
         );
-        let unit = format!("{CA_SHARE},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod");
-        assert_eq!(principal_association(inventory, &unit, &NOTHING).expect("an OU").resource.id, unit);
-        for principal in ["arn:aws:iam::777777777777:role/cert-issuer", "arn:aws:iam::777777777777:user/pki/alice", "pca-connector-ad.amazonaws.com"] {
-            let live = principal_association(inventory, &format!("{CA_SHARE},{principal}"), &NOTHING).expect(principal);
+        let unit =
+            format!("{CA_SHARE},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod");
+        assert_eq!(
+            principal_association(inventory, &unit, &NOTHING)
+                .expect("an OU")
+                .resource
+                .id,
+            unit
+        );
+        for principal in [
+            "arn:aws:iam::777777777777:role/cert-issuer",
+            "arn:aws:iam::777777777777:user/pki/alice",
+            "pca-connector-ad.amazonaws.com",
+        ] {
+            let live =
+                principal_association(inventory, &format!("{CA_SHARE},{principal}"), &NOTHING)
+                    .expect(principal);
             assert_eq!(live.at_provider["principal"], principal);
         }
 
         // Shared with it, but the provider cannot read back an id in three parts.
         let mut with_comma = demo().inventory;
         let user = "arn:aws:iam::777777777777:user/doe,jane";
-        let ca = with_comma.ipam.shares.iter_mut().find(|share| share.arn == CA_SHARE).unwrap();
+        let ca = with_comma
+            .ipam
+            .shares
+            .iter_mut()
+            .find(|share| share.arn == CA_SHARE)
+            .unwrap();
         ca.principals.as_mut().unwrap().push(user.to_string());
-        assert!(principal_association(&with_comma, &format!("{CA_SHARE},{user}"), &NOTHING).is_none());
+        assert!(
+            principal_association(&with_comma, &format!("{CA_SHARE},{user}"), &NOTHING).is_none()
+        );
 
         // A resource is not a principal, nor the other way round.
-        assert!(principal_association(inventory, &format!("{POOLS_SHARE},{pool_arn}"), &NOTHING).is_none());
-        assert!(resource_association(inventory, &format!("{CA_SHARE},888888888888"), &NOTHING).is_none());
+        assert!(
+            principal_association(inventory, &format!("{POOLS_SHARE},{pool_arn}"), &NOTHING)
+                .is_none()
+        );
+        assert!(
+            resource_association(inventory, &format!("{CA_SHARE},888888888888"), &NOTHING)
+                .is_none()
+        );
         // The entity of another share, an unknown share, and names that are no association id.
-        assert!(principal_association(inventory, &format!("{POOLS_SHARE},888888888888"), &NOTHING).is_none());
-        assert!(principal_association(inventory, "arn:aws:ram:us-east-1:1:resource-share/x,888888888888", &NOTHING).is_none());
+        assert!(
+            principal_association(inventory, &format!("{POOLS_SHARE},888888888888"), &NOTHING)
+                .is_none()
+        );
+        assert!(principal_association(
+            inventory,
+            "arn:aws:ram:us-east-1:1:resource-share/x,888888888888",
+            &NOTHING
+        )
+        .is_none());
         for odd in ["", ",", CA_SHARE, "888888888888"] {
-            assert!(principal_association(inventory, odd, &NOTHING).is_none(), "{odd:?}");
-            assert!(resource_association(inventory, odd, &NOTHING).is_none(), "{odd:?}");
+            assert!(
+                principal_association(inventory, odd, &NOTHING).is_none(),
+                "{odd:?}"
+            );
+            assert!(
+                resource_association(inventory, odd, &NOTHING).is_none(),
+                "{odd:?}"
+            );
         }
     }
 
@@ -554,7 +691,11 @@ mod tests {
         let inventory = Inventory::default();
         for known in KINDS {
             for name in ["", IPAM, CA_SHARE, "10.0.0.0/8_ipam-pool-1", "a,b"] {
-                assert!((known.live)(&inventory, name, &NOTHING).is_none(), "{} {name:?}", known.kind);
+                assert!(
+                    (known.live)(&inventory, name, &NOTHING).is_none(),
+                    "{} {name:?}",
+                    known.kind
+                );
             }
         }
     }
@@ -567,16 +708,29 @@ mod tests {
         let result = demo();
         let mut checked = BTreeSet::new();
         for entry in &result.ledger.entries {
-            let Some(known) = KINDS.iter().find(|known| known.ledger == entry.resource.kind) else {
+            let Some(known) = KINDS
+                .iter()
+                .find(|known| known.ledger == entry.resource.kind)
+            else {
                 continue;
             };
             if !matches!(entry.disposition, Disposition::Adopted { .. }) {
                 continue;
             }
             let live = (known.live)(&result.inventory, &entry.resource.id, &NOTHING)
-                .unwrap_or_else(|| panic!("{} {} is adopted but not found live", known.kind, entry.resource.id));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} {} is adopted but not found live",
+                        known.kind, entry.resource.id
+                    )
+                });
             assert_eq!(live.resource, entry.resource);
-            assert_eq!(live.at_provider["id"], entry.resource.id.as_str(), "{}", known.kind);
+            assert_eq!(
+                live.at_provider["id"],
+                entry.resource.id.as_str(),
+                "{}",
+                known.kind
+            );
             checked.insert(known.kind);
         }
         // The demo adopts something of every kind.
@@ -600,24 +754,60 @@ mod tests {
         let mut rendered = under(&report, "IPAM");
         rendered.extend(under(&report, "RAMShare"));
         // Of the networks, the planning pools.
-        rendered.extend(under(&report, "Network").into_iter().filter(|resource| resource.kind.starts_with("VPCIpam")));
-        let count = |kind: &str| rendered.iter().filter(|resource| resource.kind == kind).count();
+        rendered.extend(
+            under(&report, "Network")
+                .into_iter()
+                .filter(|resource| resource.kind.starts_with("VPCIpam")),
+        );
+        let count = |kind: &str| {
+            rendered
+                .iter()
+                .filter(|resource| resource.kind == kind)
+                .count()
+        };
         // Everything the specs state renders: two IPAMs, one custom scope,
         // eighteen pools (eleven in the Foundation's IPAM, three in the
         // other, four planning pools in two networks) with a CIDR each, but
         // for one with none and one with two, three shares and what each
         // shares with whom.
         assert_eq!(
-            ["VPCIpam", "VPCIpamScope", "VPCIpamPool", "VPCIpamPoolCidr", "ResourceShare", "ResourceAssociation", "PrincipalAssociation"]
-                .map(count),
+            [
+                "VPCIpam",
+                "VPCIpamScope",
+                "VPCIpamPool",
+                "VPCIpamPoolCidr",
+                "ResourceShare",
+                "ResourceAssociation",
+                "PrincipalAssociation"
+            ]
+            .map(count),
             [2, 1, 18, 18, 3, 5, 9]
         );
-        let below = |xr: &str| rendered.iter().filter(|resource| resource.owner.starts_with(xr)).count();
-        assert_eq!((below("IPAM/ipam-c0d0e0"), below("Foundation/acme > Network/acme-billing")), (7, 4));
+        let below = |xr: &str| {
+            rendered
+                .iter()
+                .filter(|resource| resource.owner.starts_with(xr))
+                .count()
+        };
+        assert_eq!(
+            (
+                below("IPAM/ipam-c0d0e0"),
+                below("Foundation/acme > Network/acme-billing")
+            ),
+            (7, 4)
+        );
 
         for resource in &rendered {
-            println!("{}/{}: {:?} {}", resource.kind, resource.name, resource.status, resource.detail);
-            assert_eq!(resource.management_policies, ["Observe"], "{}", resource.name);
+            println!(
+                "{}/{}: {:?} {}",
+                resource.kind, resource.name, resource.status, resource.detail
+            );
+            assert_eq!(
+                resource.management_policies,
+                ["Observe"],
+                "{}",
+                resource.name
+            );
             // References are resolved within the render (a pool's scope, an
             // association's share), and an association is found by the id
             // the provider derives, `<share ARN>,<entity>`: nothing differs.
@@ -655,45 +845,77 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn demo_imports_with_something_wrong_are_not_exact() {
         let named = |list: &mut Value, name: &str, change: &dyn Fn(&mut Value)| {
-            change(list.as_array_mut().unwrap().iter_mut().find(|item| item["name"] == name).unwrap());
+            change(
+                list.as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|item| item["name"] == name)
+                    .unwrap(),
+            );
         };
         let mut result = demo();
         for manifest in &mut result.manifests {
-            let xr = format!("{}/{}", manifest.document["kind"].as_str().unwrap(), manifest.document["metadata"]["name"].as_str().unwrap());
+            let xr = format!(
+                "{}/{}",
+                manifest.document["kind"].as_str().unwrap(),
+                manifest.document["metadata"]["name"].as_str().unwrap()
+            );
             let spec = &mut manifest.document["spec"];
             match xr.as_str() {
                 "Foundation/acme" => {
                     // The CIDR of a planning pool, named as if in the pool above it.
                     named(&mut spec["networks"], "checkout", &|network| {
                         let planning = &mut network["ipam"]["resourcePlanning"];
-                        planning["ipv6"]["cidrExternalName"] = json!(format!("fd7a:c3e0:1210:1300::/56_{}", pool_id("f")));
+                        planning["ipv6"]["cidrExternalName"] =
+                            json!(format!("fd7a:c3e0:1210:1300::/56_{}", pool_id("f")));
                     });
                     named(&mut spec["networks"], "billing", &|network| {
-                        network["ipam"]["resourcePlanning"]["ipv6"]["publicIpSource"] = json!("byoip");
+                        network["ipam"]["resourcePlanning"]["ipv6"]["publicIpSource"] =
+                            json!("byoip");
                     });
-                    named(&mut spec["ipam"]["pools"]["ipv4"], "core-eu-ipv4", &|pool| {
-                        pool["forProvider"]["sourceResource"]["resourceId"] = json!("vpc-0a440001");
-                    });
+                    named(
+                        &mut spec["ipam"]["pools"]["ipv4"],
+                        "core-eu-ipv4",
+                        &|pool| {
+                            pool["forProvider"]["sourceResource"]["resourceId"] =
+                                json!("vpc-0a440001");
+                        },
+                    );
                     // A second CIDR that is not the one named, and one that
                     // is not in the pool any more.
                     named(&mut spec["ipam"]["pools"]["ipv4"], "euw1", &|pool| {
                         let further = pool["additionalCidrs"].as_array_mut().unwrap();
                         further[0]["cidr"] = json!("10.33.0.0/16");
                         let gone = format!("10.48.0.0/12_{}", pool_id("c"));
-                        further.push(json!({ "name": "gone", "cidr": "10.48.0.0/12", "externalName": gone }));
+                        further.push(
+                            json!({ "name": "gone", "cidr": "10.48.0.0/12", "externalName": gone }),
+                        );
                     });
                     // What the package fills in for a public IPv6 pool: a
                     // service, and a CIDR.
-                    named(&mut spec["ipam"]["pools"]["ipv6"]["gua"], "byoip-v6", &|pool| {
-                        pool.as_object_mut().unwrap().remove("provisionCidr");
-                        pool["forProvider"].as_object_mut().unwrap().remove("awsService");
-                    });
+                    named(
+                        &mut spec["ipam"]["pools"]["ipv6"]["gua"],
+                        "byoip-v6",
+                        &|pool| {
+                            pool.as_object_mut().unwrap().remove("provisionCidr");
+                            pool["forProvider"]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("awsService");
+                        },
+                    );
                     // A role, a user and a service the share is not with.
                     named(&mut spec["ramShares"], "private-ca", &|share| {
                         let principals = &mut share["principals"];
-                        named(principals, "cert-issuer", &|role| role["arn"] = json!("arn:aws:iam::777777777777:role/pki/cert-issuer"));
-                        named(principals, "alice", &|user| user["arn"] = json!("arn:aws:iam::777777777777:user/alice"));
-                        named(principals, "pca-connector-ad", &|service| service["id"] = json!("pca-connector-scep.amazonaws.com"));
+                        named(principals, "cert-issuer", &|role| {
+                            role["arn"] = json!("arn:aws:iam::777777777777:role/pki/cert-issuer")
+                        });
+                        named(principals, "alice", &|user| {
+                            user["arn"] = json!("arn:aws:iam::777777777777:user/alice")
+                        });
+                        named(principals, "pca-connector-ad", &|service| {
+                            service["id"] = json!("pca-connector-scep.amazonaws.com")
+                        });
                     });
                     // A unit and a pool the share is not of.
                     named(&mut spec["ramShares"], "byoip", &|share| {
@@ -705,7 +927,9 @@ mod tests {
                 }
                 "IPAM/ipam-c0d0e0" => {
                     spec["forProvider"]["tier"] = json!("advanced");
-                    named(&mut spec["pools"]["ipv4"], "ci-runners", &|pool| pool["sourcePoolRef"] = json!("dev"));
+                    named(&mut spec["pools"]["ipv4"], "ci-runners", &|pool| {
+                        pool["sourcePoolRef"] = json!("dev")
+                    });
                 }
                 _ => {}
             }
@@ -717,36 +941,65 @@ mod tests {
             .flat_map(|xr| &xr.resources)
             .filter(|resource| resource.status != Status::OutsideAws)
             .filter(|resource| {
-                let adopted = matches!(resource.status, Status::AdoptedExact | Status::AdoptedWithDifferences);
+                let adopted = matches!(
+                    resource.status,
+                    Status::AdoptedExact | Status::AdoptedWithDifferences
+                );
                 !adopted || !known_differences(resource).is_empty()
             })
             .map(|resource| {
-                println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
-                let paths: Vec<&str> = known_differences(resource).iter().map(|difference| difference.path.as_str()).collect();
+                println!(
+                    "{}/{}: {:?} {} {:?}",
+                    resource.kind,
+                    resource.name,
+                    resource.status,
+                    resource.detail,
+                    resource.differences
+                );
+                let paths: Vec<&str> = known_differences(resource)
+                    .iter()
+                    .map(|difference| difference.path.as_str())
+                    .collect();
                 let id = resource.external_name.clone().unwrap_or_default();
                 (id, format!("{:?}", resource.status), paths.join(" "))
             })
             .collect();
         let byoip = "arn:aws:ram:us-east-1:444444444444:resource-share/5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f";
-        let differs = |id: String, path: &str| (id, "AdoptedWithDifferences".to_string(), format!("spec.forProvider.{path}"));
+        let differs = |id: String, path: &str| {
+            (
+                id,
+                "AdoptedWithDifferences".to_string(),
+                format!("spec.forProvider.{path}"),
+            )
+        };
         let nothing = |id: String| (id, "WouldCreate".to_string(), String::new());
         assert_eq!(
             found,
             BTreeSet::from([
                 nothing(format!("fd7a:c3e0:1210:1300::/56_{}", pool_id("f"))),
                 differs(pool_id("3"), "sourceResource.resourceId"),
-                nothing(format!("{byoip},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security")),
-                nothing(format!("{byoip},arn:aws:ec2::444444444444:ipam-pool/{}", pool_id("1"))),
+                nothing(format!(
+                    "{byoip},arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-security"
+                )),
+                nothing(format!(
+                    "{byoip},arn:aws:ec2::444444444444:ipam-pool/{}",
+                    pool_id("1")
+                )),
                 differs(format!("10.32.0.0/12_{}", pool_id("c")), "cidr"),
                 nothing(format!("10.48.0.0/12_{}", pool_id("c"))),
                 differs(pool_id("0"), "awsService"),
                 // The CIDR the package would ask for: nothing says which it is.
                 (String::new(), "WouldNotFind".to_string(), String::new()),
-                nothing(format!("{CA_SHARE},arn:aws:iam::777777777777:role/pki/cert-issuer")),
+                nothing(format!(
+                    "{CA_SHARE},arn:aws:iam::777777777777:role/pki/cert-issuer"
+                )),
                 nothing(format!("{CA_SHARE},arn:aws:iam::777777777777:user/alice")),
                 nothing(format!("{CA_SHARE},pca-connector-scep.amazonaws.com")),
                 differs("ipam-0d0e0f0a0b0c0d0e0".to_string(), "tier"),
-                differs("ipam-pool-0d0e0f0a0b0c0d0ec".to_string(), "sourceIpamPoolId"),
+                differs(
+                    "ipam-pool-0d0e0f0a0b0c0d0ec".to_string(),
+                    "sourceIpamPoolId"
+                ),
                 differs(pool_id("9"), "publicIpSource"),
             ])
         );

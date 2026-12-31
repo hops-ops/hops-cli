@@ -2,13 +2,15 @@
 //! against the live resource it imports, and the headline number that
 //! follows from it.
 
-use super::compare::{differences_at, Difference, Why, WriteOnly, OPENID_URL_ASSUMED, PROVIDER_TAGS};
+use super::compare::{
+    differences_at, Difference, Why, WriteOnly, OPENID_URL_ASSUMED, PROVIDER_TAGS,
+};
 use super::expand::{label, Composed, Expansion};
 use super::identity::{self, identify, needed, rule_of, Identity};
 use super::live::{importers_of, kind_of, part_of, Kind, Live};
+use super::packages::group_of;
 use super::packages::Packages;
 use super::references::{Rendered, Resolver};
-use super::packages::group_of;
 use super::render::RESOURCE_NAME_ANNOTATION;
 use crate::commands::scan::core::{Disposition, Ledger, Resource};
 use crate::commands::scan::domains::Inventory;
@@ -16,7 +18,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -136,7 +137,12 @@ struct Missing {
 
 impl Missing {
     fn new(status: Status, detail: String, external_name: Option<String>) -> Self {
-        Self { status, detail, external_name, blocks: None }
+        Self {
+            status,
+            detail,
+            external_name,
+            blocks: None,
+        }
     }
 }
 
@@ -268,7 +274,9 @@ fn imported(
     let config = &resource["spec"]["providerConfigRef"];
     if let Some(ambiguous) = ambiguous.filter(|ambiguous| {
         config["name"] == ambiguous.provider_config.as_str()
-            && config["kind"].as_str().is_none_or(|kind| kind == "ProviderConfig")
+            && config["kind"]
+                .as_str()
+                .is_none_or(|kind| kind == "ProviderConfig")
     }) {
         return Err(Missing::new(
             Status::CouldNotCheck,
@@ -283,7 +291,15 @@ fn imported(
         Identity::Found(name) => name,
         Identity::Unfindable => {
             let source = rule_of(group, kind)
-                .map(|rule| format!(" ({} line {}: `{}` is `{}`)", identity::SOURCE, rule.line, rule.terraform, rule.how))
+                .map(|rule| {
+                    format!(
+                        " ({} line {}: `{}` is `{}`)",
+                        identity::SOURCE,
+                        rule.line,
+                        rule.terraform,
+                        rule.how
+                    )
+                })
                 .unwrap_or_default();
             let mut missing = Missing::new(
                 Status::WouldNotFind,
@@ -306,7 +322,11 @@ fn imported(
             return Err(missing);
         }
         Identity::Unknown(why) => {
-            return Err(Missing::new(Status::CouldNotCheck, format!("its identifier is not known: {why}"), None))
+            return Err(Missing::new(
+                Status::CouldNotCheck,
+                format!("its identifier is not known: {why}"),
+                None,
+            ))
         }
     };
     let Some(known) = kind_of(group, kind) else {
@@ -346,23 +366,44 @@ pub fn observed_at_provider(
     ambiguous: Option<&Ambiguous>,
 ) -> Option<Value> {
     let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
-    if !is_aws(group) || not_an_aws_resource(group, resource["kind"].as_str().unwrap_or_default()).is_some() {
+    if !is_aws(group)
+        || not_an_aws_resource(group, resource["kind"].as_str().unwrap_or_default()).is_some()
+    {
         return Some(resource["spec"]["forProvider"].clone());
     }
-    let pool: Vec<Rendered> = siblings.iter().map(|resource| Rendered { owner: "", resource }).collect();
-    let resolved = Resolver { inventory, pool: &pool }.resolve(resource, "");
+    let pool: Vec<Rendered> = siblings
+        .iter()
+        .map(|resource| Rendered {
+            owner: "",
+            resource,
+        })
+        .collect();
+    let resolved = Resolver {
+        inventory,
+        pool: &pool,
+    }
+    .resolve(resource, "");
     imported(&resolved.resource, inventory, ambiguous)
         .ok()
         .map(|(_, live, _)| live.at_provider)
 }
 
-pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &Context) -> ResourcePlan {
+pub fn evaluate(
+    resource: &Value,
+    owner: &str,
+    template: Vec<String>,
+    context: &Context,
+) -> ResourcePlan {
     let api_version = resource["apiVersion"].as_str().unwrap_or_default();
     // Crossplane's default when the field is absent is every action.
     let management_policies: Vec<String> = match resource["spec"]["managementPolicies"].as_array() {
         Some(policies) => policies
             .iter()
-            .map(|policy| policy.as_str().map_or_else(|| policy.to_string(), str::to_string))
+            .map(|policy| {
+                policy
+                    .as_str()
+                    .map_or_else(|| policy.to_string(), str::to_string)
+            })
             .collect(),
         None => vec!["*".to_string()],
     };
@@ -370,7 +411,10 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
         owner: owner.to_string(),
         api_version: api_version.to_string(),
         kind: resource["kind"].as_str().unwrap_or_default().to_string(),
-        name: resource["metadata"]["name"].as_str().unwrap_or_default().to_string(),
+        name: resource["metadata"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         resource_name: resource["metadata"]["annotations"][RESOURCE_NAME_ANNOTATION]
             .as_str()
             .unwrap_or_default()
@@ -386,7 +430,10 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
         write_only: Vec::new(),
         provider_tags: Vec::new(),
     };
-    let policies = format!("managementPolicies is [{}]", plan.management_policies.join(", "));
+    let policies = format!(
+        "managementPolicies is [{}]",
+        plan.management_policies.join(", ")
+    );
 
     if !is_aws(group_of(api_version)) {
         plan.status = Status::OutsideAws;
@@ -398,7 +445,10 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
         plan.detail = format!("{policies}; {what}");
         return plan;
     }
-    let resolver = Resolver { inventory: context.inventory, pool: context.pool };
+    let resolver = Resolver {
+        inventory: context.inventory,
+        pool: context.pool,
+    };
     let resolved = resolver.resolve(resource, owner);
     match imported(&resolved.resource, context.inventory, context.ambiguous) {
         Ok((external_name, live, known)) => {
@@ -406,7 +456,8 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
             for root in ["forProvider", "initProvider"] {
                 let parameters = &resolved.resource["spec"][root];
                 if parameters.is_object() {
-                    let compared = differences_at(&format!("spec.{root}"), parameters, &live, known.sets);
+                    let compared =
+                        differences_at(&format!("spec.{root}"), parameters, &live, known.sets);
                     plan.differences.extend(compared.differences);
                     plan.write_only.extend(compared.write_only);
                 }
@@ -420,7 +471,10 @@ pub fn evaluate(resource: &Value, owner: &str, template: Vec<String>, context: &
             plan.live = Some(live.resource);
             if !plan.differences.is_empty() {
                 plan.status = Status::AdoptedWithDifferences;
-                plan.detail = format!("{} fields are not known to stay as they are live", plan.differences.len());
+                plan.detail = format!(
+                    "{} fields are not known to stay as they are live",
+                    plan.differences.len()
+                );
             }
         }
         Err(missing) => {
@@ -464,7 +518,12 @@ fn tag_rewrites(resource: &Value, live: &Live) -> Vec<TagRewrite> {
         group_of(resource["apiVersion"].as_str().unwrap_or_default())
     )
     .to_lowercase();
-    let text = |value: &Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_string);
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
     let config = &resource["spec"]["providerConfigRef"];
     let would_write = [
         Some(kind),
@@ -493,7 +552,9 @@ pub fn rendered<'a>(expansion: &'a Expansion, owner: &str, into: &mut Vec<(Strin
     for composed in &expansion.composed {
         match composed {
             Composed::Managed(resource) => into.push((owner.to_string(), resource)),
-            Composed::Xr(resource, child) => rendered(child, &format!("{owner} > {}", label(resource)), into),
+            Composed::Xr(resource, child) => {
+                rendered(child, &format!("{owner} > {}", label(resource)), into)
+            }
             Composed::Other(_) => {}
         }
     }
@@ -512,8 +573,12 @@ pub fn xr_plan(manifest: &str, expansion: &Expansion, context: &Context) -> XrPl
 
 fn collect(expansion: &Expansion, owner: &str, context: &Context, plan: &mut XrPlan) {
     plan.render_passes += expansion.passes;
-    plan.problems
-        .extend(expansion.problems.iter().map(|problem| format!("{owner}: {problem}")));
+    plan.problems.extend(
+        expansion
+            .problems
+            .iter()
+            .map(|problem| format!("{owner}: {problem}")),
+    );
     for composed in &expansion.composed {
         match composed {
             Composed::Managed(resource) => {
@@ -523,10 +588,16 @@ fn collect(expansion: &Expansion, owner: &str, context: &Context, plan: &mut XrP
                     Ok(Some(package)) if is_aws(group) => package.renders(group, kind),
                     _ => Vec::new(),
                 };
-                plan.resources.push(evaluate(resource, owner, template, context));
+                plan.resources
+                    .push(evaluate(resource, owner, template, context));
             }
             Composed::Xr(resource, child) => {
-                collect(child, &format!("{owner} > {}", label(resource)), context, plan);
+                collect(
+                    child,
+                    &format!("{owner} > {}", label(resource)),
+                    context,
+                    plan,
+                );
             }
             Composed::Other(_) => plan.other_objects += 1,
         }
@@ -561,7 +632,12 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
             format!("{xr} is not among the XRs this check rendered")
         };
     }
-    let count = |status: Status| rendered.iter().filter(|resource| resource.status == status).count();
+    let count = |status: Status| {
+        rendered
+            .iter()
+            .filter(|resource| resource.status == status)
+            .count()
+    };
     let importers = importers_of(ledger);
     if importers.is_empty() {
         return format!(
@@ -574,7 +650,13 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
     let kinds = importers.join(" or ");
     let of_kind: Vec<&&ResourcePlan> = rendered
         .iter()
-        .filter(|resource| importers.contains(&format!("{}.{}", resource.kind, group_of(&resource.api_version))))
+        .filter(|resource| {
+            importers.contains(&format!(
+                "{}.{}",
+                resource.kind,
+                group_of(&resource.api_version)
+            ))
+        })
         .collect();
     if of_kind.is_empty() {
         let gate = match count(Status::CouldNotCheck) {
@@ -585,7 +667,12 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
             "{xr} rendered no {kinds}: its composition has no managed resource for this import, or renders it only after something this check did not observe ready{gate}"
         );
     }
-    let of = |status: Status| of_kind.iter().filter(|resource| resource.status == status).count();
+    let of = |status: Status| {
+        of_kind
+            .iter()
+            .filter(|resource| resource.status == status)
+            .count()
+    };
     let (unfindable, unknown) = (of(Status::WouldNotFind), of(Status::CouldNotCheck));
     let mut parts = Vec::new();
     match of_kind.len() - unfindable - unknown {
@@ -593,16 +680,27 @@ fn why_not_imported(xrs: &[XrPlan], xr: &str, ledger: &str) -> String {
         others => parts.push(format!("{others} with another id")),
     }
     if unfindable > 0 {
-        parts.push(format!("{unfindable} without an external name, which the provider could not find"));
+        parts.push(format!(
+            "{unfindable} without an external name, which the provider could not find"
+        ));
     }
     if unknown > 0 {
-        parts.push(format!("{unknown} whose identifier could not be worked out"));
+        parts.push(format!(
+            "{unknown} whose identifier could not be worked out"
+        ));
     }
-    format!("{xr} rendered {} {kinds}, none known to be this one: {}", of_kind.len(), parts.join(", "))
+    format!(
+        "{xr} rendered {} {kinds}, none known to be this one: {}",
+        of_kind.len(),
+        parts.join(", ")
+    )
 }
 
 pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
-    let mut report = PlanReport { xrs, ..PlanReport::default() };
+    let mut report = PlanReport {
+        xrs,
+        ..PlanReport::default()
+    };
     let mut imports: Vec<(&ResourcePlan, &Resource)> = Vec::new();
     for xr in &report.xrs {
         report.totals.render_passes += xr.render_passes;
@@ -620,7 +718,8 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
             };
             *count += 1;
             let group = group_of(&resource.api_version);
-            if resource.status == Status::CouldNotCheck && kind_of(group, &resource.kind).is_none() {
+            if resource.status == Status::CouldNotCheck && kind_of(group, &resource.kind).is_none()
+            {
                 let kind = format!("{}.{group}", resource.kind);
                 *report.unchecked_kinds.entry(kind).or_default() += 1;
             }
@@ -677,8 +776,8 @@ pub fn report(xrs: Vec<XrPlan>, ledger: &Ledger) -> PlanReport {
     report.headline.modeled = adopted + misfit;
     report.headline.adopted = adopted;
     report.headline.not_imported = report.adopted_but_not_imported.len();
-    report.headline.percent =
-        (report.headline.modeled > 0).then(|| report.headline.exact as f64 * 100.0 / report.headline.modeled as f64);
+    report.headline.percent = (report.headline.modeled > 0)
+        .then(|| report.headline.exact as f64 * 100.0 / report.headline.modeled as f64);
     report
 }
 
@@ -718,7 +817,10 @@ impl PlanReport {
     fn list(&self, md: &mut String, title: &str, intro: &str, status: Status) {
         let mut kinds: BTreeMap<&str, Vec<&ResourcePlan>> = BTreeMap::new();
         for resource in self.with_status(status) {
-            kinds.entry(resource.kind.as_str()).or_default().push(resource);
+            kinds
+                .entry(resource.kind.as_str())
+                .or_default()
+                .push(resource);
         }
         if kinds.is_empty() {
             return;
@@ -734,8 +836,10 @@ impl PlanReport {
                 first.owner,
                 first.detail
             );
-            let templates: std::collections::BTreeSet<&String> =
-                resources.iter().flat_map(|resource| &resource.template).collect();
+            let templates: std::collections::BTreeSet<&String> = resources
+                .iter()
+                .flat_map(|resource| &resource.template)
+                .collect();
             for template in templates {
                 let _ = writeln!(md, "  - `{template}`");
             }
@@ -762,17 +866,26 @@ impl PlanReport {
         );
         let _ = writeln!(md, "| Kind | Parameter | Managed resources | The package sets | The scan read elsewhere |\n|---|---|---:|---|---|");
         for ((kind, path), found) in fields {
-            let mut values: Vec<String> = found.iter().map(|(_, parameter)| code(&parameter.rendered)).collect();
+            let mut values: Vec<String> = found
+                .iter()
+                .map(|(_, parameter)| code(&parameter.rendered))
+                .collect();
             values.sort();
             values.dedup();
             let more = match values.len().saturating_sub(3) {
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
-            let held = found.iter().filter(|(_, parameter)| parameter.held.is_some()).count();
-            let other = found
+            let held = found
                 .iter()
-                .find(|(_, parameter)| parameter.held.as_ref().is_some_and(|held| *held != parameter.rendered));
+                .filter(|(_, parameter)| parameter.held.is_some())
+                .count();
+            let other = found.iter().find(|(_, parameter)| {
+                parameter
+                    .held
+                    .as_ref()
+                    .is_some_and(|held| *held != parameter.rendered)
+            });
             let read = match (held, other) {
                 (0, _) => "nothing".to_string(),
                 (held, None) => format!("the same, for {held}"),
@@ -787,7 +900,12 @@ impl PlanReport {
                 md,
                 "| `{kind}` | `{path}` | {} | {}{more} | {read} |",
                 found.len(),
-                values.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                values
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     }
@@ -806,8 +924,18 @@ impl PlanReport {
             PROVIDER_TAGS.map(|tag| format!("`{tag}`")).join(", ")
         );
         // Several managed resources may import one live resource.
-        let mut live: Vec<&Resource> = carrying.iter().filter_map(|resource| resource.live.as_ref()).collect();
-        live.sort_by_key(|resource| (&resource.kind, &resource.account, &resource.region, &resource.id));
+        let mut live: Vec<&Resource> = carrying
+            .iter()
+            .filter_map(|resource| resource.live.as_ref())
+            .collect();
+        live.sort_by_key(|resource| {
+            (
+                &resource.kind,
+                &resource.account,
+                &resource.region,
+                &resource.id,
+            )
+        });
         live.dedup_by(|a, b| same_resource(a, b));
         match carrying.first() {
             None => {
@@ -859,11 +987,23 @@ impl PlanReport {
         if headline.modeled > 0 {
             let _ = writeln!(md, "\n| Live resources | |\n|---|---:|");
             for (what, count) in [
-                ("Of kinds Hops models (adopted + did not fit)", headline.modeled),
+                (
+                    "Of kinds Hops models (adopted + did not fit)",
+                    headline.modeled,
+                ),
                 ("Adopted: the scan wrote an import", headline.adopted),
-                ("Proven: its rendered import plans no change", headline.exact),
-                ("Adopted, but its rendered import is not exact", headline.not_exact),
-                ("Adopted, but nothing rendered is known to import it", headline.not_imported),
+                (
+                    "Proven: its rendered import plans no change",
+                    headline.exact,
+                ),
+                (
+                    "Adopted, but its rendered import is not exact",
+                    headline.not_exact,
+                ),
+                (
+                    "Adopted, but nothing rendered is known to import it",
+                    headline.not_imported,
+                ),
             ] {
                 let _ = writeln!(md, "| {what} | {count} |");
             }
@@ -895,7 +1035,6 @@ impl PlanReport {
     }
 
     fn findings(&self, md: &mut String) {
-
         let _ = writeln!(
             md,
             "\n| Generated XR | File | Managed resources | Nothing would change | Problems |\n|---|---|---|---|---|"
@@ -956,7 +1095,10 @@ impl PlanReport {
         let mut blocked: BTreeMap<(&str, &str), Vec<&ResourcePlan>> = BTreeMap::new();
         for resource in self.xrs.iter().flat_map(|xr| &xr.resources) {
             if let Some(live) = &resource.blocks {
-                blocked.entry((live.kind.as_str(), live.id.as_str())).or_default().push(resource);
+                blocked
+                    .entry((live.kind.as_str(), live.id.as_str()))
+                    .or_default()
+                    .push(resource);
             }
         }
         if !blocked.is_empty() {
@@ -965,7 +1107,11 @@ impl PlanReport {
                 "\nLive resources that are not counted as proven while a managed resource that is part of them cannot be found:\n"
             );
             for ((kind, id), resources) in blocked {
-                let names: Vec<String> = resources.iter().take(3).map(|resource| format!("`{}`", resource.name)).collect();
+                let names: Vec<String> = resources
+                    .iter()
+                    .take(3)
+                    .map(|resource| format!("`{}`", resource.name))
+                    .collect();
                 let more = match resources.len().saturating_sub(names.len()) {
                     0 => String::new(),
                     more => format!(" and {more} more"),
@@ -983,7 +1129,8 @@ impl PlanReport {
         // One row per kind and field: an organization with two hundred
         // accounts has the same few differences two hundred times. The JSON
         // report lists every resource.
-        let mut fields: BTreeMap<(&str, &str, &str), (usize, &ResourcePlan, &Difference)> = BTreeMap::new();
+        let mut fields: BTreeMap<(&str, &str, &str), (usize, &ResourcePlan, &Difference)> =
+            BTreeMap::new();
         for resource in self.xrs.iter().flat_map(|xr| &xr.resources) {
             for difference in &resource.differences {
                 let live = match difference.why {
@@ -1008,7 +1155,10 @@ impl PlanReport {
                 "| Kind | Field | Managed resources | For example | Rendered | Live |\n|---|---|---|---|---|---|"
             );
             for ((kind, path, live), (count, resource, difference)) in fields {
-                let live = difference.live.as_ref().map_or_else(|| live.to_string(), code);
+                let live = difference
+                    .live
+                    .as_ref()
+                    .map_or_else(|| live.to_string(), code);
                 let rendered = match (&difference.rendered, &difference.note) {
                     (Value::Null, Some(note)) => note.replace('|', "\\|"),
                     (Value::Null, None) => "not set".to_string(),
@@ -1050,12 +1200,21 @@ impl PlanReport {
                 "\n### Outside AWS\n\nThese write to a cluster. The plan check assumes they apply as rendered and does not judge them.\n"
             );
             for ((kind, detail), names) in outside {
-                let shown: Vec<String> = names.iter().take(3).map(|name| format!("`{name}`")).collect();
+                let shown: Vec<String> = names
+                    .iter()
+                    .take(3)
+                    .map(|name| format!("`{name}`"))
+                    .collect();
                 let more = match names.len().saturating_sub(shown.len()) {
                     0 => String::new(),
                     more => format!(" and {more} more"),
                 };
-                let _ = writeln!(md, "- {} `{kind}` ({}{more}): {detail}", names.len(), shown.join(", "));
+                let _ = writeln!(
+                    md,
+                    "- {} `{kind}` ({}{more}): {detail}",
+                    names.len(),
+                    shown.join(", ")
+                );
                 let templates: std::collections::BTreeSet<&String> = self
                     .with_status(Status::OutsideAws)
                     .filter(|resource| resource.kind == kind && resource.detail == detail)
@@ -1076,7 +1235,11 @@ impl PlanReport {
             let mut groups: BTreeMap<(&str, &str, &str), Vec<&NotImported>> = BTreeMap::new();
             for missing in &self.adopted_but_not_imported {
                 groups
-                    .entry((missing.live.kind.as_str(), missing.xr.as_str(), missing.reason.as_str()))
+                    .entry((
+                        missing.live.kind.as_str(),
+                        missing.xr.as_str(),
+                        missing.reason.as_str(),
+                    ))
                     .or_default()
                     .push(missing);
             }
@@ -1100,7 +1263,11 @@ impl PlanReport {
             let mut groups: BTreeMap<(&str, &str, &str), Vec<&Unledgered>> = BTreeMap::new();
             for unledgered in &self.imported_but_not_adopted {
                 groups
-                    .entry((unledgered.live.kind.as_str(), unledgered.xr.as_str(), unledgered.ledger.as_str()))
+                    .entry((
+                        unledgered.live.kind.as_str(),
+                        unledgered.xr.as_str(),
+                        unledgered.ledger.as_str(),
+                    ))
                     .or_default()
                     .push(unledgered);
             }
@@ -1112,7 +1279,11 @@ impl PlanReport {
                     "| {kind} | `{xr}` | {} | {}, by `{}` | {ledger} |",
                     unledgered.len(),
                     live_name(&first.live).replace('|', "\\|"),
-                    first.managed_resource.rsplit(" > ").next().unwrap_or_default()
+                    first
+                        .managed_resource
+                        .rsplit(" > ")
+                        .next()
+                        .unwrap_or_default()
                 );
             }
         }

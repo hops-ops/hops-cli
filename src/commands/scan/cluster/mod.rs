@@ -221,13 +221,22 @@ impl ScanOutput {
     pub fn load(root: &Path) -> Result<Self, String> {
         let read = |name: &str| -> Result<Value, String> {
             let path = root.join("report").join(name);
-            let text = fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read {}: {error}; --output must be a directory `hops scan` wrote", path.display()))?;
-            serde_json::from_str(&text).map_err(|error| format!("cannot parse {}: {error}", path.display()))
+            let text = fs::read_to_string(&path).map_err(|error| {
+                format!(
+                    "cannot read {}: {error}; --output must be a directory `hops scan` wrote",
+                    path.display()
+                )
+            })?;
+            serde_json::from_str(&text)
+                .map_err(|error| format!("cannot parse {}: {error}", path.display()))
         };
         let report = read("report.json")?;
-        let inventory = serde_json::from_value(read("inventory.json")?)
-            .map_err(|error| format!("{}/report/inventory.json is not a scan's inventory: {error}", root.display()))?;
+        let inventory = serde_json::from_value(read("inventory.json")?).map_err(|error| {
+            format!(
+                "{}/report/inventory.json is not a scan's inventory: {error}",
+                root.display()
+            )
+        })?;
         let files = report["files"]
             .as_array()
             .ok_or_else(|| format!("{}/report/report.json lists no files", root.display()))?;
@@ -235,17 +244,32 @@ impl ScanOutput {
         for file in files {
             let file = file.as_str().unwrap_or_default();
             // Only what is under the output directory is read.
-            let inside = !file.is_empty() && Path::new(file).components().all(|part| matches!(part, Component::Normal(_)));
+            let inside = !file.is_empty()
+                && Path::new(file)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)));
             if !inside {
-                return Err(format!("{}/report/report.json lists `{file}`, which is not a path under it", root.display()));
+                return Err(format!(
+                    "{}/report/report.json lists `{file}`, which is not a path under it",
+                    root.display()
+                ));
             }
             manifests.push((file.to_string(), read_yaml(&root.join(file))?));
         }
-        Ok(Self { manifests, inventory, report })
+        Ok(Self {
+            manifests,
+            inventory,
+            report,
+        })
     }
 
     fn accounts(&self) -> Vec<String> {
-        Scope { caller: &self.inventory.caller, organization: &self.inventory.organization, ipam: None }.accounts()
+        Scope {
+            caller: &self.inventory.caller,
+            organization: &self.inventory.organization,
+            ipam: None,
+        }
+        .accounts()
     }
 }
 
@@ -286,19 +310,28 @@ fn cluster_step(target: &Target, output: &Path, settle_minutes: u64) -> Result<(
         );
         std::thread::sleep(SETTLE_INTERVAL);
         let next = read()?;
-        let same = next.outcomes == report.outcomes && next.resources.len() == report.resources.len();
+        let same =
+            next.outcomes == report.outcomes && next.resources.len() == report.resources.len();
         unchanged = if same { unchanged + 1 } else { 0 };
         report = next;
     }
 
     let dir = output.join("report");
     write(&dir.join("cluster.md"), &report.markdown())?;
-    write(&dir.join("cluster.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
+    write(
+        &dir.join("cluster.json"),
+        &(serde_json::to_string_pretty(&report)? + "\n"),
+    )?;
     log::info!("Cluster check: {}", report.headline.sentence());
     log::info!("Wrote {}", dir.join("cluster.md").display());
     let not_observe_only: Vec<String> = report
         .not_observe_only()
-        .map(|finding| format!("{} {} under {} ({})", finding.kind, finding.name, finding.owner, finding.detail))
+        .map(|finding| {
+            format!(
+                "{} {} under {} ({})",
+                finding.kind, finding.name, finding.owner, finding.detail
+            )
+        })
         .collect();
     if !not_observe_only.is_empty() {
         return Err(format!(
@@ -312,23 +345,46 @@ fn cluster_step(target: &Target, output: &Path, settle_minutes: u64) -> Result<(
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
     let scan = ScanOutput::load(&args.output)?;
     let caller = &scan.inventory.caller;
-    let partition = caller.arn.split(':').nth(1).filter(|partition| !partition.is_empty()).unwrap_or("aws");
+    let partition = caller
+        .arn
+        .split(':')
+        .nth(1)
+        .filter(|partition| !partition.is_empty())
+        .unwrap_or("aws");
     // The global region, every region a scanned resource is in, and the ones given.
     let mut regions = BTreeSet::from([mutations::global_region(partition).to_string()]);
     regions.extend(args.regions.iter().cloned());
-    regions.extend(check::ledger(&scan.report).into_iter().filter_map(|entry| entry.resource.region));
+    regions.extend(
+        check::ledger(&scan.report)
+            .into_iter()
+            .filter_map(|entry| entry.resource.region),
+    );
     let mut identities = mutations::Identities::of_scan(&caller.arn);
-    identities.principals.extend(args.principals.iter().cloned());
-    identities.access_keys.extend(args.access_keys.iter().map(|id| mutations::AccessKey { id: id.clone(), given: "with --access-key".to_string() }));
+    identities
+        .principals
+        .extend(args.principals.iter().cloned());
+    identities
+        .access_keys
+        .extend(args.access_keys.iter().map(|id| mutations::AccessKey {
+            id: id.clone(),
+            given: "with --access-key".to_string(),
+        }));
     // What `start` gave the providers. One made after the window cannot
     // have written in it.
-    let end = mutations::parse_time(&args.end).ok_or_else(|| format!("--end {}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ", args.end))?;
+    let end = mutations::parse_time(&args.end).ok_or_else(|| {
+        format!(
+            "--end {}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ",
+            args.end
+        )
+    })?;
     let starts = mutations::starts(&args.output.join("report").join(mutations::STARTS_FILE))?;
     let credentials = mutations::given(&starts, end, &mut identities);
     let query = mutations::Query {
@@ -351,7 +407,9 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let aws: Box<dyn AwsReader> = match &args.replay {
-        Some(root) if !root.is_dir() => return Err(format!("--replay {} is not a directory", root.display()).into()),
+        Some(root) if !root.is_dir() => {
+            return Err(format!("--replay {} is not a directory", root.display()).into())
+        }
         Some(root) => Box::new(ReplayAws::new(root.clone())),
         None => {
             let mut account_profiles = HashMap::new();
@@ -359,7 +417,9 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
                 let (account, profile) = pair
                     .split_once('=')
                     .filter(|(account, profile)| !account.is_empty() && !profile.is_empty())
-                    .ok_or_else(|| format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`"))?;
+                    .ok_or_else(|| {
+                        format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`")
+                    })?;
                 account_profiles.insert(account.to_string(), profile.to_string());
             }
             Box::new(LiveAws::new(LiveAwsConfig {
@@ -378,7 +438,10 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
     let report = mutations::lookup(aws.as_ref(), &query, now())?;
     let dir = args.output.join("report");
     write(&dir.join("mutations.md"), &report.markdown())?;
-    write(&dir.join("mutations.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
+    write(
+        &dir.join("mutations.json"),
+        &(serde_json::to_string_pretty(&report)? + "\n"),
+    )?;
     log::info!("Mutation check: {}", report.sentence());
     log::info!("Wrote {}", dir.join("mutations.md").display());
     if !report.proven() {
@@ -397,7 +460,12 @@ fn mutations_step(args: &MutationArgs) -> Result<(), Box<dyn Error>> {
 
 pub fn run(args: &CheckArgs) -> Result<(), Box<dyn Error>> {
     match &args.step {
-        Step::Install { target, output, packages_dir, packages } => {
+        Step::Install {
+            target,
+            output,
+            packages_dir,
+            packages,
+        } => {
             if packages_dir.is_none() && packages.is_empty() {
                 return Err("install needs the Hops packages: pass --packages-dir <dir> (one checkout per package), --package <dir> (repeatable), or both".into());
             }
@@ -413,24 +481,56 @@ pub fn run(args: &CheckArgs) -> Result<(), Box<dyn Error>> {
             write(&output.join("report").join("apply.md"), &report.markdown())?;
             let refused: Vec<String> = report
                 .refused()
-                .map(|file| format!("{}: {}", file.file, file.refused.as_deref().unwrap_or_default()))
+                .map(|file| {
+                    format!(
+                        "{}: {}",
+                        file.file,
+                        file.refused.as_deref().unwrap_or_default()
+                    )
+                })
                 .collect();
             if !refused.is_empty() {
-                return Err(format!("{} of {} manifests were not applied:\n  {}", refused.len(), report.files.len(), refused.join("\n  ")).into());
+                return Err(format!(
+                    "{} of {} manifests were not applied:\n  {}",
+                    refused.len(),
+                    report.files.len(),
+                    refused.join("\n  ")
+                )
+                .into());
             }
-            log::info!("Applied {} manifests to {}", report.files.len(), cluster.context());
+            log::info!(
+                "Applied {} manifests to {}",
+                report.files.len(),
+                cluster.context()
+            );
         }
-        Step::Start { target, output, credentials, member_role } => {
+        Step::Start {
+            target,
+            output,
+            credentials,
+            member_role,
+        } => {
             let scan = ScanOutput::load(output)?;
             let cluster = Kubectl::new(&target.kubeconfig, &target.context)?;
             let starts = output.join("report").join(mutations::STARTS_FILE);
-            install::start(&cluster, &scan, credentials, member_role.as_deref(), &starts, now())?;
+            install::start(
+                &cluster,
+                &scan,
+                credentials,
+                member_role.as_deref(),
+                &starts,
+                now(),
+            )?;
         }
         Step::Stop { target } => {
             let cluster = Kubectl::new(&target.kubeconfig, &target.context)?;
             install::stop(&cluster)?;
         }
-        Step::Cluster { target, output, settle_minutes } => cluster_step(target, output, *settle_minutes)?,
+        Step::Cluster {
+            target,
+            output,
+            settle_minutes,
+        } => cluster_step(target, output, *settle_minutes)?,
         Step::Mutations(args) => mutations_step(args)?,
     }
     Ok(())
@@ -454,7 +554,10 @@ mod tests {
         }
         assert_eq!(scan.report, report::json(&result));
         assert_eq!(scan.inventory.caller.arn, result.inventory.caller.arn);
-        assert_eq!(serde_json::to_value(&scan.inventory).unwrap(), serde_json::to_value(&result.inventory).unwrap());
+        assert_eq!(
+            serde_json::to_value(&scan.inventory).unwrap(),
+            serde_json::to_value(&result.inventory).unwrap()
+        );
         // Every account of the demo organization is asked about.
         assert!(scan.accounts().contains(&"222222222222".to_string()));
         assert!(scan.accounts().len() > 2);
@@ -475,6 +578,9 @@ mod tests {
             assert!(error.contains("which is not a path under it"), "{error}");
         }
         fs::remove_dir_all(&root).unwrap();
-        assert!(ScanOutput::load(&root).err().unwrap().contains("--output must be a directory `hops scan` wrote"));
+        assert!(ScanOutput::load(&root)
+            .err()
+            .unwrap()
+            .contains("--output must be a directory `hops scan` wrote"));
     }
 }

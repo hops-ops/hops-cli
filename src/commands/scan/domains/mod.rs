@@ -12,10 +12,8 @@ pub mod security;
 
 use serde::{Deserialize, Serialize};
 
-const CORE_OPERATIONS: &[(&str, &str)] = &[
-    ("sts", "get-caller-identity"),
-    ("ec2", "describe-regions"),
-];
+const CORE_OPERATIONS: &[(&str, &str)] =
+    &[("sts", "get-caller-identity"), ("ec2", "describe-regions")];
 
 /// Every AWS operation a scan is able to make. Anything else is refused.
 pub fn operations() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -83,7 +81,10 @@ pub struct Inventory {
 /// What a scan covers today, by domain: (what it is, whether it is scanned).
 pub fn coverage() -> [(&'static str, bool); 7] {
     [
-        ("Organization, organizational units, accounts", organization::SCANNED),
+        (
+            "Organization, organizational units, accounts",
+            organization::SCANNED,
+        ),
         ("IAM Identity Center", identity_center::SCANNED),
         ("IPAM", ipam::SCANNED),
         ("Networks (VPCs, subnets, routing, NAT)", network::SCANNED),

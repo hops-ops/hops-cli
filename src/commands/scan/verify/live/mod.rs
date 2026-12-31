@@ -391,7 +391,9 @@ pub fn account_of(inventory: &Inventory, rendered: &Value) -> Option<String> {
     let name = config["name"].as_str()?;
     let (foundation, own) = foundation_accounts(inventory);
     // The Foundation creates no ClusterProviderConfig, so one is not a member's.
-    let namespaced = config["kind"].as_str().is_none_or(|kind| kind == "ProviderConfig");
+    let namespaced = config["kind"]
+        .as_str()
+        .is_none_or(|kind| kind == "ProviderConfig");
     namespaced
         .then(|| member_named(inventory, &foundation, name))
         .flatten()
@@ -411,7 +413,9 @@ pub fn ambiguous_provider_config(inventory: &Inventory, own: &str) -> Option<Str
 mod tests {
     use super::*;
     use crate::commands::scan::core::Disposition;
-    use crate::commands::scan::verify::compare::{differences, differences_observed, Difference, Why, UNSTATED};
+    use crate::commands::scan::verify::compare::{
+        differences, differences_observed, Difference, Why, UNSTATED,
+    };
     use crate::commands::scan::verify::testing::demo;
     use std::collections::BTreeSet;
 
@@ -432,8 +436,14 @@ mod tests {
     fn a_provider_config_reaches_the_member_it_is_named_after_or_the_foundations_account() {
         let result = demo();
         let inventory = &result.inventory;
-        let resource = |config: Value| serde_json::json!({ "spec": { "providerConfigRef": config } });
-        let named = |name: &str| account_of(inventory, &resource(serde_json::json!({ "name": name, "kind": "ProviderConfig" })));
+        let resource =
+            |config: Value| serde_json::json!({ "spec": { "providerConfigRef": config } });
+        let named = |name: &str| {
+            account_of(
+                inventory,
+                &resource(serde_json::json!({ "name": name, "kind": "ProviderConfig" })),
+            )
+        };
 
         assert_eq!(named("shared-services").as_deref(), Some("555555555555"));
         assert_eq!(named("network").as_deref(), Some("444444444444"));
@@ -442,34 +452,55 @@ mod tests {
         // An account outside the Foundation has no provider config: its name is just another name.
         assert_eq!(named("partner-lab").as_deref(), Some("111111111111"));
         // Without a kind it is a ProviderConfig; a ClusterProviderConfig is nobody's member config.
-        let account = account_of(inventory, &resource(serde_json::json!({ "name": "network" })));
+        let account = account_of(
+            inventory,
+            &resource(serde_json::json!({ "name": "network" })),
+        );
         assert_eq!(account.as_deref(), Some("444444444444"));
         let cluster = serde_json::json!({ "name": "network", "kind": "ClusterProviderConfig" });
-        assert_eq!(account_of(inventory, &resource(cluster)).as_deref(), Some("111111111111"));
+        assert_eq!(
+            account_of(inventory, &resource(cluster)).as_deref(),
+            Some("111111111111")
+        );
         // No provider config, no account.
-        assert_eq!(account_of(inventory, &serde_json::json!({ "spec": {} })), None);
+        assert_eq!(
+            account_of(inventory, &serde_json::json!({ "spec": {} })),
+            None
+        );
         assert_eq!(account_of(inventory, &Value::Null), None);
 
         // The names are the ones the scan wrote into the Foundation.
-        let accounts = result.manifests[0].document["spec"]["accounts"].as_array().unwrap();
+        let accounts = result.manifests[0].document["spec"]["accounts"]
+            .as_array()
+            .unwrap();
         assert!(!accounts.is_empty());
         for account in accounts {
-            let (name, id) = (account["name"].as_str().unwrap(), account["externalName"].as_str().unwrap());
+            let (name, id) = (
+                account["name"].as_str().unwrap(),
+                account["externalName"].as_str().unwrap(),
+            );
             assert_eq!(named(name).as_deref(), Some(id), "{name}");
         }
 
-        assert_eq!(ambiguous_provider_config(inventory, "network").as_deref(), Some("444444444444"));
+        assert_eq!(
+            ambiguous_provider_config(inventory, "network").as_deref(),
+            Some("444444444444")
+        );
         assert_eq!(ambiguous_provider_config(inventory, "default"), None);
     }
 
     #[test]
     fn with_no_organization_every_provider_config_reaches_the_callers_account() {
         let mut inventory = Inventory::default();
-        let resource = serde_json::json!({ "spec": { "providerConfigRef": { "name": "default" } } });
+        let resource =
+            serde_json::json!({ "spec": { "providerConfigRef": { "name": "default" } } });
         // The caller is not known: nothing to go by.
         assert_eq!(account_of(&inventory, &resource), None);
         inventory.caller.account = "100000000001".to_string();
-        assert_eq!(account_of(&inventory, &resource).as_deref(), Some("100000000001"));
+        assert_eq!(
+            account_of(&inventory, &resource).as_deref(),
+            Some("100000000001")
+        );
         assert_eq!(ambiguous_provider_config(&inventory, "default"), None);
     }
 
@@ -477,11 +508,21 @@ mod tests {
     fn every_rule_in_sets_is_one_the_comparison_knows() {
         for known in kinds() {
             for entry in known.sets {
-                assert!(!crate::commands::scan::verify::compare::is_unknown_rule(entry), "{}.{}: `{entry}`", known.kind, known.group);
+                assert!(
+                    !crate::commands::scan::verify::compare::is_unknown_rule(entry),
+                    "{}.{}: `{entry}`",
+                    known.kind,
+                    known.group
+                );
                 // After `=` a silence rule has values, which may hold anything.
                 let path = entry.split('=').next().unwrap_or_default();
                 let path = path.rsplit(':').next().unwrap_or_default();
-                assert!(!path.is_empty() && !path.contains('['), "{}.{}: `{entry}`", known.kind, known.group);
+                assert!(
+                    !path.is_empty() && !path.contains('['),
+                    "{}.{}: `{entry}`",
+                    known.kind,
+                    known.group
+                );
             }
         }
     }
@@ -512,7 +553,11 @@ mod tests {
     fn every_silence_rule_works_among_its_kinds_others() {
         let mut rules = 0;
         for known in kinds() {
-            for entry in known.sets.iter().filter_map(|entry| entry.strip_prefix(UNSTATED)) {
+            for entry in known
+                .sets
+                .iter()
+                .filter_map(|entry| entry.strip_prefix(UNSTATED))
+            {
                 rules += 1;
                 let (path, planned) = entry.split_once('=').unwrap_or((entry, ""));
                 let planned = planned.split('|').next().unwrap_or_default();
@@ -521,7 +566,11 @@ mod tests {
                 let set = block.filter(|block| known.sets.contains(block));
                 let shown = format!("spec.forProvider.{}", set.unwrap_or(path));
                 let at = |rendered: &Value, live: Value| -> Vec<Why> {
-                    let live = Live { resource: Resource::new("", ""), at_provider: at_path(path, live, known.sets), unread: &[] };
+                    let live = Live {
+                        resource: Resource::new("", ""),
+                        at_provider: at_path(path, live, known.sets),
+                        unread: &[],
+                    };
                     differences(rendered, &live, known.sets)
                         .into_iter()
                         .filter(|difference| difference.path == shown)
@@ -534,14 +583,27 @@ mod tests {
                     (None, _) => serde_json::json!({}),
                 };
                 let case = format!("{}.{}: {entry}", known.kind, known.group);
-                let changed = if set.is_some() { Why::Differs } else { Why::Unstated };
-                assert_eq!(at(&silent, serde_json::json!("another")), [changed], "{case}");
-                let planned = serde_json::from_str(planned).unwrap_or_else(|_| Value::String(planned.to_string()));
+                let changed = if set.is_some() {
+                    Why::Differs
+                } else {
+                    Why::Unstated
+                };
+                assert_eq!(
+                    at(&silent, serde_json::json!("another")),
+                    [changed],
+                    "{case}"
+                );
+                let planned = serde_json::from_str(planned)
+                    .unwrap_or_else(|_| Value::String(planned.to_string()));
                 assert_eq!(at(&silent, planned), [], "{case}");
                 let stated = at_path(path, serde_json::json!("another"), known.sets);
                 assert_eq!(at(&stated, serde_json::json!("another")), [], "{case}");
                 if !known.sets.contains(&format!("write-only:{path}").as_str()) {
-                    assert_eq!(at(&stated, serde_json::json!("other")), [Why::Differs], "{case}");
+                    assert_eq!(
+                        at(&stated, serde_json::json!("other")),
+                        [Why::Differs],
+                        "{case}"
+                    );
                 }
             }
         }
@@ -597,25 +659,53 @@ mod tests {
             let group = known.group.split('.').next().unwrap_or_default();
             let mut looked_at = false;
             let mut answered: BTreeSet<String> = BTreeSet::new();
-            for entry in result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger) {
+            for entry in result
+                .ledger
+                .entries
+                .iter()
+                .filter(|entry| entry.resource.kind == known.ledger)
+            {
                 let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
                 // The external name: the id, or of an ARN one of its parts,
                 // or `<cluster>:<name>` of an add-on, or the URL of a queue.
                 let id = entry.resource.id.as_str();
                 let mut names: Vec<String> = id.split('/').map(str::to_string).collect();
-                names.push(names.get(1..3).map(|parts| parts.join(":")).unwrap_or_default());
+                names.push(
+                    names
+                        .get(1..3)
+                        .map(|parts| parts.join(":"))
+                        .unwrap_or_default(),
+                );
                 names.push(id.to_string());
-                if let ["arn", "aws", "sqs", region, account, queue] = id.split(':').collect::<Vec<_>>()[..] {
-                    names.push(format!("https://sqs.{region}.amazonaws.com/{account}/{queue}"));
+                if let ["arn", "aws", "sqs", region, account, queue] =
+                    id.split(':').collect::<Vec<_>>()[..]
+                {
+                    names.push(format!(
+                        "https://sqs.{region}.amazonaws.com/{account}/{queue}"
+                    ));
                 }
-                let Some(live) = names.iter().find_map(|name| (known.live)(&result.inventory, name, &rendered)) else {
+                let Some(live) = names
+                    .iter()
+                    .find_map(|name| (known.live)(&result.inventory, name, &rendered))
+                else {
                     continue;
                 };
                 looked_at = true;
                 answered.extend(live.unread.iter().map(|field| (*field).to_string()));
-                answered.extend(live.at_provider.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).map(|(key, _)| key.clone()));
+                answered.extend(
+                    live.at_provider
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, value)| !value.is_null())
+                        .map(|(key, _)| key.clone()),
+                );
             }
-            for entry in known.sets.iter().filter_map(|entry| entry.strip_prefix(UNSTATED)) {
+            for entry in known
+                .sets
+                .iter()
+                .filter_map(|entry| entry.strip_prefix(UNSTATED))
+            {
                 let path = entry.split('=').next().unwrap_or_default();
                 let top = path.split('.').next().unwrap_or_default();
                 if !looked_at {
@@ -648,9 +738,17 @@ mod tests {
     #[test]
     fn a_provider_that_observes_what_the_scan_read_agrees_about_silence() {
         fn as_reported(value: &Value) -> Value {
-            let kept = |value: &Value| !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()) && value.as_object().is_none_or(|fields| !fields.is_empty());
+            let kept = |value: &Value| {
+                !value.is_null()
+                    && value.as_array().is_none_or(|items| !items.is_empty())
+                    && value.as_object().is_none_or(|fields| !fields.is_empty())
+            };
             match value {
-                Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), as_reported(value))).filter(|(_, value)| kept(value)).collect(),
+                Value::Object(fields) => fields
+                    .iter()
+                    .map(|(key, value)| (key.clone(), as_reported(value)))
+                    .filter(|(_, value)| kept(value))
+                    .collect(),
                 Value::Array(items) => items.iter().map(as_reported).collect(),
                 other => other.clone(),
             }
@@ -659,18 +757,41 @@ mod tests {
         let silent = serde_json::json!({ "nothing": null });
         let mut tried = BTreeSet::new();
         for known in kinds() {
-            for entry in result.ledger.entries.iter().filter(|entry| entry.resource.kind == known.ledger) {
+            for entry in result
+                .ledger
+                .entries
+                .iter()
+                .filter(|entry| entry.resource.kind == known.ledger)
+            {
                 let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
                 let id = entry.resource.id.as_str();
                 let last = id.rsplit(['/', ':']).next().unwrap_or_default();
-                let Some(scanned) = [id, last].into_iter().find_map(|name| (known.live)(&result.inventory, name, &rendered)) else {
+                let Some(scanned) = [id, last]
+                    .into_iter()
+                    .find_map(|name| (known.live)(&result.inventory, name, &rendered))
+                else {
                     continue;
                 };
                 tried.insert((known.group, known.kind));
-                let observed = Live { at_provider: as_reported(&scanned.at_provider), unread: &[], ..scanned.clone() };
-                let said = |found: Vec<Difference>| found.into_iter().map(|difference| (difference.path, difference.why)).collect::<Vec<_>>();
+                let observed = Live {
+                    at_provider: as_reported(&scanned.at_provider),
+                    unread: &[],
+                    ..scanned.clone()
+                };
+                let said = |found: Vec<Difference>| {
+                    found
+                        .into_iter()
+                        .map(|difference| (difference.path, difference.why))
+                        .collect::<Vec<_>>()
+                };
                 let offline = said(differences(&silent, &scanned, known.sets));
-                let cluster = differences_observed("spec.forProvider", &silent, &observed, Some(&scanned), known.sets);
+                let cluster = differences_observed(
+                    "spec.forProvider",
+                    &silent,
+                    &observed,
+                    Some(&scanned),
+                    known.sets,
+                );
                 assert_eq!(cluster.disputed, [], "{} {id}", known.kind);
                 assert_eq!(said(cluster.differences), offline, "{} {id}", known.kind);
             }
@@ -682,7 +803,12 @@ mod tests {
     fn no_kind_is_registered_twice() {
         let mut seen = BTreeSet::new();
         for known in kinds() {
-            assert!(seen.insert((known.group, known.kind)), "{}.{} twice", known.kind, known.group);
+            assert!(
+                seen.insert((known.group, known.kind)),
+                "{}.{} twice",
+                known.kind,
+                known.group
+            );
         }
     }
 
@@ -701,14 +827,20 @@ mod tests {
                     continue;
                 }
                 let rendered = serde_json::json!({ "spec": { "forProvider": { "region": entry.resource.region } } });
-                let Some(live) = (known.live)(&result.inventory, &entry.resource.id, &rendered) else {
+                let Some(live) = (known.live)(&result.inventory, &entry.resource.id, &rendered)
+                else {
                     continue;
                 };
                 assert_eq!(live.resource.kind, known.ledger, "{}", known.kind);
                 assert_eq!(live.resource.id, entry.resource.id, "{}", known.kind);
                 assert!(live.at_provider.is_object(), "{} atProvider", known.kind);
                 if matches!(entry.disposition, Disposition::Adopted { .. }) {
-                    assert_eq!(live.at_provider["id"].is_null(), false, "{} atProvider.id", known.kind);
+                    assert_eq!(
+                        live.at_provider["id"].is_null(),
+                        false,
+                        "{} atProvider.id",
+                        known.kind
+                    );
                 }
             }
         }

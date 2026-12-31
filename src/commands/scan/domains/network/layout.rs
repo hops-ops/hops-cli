@@ -244,7 +244,10 @@
 //! and 9: it would make one), and a subnet with more than one IPv6 range.
 
 use super::pools::{Holder, Pools, Source};
-use super::{stated_settings, Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet, TransitGatewayAttachment, Vpc};
+use super::{
+    stated_settings, Endpoint, FlowLog, Gateway, NatGateway, RegionScan, Route, RouteTable, Subnet,
+    TransitGatewayAttachment, Vpc,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
@@ -263,7 +266,9 @@ pub const SPARE_TABLES: usize = 200;
 /// How the ids of the route targets a Network has a field for start (rule 15,
 /// `81-routes.yaml.gotmpl`). A Cloud WAN core network and an ODB network are
 /// named by ARN.
-const ROUTE_TARGETS: &[&str] = &["tgw-", "pcx-", "vpce-", "eni-", "nat-", "igw-", "vgw-", "eigw-", "lgw-", "cagw-"];
+const ROUTE_TARGETS: &[&str] = &[
+    "tgw-", "pcx-", "vpce-", "eni-", "nat-", "igw-", "vgw-", "eigw-", "lgw-", "cagw-",
+];
 
 /// A VPC with the pieces that belong to it.
 pub struct Bundle<'a> {
@@ -294,19 +299,38 @@ impl<'a> Bundle<'a> {
             .filter(|attachment| attachment.vpc_id == vpc.id)
             .collect();
         attachments.sort_by_key(|attachment| &attachment.id);
-        let mut flow_logs: Vec<&FlowLog> =
-            scan.flow_logs.iter().filter(|flow_log| flow_log.resource_id == vpc.id).collect();
+        let mut flow_logs: Vec<&FlowLog> = scan
+            .flow_logs
+            .iter()
+            .filter(|flow_log| flow_log.resource_id == vpc.id)
+            .collect();
         flow_logs.sort_by_key(|flow_log| &flow_log.id);
-        let mut endpoints: Vec<&Endpoint> = scan.endpoints.iter().filter(|endpoint| endpoint.vpc_id == vpc.id).collect();
+        let mut endpoints: Vec<&Endpoint> = scan
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.vpc_id == vpc.id)
+            .collect();
         endpoints.sort_by_key(|endpoint| &endpoint.id);
         Self {
             account: &scan.account,
             vpc,
-            subnets: scan.subnets.iter().filter(|subnet| subnet.vpc_id == vpc.id).collect(),
-            route_tables: scan.route_tables.iter().filter(|table| table.vpc_id == vpc.id).collect(),
+            subnets: scan
+                .subnets
+                .iter()
+                .filter(|subnet| subnet.vpc_id == vpc.id)
+                .collect(),
+            route_tables: scan
+                .route_tables
+                .iter()
+                .filter(|table| table.vpc_id == vpc.id)
+                .collect(),
             igws: scan.internet_gateways.iter().filter(attached).collect(),
             eigws: scan.egress_only_gateways.iter().filter(attached).collect(),
-            nats: scan.nat_gateways.iter().filter(|nat| nat.vpc_id == vpc.id).collect(),
+            nats: scan
+                .nat_gateways
+                .iter()
+                .filter(|nat| nat.vpc_id == vpc.id)
+                .collect(),
             attachments,
             flow_logs,
             endpoints,
@@ -351,7 +375,11 @@ pub enum Ipv6 {
     Amazon,
     /// A range taken from an IPAM pool, `netmask` bits long. `public` when the
     /// pool is in the public scope (`ipam.ipv6Gua`, not `ipam.ipv6Ula`).
-    Pool { pool: String, netmask: u8, public: bool },
+    Pool {
+        pool: String,
+        netmask: u8,
+        public: bool,
+    },
 }
 
 impl Ipv6 {
@@ -420,13 +448,22 @@ impl<'a> Plan<'a> {
     pub fn slots(&self) -> Vec<(&'static str, &str, String, &Slot<'a>)> {
         let mut slots = Vec::new();
         for (tier, firsts) in [("public", &self.public), ("private", &self.private)] {
-            slots.extend(firsts.iter().map(|(zone, slot)| (tier, zone.as_str(), format!("{tier}-{zone}"), slot)));
+            slots.extend(
+                firsts
+                    .iter()
+                    .map(|(zone, slot)| (tier, zone.as_str(), format!("{tier}-{zone}"), slot)),
+            );
         }
         let mut count: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for (tier, zone, slot) in &self.more {
             let number = count.entry((*tier, zone.as_str())).or_insert(1);
             *number += 1;
-            slots.push((*tier, zone.as_str(), format!("{tier}-{zone}-{number}"), slot));
+            slots.push((
+                *tier,
+                zone.as_str(),
+                format!("{tier}-{zone}-{number}"),
+                slot,
+            ));
         }
         slots
     }
@@ -440,7 +477,14 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let first_public = tier == "public" && tables.is_empty();
-            tables.push((if first_public { "public".to_string() } else { key }, slot.table));
+            tables.push((
+                if first_public {
+                    "public".to_string()
+                } else {
+                    key
+                },
+                slot.table,
+            ));
         }
         tables
     }
@@ -449,9 +493,15 @@ impl<'a> Plan<'a> {
     pub fn tables(&self) -> Vec<(String, &'a RouteTable)> {
         let mut tables = self.used_tables();
         tables.extend(self.spare.iter().map(|table| {
-            let public = table.routes.iter().any(|route| route.target.starts_with("igw-"));
+            let public = table
+                .routes
+                .iter()
+                .any(|route| route.target.starts_with("igw-"));
             let id = table.id.trim_start_matches("rtb-");
-            (format!("{}-{id}", if public { "public" } else { "private" }), *table)
+            (
+                format!("{}-{id}", if public { "public" } else { "private" }),
+                *table,
+            )
         }));
         tables
     }
@@ -462,14 +512,21 @@ impl<'a> Plan<'a> {
     }
 
     pub fn table_key(&self, id: &str) -> Option<String> {
-        self.tables().into_iter().find(|(_, table)| table.id == id).map(|(key, _)| key)
+        self.tables()
+            .into_iter()
+            .find(|(_, table)| table.id == id)
+            .map(|(key, _)| key)
     }
 
     /// The `routeTable` a listed subnet has to state (L3): its table's key
     /// without the tier. `None` when it gets that table without saying so.
     pub fn stated_table(&self, tier: &str, zone: &str, slot: &Slot) -> Option<String> {
         let key = self.table_key(&slot.table.id)?;
-        let unstated = if tier == "public" { tier.to_string() } else { format!("{tier}-{zone}") };
+        let unstated = if tier == "public" {
+            tier.to_string()
+        } else {
+            format!("{tier}-{zone}")
+        };
         if key == unstated {
             return None;
         }
@@ -494,33 +551,55 @@ impl<'a> Plan<'a> {
                 }
             }
             Some(key) => {
-                if let Nat::Placed { single, by_zone, .. } = &self.nat {
+                if let Nat::Placed {
+                    single, by_zone, ..
+                } = &self.nat
+                {
                     // The key starts with the letter of the table's zone (L3).
-                    let zone = single.as_deref().or(key.split('-').next()).unwrap_or_default();
+                    let zone = single
+                        .as_deref()
+                        .or(key.split('-').next())
+                        .unwrap_or_default();
                     routes.extend(by_zone.get(zone).map(|nat| (ANY_IPV4, nat.id.as_str())));
                 }
                 routes.extend(self.eigw.map(|eigw| (ANY_IPV6, eigw.id.as_str())));
             }
         }
-        routes.retain(|(destination, _)| *destination != ANY_IPV4 || self.ipv4_tables.contains(table.id.as_str()));
+        routes.retain(|(destination, _)| {
+            *destination != ANY_IPV4 || self.ipv4_tables.contains(table.id.as_str())
+        });
         routes
     }
 
     /// Rule 15: what the network says of the routes of one of its tables.
-    pub fn routes(&self, table_key: &str, table: &'a RouteTable, endpoints: &[&Endpoint]) -> Routes<'a> {
+    pub fn routes(
+        &self,
+        table_key: &str,
+        table: &'a RouteTable,
+        endpoints: &[&Endpoint],
+    ) -> Routes<'a> {
         let mut routes = Routes::default();
-        for route in table.routes.iter().filter(|route| !comes_with(route, endpoints)) {
+        for route in table
+            .routes
+            .iter()
+            .filter(|route| !comes_with(route, endpoints))
+        {
             match unstatable(route) {
                 None => routes.stated.push(route),
                 Some(why) => routes.left_out.push((route, why)),
             }
         }
         let defaults = self.default_routes(table_key, table);
-        routes.no_defaults = defaults
-            .iter()
-            .any(|(destination, _)| !routes.stated.iter().any(|route| route.destination == *destination));
+        routes.no_defaults = defaults.iter().any(|(destination, _)| {
+            !routes
+                .stated
+                .iter()
+                .any(|route| route.destination == *destination)
+        });
         if !routes.no_defaults {
-            routes.stated.retain(|route| !defaults.contains(&(route.destination.as_str(), route.target.as_str())));
+            routes.stated.retain(|route| {
+                !defaults.contains(&(route.destination.as_str(), route.target.as_str()))
+            });
         }
         routes
     }
@@ -540,10 +619,16 @@ impl<'a> Plan<'a> {
             }
         };
         if endpoint.service.is_empty() {
-            return Some("the scan got no service name for this VPC endpoint, and a Network states it".to_string());
+            return Some(
+                "the scan got no service name for this VPC endpoint, and a Network states it"
+                    .to_string(),
+            );
         }
         if !endpoint.state.eq_ignore_ascii_case("available") {
-            return Some(format!("{what} is in state \"{}\", not available", endpoint.state));
+            return Some(format!(
+                "{what} is in state \"{}\", not available",
+                endpoint.state
+            ));
         }
         let elsewhere = if gateway {
             endpoint.route_table_ids.iter().find(|id| self.table_key(id).is_none()).map(|id| {
@@ -551,11 +636,9 @@ impl<'a> Plan<'a> {
             })
         } else {
             let known = |id: &String| self.slots().iter().any(|(.., slot)| slot.subnet.id == *id);
-            endpoint
-                .subnet_ids
-                .iter()
-                .find(|id| !known(id))
-                .map(|id| format!("is in subnet {id}, which the scan does not know as a subnet of this VPC"))
+            endpoint.subnet_ids.iter().find(|id| !known(id)).map(|id| {
+                format!("is in subnet {id}, which the scan does not know as a subnet of this VPC")
+            })
         };
         elsewhere.map(|elsewhere| {
             format!("{what} {elsewhere}; a Network names what an endpoint is attached to among its own resources (92-vpc-endpoints)")
@@ -581,20 +664,32 @@ pub struct Routes<'a> {
 /// gateway endpoint adds and removes its own, to a prefix list. The only
 /// endpoint one can route to by hand is that of a gateway load balancer.
 fn comes_with(route: &Route, endpoints: &[&Endpoint]) -> bool {
-    let by_hand = |endpoint: &&Endpoint| endpoint.id == route.target && endpoint.kind == "GatewayLoadBalancer";
+    let by_hand = |endpoint: &&Endpoint| {
+        endpoint.id == route.target && endpoint.kind == "GatewayLoadBalancer"
+    };
     route.target == "local"
-        || (route.target.starts_with("vpce-") && route.destination.starts_with("pl-") && !endpoints.iter().any(by_hand))
+        || (route.target.starts_with("vpce-")
+            && route.destination.starts_with("pl-")
+            && !endpoints.iter().any(by_hand))
 }
 
 /// The routes of a table no network has that a network would have stated one
 /// by one. A default route to a gateway is one the package renders with the
 /// table, and is part of it here too.
-pub fn made_routes<'t>(table: &'t RouteTable, endpoints: &'t [&Endpoint]) -> impl Iterator<Item = &'t Route> {
+pub fn made_routes<'t>(
+    table: &'t RouteTable,
+    endpoints: &'t [&Endpoint],
+) -> impl Iterator<Item = &'t Route> {
     let default = |route: &Route| {
         [ANY_IPV4, ANY_IPV6].contains(&route.destination.as_str())
-            && ["igw-", "nat-", "eigw-"].iter().any(|gateway| route.target.starts_with(gateway))
+            && ["igw-", "nat-", "eigw-"]
+                .iter()
+                .any(|gateway| route.target.starts_with(gateway))
     };
-    table.routes.iter().filter(move |route| !comes_with(route, endpoints) && !default(route))
+    table
+        .routes
+        .iter()
+        .filter(move |route| !comes_with(route, endpoints) && !default(route))
 }
 
 fn unstatable(route: &Route) -> Option<&'static str> {
@@ -603,13 +698,20 @@ fn unstatable(route: &Route) -> Option<&'static str> {
     if ["EnableVgwRoutePropagation", "Advertisement"].contains(&route.origin.as_str()) {
         return Some("AWS propagates it into the table and takes it out again, and a Network states only the routes somebody made");
     }
-    let by_id = ROUTE_TARGETS.iter().any(|prefix| route.target.starts_with(prefix));
+    let by_id = ROUTE_TARGETS
+        .iter()
+        .any(|prefix| route.target.starts_with(prefix));
     let by_arn = route.target.starts_with("arn:")
-        && [":networkmanager:", ":odb:"].iter().any(|service| route.target.contains(service));
+        && [":networkmanager:", ":odb:"]
+            .iter()
+            .any(|service| route.target.contains(service));
     if !by_id && !by_arn {
         return Some("a Network's route has no field for a target of that kind (81-routes)");
     }
-    route.destination.is_empty().then_some("the scan got no destination for it")
+    route
+        .destination
+        .is_empty()
+        .then_some("the scan got no destination for it")
 }
 
 fn target<'t>(table: &'t RouteTable, destination: &str) -> Option<&'t str> {
@@ -624,7 +726,8 @@ fn target<'t>(table: &'t RouteTable, destination: &str) -> Option<&'t str> {
 /// wavelength zones (`us-west-2-lax-1a`) have none.
 fn zone_letter(region: &str, zone: &str) -> Option<String> {
     let letter = zone.strip_prefix(region)?;
-    (letter.len() == 1 && letter.chars().all(|ch| ch.is_ascii_lowercase())).then(|| letter.to_string())
+    (letter.len() == 1 && letter.chars().all(|ch| ch.is_ascii_lowercase()))
+        .then(|| letter.to_string())
 }
 
 fn netmask(cidr: &str) -> Option<u8> {
@@ -652,7 +755,14 @@ fn layout_ipv6(vpc_cidr: &str, index: usize) -> Option<String> {
 }
 
 /// The pool that lists this range for this resource, if a scanned one does.
-fn source<'p>(pools: &Pools<'p>, bundle: &Bundle, region: &str, kind: &str, id: &str, cidr: &str) -> Option<Source<'p>> {
+fn source<'p>(
+    pools: &Pools<'p>,
+    bundle: &Bundle,
+    region: &str,
+    kind: &str,
+    id: &str,
+    cidr: &str,
+) -> Option<Source<'p>> {
     pools.source(&Holder {
         kind,
         id,
@@ -666,7 +776,11 @@ type Slots<'a> = BTreeMap<String, Slot<'a>>;
 
 /// Decides whether the VPC fits, and in which form. `Err` is the reason,
 /// written for its owner and phrased to follow the VPC's id ("vpc-1 has ...").
-pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Result<Plan<'a>, String> {
+pub fn classify<'a>(
+    scan: &RegionScan,
+    bundle: &Bundle<'a>,
+    pools: &Pools,
+) -> Result<Plan<'a>, String> {
     let vpc = bundle.vpc;
     let region = scan.region.as_str();
 
@@ -678,8 +792,12 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
     let ipv4 = match source(pools, bundle, region, "vpc", &vpc.id, &vpc.cidr) {
         Some(found) => Ipv4::Pool {
             pool: found.pool.id.clone(),
-            netmask: netmask(&vpc.cidr)
-                .ok_or_else(|| format!("has an IPv4 range ({}) the scan cannot make sense of", vpc.cidr))?,
+            netmask: netmask(&vpc.cidr).ok_or_else(|| {
+                format!(
+                    "has an IPv4 range ({}) the scan cannot make sense of",
+                    vpc.cidr
+                )
+            })?,
         },
         None => Ipv4::Stated,
     };
@@ -693,8 +811,12 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
             match source(pools, bundle, region, "vpc", &vpc.id, &block.cidr) {
                 Some(found) => Ipv6::Pool {
                     pool: found.pool.id.clone(),
-                    netmask: netmask(&block.cidr)
-                        .ok_or_else(|| format!("has an IPv6 range ({}) the scan cannot make sense of", block.cidr))?,
+                    netmask: netmask(&block.cidr).ok_or_else(|| {
+                        format!(
+                            "has an IPv6 range ({}) the scan cannot make sense of",
+                            block.cidr
+                        )
+                    })?,
                     public: found.public,
                 },
                 None if !pools.scanned => {
@@ -727,7 +849,10 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
             ));
         }
         blocks => {
-            return Err(format!("has {} IPv6 ranges; a Network holds one", blocks.len()));
+            return Err(format!(
+                "has {} IPv6 ranges; a Network holds one",
+                blocks.len()
+            ));
         }
     };
 
@@ -735,15 +860,34 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
     // route table sends 0.0.0.0/0 to an internet gateway, or ::/0 when only
     // IPv6-only subnets use the table (L9): the subnets that share a table are
     // all of one tier.
-    let with_ipv4 = |id: &str| bundle.subnets.iter().any(|subnet| subnet.id == id && !subnet.ipv6_only());
+    let with_ipv4 = |id: &str| {
+        bundle
+            .subnets
+            .iter()
+            .any(|subnet| subnet.id == id && !subnet.ipv6_only())
+    };
     let ipv4_tables: BTreeSet<&str> = bundle
         .route_tables
         .iter()
-        .filter(|table| table.associations.iter().filter_map(|of| of.subnet_id.as_deref()).any(with_ipv4))
+        .filter(|table| {
+            table
+                .associations
+                .iter()
+                .filter_map(|of| of.subnet_id.as_deref())
+                .any(with_ipv4)
+        })
         .map(|table| table.id.as_str())
         .collect();
     let way_out = |table: &'a RouteTable| {
-        target(table, if ipv4_tables.contains(table.id.as_str()) { ANY_IPV4 } else { ANY_IPV6 }).unwrap_or_default()
+        target(
+            table,
+            if ipv4_tables.contains(table.id.as_str()) {
+                ANY_IPV4
+            } else {
+                ANY_IPV6
+            },
+        )
+        .unwrap_or_default()
     };
     let mut public: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
     let mut private: BTreeMap<String, Vec<Slot<'a>>> = BTreeMap::new();
@@ -771,7 +915,11 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
                     subnet.id
                 )
             })?;
-        let slot = Slot { subnet, table, association };
+        let slot = Slot {
+            subnet,
+            table,
+            association,
+        };
         let tier = if way_out(table).starts_with("igw-") {
             &mut public
         } else {
@@ -787,7 +935,12 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
         for (zone, mut slots) in slots {
             // L6: a zone's NAT gateway sits in the first public subnet listed
             // there. Otherwise by id, so the order is the same on every scan.
-            let holds_nat = |slot: &Slot| bundle.nats.iter().any(|nat| nat.subnet_id == slot.subnet.id);
+            let holds_nat = |slot: &Slot| {
+                bundle
+                    .nats
+                    .iter()
+                    .any(|nat| nat.subnet_id == slot.subnet.id)
+            };
             slots.sort_by(|a, b| (!holds_nat(a), &a.subnet.id).cmp(&(!holds_nat(b), &b.subnet.id)));
             let mut slots = slots.into_iter();
             firsts.extend(slots.next().map(|slot| (zone.clone(), slot)));
@@ -822,7 +975,12 @@ pub fn classify<'a>(scan: &RegionScan, bundle: &Bundle<'a>, pools: &Pools) -> Re
         }
     }
 
-    let mut spare: Vec<&RouteTable> = bundle.route_tables.iter().copied().filter(|table| table.associations.is_empty()).collect();
+    let mut spare: Vec<&RouteTable> = bundle
+        .route_tables
+        .iter()
+        .copied()
+        .filter(|table| table.associations.is_empty())
+        .collect();
     spare.sort_by_key(|table| &table.id);
     spare.truncate(SPARE_TABLES);
 
@@ -862,14 +1020,20 @@ fn of_tier<'s, 'a>(
     firsts: &'s Slots<'a>,
     more: &'s [(&'static str, String, Slot<'a>)],
 ) -> impl Iterator<Item = &'s Slot<'a>> {
-    let more = more.iter().filter(move |(of, _, _)| *of == tier).map(|(_, _, slot)| slot);
+    let more = more
+        .iter()
+        .filter(move |(of, _, _)| *of == tier)
+        .map(|(_, _, slot)| slot);
     firsts.values().chain(more)
 }
 
 /// Rules 8 and 9: does every subnet use the route table the layout gives it?
 /// Only a listed subnet can name another (L3).
 fn layout_tables(region: &str, plan: &Plan) -> Result<(), String> {
-    let named = plan.slots().into_iter().find(|(tier, zone, _, slot)| plan.stated_table(tier, zone, slot).is_some());
+    let named = plan
+        .slots()
+        .into_iter()
+        .find(|(tier, zone, _, slot)| plan.stated_table(tier, zone, slot).is_some());
     named.map_or(Ok(()), |(tier, zone, _, slot)| {
         Err(format!(
             "its {tier} subnet in {region}{zone} uses route table {}, and the Network layout has {}",
@@ -882,7 +1046,13 @@ fn layout_tables(region: &str, plan: &Plan) -> Result<(), String> {
 /// Rules 2, 4 and 6: do the subnets sit where the layout form puts them?
 fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Result<Form, String> {
     let vpc = bundle.vpc;
-    let Plan { public, private, more, ipv6, .. } = plan;
+    let Plan {
+        public,
+        private,
+        more,
+        ipv6,
+        ..
+    } = plan;
 
     // Rule 2. A tier with no subnet at all is one the layout leaves out.
     if let Some((tier, zone, _)) = more.first() {
@@ -891,7 +1061,10 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
         ));
     }
     if !public.is_empty() && !private.is_empty() {
-        for (has, lacks, zones, others) in [("public", "private", public, private), ("private", "public", private, public)] {
+        for (has, lacks, zones, others) in [
+            ("public", "private", public, private),
+            ("private", "public", private, public),
+        ] {
             if let Some(zone) = zones.keys().find(|zone| !others.contains_key(*zone)) {
                 return Err(format!(
                     "has a {has} subnet but no {lacks} subnet in {region}{zone}; the Network layout holds a tier in every zone it uses or not at all"
@@ -899,13 +1072,20 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
             }
         }
     }
-    let zones: Vec<&String> = if public.is_empty() { private.keys().collect() } else { public.keys().collect() };
+    let zones: Vec<&String> = if public.is_empty() {
+        private.keys().collect()
+    } else {
+        public.keys().collect()
+    };
 
     // Rules 4 and 6.
     let netmask_of = |slots: &Slots| match zones.first().and_then(|zone| slots.get(*zone)) {
         None => Ok(None),
         Some(slot) => netmask(&slot.subnet.cidr).map(Some).ok_or_else(|| {
-            format!("subnet {} has no IPv4 range; the Network layout gives every subnet one", slot.subnet.id)
+            format!(
+                "subnet {} has no IPv4 range; the Network layout gives every subnet one",
+                slot.subnet.id
+            )
         }),
     };
     let public_netmask = netmask_of(public)?;
@@ -914,9 +1094,14 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
     // Subnets take their ranges from a pool all together or not at all.
     let mut ipv4_from: BTreeSet<Option<&str>> = BTreeSet::new();
     let mut ipv6_from: BTreeSet<Option<(&str, u8)>> = BTreeSet::new();
-    for subnet in public.values().chain(private.values()).map(|slot| slot.subnet) {
+    for subnet in public
+        .values()
+        .chain(private.values())
+        .map(|slot| slot.subnet)
+    {
         ipv4_from.insert(
-            source(pools, bundle, region, "subnet", &subnet.id, &subnet.cidr).map(|found| found.pool.id.as_str()),
+            source(pools, bundle, region, "subnet", &subnet.id, &subnet.cidr)
+                .map(|found| found.pool.id.as_str()),
         );
         ipv6_from.insert(match subnet.ipv6_cidrs.as_slice() {
             [] => None,
@@ -949,7 +1134,13 @@ fn layout_form(region: &str, bundle: &Bundle, pools: &Pools, plan: &Plan) -> Res
     for (index, zone) in zones.iter().copied().enumerate() {
         for (tier, slots, third_octet, length, amazon_index) in [
             ("public", public, index, public_netmask, index),
-            ("private", private, 16 * (index + 1), private_netmask, index + zones.len()),
+            (
+                "private",
+                private,
+                16 * (index + 1),
+                private_netmask,
+                index + zones.len(),
+            ),
         ] {
             let (Some(slot), Some(length)) = (slots.get(zone), length) else {
                 continue;
@@ -1073,7 +1264,11 @@ fn listed_form(plan: &Plan) -> Result<(), String> {
 /// Firehose, `forProvider` says so and `config.destination` is left out: that
 /// is how it was written before the package had a word for it, it renders the
 /// same, and a scan does not rewrite a file about a VPC that did not change.
-pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog, first: bool) -> Result<(Value, Map<String, Value>), String> {
+pub fn flow_log_config(
+    scan: &RegionScan,
+    flow_log: &FlowLog,
+    first: bool,
+) -> Result<(Value, Map<String, Value>), String> {
     let destination = match flow_log.destination_type.as_str() {
         "cloud-watch-logs" => "cloudwatch",
         own_word @ ("s3" | "kinesis-data-firehose") => own_word,
@@ -1110,7 +1305,10 @@ pub fn flow_log_config(scan: &RegionScan, flow_log: &FlowLog, first: bool) -> Re
         }
     }
     if !flow_log.cross_account_role_arn.is_empty() {
-        for_provider.insert("deliverCrossAccountRole".to_string(), json!(flow_log.cross_account_role_arn));
+        for_provider.insert(
+            "deliverCrossAccountRole".to_string(),
+            json!(flow_log.cross_account_role_arn),
+        );
     }
     if let Some(seconds) = flow_log.aggregation_interval {
         for_provider.insert("maxAggregationInterval".to_string(), json!(seconds));
@@ -1133,7 +1331,10 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
     let mut by_zone: BTreeMap<String, &'a NatGateway> = BTreeMap::new();
     for nat in nats.iter().copied() {
         if nat.state != "available" {
-            return Nat::Unplaced(format!("NAT gateway {} is in state \"{}\", not available", nat.id, nat.state));
+            return Nat::Unplaced(format!(
+                "NAT gateway {} is in state \"{}\", not available",
+                nat.id, nat.state
+            ));
         }
         if nat.regional {
             return Nat::Unplaced(format!(
@@ -1192,12 +1393,17 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
     // a default route for IPv4 has nothing to get.
     let tables = plan.used_tables();
     let right = |single: &Option<String>| {
-        let private = tables.iter().filter_map(|(key, table)| Some((key.strip_prefix("private-")?, table)));
+        let private = tables
+            .iter()
+            .filter_map(|(key, table)| Some((key.strip_prefix("private-")?, table)));
         private
             .filter(|(_, table)| plan.ipv4_tables.contains(table.id.as_str()))
             .filter(|(key, table)| {
                 let live = target(table, ANY_IPV4).filter(|target| target.starts_with("nat-"));
-                let zone = single.as_deref().or(key.split('-').next()).unwrap_or_default();
+                let zone = single
+                    .as_deref()
+                    .or(key.split('-').next())
+                    .unwrap_or_default();
                 live == by_zone.get(zone).map(|nat| nat.id.as_str())
             })
             .count()
@@ -1206,7 +1412,11 @@ fn place_nat<'a>(region: &str, plan: &Plan<'a>, nats: &[&'a NatGateway]) -> Nat<
     // package's default, also where there is only one zone.
     let single = arrangements.into_iter().rev().max_by_key(right).flatten();
     Nat::Placed {
-        strategy: if single.is_some() { "SingleAz" } else { "HighlyAvailable" },
+        strategy: if single.is_some() {
+            "SingleAz"
+        } else {
+            "HighlyAvailable"
+        },
         single,
         by_zone,
     }
@@ -1229,11 +1439,23 @@ mod tests {
 
     #[test]
     fn ipv4_ranges_follow_the_template_arithmetic() {
-        assert_eq!(layout_cidr("10.20.0.0/16", 0, 24).as_deref(), Some("10.20.0.0/24"));
-        assert_eq!(layout_cidr("10.20.0.0/16", 2, 24).as_deref(), Some("10.20.2.0/24"));
-        assert_eq!(layout_cidr("10.20.0.0/16", 48, 20).as_deref(), Some("10.20.48.0/20"));
+        assert_eq!(
+            layout_cidr("10.20.0.0/16", 0, 24).as_deref(),
+            Some("10.20.0.0/24")
+        );
+        assert_eq!(
+            layout_cidr("10.20.0.0/16", 2, 24).as_deref(),
+            Some("10.20.2.0/24")
+        );
+        assert_eq!(
+            layout_cidr("10.20.0.0/16", 48, 20).as_deref(),
+            Some("10.20.48.0/20")
+        );
         // The template ignores the third octet of the VPC range.
-        assert_eq!(layout_cidr("10.20.64.0/18", 16, 20).as_deref(), Some("10.20.16.0/20"));
+        assert_eq!(
+            layout_cidr("10.20.64.0/18", 16, 20).as_deref(),
+            Some("10.20.16.0/20")
+        );
         assert_eq!(layout_cidr("", 0, 24), None);
         assert_eq!(netmask("10.20.0.0/24"), Some(24));
         assert_eq!(netmask(""), None);
@@ -1246,14 +1468,29 @@ mod tests {
             Some("2600:1f18:abcd:ef04::/64")
         );
         // AWS drops leading zeros of a group.
-        assert_eq!(layout_ipv6("2600:1f18:abcd:e00::/56", 1).as_deref(), Some("2600:1f18:abcd:e01::/64"));
+        assert_eq!(
+            layout_ipv6("2600:1f18:abcd:e00::/56", 1).as_deref(),
+            Some("2600:1f18:abcd:e01::/64")
+        );
         // A fourth group of zero is not written at all, by AWS or the template.
-        assert_eq!(layout_ipv6("2600:1f18:abcd::/56", 0).as_deref(), Some("2600:1f18:abcd::/64"));
-        assert_eq!(layout_ipv6("2600:1f18:abcd::/56", 1).as_deref(), Some("2600:1f18:abcd:1::/64"));
-        assert_eq!(layout_ipv6("fd00:0:0:100::/56", 0).as_deref(), Some("fd00:0:0:100::/64"));
+        assert_eq!(
+            layout_ipv6("2600:1f18:abcd::/56", 0).as_deref(),
+            Some("2600:1f18:abcd::/64")
+        );
+        assert_eq!(
+            layout_ipv6("2600:1f18:abcd::/56", 1).as_deref(),
+            Some("2600:1f18:abcd:1::/64")
+        );
+        assert_eq!(
+            layout_ipv6("fd00:0:0:100::/56", 0).as_deref(),
+            Some("fd00:0:0:100::/64")
+        );
         assert_eq!(layout_ipv6("fd00::/56", 0).as_deref(), Some("fd00::/64"));
         // Only the low byte of the fourth group is the subnet's number.
-        assert_eq!(layout_ipv6("2600:1f18:abcd:ef12::/56", 3).as_deref(), Some("2600:1f18:abcd:ef03::/64"));
+        assert_eq!(
+            layout_ipv6("2600:1f18:abcd:ef12::/56", 3).as_deref(),
+            Some("2600:1f18:abcd:ef03::/64")
+        );
         assert_eq!(layout_ipv6("2600:1f18:abcd:ef00::/56", 256), None);
         // Garbage in gives no range, not a panic.
         assert_eq!(layout_ipv6("é:é:é:éé::/56", 0), None);

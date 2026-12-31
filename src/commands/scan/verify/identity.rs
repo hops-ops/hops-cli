@@ -119,7 +119,8 @@ fn field(parameters: &Value, name: &str) -> Result<String, String> {
 }
 
 fn join(parameters: &Value, separator: &str, names: &[&str]) -> Result<String, String> {
-    let parts: Result<Vec<String>, String> = names.iter().map(|name| field(parameters, name)).collect();
+    let parts: Result<Vec<String>, String> =
+        names.iter().map(|name| field(parameters, name)).collect();
     Ok(parts?.join(separator))
 }
 
@@ -127,11 +128,15 @@ fn join(parameters: &Value, separator: &str, names: &[&str]) -> Result<String, S
 /// the provider tries, in its order.
 fn route(parameters: &Value) -> Result<String, String> {
     let table = field(parameters, "routeTableId")?;
-    ["destinationCidrBlock", "destinationIpv6CidrBlock", "destinationPrefixListId"]
-        .iter()
-        .find_map(|name| field(parameters, name).ok())
-        .map(|destination| format!("{table}_{destination}"))
-        .ok_or_else(|| "no destination is set".to_string())
+    [
+        "destinationCidrBlock",
+        "destinationIpv6CidrBlock",
+        "destinationPrefixListId",
+    ]
+    .iter()
+    .find_map(|name| field(parameters, name).ok())
+    .map(|destination| format!("{table}_{destination}"))
+    .ok_or_else(|| "no destination is set".to_string())
 }
 
 /// The permission set id: the third `/`-separated part of its ARN.
@@ -152,7 +157,8 @@ fn customer_managed_policy_attachment(parameters: &Value) -> Result<String, Stri
         Value::Array(items) => items.first().unwrap_or(&Value::Null),
         other => other,
     };
-    let name = field(reference, "name").map_err(|why| format!("customerManagedPolicyReference: {why}"))?;
+    let name =
+        field(reference, "name").map_err(|why| format!("customerManagedPolicyReference: {why}"))?;
     let path = field(reference, "path").unwrap_or_else(|_| "/".to_string());
     Ok(format!(
         "{name},{path},{}",
@@ -245,7 +251,9 @@ pub fn rule_of(group: &str, kind: &str) -> Option<&'static Entry> {
     let service = group
         .strip_suffix(".aws.m.upbound.io")
         .or_else(|| group.strip_suffix(".aws.upbound.io"))?;
-    TABLE.iter().find(|entry| entry.service == service && entry.kind == kind)
+    TABLE
+        .iter()
+        .find(|entry| entry.service == service && entry.kind == kind)
 }
 
 /// What the provider would look a managed resource up by.
@@ -345,7 +353,12 @@ mod tests {
     fn every_kind_is_listed_once_with_its_source_line() {
         let mut seen = BTreeSet::new();
         for entry in TABLE {
-            assert!(seen.insert((entry.service, entry.kind)), "{}.{} twice", entry.kind, entry.service);
+            assert!(
+                seen.insert((entry.service, entry.kind)),
+                "{}.{} twice",
+                entry.kind,
+                entry.service
+            );
             assert!(entry.line > 0 && !entry.how.is_empty() && entry.terraform.starts_with("aws_"));
         }
         assert!(rule_of(EC2, "VPC").is_some());
@@ -357,12 +370,26 @@ mod tests {
 
     #[test]
     fn an_assigned_identifier_is_the_annotation_or_nothing() {
-        assert_eq!(identify(&managed(EC2, "VPC", Some("vpc-1"), json!({}))), Identity::Found("vpc-1".into()));
-        assert_eq!(identify(&managed(EC2, "VPC", None, json!({}))), Identity::Unfindable);
-        assert_eq!(identify(&managed(EC2, "VPC", Some(""), json!({}))), Identity::Unfindable);
+        assert_eq!(
+            identify(&managed(EC2, "VPC", Some("vpc-1"), json!({}))),
+            Identity::Found("vpc-1".into())
+        );
+        assert_eq!(
+            identify(&managed(EC2, "VPC", None, json!({}))),
+            Identity::Unfindable
+        );
+        assert_eq!(
+            identify(&managed(EC2, "VPC", Some(""), json!({}))),
+            Identity::Unfindable
+        );
         // A route table association is assigned too, whatever its import format.
         assert_eq!(
-            identify(&managed(EC2, "RouteTableAssociation", None, json!({ "subnetId": "subnet-1", "routeTableId": "rtb-1" }))),
+            identify(&managed(
+                EC2,
+                "RouteTableAssociation",
+                None,
+                json!({ "subnetId": "subnet-1", "routeTableId": "rtb-1" })
+            )),
             Identity::Unfindable
         );
     }
@@ -370,16 +397,35 @@ mod tests {
     #[test]
     fn an_identifier_assigned_from_the_fields_is_unfindable_but_known() {
         let attachment = |name: Option<&str>| {
-            managed("iam.aws.m.upbound.io", "RolePolicyAttachment", name, json!({
-                "role": "node",
-                "policyArn": "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
-            }))
+            managed(
+                "iam.aws.m.upbound.io",
+                "RolePolicyAttachment",
+                name,
+                json!({
+                    "role": "node",
+                    "policyArn": "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
+                }),
+            )
         };
         assert_eq!(identify(&attachment(None)), Identity::Unfindable);
-        assert_eq!(needed(&attachment(None)).as_deref(), Some("node/arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"));
-        assert_eq!(identify(&attachment(Some("node/x"))), Identity::Found("node/x".into()));
+        assert_eq!(
+            needed(&attachment(None)).as_deref(),
+            Some("node/arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy")
+        );
+        assert_eq!(
+            identify(&attachment(Some("node/x"))),
+            Identity::Found("node/x".into())
+        );
         // A field it is made of is missing, or the kind is not one of these.
-        assert_eq!(needed(&managed("iam.aws.m.upbound.io", "RolePolicyAttachment", None, json!({ "role": "node" }))), None);
+        assert_eq!(
+            needed(&managed(
+                "iam.aws.m.upbound.io",
+                "RolePolicyAttachment",
+                None,
+                json!({ "role": "node" })
+            )),
+            None
+        );
         assert_eq!(needed(&managed(EC2, "VPC", None, json!({}))), None);
     }
 
@@ -388,12 +434,22 @@ mod tests {
         let table = json!({ "vpcEndpointId": "vpce-1", "routeTableId": "rtb-1" });
         for name in [None, Some("vpce-1/rtb-other")] {
             assert_eq!(
-                identify(&managed(EC2, "VPCEndpointRouteTableAssociation", name, table.clone())),
+                identify(&managed(
+                    EC2,
+                    "VPCEndpointRouteTableAssociation",
+                    name,
+                    table.clone()
+                )),
                 Identity::Found("vpce-1/rtb-1".into())
             );
         }
         assert_eq!(
-            identify(&managed(EC2, "VPCEndpointSubnetAssociation", None, json!({ "vpcEndpointId": "vpce-1", "subnetId": "subnet-1" }))),
+            identify(&managed(
+                EC2,
+                "VPCEndpointSubnetAssociation",
+                None,
+                json!({ "vpcEndpointId": "vpce-1", "subnetId": "subnet-1" })
+            )),
             Identity::Found("vpce-1/subnet-1".into())
         );
         assert!(matches!(
@@ -402,32 +458,61 @@ mod tests {
         ));
         // A security group's is assigned: without a name nothing is looked for.
         let group = json!({ "vpcEndpointId": "vpce-1", "securityGroupId": "sg-1" });
-        let unnamed = managed(EC2, "VPCEndpointSecurityGroupAssociation", None, group.clone());
+        let unnamed = managed(
+            EC2,
+            "VPCEndpointSecurityGroupAssociation",
+            None,
+            group.clone(),
+        );
         assert_eq!(identify(&unnamed), Identity::Unfindable);
         assert_eq!(needed(&unnamed).as_deref(), Some("vpce-1/sg-1"));
         assert_eq!(
-            identify(&managed(EC2, "VPCEndpointSecurityGroupAssociation", Some("vpce-1/sg-1"), group)),
+            identify(&managed(
+                EC2,
+                "VPCEndpointSecurityGroupAssociation",
+                Some("vpce-1/sg-1"),
+                group
+            )),
             Identity::Found("vpce-1/sg-1".into())
         );
     }
 
     #[test]
     fn a_kind_named_inside_a_parent_needs_the_parent() {
-        let group = |name: Option<&str>, for_provider: Value| managed("eks.aws.m.upbound.io", "NodeGroup", name, for_provider);
-        assert_eq!(identify(&group(Some("workers"), json!({ "clusterName": "data" }))), Identity::Found("workers".into()));
-        assert_eq!(identify(&group(None, json!({ "clusterName": "data" }))), Identity::Found("object-name".into()));
-        let lost = identify(&group(Some("workers"), json!({ "clusterNameRef": { "name": "data" } })));
-        assert!(matches!(&lost, Identity::Unknown(why) if why.contains("`clusterName` is not set")), "{lost:?}");
+        let group = |name: Option<&str>, for_provider: Value| {
+            managed("eks.aws.m.upbound.io", "NodeGroup", name, for_provider)
+        };
+        assert_eq!(
+            identify(&group(Some("workers"), json!({ "clusterName": "data" }))),
+            Identity::Found("workers".into())
+        );
+        assert_eq!(
+            identify(&group(None, json!({ "clusterName": "data" }))),
+            Identity::Found("object-name".into())
+        );
+        let lost = identify(&group(
+            Some("workers"),
+            json!({ "clusterNameRef": { "name": "data" } }),
+        ));
+        assert!(
+            matches!(&lost, Identity::Unknown(why) if why.contains("`clusterName` is not set")),
+            "{lost:?}"
+        );
     }
 
     #[test]
     fn a_named_kind_falls_back_to_the_object_name() {
         let role = |name: Option<&str>| managed("iam.aws.m.upbound.io", "Role", name, json!({}));
-        assert_eq!(identify(&role(Some("live-role"))), Identity::Found("live-role".into()));
+        assert_eq!(
+            identify(&role(Some("live-role"))),
+            Identity::Found("live-role".into())
+        );
         assert_eq!(identify(&role(None)), Identity::Found("object-name".into()));
         let mut unnamed = role(None);
         unnamed["metadata"]["name"] = Value::Null;
-        assert!(matches!(identify(&unnamed), Identity::Unknown(why) if why.contains("generate its name")));
+        assert!(
+            matches!(identify(&unnamed), Identity::Unknown(why) if why.contains("generate its name"))
+        );
     }
 
     #[test]
@@ -437,9 +522,17 @@ mod tests {
             "permissionSetArn": "arn:aws:sso:::permissionSet/ssoins-1/ps-1", "instanceArn": "arn:aws:sso:::instance/ssoins-1",
         });
         let expected = "g-1,GROUP,111111111111,AWS_ACCOUNT,arn:aws:sso:::permissionSet/ssoins-1/ps-1,arn:aws:sso:::instance/ssoins-1";
-        assert_eq!(identify(&managed(SSO, "AccountAssignment", None, assignment.clone())), Identity::Found(expected.into()));
         assert_eq!(
-            identify(&managed(SSO, "AccountAssignment", Some("something-else"), assignment.clone())),
+            identify(&managed(SSO, "AccountAssignment", None, assignment.clone())),
+            Identity::Found(expected.into())
+        );
+        assert_eq!(
+            identify(&managed(
+                SSO,
+                "AccountAssignment",
+                Some("something-else"),
+                assignment.clone()
+            )),
             Identity::Found(expected.into())
         );
         let mut partial = assignment;
@@ -449,9 +542,14 @@ mod tests {
             Identity::Unknown(why) if why.contains("`principalId` is not set")
         ));
         assert_eq!(
-            identify(&managed("organizations.aws.m.upbound.io", "DelegatedAdministrator", None, json!({
-                "accountId": "444444444444", "servicePrincipal": "ipam.amazonaws.com",
-            }))),
+            identify(&managed(
+                "organizations.aws.m.upbound.io",
+                "DelegatedAdministrator",
+                None,
+                json!({
+                    "accountId": "444444444444", "servicePrincipal": "ipam.amazonaws.com",
+                })
+            )),
             Identity::Found("444444444444/ipam.amazonaws.com".into())
         );
     }
@@ -459,8 +557,14 @@ mod tests {
     #[test]
     fn a_route_is_its_annotation_or_its_table_and_first_destination() {
         let route = json!({ "routeTableId": "rtb-1", "destinationIpv6CidrBlock": "::/0", "destinationPrefixListId": "pl-1" });
-        assert_eq!(identify(&managed(EC2, "Route", None, route.clone())), Identity::Found("rtb-1_::/0".into()));
-        assert_eq!(identify(&managed(EC2, "Route", Some("r-rtb-1123"), route)), Identity::Found("r-rtb-1123".into()));
+        assert_eq!(
+            identify(&managed(EC2, "Route", None, route.clone())),
+            Identity::Found("rtb-1_::/0".into())
+        );
+        assert_eq!(
+            identify(&managed(EC2, "Route", Some("r-rtb-1123"), route)),
+            Identity::Found("r-rtb-1123".into())
+        );
         assert!(matches!(
             identify(&managed(EC2, "Route", None, json!({ "routeTableIdRef": { "name": "public" }, "destinationCidrBlock": "0.0.0.0/0" }))),
             Identity::Unknown(why) if why.contains("`routeTableId` is not set")
@@ -477,27 +581,47 @@ mod tests {
             "permissionSetArn": "arn:aws:sso:::permissionSet/ssoins-1/ps-1", "instanceArn": "arn:aws:sso:::instance/ssoins-1",
             "customerManagedPolicyReference": { "name": "Guardrails" },
         });
-        assert_eq!(identify(&managed(SSO, "PermissionsBoundaryAttachment", None, arns.clone())), Identity::Found("ps-1".into()));
+        assert_eq!(
+            identify(&managed(
+                SSO,
+                "PermissionsBoundaryAttachment",
+                None,
+                arns.clone()
+            )),
+            Identity::Found("ps-1".into())
+        );
         assert_eq!(
             identify(&managed(SSO, "CustomerManagedPolicyAttachment", None, arns.clone())),
             Identity::Found("Guardrails,/,arn:aws:sso:::permissionSet/ssoins-1/ps-1,arn:aws:sso:::instance/ssoins-1".into())
         );
         let mut listed = arns;
-        listed["customerManagedPolicyReference"] = json!([{ "name": "Guardrails", "path": "/team/" }]);
+        listed["customerManagedPolicyReference"] =
+            json!([{ "name": "Guardrails", "path": "/team/" }]);
         assert_eq!(
             identify(&managed(SSO, "CustomerManagedPolicyAttachment", None, listed)),
             Identity::Found("Guardrails,/team/,arn:aws:sso:::permissionSet/ssoins-1/ps-1,arn:aws:sso:::instance/ssoins-1".into())
         );
         assert_eq!(
-            identify(&managed("ecr.aws.m.upbound.io", "RepositoryCreationTemplate", None, json!({ "prefix": "ghcr" }))),
+            identify(&managed(
+                "ecr.aws.m.upbound.io",
+                "RepositoryCreationTemplate",
+                None,
+                json!({ "prefix": "ghcr" })
+            )),
             Identity::Found("ghcr".into())
         );
     }
 
     #[test]
     fn a_kind_outside_the_table_is_its_annotation_or_not_established() {
-        let auth = |name: Option<&str>| managed("eks.aws.m.upbound.io", "ClusterAuth", name, json!({}));
-        assert_eq!(identify(&auth(Some("data"))), Identity::Found("data".into()));
-        assert!(matches!(identify(&auth(None)), Identity::Unknown(why) if why.contains("not established")));
+        let auth =
+            |name: Option<&str>| managed("eks.aws.m.upbound.io", "ClusterAuth", name, json!({}));
+        assert_eq!(
+            identify(&auth(Some("data"))),
+            Identity::Found("data".into())
+        );
+        assert!(
+            matches!(identify(&auth(None)), Identity::Unknown(why) if why.contains("not established"))
+        );
     }
 }

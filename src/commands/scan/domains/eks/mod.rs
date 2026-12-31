@@ -109,8 +109,9 @@ pub use demo::demo;
 pub(crate) use demo::demo_with_edge_cases;
 pub use map::map;
 pub(crate) use map::{
-    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource, key_resource, nodegroup_resource,
-    policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource,
+    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource,
+    key_resource, nodegroup_resource, policy_resource, profile_resource, provider_resource,
+    queue_resource, role_resource, rule_resource,
 };
 
 use serde::{Deserialize, Serialize};
@@ -560,13 +561,18 @@ impl Cluster {
     /// id each ARN ends with (`flattenAddonPodIdentityAssociations`,
     /// `internal/service/eks/addon.go:453` of upbound/terraform-provider-aws
     /// at 582d6d5ef287). `None` when the scan did not read one of them.
-    pub(crate) fn addon_pod_identities(&self, addon: &Addon) -> Option<Vec<&PodIdentityAssociation>> {
+    pub(crate) fn addon_pod_identities(
+        &self,
+        addon: &Addon,
+    ) -> Option<Vec<&PodIdentityAssociation>> {
         addon
             .pod_identity_associations
             .iter()
             .map(|arn| {
                 let id = arn.rsplit('/').next()?;
-                self.pod_identities.iter().find(|association| association.id == id)
+                self.pod_identities
+                    .iter()
+                    .find(|association| association.id == id)
             })
             .collect()
     }
@@ -576,7 +582,13 @@ impl Cluster {
     pub(crate) fn references(&self) -> Vec<Reference<'_>> {
         let name = &self.name;
         let cluster = || format!("the cluster {name}");
-        let role = |id, by, why| Reference { kind: "iam:role", id, of: &self.arn, by, why };
+        let role = |id, by, why| Reference {
+            kind: "iam:role",
+            id,
+            of: &self.arn,
+            by,
+            why,
+        };
         let mut found = vec![
             role(self.role_arn.as_str(), cluster(), None),
             role(self.auto_mode.node_role_arn.as_str(), cluster(), None),
@@ -592,21 +604,39 @@ impl Cluster {
                     why: Some("the scan does not read launch templates, and EKSNodeGroup states the one a node group uses by id"),
                 });
             }
-            found.push(Reference { of: &nodegroup.arn, ..role(&nodegroup.node_role_arn, by, None) });
+            found.push(Reference {
+                of: &nodegroup.arn,
+                ..role(&nodegroup.node_role_arn, by, None)
+            });
         }
         for profile in &self.fargate_profiles {
             let by = format!("the Fargate profile {name}/{}", profile.name);
-            found.push(Reference { of: &profile.arn, ..role(&profile.role_arn, by, None) });
+            found.push(Reference {
+                of: &profile.arn,
+                ..role(&profile.role_arn, by, None)
+            });
         }
         let karpenter = || format!("Karpenter in the cluster {name}");
-        for arn in self.karpenter.role_arns.iter().chain(&self.karpenter.spot_role_arn) {
+        for arn in self
+            .karpenter
+            .role_arns
+            .iter()
+            .chain(&self.karpenter.spot_role_arn)
+        {
             found.push(role(arn, karpenter(), None));
         }
         for arn in &self.karpenter.node_role_arns {
-            found.push(role(arn, format!("Karpenter, for the nodes it starts in the cluster {name},"), None));
+            found.push(role(
+                arn,
+                format!("Karpenter, for the nodes it starts in the cluster {name},"),
+                None,
+            ));
         }
         for arn in &self.karpenter.queue_arns {
-            found.push(Reference { kind: "sqs:queue", ..role(arn, karpenter(), None) });
+            found.push(Reference {
+                kind: "sqs:queue",
+                ..role(arn, karpenter(), None)
+            });
         }
         for entry in &self.access_entries {
             // Node roles show up as EC2-type access entries even when no
@@ -616,14 +646,26 @@ impl Cluster {
                 "FARGATE_LINUX" => Some("the entry is for Fargate pods, and no Fargate profile that the scan read runs its pods as it"),
                 _ => Some("it only has access to the cluster, and no Hops package renders such a role"),
             };
-            found.push(role(&entry.principal_arn, format!("an access entry of the cluster {name}"), why));
+            found.push(role(
+                &entry.principal_arn,
+                format!("an access entry of the cluster {name}"),
+                why,
+            ));
         }
         for addon in &self.addons {
-            let arn = addon.service_account_role_arn.as_deref().unwrap_or_default();
+            let arn = addon
+                .service_account_role_arn
+                .as_deref()
+                .unwrap_or_default();
             found.push(role(arn, format!("the add-on {name}/{}", addon.name), None));
         }
         for association in &self.pod_identities {
-            let itself = || format!("the pod identity association {name}/{}/{}", association.namespace, association.service_account);
+            let itself = || {
+                format!(
+                    "the pod identity association {name}/{}/{}",
+                    association.namespace, association.service_account
+                )
+            };
             found.push(match &association.owner_arn {
                 None => role(&association.role_arn, itself(), None),
                 Some(owner) => {
@@ -636,13 +678,22 @@ impl Cluster {
             found.push(role(target, itself(), Some("the association's own role assumes it in turn, and PodIdentity only states its ARN")));
         }
         for encryption in &self.encryption {
-            found.push(Reference { kind: "kms:key", ..role(&encryption.key_arn, cluster(), None) });
+            found.push(Reference {
+                kind: "kms:key",
+                ..role(&encryption.key_arn, cluster(), None)
+            });
         }
         for arn in &self.service_account_role_arns {
-            found.push(role(arn, format!("the trust policy for the cluster {name}"), None));
+            found.push(role(
+                arn,
+                format!("the trust policy for the cluster {name}"),
+                None,
+            ));
         }
         // An access entry can also be an IAM user's.
-        found.retain(|one| !one.id.is_empty() && (one.kind != "iam:role" || one.id.contains(":role/")));
+        found.retain(|one| {
+            !one.id.is_empty() && (one.kind != "iam:role" || one.id.contains(":role/"))
+        });
         found
     }
 }
@@ -655,8 +706,21 @@ impl Inventory {
         for queue_arn in &cluster.karpenter.queue_arns {
             let name = queue_arn.rsplit(':').next().unwrap_or_default();
             let queue = self.queues.iter().find(|queue| queue.arn == *queue_arn);
-            let mut names = |kind, id: &'a str, by: String, why| found.push(Reference { kind, id, of: &cluster.arn, by, why: Some(why) });
-            let by_queue = || format!("the interruption queue {name} of the cluster {}", cluster.name);
+            let mut names = |kind, id: &'a str, by: String, why| {
+                found.push(Reference {
+                    kind,
+                    id,
+                    of: &cluster.arn,
+                    by,
+                    why: Some(why),
+                })
+            };
+            let by_queue = || {
+                format!(
+                    "the interruption queue {name} of the cluster {}",
+                    cluster.name
+                )
+            };
             if let Some(key) = queue.and_then(|queue| queue.key_arn.as_deref()) {
                 names("kms:key", key, by_queue(), "the queue states the key that encrypts it, and no Hops package renders a key for a queue");
             }
@@ -664,11 +728,25 @@ impl Inventory {
                 names("sqs:queue", other, by_queue(), "it takes the messages that queue could not deliver, and EKSCluster renders one queue");
             }
             for rule in self.rules_to(queue_arn) {
-                names("events:rule", &rule.arn, format!("Karpenter in the cluster {}", cluster.name), "the queue it sends to is not imported either");
-                let of_targets = rule.targets.iter().flatten().filter_map(|target| target.settings["roleArn"].as_str());
+                names(
+                    "events:rule",
+                    &rule.arn,
+                    format!("Karpenter in the cluster {}", cluster.name),
+                    "the queue it sends to is not imported either",
+                );
+                let of_targets = rule
+                    .targets
+                    .iter()
+                    .flatten()
+                    .filter_map(|target| target.settings["roleArn"].as_str());
                 for role in rule.role_arn.as_deref().into_iter().chain(of_targets) {
                     let by = format!("the EventBridge rule {}", rule.name);
-                    names("iam:role", role, by, "the rule states it by ARN, and no Hops package renders a role for a rule");
+                    names(
+                        "iam:role",
+                        role,
+                        by,
+                        "the rule states it by ARN, and no Hops package renders a role for a rule",
+                    );
                 }
             }
         }
@@ -677,7 +755,9 @@ impl Inventory {
 
     /// The rules that send to the queue at `arn`.
     pub(crate) fn rules_to<'a>(&'a self, arn: &'a str) -> impl Iterator<Item = &'a Rule> {
-        self.rules.iter().filter(move |rule| rule.queue_arns.iter().any(|queue| queue == arn))
+        self.rules
+            .iter()
+            .filter(move |rule| rule.queue_arns.iter().any(|queue| queue == arn))
     }
 }
 

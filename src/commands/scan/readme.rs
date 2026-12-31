@@ -97,7 +97,9 @@ fn strings<'v>(value: &'v Value, path: &str, into: &mut Vec<(String, &'v str)>) 
 /// `text` looks like an e-mail address: one `@` with something before it
 /// and a dotted name after it, and nothing an address cannot hold.
 fn looks_like_email(text: &str) -> bool {
-    let Some((local, domain)) = text.split_once('@') else { return false };
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
     !local.is_empty()
         && !domain.contains('@')
         && domain.split('.').count() > 1
@@ -150,21 +152,38 @@ fn policies(value: &Value, path: &str, into: &mut Policies) {
 
 /// What the plan check found for one generated file, in a table cell.
 fn plan_cell(plan: Option<&XrPlan>) -> String {
-    let Some(plan) = plan else { return "not rendered by the plan check".to_string() };
-    let of = |status: Status| plan.resources.iter().filter(|resource| resource.status == status).count();
+    let Some(plan) = plan else {
+        return "not rendered by the plan check".to_string();
+    };
+    let of = |status: Status| {
+        plan.resources
+            .iter()
+            .filter(|resource| resource.status == status)
+            .count()
+    };
     let outside = of(Status::OutsideAws);
     let in_aws = plan.resources.len() - outside;
     let exact = of(Status::AdoptedExact);
     let mut cell = match (plan.problems.is_empty(), exact == in_aws, in_aws) {
         (true, true, 0) => "renders nothing in AWS".to_string(),
-        (true, true, 1) => "nothing would change: the 1 rendered AWS resource imports a live one exactly".to_string(),
-        (true, true, _) => format!("nothing would change: all {in_aws} rendered AWS resources import a live one exactly"),
+        (true, true, 1) => {
+            "nothing would change: the 1 rendered AWS resource imports a live one exactly"
+                .to_string()
+        }
+        (true, true, _) => format!(
+            "nothing would change: all {in_aws} rendered AWS resources import a live one exactly"
+        ),
         _ => {
-            let mut parts = vec![format!("**do not move yet**: {exact} of {in_aws} rendered AWS resources exact")];
+            let mut parts = vec![format!(
+                "**do not move yet**: {exact} of {in_aws} rendered AWS resources exact"
+            )];
             for (status, what) in [
                 (Status::AdoptedWithDifferences, "with differences"),
                 (Status::WouldCreate, "importing nothing the scan saw"),
-                (Status::WouldNotFind, "that would not find the live resource"),
+                (
+                    Status::WouldNotFind,
+                    "that would not find the live resource",
+                ),
                 (Status::NotObserveOnly, "not observe-only"),
                 (Status::CouldNotCheck, "that could not be checked"),
             ] {
@@ -173,13 +192,21 @@ fn plan_cell(plan: Option<&XrPlan>) -> String {
                 }
             }
             if !plan.problems.is_empty() {
-                parts.push(count(plan.problems.len(), "problem rendering it", "problems rendering it"));
+                parts.push(count(
+                    plan.problems.len(),
+                    "problem rendering it",
+                    "problems rendering it",
+                ));
             }
             parts.join("; ")
         }
     };
     if outside > 0 {
-        let _ = write!(cell, " ({} outside AWS, which the plan check cannot see)", count(outside, "object", "objects"));
+        let _ = write!(
+            cell,
+            " ({} outside AWS, which the plan check cannot see)",
+            count(outside, "object", "objects")
+        );
     }
     cell
 }
@@ -204,10 +231,19 @@ pub fn markdown(result: &ScanResult) -> String {
         }
     }
     // In the order they are applied in, which is the order of every table here.
-    let documents: Vec<(String, Value)> = result.manifests.iter().map(|manifest| (manifest.path.clone(), manifest.document.clone())).collect();
+    let documents: Vec<(String, Value)> = result
+        .manifests
+        .iter()
+        .map(|manifest| (manifest.path.clone(), manifest.document.clone()))
+        .collect();
     let files: Vec<File> = apply::order(&documents)
         .into_iter()
-        .filter_map(|(path, _)| result.manifests.iter().find(|manifest| &manifest.path == path))
+        .filter_map(|(path, _)| {
+            result
+                .manifests
+                .iter()
+                .find(|manifest| &manifest.path == path)
+        })
         .map(|manifest| {
             let xr = xr_of(&manifest.document);
             let mut found = Policies::default();
@@ -223,29 +259,58 @@ pub fn markdown(result: &ScanResult) -> String {
         })
         .collect();
     let in_no_file: usize = adopted_by.values().sum();
-    let foundation = files.iter().find(|file| file.manifest.document["kind"] == "Foundation");
+    let foundation = files
+        .iter()
+        .find(|file| file.manifest.document["kind"] == "Foundation");
     // The provider configs the Foundation makes: account name, account id.
     let member_configs: BTreeMap<&str, &str> = foundation
         .into_iter()
-        .flat_map(|foundation| foundation.manifest.document["spec"]["accounts"].as_array().into_iter().flatten())
-        .filter_map(|account| Some((account["name"].as_str()?, account["externalName"].as_str().unwrap_or("?"))))
+        .flat_map(|foundation| {
+            foundation.manifest.document["spec"]["accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|account| {
+            Some((
+                account["name"].as_str()?,
+                account["externalName"].as_str().unwrap_or("?"),
+            ))
+        })
         .collect();
 
     let mut md = String::new();
     match organization.present {
         true => {
-            let _ = writeln!(md, "# AWS organization `{}` as Hops manifests\n", organization.id);
+            let _ = writeln!(
+                md,
+                "# AWS organization `{}` as Hops manifests\n",
+                organization.id
+            );
         }
         false => {
-            let _ = writeln!(md, "# AWS account `{}` as Hops manifests\n", result.inventory.caller.account);
+            let _ = writeln!(
+                md,
+                "# AWS account `{}` as Hops manifests\n",
+                result.inventory.caller.account
+            );
         }
     }
-    let _ = writeln!(md, "Written by `hops scan`. A new scan writes this file again: edits to it do not last.\n");
+    let _ = writeln!(
+        md,
+        "Written by `hops scan`. A new scan writes this file again: edits to it do not last.\n"
+    );
 
     let _ = writeln!(md, "## What this is\n");
     let source = match organization.present {
-        true => format!("AWS organization `{}` (management account `{}`)", organization.id, organization.management_account_id),
-        false => format!("AWS account `{}`, which is in no organization the scan could read", result.inventory.caller.account),
+        true => format!(
+            "AWS organization `{}` (management account `{}`)",
+            organization.id, organization.management_account_id
+        ),
+        false => format!(
+            "AWS account `{}`, which is in no organization the scan could read",
+            result.inventory.caller.account
+        ),
     };
     let _ = writeln!(
         md,
@@ -256,10 +321,22 @@ pub fn markdown(result: &ScanResult) -> String {
     }
     let writable: Vec<String> = files
         .iter()
-        .flat_map(|file| file.policies.writable.iter().map(move |at| format!("`{at}` in `{}`", file.manifest.path)))
+        .flat_map(|file| {
+            file.policies
+                .writable
+                .iter()
+                .map(move |at| format!("`{at}` in `{}`", file.manifest.path))
+        })
         .collect();
-    let stated: usize = files.iter().map(|file| file.policies.nested + usize::from(file.policies.top)).sum();
-    let unstated: Vec<String> = files.iter().filter(|file| !file.policies.top).map(|file| format!("`{}`", file.manifest.path)).collect();
+    let stated: usize = files
+        .iter()
+        .map(|file| file.policies.nested + usize::from(file.policies.top))
+        .sum();
+    let unstated: Vec<String> = files
+        .iter()
+        .filter(|file| !file.policies.top)
+        .map(|file| format!("`{}`", file.manifest.path))
+        .collect();
     if files.is_empty() {
         let _ = writeln!(md, "\nThis scan wrote no manifest: it adopted nothing.");
     } else if writable.is_empty() && unstated.is_empty() {
@@ -281,10 +358,22 @@ pub fn markdown(result: &ScanResult) -> String {
 
     let _ = writeln!(md, "\n## What was adopted and what was not\n");
     let _ = writeln!(md, "| | |\n|---|---:|");
-    let _ = writeln!(md, "| Resources found, of kinds Hops models | {} |", adopted + misfit);
-    let percent = adoption_percent(adopted, misfit).map_or(String::new(), |percent| format!(" ({percent:.1}%{})", of_the_parts(result)));
-    let _ = writeln!(md, "| Adopted: an observe-only import of it is in these files | {adopted}{percent} |");
-    let _ = writeln!(md, "| Did not fit: seen, and in none of these files | {misfit} |");
+    let _ = writeln!(
+        md,
+        "| Resources found, of kinds Hops models | {} |",
+        adopted + misfit
+    );
+    let percent = adoption_percent(adopted, misfit).map_or(String::new(), |percent| {
+        format!(" ({percent:.1}%{})", of_the_parts(result))
+    });
+    let _ = writeln!(
+        md,
+        "| Adopted: an observe-only import of it is in these files | {adopted}{percent} |"
+    );
+    let _ = writeln!(
+        md,
+        "| Did not fit: seen, and in none of these files | {misfit} |"
+    );
     let _ = writeln!(md, "| Out of scope: seen and left alone | {out_of_scope} |");
     if !result.unread.is_empty() {
         let _ = writeln!(
@@ -319,14 +408,25 @@ pub fn markdown(result: &ScanResult) -> String {
         .into_iter()
         .map(|namespace| format!("`{namespace}`"))
         .collect();
-    if !files.is_empty() && files.iter().all(|file| file.manifest.document["metadata"]["namespace"].is_string()) {
-        let _ = writeln!(md, "- Crossplane 2 or later: every file is a namespaced composite resource.");
+    if !files.is_empty()
+        && files
+            .iter()
+            .all(|file| file.manifest.document["metadata"]["namespace"].is_string())
+    {
+        let _ = writeln!(
+            md,
+            "- Crossplane 2 or later: every file is a namespaced composite resource."
+        );
     }
     if !namespaces.is_empty() {
         let _ = writeln!(
             md,
             "- The {} {}, which the files put their XRs in. Nothing here creates a namespace.",
-            if namespaces.len() == 1 { "namespace" } else { "namespaces" },
+            if namespaces.len() == 1 {
+                "namespace"
+            } else {
+                "namespaces"
+            },
             list(&namespaces)
         );
     }
@@ -341,8 +441,14 @@ pub fn markdown(result: &ScanResult) -> String {
         }
     }
     for (name, users) in &given {
-        let reaches = match foundation.is_some_and(|foundation| foundation.provider_config == Some(*name)) && organization.present {
-            true => format!(" with credentials for the management account `{}`", organization.management_account_id),
+        let reaches = match foundation
+            .is_some_and(|foundation| foundation.provider_config == Some(*name))
+            && organization.present
+        {
+            true => format!(
+                " with credentials for the management account `{}`",
+                organization.management_account_id
+            ),
             false => String::new(),
         };
         let _ = writeln!(
@@ -366,8 +472,12 @@ pub fn markdown(result: &ScanResult) -> String {
         let members = &spec["memberAccountsProviderConfigs"];
         // What the Foundation package takes where the file states nothing.
         let made_in = members["namespace"].as_str().unwrap_or("default");
-        let through = spec["kubernetesProviderConfigRef"]["name"].as_str().unwrap_or("default");
-        let role = members["roleName"].as_str().unwrap_or(super::domains::organization::ACCESS_ROLE);
+        let through = spec["kubernetesProviderConfigRef"]["name"]
+            .as_str()
+            .unwrap_or("default");
+        let role = members["roleName"]
+            .as_str()
+            .unwrap_or(super::domains::organization::ACCESS_ROLE);
         let _ = writeln!(
             md,
             "- A way into each member account. The Foundation makes one provider config per member account, and each of those assumes the role `{role}` in its account (`spec.memberAccountsProviderConfigs.roleName` of `{}`, or `roleName` of one account there). It makes them in the namespace `{made_in}` (`spec.memberAccountsProviderConfigs.namespace`), where the files that name one look for it.",
@@ -398,7 +508,10 @@ pub fn markdown(result: &ScanResult) -> String {
         }
         for (accounts, found) in [
             (none_there, "the scan found no such role there"),
-            (not_known, "the scan could not see whether the role exists there"),
+            (
+                not_known,
+                "the scan could not see whether the role exists there",
+            ),
         ] {
             if !accounts.is_empty() {
                 let _ = writeln!(
@@ -430,13 +543,21 @@ pub fn markdown(result: &ScanResult) -> String {
         );
     }
     let _ = writeln!(md, "\n### Hops packages, providers and functions\n");
-    let _ = writeln!(md, "{}", requirements::markdown(result.requirements.as_ref(), &result.manifests).trim_end());
+    let _ = writeln!(
+        md,
+        "{}",
+        requirements::markdown(result.requirements.as_ref(), &result.manifests).trim_end()
+    );
 
     if !files.is_empty() {
         let _ = writeln!(md, "\n## The order to apply in\n");
         let waiting: Vec<&File> = files
             .iter()
-            .filter(|file| file.provider_config.is_some_and(|name| member_configs.contains_key(name) && !given.contains_key(name)))
+            .filter(|file| {
+                file.provider_config.is_some_and(|name| {
+                    member_configs.contains_key(name) && !given.contains_key(name)
+                })
+            })
             .collect();
         match foundation {
             Some(foundation) if member_configs.is_empty() => {
@@ -472,17 +593,33 @@ pub fn markdown(result: &ScanResult) -> String {
             md,
             "\n`hops scan check apply` applies them in this order. The order decides how soon things settle, not whether they do: an XR applied before its provider config exists is not refused, it is just not ready until the config is there. Nothing else in this tree states the order. There is no kustomization and no sync-wave annotation, because a Hops GitOps tree carries none: its directories say who owns a file, not when it is applied."
         );
-        let _ = writeln!(md, "\n| | File | XR | Provider config | Resources adopted |\n|---:|---|---|---|---:|");
+        let _ = writeln!(
+            md,
+            "\n| | File | XR | Provider config | Resources adopted |\n|---:|---|---|---|---:|"
+        );
         for (index, file) in files.iter().enumerate() {
             let config = match file.provider_config {
                 None => "none named".to_string(),
                 Some(name) if given.contains_key(name) => format!("`{name}`: yours, see above"),
-                Some(name) => format!("`{name}`: made by the Foundation for account `{}`", member_configs.get(name).copied().unwrap_or("?")),
+                Some(name) => format!(
+                    "`{name}`: made by the Foundation for account `{}`",
+                    member_configs.get(name).copied().unwrap_or("?")
+                ),
             };
-            let _ = writeln!(md, "| {} | `{}` | `{}` | {config} | {} |", index + 1, file.manifest.path, file.xr, file.adopted);
+            let _ = writeln!(
+                md,
+                "| {} | `{}` | `{}` | {config} | {} |",
+                index + 1,
+                file.manifest.path,
+                file.xr,
+                file.adopted
+            );
         }
         if in_no_file > 0 {
-            let _ = writeln!(md, "| | (the ledger names an XR that is in no file) | | | {in_no_file} |");
+            let _ = writeln!(
+                md,
+                "| | (the ledger names an XR that is in no file) | | | {in_no_file} |"
+            );
         }
     }
 
@@ -497,10 +634,17 @@ pub fn markdown(result: &ScanResult) -> String {
     );
     match &result.plan {
         Some(plan) => {
-            let _ = writeln!(md, "\nThis scan ran the plan check: {} The table below has it file by file.", plan_sentence(result, plan));
+            let _ = writeln!(
+                md,
+                "\nThis scan ran the plan check: {} The table below has it file by file.",
+                plan_sentence(result, plan)
+            );
         }
         None => {
-            let _ = writeln!(md, "\nThis scan ran neither. Nothing in these files has been rendered or applied yet.");
+            let _ = writeln!(
+                md,
+                "\nThis scan ran neither. Nothing in these files has been rendered or applied yet."
+            );
         }
     }
 
@@ -528,13 +672,19 @@ pub fn markdown(result: &ScanResult) -> String {
             md,
             "2. In that file, change `managementPolicies` from `[Observe]` to `[\"*\"]`: at `spec.managementPolicies`, and at each nested place the table counts. A nested one left at `[Observe]` keeps its part read-only, which is also the way to move a file one part at a time."
         );
-        let _ = writeln!(md, "3. Apply that one file and let the XR settle before you move the next.");
+        let _ = writeln!(
+            md,
+            "3. Apply that one file and let the XR settle before you move the next."
+        );
         let _ = writeln!(
             md,
             "\nA managed XR writes to AWS. Besides what its file says, the provider then puts its own tags on every resource that takes tags (`{}`). No file sets them, and the plan check does not count them as a change.",
             super::verify::compare::PROVIDER_TAGS.join("`, `")
         );
-        let _ = writeln!(md, "\n| File | `managementPolicies` to change | Plan check of this scan |\n|---|---|---|");
+        let _ = writeln!(
+            md,
+            "\n| File | `managementPolicies` to change | Plan check of this scan |\n|---|---|---|"
+        );
         for file in &files {
             let places = match (file.policies.top, file.policies.nested) {
                 (true, 0) => "`spec.managementPolicies`".to_string(),
@@ -543,7 +693,9 @@ pub fn markdown(result: &ScanResult) -> String {
             };
             let plan = match &result.plan {
                 None => "not checked".to_string(),
-                Some(plan) => plan_cell(plan.xrs.iter().find(|xr| xr.manifest == file.manifest.path)),
+                Some(plan) => {
+                    plan_cell(plan.xrs.iter().find(|xr| xr.manifest == file.manifest.path))
+                }
             };
             let _ = writeln!(md, "| `{}` | {places} | {plan} |", file.manifest.path);
         }
@@ -565,7 +717,10 @@ pub fn markdown(result: &ScanResult) -> String {
         }
         if !emails.is_empty() {
             let total: usize = emails.values().sum();
-            let at: Vec<String> = emails.iter().map(|(path, count)| format!("`{path}` ({count})")).collect();
+            let at: Vec<String> = emails
+                .iter()
+                .map(|(path, count)| format!("`{path}` ({count})"))
+                .collect();
             let _ = writeln!(
                 md,
                 "- `{}` holds {} that {} like an e-mail address, at {}.",
@@ -575,7 +730,10 @@ pub fn markdown(result: &ScanResult) -> String {
                 list(&at)
             );
         }
-        let principals = found.iter().filter(|(_, text)| names_a_principal(text)).count();
+        let principals = found
+            .iter()
+            .filter(|(_, text)| names_a_principal(text))
+            .count();
         if principals > 0 {
             let _ = writeln!(
                 md,
@@ -588,7 +746,9 @@ pub fn markdown(result: &ScanResult) -> String {
     if let Some(foundation) = foundation {
         let spec = &foundation.manifest.document["spec"];
         let accounts = spec["accounts"].as_array().map_or(0, Vec::len);
-        let users = spec["identityCenter"]["users"].as_array().map_or(0, Vec::len);
+        let users = spec["identityCenter"]["users"]
+            .as_array()
+            .map_or(0, Vec::len);
         if accounts > 0 {
             let _ = writeln!(
                 md,
@@ -609,7 +769,12 @@ pub fn markdown(result: &ScanResult) -> String {
             let mut fields = user["forProvider"].as_object().into_iter().flatten();
             fields.any(|(field, _)| field != "userName" && field != "emails")
         };
-        let profiled = spec["identityCenter"]["users"].as_array().into_iter().flatten().filter(has_details).count();
+        let profiled = spec["identityCenter"]["users"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(has_details)
+            .count();
         if profiled > 0 {
             let _ = writeln!(
                 md,
@@ -622,7 +787,10 @@ pub fn markdown(result: &ScanResult) -> String {
         md,
         "- Tags, names and descriptions are copied as they are in AWS. Whatever somebody once wrote into one is here: search the files before you publish them."
     );
-    let _ = writeln!(md, "- `report/` is not part of the repository (next section).");
+    let _ = writeln!(
+        md,
+        "- `report/` is not part of the repository (next section)."
+    );
 
     let _ = writeln!(md, "\n## The report\n");
     let mut also = Vec::new();
@@ -630,7 +798,9 @@ pub fn markdown(result: &ScanResult) -> String {
         also.push("`plan.md` (the plan check, resource by resource)".to_string());
     }
     if result.terraform.is_some() {
-        also.push("`leave-terraform.md` (what these files take over from Terraform, and how)".to_string());
+        also.push(
+            "`leave-terraform.md` (what these files take over from Terraform, and how)".to_string(),
+        );
     }
     let _ = writeln!(
         md,
@@ -651,8 +821,16 @@ pub fn markdown(result: &ScanResult) -> String {
         "The files carry no date and nothing else that differs from one run to the next. The same organization, scanned again with the same flags and the same version of `hops`, gives the same files byte for byte unless something in AWS changed. So a new scan is a diff: scan into an empty directory (the scan refuses one that is not empty), replace the files of this tree with the result, so that a file the new scan no longer writes goes too, and `git diff` shows what changed in AWS."
     );
     // Where a VPC is written: `domains/network/mod.rs`.
-    let listed = foundation.is_some_and(|file| file.manifest.document["spec"]["networks"].as_array().is_some_and(|networks| !networks.is_empty()));
-    if listed || files.iter().any(|file| file.manifest.document["kind"] == "Network") {
+    let listed = foundation.is_some_and(|file| {
+        file.manifest.document["spec"]["networks"]
+            .as_array()
+            .is_some_and(|networks| !networks.is_empty())
+    });
+    if listed
+        || files
+            .iter()
+            .any(|file| file.manifest.document["kind"] == "Network")
+    {
         let _ = writeln!(
             md,
             "\nA VPC can change places between two scans. It is written either as one of the Foundation's `spec.networks` or as a `Network` in a file of its own under `networks/`, never as both. Which one depends on its shape and on the IPAM pools it takes its ranges from, so when one of those changes, a new scan may write it in the other place. Its XR and the resources under it then usually have other names, and the old place has to go: take the new Foundation and the new `networks/` together, and remove the file the new scan no longer writes. Left next to the new one, it makes two XRs import the same VPC. Before the old place goes, make sure that everything in it is still, or again, `[Observe]`: removing an XR that is allowed to delete can delete the VPC."
@@ -677,18 +855,31 @@ mod tests {
             name: "acme",
             namespace: "default",
             provider_config: "default",
-            regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            regions: synth::DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect(),
         };
         scan(&synth::acme(), &options).unwrap()
     }
 
     /// The cells of the table row whose first cell names `file`, under `heading`.
     fn row<'t>(readme: &'t str, heading: &str, file: &str) -> Vec<&'t str> {
-        let section = readme.split(&format!("\n## {heading}\n")).nth(1).unwrap_or_else(|| panic!("no section {heading}"));
+        let section = readme
+            .split(&format!("\n## {heading}\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no section {heading}"));
         let section = section.split("\n## ").next().unwrap();
-        let rows: Vec<&str> = section.lines().filter(|line| line.starts_with('|') && line.contains(&format!("| `{file}` |"))).collect();
+        let rows: Vec<&str> = section
+            .lines()
+            .filter(|line| line.starts_with('|') && line.contains(&format!("| `{file}` |")))
+            .collect();
         assert_eq!(rows.len(), 1, "{file} under {heading}: {rows:?}");
-        rows[0].trim_matches('|').split(" | ").map(str::trim).collect()
+        rows[0]
+            .trim_matches('|')
+            .split(" | ")
+            .map(str::trim)
+            .collect()
     }
 
     #[test]
@@ -696,27 +887,55 @@ mod tests {
         let result = demo();
         let (report, readme) = (report::json(&result), markdown(&result));
         let summary = &report["summary"];
-        let (adopted, misfit, out_of_scope) = (summary["adopted"].as_u64().unwrap(), summary["misfit"].as_u64().unwrap(), summary["outOfScope"].as_u64().unwrap());
+        let (adopted, misfit, out_of_scope) = (
+            summary["adopted"].as_u64().unwrap(),
+            summary["misfit"].as_u64().unwrap(),
+            summary["outOfScope"].as_u64().unwrap(),
+        );
         // The demo adopts, misfits and leaves out: none of the numbers is a zero that proves nothing.
         assert!(adopted > 0 && misfit > 0 && out_of_scope > 0);
         for line in [
-            format!("| Resources found, of kinds Hops models | {} |", adopted + misfit),
-            format!("| Adopted: an observe-only import of it is in these files | {adopted} ({:.1}%) |", summary["adoptionPercent"].as_f64().unwrap()),
+            format!(
+                "| Resources found, of kinds Hops models | {} |",
+                adopted + misfit
+            ),
+            format!(
+                "| Adopted: an observe-only import of it is in these files | {adopted} ({:.1}%) |",
+                summary["adoptionPercent"].as_f64().unwrap()
+            ),
             format!("| Did not fit: seen, and in none of these files | {misfit} |"),
             format!("| Out of scope: seen and left alone | {out_of_scope} |"),
-            format!("{} AWS reads got no answer.", report["unread"].as_array().unwrap().len()),
-            format!("The {adopted} adopted resources are in {} files,", report["files"].as_array().unwrap().len()),
-            format!("# AWS organization `{}` as Hops manifests", report["organization"].as_str().unwrap()),
-            format!("this scan has {} note.", report["notes"].as_array().unwrap().len()),
+            format!(
+                "{} AWS reads got no answer.",
+                report["unread"].as_array().unwrap().len()
+            ),
+            format!(
+                "The {adopted} adopted resources are in {} files,",
+                report["files"].as_array().unwrap().len()
+            ),
+            format!(
+                "# AWS organization `{}` as Hops manifests",
+                report["organization"].as_str().unwrap()
+            ),
+            format!(
+                "this scan has {} note.",
+                report["notes"].as_array().unwrap().len()
+            ),
         ] {
-            assert!(readme.contains(&line), "the README lacks `{line}`:\n{readme}");
+            assert!(
+                readme.contains(&line),
+                "the README lacks `{line}`:\n{readme}"
+            );
         }
 
         // File by file: every file of the report, once, in the order it is
         // applied in, with the resources the ledger says it adopted.
         let mut by_xr: BTreeMap<&str, u64> = BTreeMap::new();
         for resource in report["resources"].as_array().unwrap() {
-            if let Some(xr) = resource["disposition"]["xr"].as_str().or(resource["xr"].as_str()) {
+            if let Some(xr) = resource["disposition"]["xr"]
+                .as_str()
+                .or(resource["xr"].as_str())
+            {
                 *by_xr.entry(xr).or_default() += 1;
             }
         }
@@ -730,20 +949,52 @@ mod tests {
             sum += count;
             numbers.push(cells[0].parse::<usize>().unwrap());
             // No plan check ran, and the README does not pretend one did.
-            assert_eq!(row(&readme, "From observe-only to managed", file.as_str().unwrap())[2], "not checked");
+            assert_eq!(
+                row(
+                    &readme,
+                    "From observe-only to managed",
+                    file.as_str().unwrap()
+                )[2],
+                "not checked"
+            );
         }
-        assert_eq!(sum, adopted, "the files' counts add up to the adopted total");
-        assert_eq!(numbers, (1..=numbers.len()).collect::<Vec<_>>(), "the report lists the files in the order they are applied in");
+        assert_eq!(
+            sum, adopted,
+            "the files' counts add up to the adopted total"
+        );
+        assert_eq!(
+            numbers,
+            (1..=numbers.len()).collect::<Vec<_>>(),
+            "the report lists the files in the order they are applied in"
+        );
         assert!(row(&readme, "The order to apply in", "foundation/acme.yaml")[0] == "1");
-        assert!(readme.contains("1. `foundation/acme.yaml` first."), "{readme}");
+        assert!(
+            readme.contains("1. `foundation/acme.yaml` first."),
+            "{readme}"
+        );
 
         // What was not worked out is said, not filled in.
         assert!(readme.contains("### Hops packages, providers and functions\n\nNot verified. This scan ran without `--plan`"), "{readme}");
-        assert!(readme.contains("was not checked by this scan: it ran without `--plan`."), "{readme}");
+        assert!(
+            readme.contains("was not checked by this scan: it ran without `--plan`."),
+            "{readme}"
+        );
         assert!(readme.contains("This scan ran neither."), "{readme}");
-        assert!(!readme.contains("v2.11.0"), "no provider version is named without a package to read it from");
+        assert!(
+            !readme.contains("v2.11.0"),
+            "no provider version is named without a package to read it from"
+        );
         // Every place a file sets the field is `[Observe]`, and the count is of the files as written.
-        let places: usize = result.manifests.iter().map(|manifest| serde_yaml::to_string(&manifest.document).unwrap().matches("managementPolicies:\n").count()).sum();
+        let places: usize = result
+            .manifests
+            .iter()
+            .map(|manifest| {
+                serde_yaml::to_string(&manifest.document)
+                    .unwrap()
+                    .matches("managementPolicies:\n")
+                    .count()
+            })
+            .sum();
         assert!(readme.contains(&format!("`managementPolicies` is `[Observe]` in every one of the {places} places they set it at")), "{readme}");
     }
 
@@ -752,24 +1003,58 @@ mod tests {
         let result = demo();
         let readme = markdown(&result);
         let caller = &result.inventory.caller.arn;
-        assert!(caller.contains("assumed-role/"), "the demo's caller is a session with a name: {caller}");
-        assert!(!readme.contains(caller.as_str()) && !readme.contains("assumed-role") && !readme.contains(":user/"));
+        assert!(
+            caller.contains("assumed-role/"),
+            "the demo's caller is a session with a name: {caller}"
+        );
+        assert!(
+            !readme.contains(caller.as_str())
+                && !readme.contains("assumed-role")
+                && !readme.contains(":user/")
+        );
         let session = caller.rsplit('/').next().unwrap();
-        assert!(!readme.split(|c: char| !c.is_alphanumeric()).any(|word| word == session && session != "scan"));
+        assert!(!readme
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == session && session != "scan"));
         // No address, though the files hold some: they are counted, not copied.
-        let words = || readme.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ','));
-        assert_eq!(words().filter(|word| looks_like_email(word)).collect::<Vec<_>>(), Vec::<&str>::new());
-        assert!(!words().any(|word| word.starts_with("/Users") || word.starts_with("/home") || word.starts_with("/private") || word.starts_with("/var") || word.starts_with("/tmp")));
+        let words =
+            || readme.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ','));
+        assert_eq!(
+            words()
+                .filter(|word| looks_like_email(word))
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert!(!words().any(|word| word.starts_with("/Users")
+            || word.starts_with("/home")
+            || word.starts_with("/private")
+            || word.starts_with("/var")
+            || word.starts_with("/tmp")));
 
         let foundation = serde_yaml::to_string(&result.manifests[0].document).unwrap();
-        let emails = foundation.lines().filter(|line| line.trim_start().starts_with("email: ") || line.trim_start().starts_with("- email: ")).count();
+        let emails = foundation
+            .lines()
+            .filter(|line| {
+                line.trim_start().starts_with("email: ")
+                    || line.trim_start().starts_with("- email: ")
+            })
+            .count();
         assert!(emails >= 9, "{emails}");
         assert!(readme.contains("`foundation/acme.yaml` holds 18 values that look like an e-mail address, at `spec.accounts[].email` (10),"), "{readme}");
         assert!(readme.contains("The e-mail address of each of the 10 member accounts is in `foundation/acme.yaml` by necessity"), "{readme}");
-        assert!(readme.contains("So are the 6 users of IAM Identity Center, with their names"), "{readme}");
-        assert!(readme.contains("- For 2 of those users `forProvider` also holds personal details"), "{readme}");
+        assert!(
+            readme.contains("So are the 6 users of IAM Identity Center, with their names"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("- For 2 of those users `forProvider` also holds personal details"),
+            "{readme}"
+        );
         for detail in ["Staff Engineer", "7946", "Example Street", "Bobby"] {
-            assert!(foundation.contains(detail) && !readme.contains(detail), "{detail}");
+            assert!(
+                foundation.contains(detail) && !readme.contains(detail),
+                "{detail}"
+            );
         }
 
         // An address is told from what only holds an @.
@@ -785,12 +1070,25 @@ mod tests {
         ] {
             assert_eq!(looks_like_email(text), is, "{text}");
         }
-        assert!(names_a_principal("arn:aws:iam::111111111111:user/alice") && names_a_principal("arn:aws:sts::1:assumed-role/Admin/alice"));
-        assert!(!names_a_principal("arn:aws:iam::111111111111:role/Admin") && !names_a_principal("user/alice"));
+        assert!(
+            names_a_principal("arn:aws:iam::111111111111:user/alice")
+                && names_a_principal("arn:aws:sts::1:assumed-role/Admin/alice")
+        );
+        assert!(
+            !names_a_principal("arn:aws:iam::111111111111:role/Admin")
+                && !names_a_principal("user/alice")
+        );
         let mut result = result;
-        result.manifests[1].document["spec"]["admins"] = json!(["arn:aws:iam::111111111111:user/alice"]);
+        result.manifests[1].document["spec"]["admins"] =
+            json!(["arn:aws:iam::111111111111:user/alice"]);
         let readme = markdown(&result);
-        assert!(readme.contains(&format!("- `{}` holds 1 ARN of an IAM user or a role session", result.manifests[1].path)), "{readme}");
+        assert!(
+            readme.contains(&format!(
+                "- `{}` holds 1 ARN of an IAM user or a role session",
+                result.manifests[1].path
+            )),
+            "{readme}"
+        );
         assert!(!readme.contains("user/alice"));
     }
 
@@ -802,7 +1100,13 @@ mod tests {
                 match path.is_dir() {
                     true => read(root, &path, into),
                     false => {
-                        into.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+                        into.insert(
+                            path.strip_prefix(root)
+                                .unwrap()
+                                .to_string_lossy()
+                                .into_owned(),
+                            std::fs::read(&path).unwrap(),
+                        );
                     }
                 }
             }
@@ -813,7 +1117,8 @@ mod tests {
     }
 
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hops-scan-readme-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("hops-scan-readme-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -827,21 +1132,39 @@ mod tests {
         write_output(&dir.join("first"), &first).unwrap();
         write_output(&dir.join("second"), &second).unwrap();
         let (first, second) = (files(&dir.join("first")), files(&dir.join("second")));
-        assert_eq!(first.keys().collect::<Vec<_>>(), second.keys().collect::<Vec<_>>());
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            second.keys().collect::<Vec<_>>()
+        );
 
-        let outside = |files: &BTreeMap<String, Vec<u8>>| files.iter().filter(|(path, _)| !path.starts_with("report/")).map(|(path, bytes)| (path.clone(), bytes.clone())).collect::<BTreeMap<_, _>>();
+        let outside = |files: &BTreeMap<String, Vec<u8>>| {
+            files
+                .iter()
+                .filter(|(path, _)| !path.starts_with("report/"))
+                .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
         let committed = outside(&first);
         for (path, bytes) in &committed {
-            assert!(second.get(path) == Some(bytes), "{path} differs between two scans of the same organization");
+            assert!(
+                second.get(path) == Some(bytes),
+                "{path} differs between two scans of the same organization"
+            );
         }
         // What a repository gets: the manifests the report lists, and the two files for whoever commits them.
-        let mut expected: Vec<String> = demo().manifests.into_iter().map(|manifest| manifest.path).collect();
+        let mut expected: Vec<String> = demo()
+            .manifests
+            .into_iter()
+            .map(|manifest| manifest.path)
+            .collect();
         expected.extend([".gitignore".to_string(), "README.md".to_string()]);
         expected.sort();
         assert_eq!(committed.keys().cloned().collect::<Vec<_>>(), expected);
         // The time is in the report, which the `.gitignore` keeps out of a commit.
         assert!(first["report/inventory.json"] != second["report/inventory.json"]);
-        assert!(String::from_utf8_lossy(&committed[".gitignore"]).lines().any(|line| line == "/report/"));
+        assert!(String::from_utf8_lossy(&committed[".gitignore"])
+            .lines()
+            .any(|line| line == "/report/"));
         assert_eq!(first["README.md"], markdown(&demo()).into_bytes());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -851,7 +1174,14 @@ mod tests {
         let mut result = demo();
         assert!(markdown(&result).contains("the files as written only read it too"));
         // One subnet of one network, and a file with nothing at the top.
-        let network = result.manifests.iter().position(|manifest| manifest.document["kind"] == "Network" && manifest.document["spec"]["subnets"].is_array()).expect("a network of the demo lists its subnets");
+        let network = result
+            .manifests
+            .iter()
+            .position(|manifest| {
+                manifest.document["kind"] == "Network"
+                    && manifest.document["spec"]["subnets"].is_array()
+            })
+            .expect("a network of the demo lists its subnets");
         let nested = {
             let mut found = Policies::default();
             policies(&result.manifests[network].document, "", &mut found);
@@ -859,19 +1189,41 @@ mod tests {
             found.nested
         };
         let path = result.manifests[network].path.clone();
-        let subnets = result.manifests[network].document["spec"]["subnets"].as_array_mut().unwrap();
+        let subnets = result.manifests[network].document["spec"]["subnets"]
+            .as_array_mut()
+            .unwrap();
         subnets[0]["managementPolicies"] = json!(["Observe", "Update"]);
         let last = result.manifests.len() - 1;
         let bare = result.manifests[last].path.clone();
-        result.manifests[last].document["spec"].as_object_mut().unwrap().remove("managementPolicies");
+        result.manifests[last].document["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("managementPolicies");
 
         let readme = markdown(&result);
-        assert!(!readme.contains("the files as written only read it too"), "{readme}");
+        assert!(
+            !readme.contains("the files as written only read it too"),
+            "{readme}"
+        );
         assert!(readme.contains("**Not every file is observe-only.** Applying these files as they are can write to AWS:"), "{readme}");
-        assert!(readme.contains(&format!("- `spec.subnets[0].managementPolicies` in `{path}` is not `[Observe]`")), "{readme}");
-        assert!(readme.contains(&format!("- `{bare}` sets no `spec.managementPolicies`")), "{readme}");
-        assert_eq!(row(&readme, "From observe-only to managed", &path)[1], format!("`spec.managementPolicies` and {nested} nested"));
-        assert_eq!(row(&readme, "From observe-only to managed", &bare)[1], "0 nested; none at `spec.managementPolicies`");
+        assert!(
+            readme.contains(&format!(
+                "- `spec.subnets[0].managementPolicies` in `{path}` is not `[Observe]`"
+            )),
+            "{readme}"
+        );
+        assert!(
+            readme.contains(&format!("- `{bare}` sets no `spec.managementPolicies`")),
+            "{readme}"
+        );
+        assert_eq!(
+            row(&readme, "From observe-only to managed", &path)[1],
+            format!("`spec.managementPolicies` and {nested} nested")
+        );
+        assert_eq!(
+            row(&readme, "From observe-only to managed", &bare)[1],
+            "0 nested; none at `spec.managementPolicies`"
+        );
     }
 
     #[test]
@@ -881,31 +1233,85 @@ mod tests {
         let waiting = result.manifests.len() - 1;
         assert!(readme.contains(&format!("named after the account (10 in this scan). {waiting} files below name one of them.")), "{readme}");
         assert!(readme.contains("- An AWS provider config named `default` with credentials for the management account `111111111111`: `foundation/acme.yaml` uses it. Nothing here creates it."), "{readme}");
-        let dev = row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml");
-        assert_eq!(dev[3], "`dev`: made by the Foundation for account `999999999999`");
-        assert_eq!(row(&readme, "The order to apply in", "foundation/acme.yaml")[3], "`default`: yours, see above");
+        let dev = row(
+            &readme,
+            "The order to apply in",
+            "networks/dev/us-east-1/dev.yaml",
+        );
+        assert_eq!(
+            dev[3],
+            "`dev`: made by the Foundation for account `999999999999`"
+        );
+        assert_eq!(
+            row(&readme, "The order to apply in", "foundation/acme.yaml")[3],
+            "`default`: yours, see above"
+        );
         // Stated here and nowhere else: no ordering file is written.
         assert!(readme.contains("There is no kustomization and no sync-wave annotation"));
-        assert!(!result.manifests.iter().any(|manifest| manifest.path.contains("kustomization")));
+        assert!(!result
+            .manifests
+            .iter()
+            .any(|manifest| manifest.path.contains("kustomization")));
         assert!(!readme.contains("Check before you apply"));
 
         // Without the Foundation nothing makes those provider configs.
         let mut alone = demo();
-        alone.manifests.retain(|manifest| manifest.document["kind"] != "Foundation");
+        alone
+            .manifests
+            .retain(|manifest| manifest.document["kind"] != "Foundation");
         let readme = markdown(&alone);
         assert!(readme.contains("There is no Foundation among these files, so none of them makes a provider config for another."), "{readme}");
-        assert!(readme.contains("- An AWS provider config named `dev`: 6 files use it. Nothing here creates it."), "{readme}");
-        assert_eq!(row(&readme, "The order to apply in", "networks/dev/us-east-1/dev.yaml")[3], "`dev`: yours, see above");
-        assert!(!readme.contains("member account") || !readme.contains("A way into each member account"), "{readme}");
+        assert!(
+            readme.contains(
+                "- An AWS provider config named `dev`: 6 files use it. Nothing here creates it."
+            ),
+            "{readme}"
+        );
+        assert_eq!(
+            row(
+                &readme,
+                "The order to apply in",
+                "networks/dev/us-east-1/dev.yaml"
+            )[3],
+            "`dev`: yours, see above"
+        );
+        assert!(
+            !readme.contains("member account")
+                || !readme.contains("A way into each member account"),
+            "{readme}"
+        );
         // The resources the Foundation adopted are in no file now, and are not lost from the sum.
         // The line has what the Foundation's own row had, and makes up the
         // adopted total with the rows that are left.
-        let count = |cell: &str| cell.parse::<usize>().unwrap_or_else(|_| panic!("no number: {cell}"));
-        let (_, line) = readme.split_once("\n| | (the ledger names an XR that is in no file) | | | ").expect("the line of what is in no file");
+        let count = |cell: &str| {
+            cell.parse::<usize>()
+                .unwrap_or_else(|_| panic!("no number: {cell}"))
+        };
+        let (_, line) = readme
+            .split_once("\n| | (the ledger names an XR that is in no file) | | | ")
+            .expect("the line of what is in no file");
         let in_no_file = count(line.split(" |").next().unwrap());
-        assert_eq!(in_no_file, count(row(&markdown(&result), "The order to apply in", "foundation/acme.yaml")[4]));
-        let left: usize = alone.manifests.iter().map(|manifest| count(row(&readme, "The order to apply in", &manifest.path)[4])).sum();
-        let adopted = alone.ledger.entries.iter().filter(|entry| matches!(entry.disposition, Disposition::Adopted { .. })).count();
+        assert_eq!(
+            in_no_file,
+            count(
+                row(
+                    &markdown(&result),
+                    "The order to apply in",
+                    "foundation/acme.yaml"
+                )[4]
+            )
+        );
+        let left: usize = alone
+            .manifests
+            .iter()
+            .map(|manifest| count(row(&readme, "The order to apply in", &manifest.path)[4]))
+            .sum();
+        let adopted = alone
+            .ledger
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.disposition, Disposition::Adopted { .. }))
+            .count();
         assert!(in_no_file > 0 && left > 0);
         assert_eq!(in_no_file + left, adopted);
 
@@ -915,34 +1321,63 @@ mod tests {
         let readme = markdown(&result);
         assert!(readme.contains("It makes them in the namespace `default` (`spec.memberAccountsProviderConfigs.namespace`), where the files that name one look for it."), "{readme}");
         assert!(readme.contains("- A Kubernetes provider config named `default` in the namespace `default`, allowed to create AWS provider configs in `default`:"), "{readme}");
-        assert!(readme.contains("what is asked for above has to be in `default`."), "{readme}");
+        assert!(
+            readme.contains("what is asked for above has to be in `default`."),
+            "{readme}"
+        );
 
         // Nothing adopted: nothing to order, nothing to move.
         let mut empty = demo();
         empty.manifests.clear();
         let readme = markdown(&empty);
-        assert!(readme.contains("This scan wrote no manifest: it adopted nothing."), "{readme}");
-        assert!(!readme.contains("## The order to apply in") && !readme.contains("## From observe-only to managed"), "{readme}");
+        assert!(
+            readme.contains("This scan wrote no manifest: it adopted nothing."),
+            "{readme}"
+        );
+        assert!(
+            !readme.contains("## The order to apply in")
+                && !readme.contains("## From observe-only to managed"),
+            "{readme}"
+        );
     }
 
     #[test]
     fn a_vpc_that_may_change_places_is_told_where_there_is_one() {
         let said = |result: &ScanResult| {
             let readme = markdown(result);
-            let section = readme.split("\n## Scanning again\n").nth(1).expect("the section on scanning again");
+            let section = readme
+                .split("\n## Scanning again\n")
+                .nth(1)
+                .expect("the section on scanning again");
             let said = section.contains("\nA VPC can change places between two scans.");
-            assert_eq!(said, section.contains("it makes two XRs import the same VPC."), "{section}");
-            assert_eq!(said, section.contains("removing an XR that is allowed to delete can delete the VPC."), "{section}");
+            assert_eq!(
+                said,
+                section.contains("it makes two XRs import the same VPC."),
+                "{section}"
+            );
+            assert_eq!(
+                said,
+                section.contains("removing an XR that is allowed to delete can delete the VPC."),
+                "{section}"
+            );
             said
         };
         let own = |manifest: &Manifest| manifest.document["kind"] == "Network";
         let mut result = demo();
-        assert!(result.manifests.iter().any(own) && result.manifests[0].document["spec"]["networks"].as_array().is_some_and(|networks| !networks.is_empty()));
+        assert!(
+            result.manifests.iter().any(own)
+                && result.manifests[0].document["spec"]["networks"]
+                    .as_array()
+                    .is_some_and(|networks| !networks.is_empty())
+        );
         assert!(said(&result));
         // One in either place is enough.
         result.manifests.retain(|manifest| !own(manifest));
         assert!(said(&result));
-        result.manifests[0].document["spec"].as_object_mut().unwrap().remove("networks");
+        result.manifests[0].document["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("networks");
         assert!(!said(&result));
         let mut result = demo();
         result.manifests.retain(own);
@@ -953,23 +1388,46 @@ mod tests {
     fn the_way_into_the_member_accounts_is_stated_with_what_it_does_not_guard() {
         let mut aws = synth::acme();
         aws.member_role = Some("scanners/ReadOnlyScan".to_string());
-        let options = ScanOptions { only: vec!["organization alone".to_string()], name: "acme", namespace: "default", provider_config: "default", regions: Vec::new() };
-        for (result, role) in [(demo(), "OrganizationAccountAccessRole"), (scan(&aws, &options).unwrap(), "scanners/ReadOnlyScan")] {
+        let options = ScanOptions {
+            only: vec!["organization alone".to_string()],
+            name: "acme",
+            namespace: "default",
+            provider_config: "default",
+            regions: Vec::new(),
+        };
+        for (result, role) in [
+            (demo(), "OrganizationAccountAccessRole"),
+            (scan(&aws, &options).unwrap(), "scanners/ReadOnlyScan"),
+        ] {
             let readme = markdown(&result);
             // The role the Foundation states, not the package's default.
-            assert_eq!(result.manifests[0].document["spec"]["memberAccountsProviderConfigs"]["roleName"], role);
+            assert_eq!(
+                result.manifests[0].document["spec"]["memberAccountsProviderConfigs"]["roleName"],
+                role
+            );
             assert!(readme.contains(&format!("assumes the role `{role}` in its account (`spec.memberAccountsProviderConfigs.roleName` of `foundation/acme.yaml`, or `roleName` of one account there).")), "{readme}");
             assert!(readme.contains(&format!("- The role `{role}` is assumed with everything it allows: the AWS provider has no way to cap the session with a policy. What keeps these files from changing anything is their `managementPolicies`, not the role.")), "{readme}");
             // The scan states no credentials, and the README says what that means.
-            assert!(result.manifests[0].document["spec"]["memberAccountsProviderConfigs"].get("credentials").is_none());
+            assert!(
+                result.manifests[0].document["spec"]["memberAccountsProviderConfigs"]
+                    .get("credentials")
+                    .is_none()
+            );
             assert!(readme.contains("They come from `PodIdentity` unless `spec.memberAccountsProviderConfigs.credentials` is set, and `PodIdentity` works only on EKS"), "{readme}");
         }
 
         // No member account, no way into one to speak of.
         let mut alone = demo();
-        alone.manifests[0].document["spec"].as_object_mut().unwrap().remove("accounts");
+        alone.manifests[0].document["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("accounts");
         let readme = markdown(&alone);
-        assert!(!readme.contains("PodIdentity` unless") && !readme.contains("is assumed with everything it allows"), "{readme}");
+        assert!(
+            !readme.contains("PodIdentity` unless")
+                && !readme.contains("is assumed with everything it allows"),
+            "{readme}"
+        );
     }
 
     #[test]
@@ -1020,18 +1478,45 @@ mod tests {
     #[test]
     fn the_plan_check_says_file_by_file_what_may_move() {
         let mut result = demo();
-        let paths: Vec<String> = result.manifests.iter().map(|manifest| manifest.path.clone()).collect();
+        let paths: Vec<String> = result
+            .manifests
+            .iter()
+            .map(|manifest| manifest.path.clone())
+            .collect();
         let xr = |file: &str, statuses: &[Status], problems: &[&str]| XrPlan {
             xr: "x".to_string(),
             manifest: file.to_string(),
-            resources: statuses.iter().enumerate().map(|(index, status)| rendered(&format!("r{index}"), *status)).collect(),
+            resources: statuses
+                .iter()
+                .enumerate()
+                .map(|(index, status)| rendered(&format!("r{index}"), *status))
+                .collect(),
             problems: problems.iter().map(|problem| problem.to_string()).collect(),
             ..XrPlan::default()
         };
         let mut plan = PlanReport::default();
         plan.xrs = vec![
-            xr(&paths[0], &[Status::AdoptedExact, Status::AdoptedExact, Status::OutsideAws], &[]),
-            xr(&paths[1], &[Status::AdoptedExact, Status::AdoptedWithDifferences, Status::WouldCreate, Status::WouldNotFind, Status::CouldNotCheck, Status::NotObserveOnly], &[]),
+            xr(
+                &paths[0],
+                &[
+                    Status::AdoptedExact,
+                    Status::AdoptedExact,
+                    Status::OutsideAws,
+                ],
+                &[],
+            ),
+            xr(
+                &paths[1],
+                &[
+                    Status::AdoptedExact,
+                    Status::AdoptedWithDifferences,
+                    Status::WouldCreate,
+                    Status::WouldNotFind,
+                    Status::CouldNotCheck,
+                    Status::NotObserveOnly,
+                ],
+                &[],
+            ),
             xr(&paths[2], &[Status::AdoptedExact], &["did not settle"]),
             xr(&paths[3], &[Status::OutsideAws], &[]),
             xr(&paths[5], &[Status::AdoptedExact], &[]),
@@ -1047,13 +1532,33 @@ mod tests {
             "**do not move yet**: 1 of 6 rendered AWS resources exact; 1 with differences; 1 importing nothing the scan saw; 1 that would not find the live resource; 1 not observe-only; 1 that could not be checked"
         );
         // Exact as far as it rendered is not exact.
-        assert_eq!(cell(&paths[2]), "**do not move yet**: 1 of 1 rendered AWS resources exact; 1 problem rendering it");
-        assert_eq!(cell(&paths[3]), "renders nothing in AWS (1 object outside AWS, which the plan check cannot see)");
+        assert_eq!(
+            cell(&paths[2]),
+            "**do not move yet**: 1 of 1 rendered AWS resources exact; 1 problem rendering it"
+        );
+        assert_eq!(
+            cell(&paths[3]),
+            "renders nothing in AWS (1 object outside AWS, which the plan check cannot see)"
+        );
         assert_eq!(cell(&paths[4]), "not rendered by the plan check");
-        assert_eq!(cell(&paths[5]), "nothing would change: the 1 rendered AWS resource imports a live one exactly");
-        assert!(readme.contains(&format!("This scan ran the plan check: {headline} The table below has it file by file.")), "{readme}");
-        assert!(readme.contains("Move it only if the plan check says nothing would change."), "{readme}");
+        assert_eq!(
+            cell(&paths[5]),
+            "nothing would change: the 1 rendered AWS resource imports a live one exactly"
+        );
+        assert!(
+            readme.contains(&format!(
+                "This scan ran the plan check: {headline} The table below has it file by file."
+            )),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("Move it only if the plan check says nothing would change."),
+            "{readme}"
+        );
         assert!(readme.contains("`report.md` (start there), `report.json` (the same for programs) and `inventory.json` (everything that was read), and from this scan also `plan.md`"), "{readme}");
-        assert!(!readme.contains("not checked |") && !readme.contains("This scan ran neither"), "{readme}");
+        assert!(
+            !readme.contains("not checked |") && !readme.contains("This scan ran neither"),
+            "{readme}"
+        );
     }
 }

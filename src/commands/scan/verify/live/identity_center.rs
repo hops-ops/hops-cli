@@ -71,7 +71,9 @@
 
 use super::{Kind, Live};
 use crate::commands::scan::core::Resource;
-use crate::commands::scan::domains::identity_center::{kind, Address, Contact, Instance, PermissionSet};
+use crate::commands::scan::domains::identity_center::{
+    kind, Address, Contact, Instance, PermissionSet,
+};
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Map, Value};
 
@@ -136,7 +138,11 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "PermissionSet",
         ledger: kind::PERMISSION_SET,
         // `internal/service/ssoadmin/permission_set.go:161-167`.
-        sets: &["unstated:description", "unstated:relayState", "unstated:sessionDuration=PT1H"],
+        sets: &[
+            "unstated:description",
+            "unstated:relayState",
+            "unstated:sessionDuration=PT1H",
+        ],
         live: permission_set,
     },
     Kind {
@@ -328,12 +334,18 @@ fn user(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
         put(&mut name, "middleName", &profile.middle_name);
         put(&mut fields, "locale", &profile.locale);
         put(&mut fields, "nickname", &profile.nickname);
-        put(&mut fields, "preferredLanguage", &profile.preferred_language);
+        put(
+            &mut fields,
+            "preferredLanguage",
+            &profile.preferred_language,
+        );
         put(&mut fields, "profileUrl", &profile.profile_url);
         put(&mut fields, "timezone", &profile.timezone);
         put(&mut fields, "title", &profile.title);
         put(&mut fields, "userType", &profile.user_type);
-        fields.extend(contacts(&profile.phone_numbers).map(|block| ("phoneNumbers".to_string(), block)));
+        fields.extend(
+            contacts(&profile.phone_numbers).map(|block| ("phoneNumbers".to_string(), block)),
+        );
         fields.extend(addresses(&profile.addresses).map(|block| ("addresses".to_string(), block)));
     }
     if !name.is_empty() {
@@ -353,7 +365,11 @@ fn user(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
     Some(Live {
         resource: found.resource(kind::USER, &user.id),
         at_provider: Value::Object(fields),
-        unread: if user.profile.is_some() { &[] } else { USER_UNREAD },
+        unread: if user.profile.is_some() {
+            &[]
+        } else {
+            USER_UNREAD
+        },
     })
 }
 
@@ -409,7 +425,17 @@ fn permission_set(inventory: &Inventory, external_name: &str, _: &Value) -> Opti
     Some(Live {
         resource: found.resource(kind::PERMISSION_SET, &set.arn),
         at_provider,
-        unread: if set.complete { &[] } else { &["description", "name", "relayState", "sessionDuration", "tags"] },
+        unread: if set.complete {
+            &[]
+        } else {
+            &[
+                "description",
+                "name",
+                "relayState",
+                "sessionDuration",
+                "tags",
+            ]
+        },
     })
 }
 
@@ -814,9 +840,16 @@ mod tests {
             let (block, key) = pointer.rsplit_once('/').expect("a pointer");
             let mut import = bob.at_provider.clone();
             let block = import.pointer_mut(block).and_then(Value::as_object_mut);
-            block.expect("a block").remove(key).expect("a field Bob has");
+            block
+                .expect("a block")
+                .remove(key)
+                .expect("a field Bob has");
             let path = format!("spec.forProvider.{rule}");
-            assert_eq!(found(&import), [(path.clone(), Why::Unstated)], "{rule} left out");
+            assert_eq!(
+                found(&import),
+                [(path.clone(), Why::Unstated)],
+                "{rule} left out"
+            );
 
             let mut import = bob.at_provider.clone();
             let field = import.pointer_mut(&pointer).expect("a field Bob has");
@@ -834,18 +867,29 @@ mod tests {
         let mut result = demo();
         let mut inventory = json!(result.inventory.identity_center);
         for user in inventory["users"].as_array_mut().expect("users") {
-            user.as_object_mut().expect("a user").remove("profile").expect("a profile");
+            user.as_object_mut()
+                .expect("a user")
+                .remove("profile")
+                .expect("a profile");
         }
-        result.inventory.identity_center = serde_json::from_value(inventory).expect("an older inventory");
+        result.inventory.identity_center =
+            serde_json::from_value(inventory).expect("an older inventory");
 
         let bob = live_of(&result, kind::USER, BOB).expect("a user");
-        assert_eq!(bob.at_provider["name"], json!({ "givenName": "Bob", "familyName": "Okafor" }));
+        assert_eq!(
+            bob.at_provider["name"],
+            json!({ "givenName": "Bob", "familyName": "Okafor" })
+        );
         assert!(bob.at_provider.get("title").is_none());
         let stated = json!({ "name": { "givenName": "Bob", "familyName": "Okafor" }, "title": "Staff Engineer: Platform" });
         let found = differences(&stated, &bob, synthesizer(kind::USER).sets);
         assert!(!found.is_empty());
         for difference in found {
-            let expected = if difference.path.starts_with("spec.forProvider.emails") { Why::Unstated } else { Why::NotRead };
+            let expected = if difference.path.starts_with("spec.forProvider.emails") {
+                Why::Unstated
+            } else {
+                Why::NotRead
+            };
             assert_eq!(difference.why, expected, "{}", difference.path);
         }
     }
@@ -1144,8 +1188,16 @@ mod tests {
         for user in users {
             match user["externalName"].as_str() {
                 Some(BOB) => {
-                    user["forProvider"].as_object_mut().expect("fields").remove("title").expect("a title");
-                    user["forProvider"]["name"].as_object_mut().expect("a name").remove("middleName").expect("a middle name");
+                    user["forProvider"]
+                        .as_object_mut()
+                        .expect("fields")
+                        .remove("title")
+                        .expect("a title");
+                    user["forProvider"]["name"]
+                        .as_object_mut()
+                        .expect("a name")
+                        .remove("middleName")
+                        .expect("a middle name");
                 }
                 Some(ERIN) => user["forProvider"]["addresses"]["postalCode"] = json!("2139"),
                 _ => continue,
@@ -1159,7 +1211,12 @@ mod tests {
             .filter(|resource| resource.status != Status::AdoptedExact)
             .map(|resource| {
                 let differences = resource.differences.iter();
-                (resource.kind.as_str(), differences.map(|difference| (difference.path.as_str(), difference.why)).collect())
+                (
+                    resource.kind.as_str(),
+                    differences
+                        .map(|difference| (difference.path.as_str(), difference.why))
+                        .collect(),
+                )
             })
             .collect();
         assert_eq!(
@@ -1172,7 +1229,10 @@ mod tests {
                         ("spec.forProvider.title", Why::Unstated),
                     ]
                 ),
-                ("User", vec![("spec.forProvider.addresses.postalCode", Why::Differs)]),
+                (
+                    "User",
+                    vec![("spec.forProvider.addresses.postalCode", Why::Differs)]
+                ),
             ]
         );
     }

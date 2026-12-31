@@ -71,7 +71,11 @@ const MAX_EVENTS: &str = "5000";
 /// markers (provider-upjet-aws v2.11.0 `internal/clients/provider_config.go:99-100`)
 /// and the Terraform provider it wraps. They name the software, not who
 /// runs it.
-pub const PROVIDER_AGENTS: &[&str] = &["crossplane-provider-aws", "upbound-provider-aws", "terraform-provider-aws"];
+pub const PROVIDER_AGENTS: &[&str] = &[
+    "crossplane-provider-aws",
+    "upbound-provider-aws",
+    "terraform-provider-aws",
+];
 /// The session name `LiveAws` gives the roles it assumes in member accounts.
 pub const SCAN_SESSION: &str = "hops-scan";
 /// The session name to give credentials made for the check's providers, so
@@ -86,7 +90,11 @@ pub fn parse_time(text: &str) -> Option<u64> {
         return None;
     }
     for (byte, shape) in bytes.iter().zip(shape) {
-        let fits = if *shape == b'0' { byte.is_ascii_digit() } else { byte == shape };
+        let fits = if *shape == b'0' {
+            byte.is_ascii_digit()
+        } else {
+            byte == shape
+        };
         if !fits {
             return None;
         }
@@ -94,11 +102,29 @@ pub fn parse_time(text: &str) -> Option<u64> {
     let number = |from: usize, to: usize| text[from..to].parse::<u64>().ok();
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
         return None;
     }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if day == 0 || day > days_in_month[month as usize - 1] {
         return None;
     }
@@ -142,7 +168,8 @@ pub const STARTS_FILE: &str = "check-starts.json";
 /// Every `start` recorded at `path`; none when there is no such file.
 pub fn starts(path: &Path) -> Result<Vec<Started>, String> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{} is not a list of starts: {error}", path.display())),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|error| format!("{} is not a list of starts: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),
     }
@@ -153,7 +180,8 @@ pub fn record_start(path: &Path, started: &Started) -> Result<(), String> {
     let mut all = starts(path)?;
     all.push(started.clone());
     let text = serde_json::to_string_pretty(&all).map_err(|error| error.to_string())?;
-    fs::write(path, text + "\n").map_err(|error| format!("cannot write {}: {error}", path.display()))
+    fs::write(path, text + "\n")
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// What the recorded `starts` gave the check's providers up to `end`, the
@@ -162,14 +190,22 @@ pub fn record_start(path: &Path, started: &Started) -> Result<(), String> {
 /// are returned, each with how. A
 /// `start` after the window cannot have written in it. `None` when no
 /// `start` is recorded at all.
-pub fn given(starts: &[Started], end: u64, identities: &mut Identities) -> Option<BTreeMap<String, String>> {
+pub fn given(
+    starts: &[Started],
+    end: u64,
+    identities: &mut Identities,
+) -> Option<BTreeMap<String, String>> {
     if starts.is_empty() {
         return None;
     }
     let mut accounts = BTreeMap::new();
     for start in starts.iter().filter(|start| start.at <= end) {
         for key in &start.access_keys {
-            if !identities.access_keys.iter().any(|known| known.id == key.id) {
+            if !identities
+                .access_keys
+                .iter()
+                .any(|known| known.id == key.id)
+            {
                 identities.access_keys.push(key.clone());
             }
         }
@@ -204,13 +240,18 @@ impl Identities {
         Self {
             principals,
             access_keys: Vec::new(),
-            user_agents: PROVIDER_AGENTS.iter().map(|agent| agent.to_string()).collect(),
+            user_agents: PROVIDER_AGENTS
+                .iter()
+                .map(|agent| agent.to_string())
+                .collect(),
         }
     }
 
     /// Why this event is one of ours, or `None`.
     fn matches(&self, event: &Event) -> Option<String> {
-        let named = |arn: &str, principal: &String| !arn.is_empty() && (arn == principal || arn.ends_with(&format!("/{principal}")));
+        let named = |arn: &str, principal: &String| {
+            !arn.is_empty() && (arn == principal || arn.ends_with(&format!("/{principal}")))
+        };
         for principal in &self.principals {
             if named(&event.principal, principal) || named(&event.role, principal) {
                 return Some(format!("principal {principal}"));
@@ -226,7 +267,9 @@ impl Identities {
     /// The marker in this event's user agent that says the same provider
     /// software made the call. It says nothing of who ran it.
     fn software(&self, event: &Event) -> Option<&String> {
-        self.user_agents.iter().find(|agent| event.user_agent.contains(agent.as_str()))
+        self.user_agents
+            .iter()
+            .find(|agent| event.user_agent.contains(agent.as_str()))
     }
 }
 
@@ -263,9 +306,18 @@ fn event(account: &str, region: &str, listed: &Value) -> Event {
         other => other.to_string(),
     };
     // The whole record, as a JSON string inside the answer.
-    let record: Value = listed["CloudTrailEvent"].as_str().and_then(|record| serde_json::from_str(record).ok()).unwrap_or(Value::Null);
+    let record: Value = listed["CloudTrailEvent"]
+        .as_str()
+        .and_then(|record| serde_json::from_str(record).ok())
+        .unwrap_or(Value::Null);
     let identity = &record["userIdentity"];
-    let first = |candidates: [&Value; 2]| candidates.into_iter().map(text).find(|found| !found.is_empty()).unwrap_or_default();
+    let first = |candidates: [&Value; 2]| {
+        candidates
+            .into_iter()
+            .map(text)
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    };
     Event {
         account: account.to_string(),
         region: region.to_string(),
@@ -364,10 +416,16 @@ pub fn seconds_until_delivered(end: u64, now: u64) -> u64 {
 /// Reads the window from every account and region. `now` is the time of
 /// the read, in seconds since 1970.
 pub fn lookup(aws: &dyn AwsReader, query: &Query, now: u64) -> Result<MutationReport, String> {
-    let time = |flag: &str, text: &str| parse_time(text).ok_or_else(|| format!("{flag} {text}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ"));
+    let time = |flag: &str, text: &str| {
+        parse_time(text)
+            .ok_or_else(|| format!("{flag} {text}: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ"))
+    };
     let (start, end) = (time("--start", &query.start)?, time("--end", &query.end)?);
     if end <= start {
-        return Err(format!("--end {} is not after --start {}", query.end, query.start));
+        return Err(format!(
+            "--end {} is not after --start {}",
+            query.end, query.start
+        ));
     }
     let mut report = MutationReport {
         start: query.start.clone(),
@@ -384,11 +442,18 @@ pub fn lookup(aws: &dyn AwsReader, query: &Query, now: u64) -> Result<MutationRe
             let call = AwsCall::new("cloudtrail", "lookup-events")
                 .account(account)
                 .region(region)
-                .arg("--lookup-attributes", "AttributeKey=ReadOnly,AttributeValue=false")
+                .arg(
+                    "--lookup-attributes",
+                    "AttributeKey=ReadOnly,AttributeValue=false",
+                )
                 .arg("--start-time", &query.start)
                 .arg("--end-time", &query.end)
                 .arg("--max-items", MAX_EVENTS);
-            let mut found = Lookup { account: account.clone(), region: region.clone(), ..Lookup::default() };
+            let mut found = Lookup {
+                account: account.clone(),
+                region: region.clone(),
+                ..Lookup::default()
+            };
             match aws.call(&call) {
                 Err(error) => found.unread = Some(format!("{}: {}", error.code, error.message)),
                 Ok(answer) => match answer["Events"].as_array() {
@@ -406,8 +471,14 @@ pub fn lookup(aws: &dyn AwsReader, query: &Query, now: u64) -> Result<MutationRe
                             } else if query.identities.software(&event).is_some() {
                                 found.same_software += 1;
                                 // Sessions of one role are one identity here.
-                                let principal = if event.role.is_empty() { event.principal } else { event.role };
-                                *others.entry((principal, event.source, event.name)).or_default() += 1;
+                                let principal = if event.role.is_empty() {
+                                    event.principal
+                                } else {
+                                    event.role
+                                };
+                                *others
+                                    .entry((principal, event.source, event.name))
+                                    .or_default() += 1;
                             }
                         }
                     }
@@ -416,13 +487,23 @@ pub fn lookup(aws: &dyn AwsReader, query: &Query, now: u64) -> Result<MutationRe
             report.lookups.push(found);
         }
     }
-    report.others = others.into_iter().map(|((principal, source, name), events)| OtherWrites { principal, source, name, events }).collect();
+    report.others = others
+        .into_iter()
+        .map(|((principal, source, name), events)| OtherWrites {
+            principal,
+            source,
+            name,
+            events,
+        })
+        .collect();
     Ok(report)
 }
 
 impl MutationReport {
     pub fn unread(&self) -> impl Iterator<Item = &Lookup> {
-        self.lookups.iter().filter(|lookup| lookup.unread.is_some() || lookup.truncated)
+        self.lookups
+            .iter()
+            .filter(|lookup| lookup.unread.is_some() || lookup.truncated)
     }
 
     /// How many writes were made by other identities with the same
@@ -435,7 +516,10 @@ impl MutationReport {
     /// enough, and holds no write of ours. What others wrote with the same
     /// software is not ours.
     pub fn proven(&self) -> bool {
-        self.events.is_empty() && self.unread().next().is_none() && self.read_too_early_by_minutes == 0 && !self.lookups.is_empty()
+        self.events.is_empty()
+            && self.unread().next().is_none()
+            && self.read_too_early_by_minutes == 0
+            && !self.lookups.is_empty()
     }
 
     pub fn sentence(&self) -> String {
@@ -484,10 +568,21 @@ impl MutationReport {
                 self.delivery_delay_minutes, self.read_too_early_by_minutes
             );
         }
-        let list = |items: &[String]| items.iter().map(|item| format!("`{item}`")).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(md, "\nAn event is the scan's or the check's when its principal is one of {}", list(&self.identities.principals));
+        let list = |items: &[String]| {
+            items
+                .iter()
+                .map(|item| format!("`{item}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            md,
+            "\nAn event is the scan's or the check's when its principal is one of {}",
+            list(&self.identities.principals)
+        );
         match self.identities.access_keys.len() {
-            0 => md.push_str("(no access key is known: no `start` is recorded and none was given).\n"),
+            0 => md
+                .push_str("(no access key is known: no `start` is recorded and none was given).\n"),
             count => {
                 let _ = writeln!(md, "or it was signed with an access key the check knows ({count}: those of the credentials given to `start`, and any given by hand).");
             }
@@ -510,7 +605,11 @@ impl MutationReport {
                     event.source,
                     event.name,
                     event.principal,
-                    if event.error_code.is_empty() { "none: it was carried out" } else { &event.error_code },
+                    if event.error_code.is_empty() {
+                        "none: it was carried out"
+                    } else {
+                        &event.error_code
+                    },
                     event.matched
                 );
             }
@@ -525,7 +624,11 @@ impl MutationReport {
                 }
             );
             for other in &self.others {
-                let _ = writeln!(md, "| `{}` | `{}` `{}` | {} |", other.principal, other.source, other.name, other.events);
+                let _ = writeln!(
+                    md,
+                    "| `{}` | `{}` `{}` | {} |",
+                    other.principal, other.source, other.name, other.events
+                );
             }
         }
         if self.unread().next().is_some() {
@@ -533,9 +636,16 @@ impl MutationReport {
             for lookup in self.unread() {
                 let why = match &lookup.unread {
                     Some(why) => why.clone(),
-                    None => format!("more than {MAX_EVENTS} write events; only the first {} were read", lookup.write_events),
+                    None => format!(
+                        "more than {MAX_EVENTS} write events; only the first {} were read",
+                        lookup.write_events
+                    ),
                 };
-                let _ = writeln!(md, "- account {} in {}: {why}", lookup.account, lookup.region);
+                let _ = writeln!(
+                    md,
+                    "- account {} in {}: {why}",
+                    lookup.account, lookup.region
+                );
             }
         }
         let _ = writeln!(
@@ -554,12 +664,18 @@ impl MutationReport {
             };
             let credentials = match &self.credentials {
                 None => "not recorded".to_string(),
-                Some(accounts) => accounts.get(&lookup.account).map_or_else(|| "no".to_string(), |how| format!("yes: {how}")),
+                Some(accounts) => accounts
+                    .get(&lookup.account)
+                    .map_or_else(|| "no".to_string(), |how| format!("yes: {how}")),
             };
             let _ = writeln!(
                 md,
                 "| {} | {} | {} | {} | {} | {read} | {credentials} |",
-                lookup.account, lookup.region, lookup.write_events, lookup.ours, lookup.same_software
+                lookup.account,
+                lookup.region,
+                lookup.write_events,
+                lookup.ours,
+                lookup.same_software
             );
         }
         md
@@ -583,7 +699,10 @@ mod tests {
         AwsCall::new("cloudtrail", "lookup-events")
             .account(account)
             .region(region)
-            .arg("--lookup-attributes", "AttributeKey=ReadOnly,AttributeValue=false")
+            .arg(
+                "--lookup-attributes",
+                "AttributeKey=ReadOnly,AttributeValue=false",
+            )
             .arg("--start-time", START)
             .arg("--end-time", END)
             .arg("--max-items", MAX_EVENTS)
@@ -662,7 +781,11 @@ mod tests {
         // And of everything a scan may call, it is the one name that does
         // not start as a read does.
         let odd: Vec<(&str, &str)> = operations()
-            .filter(|(_, operation)| !["describe-", "list-", "get-", "batch-get-"].iter().any(|prefix| operation.starts_with(prefix)))
+            .filter(|(_, operation)| {
+                !["describe-", "list-", "get-", "batch-get-"]
+                    .iter()
+                    .any(|prefix| operation.starts_with(prefix))
+            })
             .collect();
         assert_eq!(odd, [("cloudtrail", "lookup-events")]);
         assert_eq!(OPERATIONS, [("cloudtrail", "lookup-events")]);
@@ -674,18 +797,52 @@ mod tests {
         assert_eq!(parse_time("2000-03-01T00:00:00Z"), Some(951_868_800));
         assert_eq!(parse_time("2026-12-29T23:59:59Z"), Some(1_798_588_799));
         assert_eq!(parse_time("2024-02-29T12:00:00Z"), Some(1_709_208_000));
-        for wrong in ["2026-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-03-01T10:00:00", "2026-03-01 10:00:00Z", "2026-03-01T10:00:00+01:00", "2026-03-01T24:00:00Z", "yesterday", ""] {
+        for wrong in [
+            "2026-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-03-01T10:00:00",
+            "2026-03-01 10:00:00Z",
+            "2026-03-01T10:00:00+01:00",
+            "2026-03-01T24:00:00Z",
+            "yesterday",
+            "",
+        ] {
             assert_eq!(parse_time(wrong), None, "{wrong}");
         }
-        let error = lookup(&MemoryAws::default(), &Query { start: "noon".to_string(), ..query(&[]) }, 0).unwrap_err();
-        assert_eq!(error, "--start noon: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ");
-        let error = lookup(&MemoryAws::default(), &Query { end: START.to_string(), ..query(&[]) }, 0).unwrap_err();
+        let error = lookup(
+            &MemoryAws::default(),
+            &Query {
+                start: "noon".to_string(),
+                ..query(&[])
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "--start noon: expected a UTC time as YYYY-MM-DDTHH:MM:SSZ"
+        );
+        let error = lookup(
+            &MemoryAws::default(),
+            &Query {
+                end: START.to_string(),
+                ..query(&[])
+            },
+            0,
+        )
+        .unwrap_err();
         assert!(error.contains("is not after --start"), "{error}");
     }
 
     #[test]
     fn no_write_by_our_identities_in_every_account_and_region_is_proof() {
-        let someone_else = written("RunInstances", "arn:aws:sts::222222222222:assumed-role/Deploy/ci", "arn:aws:iam::222222222222:role/Deploy", "aws-cli/2.17", None);
+        let someone_else = written(
+            "RunInstances",
+            "arn:aws:sts::222222222222:assumed-role/Deploy/ci",
+            "arn:aws:iam::222222222222:role/Deploy",
+            "aws-cli/2.17",
+            None,
+        );
         let aws = aws(vec![
             (MANAGEMENT, "us-east-1", json!({ "Events": [] })),
             (MANAGEMENT, "eu-west-1", json!({ "Events": [] })),
@@ -696,7 +853,10 @@ mod tests {
         assert!(report.proven(), "{}", report.markdown());
         assert_eq!(report.lookups.len(), 4);
         // Other people's writes are counted, and are nobody's finding.
-        assert_eq!((report.lookups[2].write_events, report.lookups[2].ours), (1, 0));
+        assert_eq!(
+            (report.lookups[2].write_events, report.lookups[2].ours),
+            (1, 0)
+        );
         assert_eq!(
             report.sentence(),
             "0 write events by the scan's or the check's identities, and 0 by other identities using the same provider software (not counted), between 2026-03-01T10:00:00Z and 2026-03-01T10:40:00Z, in 4 of 4 account-regions read in full."
@@ -707,9 +867,18 @@ mod tests {
             markdown.contains("**Result:** no mutation: CloudTrail holds 0 writes by the scan's or the check's identities in the window. No `start` is recorded for this scan output, so this speaks for the scan's identities and any given by hand: the check knows no credentials of providers it may have run.\n"),
             "{markdown}"
         );
-        assert!(markdown.contains("| 222222222222 | us-east-1 | 1 | 0 | 0 | yes | not recorded |"), "{markdown}");
-        assert!(markdown.contains("No `start` is recorded for this scan output"), "{markdown}");
-        assert!(!markdown.contains("### Writes by other identities"), "{markdown}");
+        assert!(
+            markdown.contains("| 222222222222 | us-east-1 | 1 | 0 | 0 | yes | not recorded |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("No `start` is recorded for this scan output"),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("### Writes by other identities"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -730,43 +899,86 @@ mod tests {
             // A name that only ends the same is not that role.
             written("DeleteVpc", "arn:aws:sts::222222222222:assumed-role/NotHopsReadOnly/s", "arn:aws:iam::222222222222:role/NotHopsReadOnly", "y", None),
         ] });
-        let aws = aws(vec![(MANAGEMENT, "us-east-1", events), (MEMBER, "us-east-1", json!({ "Events": [] }))]);
+        let aws = aws(vec![
+            (MANAGEMENT, "us-east-1", events),
+            (MEMBER, "us-east-1", json!({ "Events": [] })),
+        ]);
         let mut query = query(&["us-east-1"]);
         query.identities.principals.push("HopsReadOnly".to_string());
         let report = lookup(&aws, &query, later()).unwrap();
-        let found: Vec<(&str, &str)> = report.events.iter().map(|event| (event.name.as_str(), event.matched.as_str())).collect();
-        assert_eq!(found, [
-            ("CreateTags", "principal arn:aws:sts::111111111111:assumed-role/ReadOnly/scan"),
-            ("ModifyVpcAttribute", "principal hops-scan"),
-            ("CreateVpc", "principal hops-scan-check"),
-            ("DeleteSubnet", "principal HopsReadOnly"),
-        ]);
+        let found: Vec<(&str, &str)> = report
+            .events
+            .iter()
+            .map(|event| (event.name.as_str(), event.matched.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "CreateTags",
+                    "principal arn:aws:sts::111111111111:assumed-role/ReadOnly/scan"
+                ),
+                ("ModifyVpcAttribute", "principal hops-scan"),
+                ("CreateVpc", "principal hops-scan-check"),
+                ("DeleteSubnet", "principal HopsReadOnly"),
+            ]
+        );
         assert!(!report.proven());
-        assert_eq!((report.lookups[0].write_events, report.lookups[0].ours, report.lookups[0].same_software), (7, 4, 1));
+        assert_eq!(
+            (
+                report.lookups[0].write_events,
+                report.lookups[0].ours,
+                report.lookups[0].same_software
+            ),
+            (7, 4, 1)
+        );
         let markdown = report.markdown();
         // No `start` is recorded here: the provider's write is not counted, and not called somebody else's.
-        assert!(markdown.contains("### Writes by other identities using the same provider software: not counted\n"), "{markdown}");
-        assert!(markdown.contains("give their access key ids with `--access-key` and read again"), "{markdown}");
-        assert!(markdown.contains("**Result:** MUTATIONS FOUND"), "{markdown}");
+        assert!(
+            markdown.contains(
+                "### Writes by other identities using the same provider software: not counted\n"
+            ),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("give their access key ids with `--access-key` and read again"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**Result:** MUTATIONS FOUND"),
+            "{markdown}"
+        );
         // A refused write is listed with its error; a made one says so.
         assert!(markdown.contains("| `ec2.amazonaws.com` `CreateVpc` | `arn:aws:sts::222222222222:assumed-role/Admin/hops-scan-check` | Client.UnauthorizedOperation | principal hops-scan-check |"), "{markdown}");
         assert!(markdown.contains("`CreateTags` | `arn:aws:sts::111111111111:assumed-role/ReadOnly/scan` | none: it was carried out |"), "{markdown}");
 
         // By access key, and the key id is in neither report.
-        let mut by_key = Query { identities: Identities::default(), ..query };
-        by_key.identities.access_keys.push(AccessKey { id: "ASIAMADEUPKEY000001".to_string(), given: "with --access-key".to_string() });
+        let mut by_key = Query {
+            identities: Identities::default(),
+            ..query
+        };
+        by_key.identities.access_keys.push(AccessKey {
+            id: "ASIAMADEUPKEY000001".to_string(),
+            given: "with --access-key".to_string(),
+        });
         let report = lookup(&aws, &by_key, later()).unwrap();
         assert_eq!(report.events.len(), 7);
-        assert!(report.events.iter().all(|event| event.matched == "access key given with --access-key"));
+        assert!(report
+            .events
+            .iter()
+            .all(|event| event.matched == "access key given with --access-key"));
         assert!(!report.markdown().contains("ASIAMADEUPKEY000001"));
-        assert!(!serde_json::to_string(&report.events).unwrap().contains("ASIAMADEUPKEY000001"));
+        assert!(!serde_json::to_string(&report.events)
+            .unwrap()
+            .contains("ASIAMADEUPKEY000001"));
     }
 
     /// Made-up writes by another control plane's role, with a provider's user agent.
     fn by_another_control_plane() -> Vec<Value> {
         let agent = "APN/1.0 HashiCorp/1.0 Terraform/1.5 terraform-provider-aws/6.0 crossplane-provider-aws/v2.11.0";
         let role = "arn:aws:iam::111111111111:role/ci-crossplane";
-        let session = |name: &str| format!("arn:aws:sts::111111111111:assumed-role/ci-crossplane/{name}");
+        let session =
+            |name: &str| format!("arn:aws:sts::111111111111:assumed-role/ci-crossplane/{name}");
         let mut events = vec![
             written("TagResource", &session("1772359000"), role, agent, None),
             written("TagResource", &session("1772359900"), role, agent, None),
@@ -782,16 +994,29 @@ mod tests {
     fn member_only() -> Vec<Started> {
         vec![Started {
             at: parse_time(START).unwrap() + 60,
-            access_keys: vec![AccessKey { id: "ASIAMADEUPCHECK00001".to_string(), given: format!("to `start` as [{MEMBER}]") }],
-            accounts: BTreeMap::from([(MEMBER.to_string(), format!("its own credentials, [{MEMBER}]"))]),
+            access_keys: vec![AccessKey {
+                id: "ASIAMADEUPCHECK00001".to_string(),
+                given: format!("to `start` as [{MEMBER}]"),
+            }],
+            accounts: BTreeMap::from([(
+                MEMBER.to_string(),
+                format!("its own credentials, [{MEMBER}]"),
+            )]),
             roles: Vec::new(),
         }]
     }
 
     fn checked(events: Vec<Value>) -> MutationReport {
-        let aws = aws(vec![(MANAGEMENT, "us-east-1", json!({ "Events": events })), (MEMBER, "us-east-1", json!({ "Events": [] }))]);
+        let aws = aws(vec![
+            (MANAGEMENT, "us-east-1", json!({ "Events": events })),
+            (MEMBER, "us-east-1", json!({ "Events": [] })),
+        ]);
         let mut query = query(&["us-east-1"]);
-        query.credentials = given(&member_only(), parse_time(END).unwrap(), &mut query.identities);
+        query.credentials = given(
+            &member_only(),
+            parse_time(END).unwrap(),
+            &mut query.identities,
+        );
         lookup(&aws, &query, later()).unwrap()
     }
 
@@ -802,11 +1027,31 @@ mod tests {
         assert_eq!(report.events, Vec::new());
         // One identity, whatever its sessions; one line for each event name.
         let role = "arn:aws:iam::111111111111:role/ci-crossplane".to_string();
-        assert_eq!(report.others, [
-            OtherWrites { principal: role.clone(), source: "ec2.amazonaws.com".to_string(), name: "TagResource".to_string(), events: 2 },
-            OtherWrites { principal: role, source: "ec2.amazonaws.com".to_string(), name: "UpdatePolicy".to_string(), events: 1 },
-        ]);
-        assert_eq!((report.lookups[0].write_events, report.lookups[0].ours, report.lookups[0].same_software), (3, 0, 3));
+        assert_eq!(
+            report.others,
+            [
+                OtherWrites {
+                    principal: role.clone(),
+                    source: "ec2.amazonaws.com".to_string(),
+                    name: "TagResource".to_string(),
+                    events: 2
+                },
+                OtherWrites {
+                    principal: role,
+                    source: "ec2.amazonaws.com".to_string(),
+                    name: "UpdatePolicy".to_string(),
+                    events: 1
+                },
+            ]
+        );
+        assert_eq!(
+            (
+                report.lookups[0].write_events,
+                report.lookups[0].ours,
+                report.lookups[0].same_software
+            ),
+            (3, 0, 3)
+        );
         assert_eq!(
             report.sentence(),
             "0 write events by the scan's or the check's identities, and 3 by other identities using the same provider software (not this check's), between 2026-03-01T10:00:00Z and 2026-03-01T10:40:00Z, in 2 of 2 account-regions read in full."
@@ -831,13 +1076,36 @@ mod tests {
     #[test]
     fn a_write_by_a_principal_of_the_check_fails_it_among_others_writes() {
         let mut events = by_another_control_plane();
-        events.push(written("CreateTags", "arn:aws:sts::111111111111:assumed-role/Admin/hops-scan-check", "arn:aws:iam::111111111111:role/Admin", "aws-sdk-go-v2/1.30", None));
+        events.push(written(
+            "CreateTags",
+            "arn:aws:sts::111111111111:assumed-role/Admin/hops-scan-check",
+            "arn:aws:iam::111111111111:role/Admin",
+            "aws-sdk-go-v2/1.30",
+            None,
+        ));
         let report = checked(events);
         assert!(!report.proven());
-        let found: Vec<(&str, &str)> = report.events.iter().map(|event| (event.name.as_str(), event.matched.as_str())).collect();
+        let found: Vec<(&str, &str)> = report
+            .events
+            .iter()
+            .map(|event| (event.name.as_str(), event.matched.as_str()))
+            .collect();
         assert_eq!(found, [("CreateTags", "principal hops-scan-check")]);
-        assert_eq!(report.others.iter().map(|other| other.events).sum::<usize>(), 3);
-        assert!(report.sentence().starts_with("1 write events by the scan's or the check's identities, and 3 by other identities"), "{}", report.sentence());
+        assert_eq!(
+            report
+                .others
+                .iter()
+                .map(|other| other.events)
+                .sum::<usize>(),
+            3
+        );
+        assert!(
+            report.sentence().starts_with(
+                "1 write events by the scan's or the check's identities, and 3 by other identities"
+            ),
+            "{}",
+            report.sentence()
+        );
         assert!(
             report.markdown().contains("**Result:** MUTATIONS FOUND: the 1 writes below were made, or attempted, by the scan's or the check's identities. 3 writes by other identities using the same provider software are not this check's, and do not count.\n"),
             "{}",
@@ -848,17 +1116,39 @@ mod tests {
     #[test]
     fn a_write_signed_with_a_key_given_to_start_fails_it() {
         // Nothing in its principal or its user agent says whose it is.
-        let mut event = written("DeleteRole", "arn:aws:sts::222222222222:assumed-role/Reader/aws-go-sdk-1772359000", "arn:aws:iam::222222222222:role/Reader", "aws-sdk-go-v2/1.30", None);
+        let mut event = written(
+            "DeleteRole",
+            "arn:aws:sts::222222222222:assumed-role/Reader/aws-go-sdk-1772359000",
+            "arn:aws:iam::222222222222:role/Reader",
+            "aws-sdk-go-v2/1.30",
+            None,
+        );
         event["AccessKeyId"] = json!("ASIAMADEUPCHECK00001");
         let mut events = by_another_control_plane();
         events.push(event);
         let report = checked(events);
         assert!(!report.proven());
-        let found: Vec<(&str, &str)> = report.events.iter().map(|event| (event.name.as_str(), event.matched.as_str())).collect();
-        assert_eq!(found, [("DeleteRole", "access key given to `start` as [222222222222]")]);
+        let found: Vec<(&str, &str)> = report
+            .events
+            .iter()
+            .map(|event| (event.name.as_str(), event.matched.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                "DeleteRole",
+                "access key given to `start` as [222222222222]"
+            )]
+        );
         let markdown = report.markdown();
-        assert!(markdown.contains("| access key given to `start` as [222222222222] |"), "{markdown}");
-        assert!(!markdown.contains("ASIAMADEUPCHECK00001"), "the key id stays out of the report's text");
+        assert!(
+            markdown.contains("| access key given to `start` as [222222222222] |"),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("ASIAMADEUPCHECK00001"),
+            "the key id stays out of the report's text"
+        );
     }
 
     #[test]
@@ -871,8 +1161,14 @@ mod tests {
         // A later start, after the window, with the management account too.
         let second = Started {
             at: parse_time(END).unwrap() + 60,
-            access_keys: vec![AccessKey { id: "AKIAMADEUPLATER00001".to_string(), given: "to `start` as [default]".to_string() }],
-            accounts: BTreeMap::from([(MANAGEMENT.to_string(), "its own credentials, [default]".to_string())]),
+            access_keys: vec![AccessKey {
+                id: "AKIAMADEUPLATER00001".to_string(),
+                given: "to `start` as [default]".to_string(),
+            }],
+            accounts: BTreeMap::from([(
+                MANAGEMENT.to_string(),
+                "its own credentials, [default]".to_string(),
+            )]),
             roles: vec!["CheckReader".to_string()],
         };
         record_start(&path, &first).unwrap();
@@ -883,14 +1179,28 @@ mod tests {
         let mut identities = Identities::of_scan(CALLER);
         let accounts = given(&recorded, parse_time(END).unwrap(), &mut identities).unwrap();
         assert_eq!(accounts.keys().collect::<Vec<_>>(), [MEMBER]);
-        assert_eq!(identities.access_keys.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["ASIAMADEUPCHECK00001"]);
+        assert_eq!(
+            identities
+                .access_keys
+                .iter()
+                .map(|key| key.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ASIAMADEUPCHECK00001"]
+        );
         assert!(!identities.principals.contains(&"CheckReader".to_string()));
         // Read again for a window that holds both, a key is known once.
         let all = given(&recorded, parse_time(END).unwrap() + 3600, &mut identities).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(identities.access_keys.len(), 2);
         // The role the later start's providers assumed is a principal to look for.
-        assert_eq!(identities.principals.iter().filter(|principal| *principal == "CheckReader").count(), 1);
+        assert_eq!(
+            identities
+                .principals
+                .iter()
+                .filter(|principal| *principal == "CheckReader")
+                .count(),
+            1
+        );
         // No start at all is not "no credentials".
         assert_eq!(given(&[], 0, &mut identities), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -899,21 +1209,41 @@ mod tests {
     #[test]
     fn what_could_not_be_read_in_full_is_not_proof() {
         let mut aws = aws(vec![
-            (MANAGEMENT, "us-east-1", json!({ "Events": [], "NextToken": "made-up-token" })),
+            (
+                MANAGEMENT,
+                "us-east-1",
+                json!({ "Events": [], "NextToken": "made-up-token" }),
+            ),
             (MEMBER, "eu-west-1", json!({ "Trails": [] })),
         ]);
-        aws.fail(call(MEMBER, "us-east-1"), "AccessDeniedException", "not authorized to perform: cloudtrail:LookupEvents");
+        aws.fail(
+            call(MEMBER, "us-east-1"),
+            "AccessDeniedException",
+            "not authorized to perform: cloudtrail:LookupEvents",
+        );
         // MANAGEMENT eu-west-1 has no answer at all.
         let report = lookup(&aws, &query(&["us-east-1", "eu-west-1"]), later()).unwrap();
         assert!(!report.proven());
         assert_eq!(report.events, Vec::new());
-        let unread: Vec<(&str, &str, bool)> = report.unread().map(|lookup| (lookup.account.as_str(), lookup.region.as_str(), lookup.truncated)).collect();
-        assert_eq!(unread, [
-            (MANAGEMENT, "us-east-1", true),
-            (MANAGEMENT, "eu-west-1", false),
-            (MEMBER, "us-east-1", false),
-            (MEMBER, "eu-west-1", false),
-        ]);
+        let unread: Vec<(&str, &str, bool)> = report
+            .unread()
+            .map(|lookup| {
+                (
+                    lookup.account.as_str(),
+                    lookup.region.as_str(),
+                    lookup.truncated,
+                )
+            })
+            .collect();
+        assert_eq!(
+            unread,
+            [
+                (MANAGEMENT, "us-east-1", true),
+                (MANAGEMENT, "eu-west-1", false),
+                (MEMBER, "us-east-1", false),
+                (MEMBER, "eu-west-1", false),
+            ]
+        );
         let markdown = report.markdown();
         for expected in [
             "**Result:** NOT PROVEN",
@@ -926,24 +1256,46 @@ mod tests {
             assert!(markdown.contains(expected), "missing `{expected}` in:\n{markdown}");
         }
         // Nothing asked is nothing proven.
-        assert!(!lookup(&MemoryAws::default(), &query(&[]), later()).unwrap().proven());
+        assert!(!lookup(&MemoryAws::default(), &query(&[]), later())
+            .unwrap()
+            .proven());
     }
 
     #[test]
     fn one_dropped_connection_among_clean_answers_is_not_proof() {
-        let clean = || vec![(MANAGEMENT, "us-east-1", json!({ "Events": [] })), (MEMBER, "us-east-1", json!({ "Events": [] }))];
-        assert!(lookup(&aws(clean()), &query(&["us-east-1"]), later()).unwrap().proven());
+        let clean = || {
+            vec![
+                (MANAGEMENT, "us-east-1", json!({ "Events": [] })),
+                (MEMBER, "us-east-1", json!({ "Events": [] })),
+            ]
+        };
+        assert!(lookup(&aws(clean()), &query(&["us-east-1"]), later())
+            .unwrap()
+            .proven());
         let mut dropped = aws(clean());
-        dropped.fail(call(MEMBER, "us-east-1"), "CliError", "Connection was closed before we received a valid response from endpoint URL");
+        dropped.fail(
+            call(MEMBER, "us-east-1"),
+            "CliError",
+            "Connection was closed before we received a valid response from endpoint URL",
+        );
         let report = lookup(&dropped, &query(&["us-east-1"]), later()).unwrap();
         assert!(!report.proven());
-        assert_eq!(report.unread().map(|lookup| lookup.account.as_str()).collect::<Vec<_>>(), [MEMBER]);
+        assert_eq!(
+            report
+                .unread()
+                .map(|lookup| lookup.account.as_str())
+                .collect::<Vec<_>>(),
+            [MEMBER]
+        );
         assert!(report.markdown().contains("**Result:** NOT PROVEN"));
     }
 
     #[test]
     fn a_window_read_before_its_events_can_have_arrived_is_not_proof() {
-        let aws = aws(vec![(MANAGEMENT, "us-east-1", json!({ "Events": [] })), (MEMBER, "us-east-1", json!({ "Events": [] }))]);
+        let aws = aws(vec![
+            (MANAGEMENT, "us-east-1", json!({ "Events": [] })),
+            (MEMBER, "us-east-1", json!({ "Events": [] })),
+        ]);
         let end = parse_time(END).unwrap();
         // Four minutes after the window: eleven more to wait.
         let report = lookup(&aws, &query(&["us-east-1"]), end + 4 * 60).unwrap();
@@ -968,12 +1320,21 @@ mod tests {
     #[test]
     fn an_event_with_numbers_for_times_or_no_record_is_still_read() {
         let bare = json!({ "EventId": "e1", "EventName": "CreateUser", "EventTime": 1772359933.0, "EventSource": "iam.amazonaws.com", "Username": "hops-scan-check" });
-        let aws = aws(vec![(MANAGEMENT, "us-east-1", json!({ "Events": [bare] })), (MEMBER, "us-east-1", json!({ "Events": [] }))]);
+        let aws = aws(vec![
+            (MANAGEMENT, "us-east-1", json!({ "Events": [bare] })),
+            (MEMBER, "us-east-1", json!({ "Events": [] })),
+        ]);
         let mut query = query(&["us-east-1"]);
         // An IAM user's name is all such an event says of its principal.
         query.identities.principals = vec!["hops-scan-check".to_string()];
         let report = lookup(&aws, &query, later()).unwrap();
         assert_eq!(report.events.len(), 1);
-        assert_eq!((report.events[0].time.as_str(), report.events[0].principal.as_str()), ("1772359933.0", "hops-scan-check"));
+        assert_eq!(
+            (
+                report.events[0].time.as_str(),
+                report.events[0].principal.as_str()
+            ),
+            ("1772359933.0", "hops-scan-check")
+        );
     }
 }

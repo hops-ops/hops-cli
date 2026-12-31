@@ -44,7 +44,8 @@ pub fn group_of(api_version: &str) -> &str {
 }
 
 pub fn read_yaml(path: &Path) -> Result<Value, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     serde_yaml::from_str(&text).map_err(|error| format!("cannot parse {}: {error}", path.display()))
 }
 
@@ -59,7 +60,10 @@ impl Packages {
         let mut packages = match dir {
             Some(dir) => Self::discover(dir)?,
             None if overrides.is_empty() => {
-                return Err("no packages to render with: name a packages directory or a package".to_string())
+                return Err(
+                    "no packages to render with: name a packages directory or a package"
+                        .to_string(),
+                )
             }
             None => Self::default(),
         };
@@ -78,7 +82,10 @@ impl Packages {
 
     pub fn discover(dir: &Path) -> Result<Self, String> {
         if !dir.is_dir() {
-            return Err(format!("packages directory {} does not exist", dir.display()));
+            return Err(format!(
+                "packages directory {} does not exist",
+                dir.display()
+            ));
         }
         let mut definitions = Vec::new();
         find_definitions(dir, 0, &mut definitions);
@@ -87,7 +94,9 @@ impl Packages {
         let mut packages = Self::default();
         for xrd in definitions {
             // A definition.yaml that is not a readable XRD is not a package.
-            let Ok(document) = read_yaml(&xrd) else { continue };
+            let Ok(document) = read_yaml(&xrd) else {
+                continue;
+            };
             if document["kind"] != "CompositeResourceDefinition" {
                 continue;
             }
@@ -97,15 +106,20 @@ impl Packages {
             ) else {
                 continue;
             };
-            let Some(api_dir) = xrd.parent() else { continue };
-            let Some(root) = api_dir.parent().and_then(Path::parent) else { continue };
+            let Some(api_dir) = xrd.parent() else {
+                continue;
+            };
+            let Some(root) = api_dir.parent().and_then(Path::parent) else {
+                continue;
+            };
             let package = Package {
                 group: group.to_string(),
                 kind: kind.to_string(),
                 root: root.to_path_buf(),
                 composition: api_dir.join("composition.yaml"),
                 // Unreadable or absent templates: assume the worst.
-                reads_own_status: templates(&root.join("functions")).map_or(true, |text| reads_own_status(&text)),
+                reads_own_status: templates(&root.join("functions"))
+                    .map_or(true, |text| reads_own_status(&text)),
                 xrd: xrd.clone(),
             };
             packages
@@ -128,7 +142,11 @@ impl Packages {
     pub fn find(&self, resource: &Value) -> Result<Option<&Package>, String> {
         let group = group_of(resource["apiVersion"].as_str().unwrap_or_default());
         let kind = resource["kind"].as_str().unwrap_or_default();
-        match self.by_kind.get(&(group.to_string(), kind.to_string())).map(Vec::as_slice) {
+        match self
+            .by_kind
+            .get(&(group.to_string(), kind.to_string()))
+            .map(Vec::as_slice)
+        {
             None => Ok(None),
             Some([package]) => Ok(Some(package)),
             Some(several) => Err(format!(
@@ -144,7 +162,10 @@ impl Packages {
 
     /// The API groups packages define this kind in.
     pub fn groups_of<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.by_kind.keys().filter(move |(_, known)| known == kind).map(|(group, _)| group.as_str())
+        self.by_kind
+            .keys()
+            .filter(move |(_, known)| known == kind)
+            .map(|(group, _)| group.as_str())
     }
 
     /// True when some package defines a kind in this API group.
@@ -160,21 +181,41 @@ impl Package {
     /// that write one of the group's kinds as an expression: any of them may
     /// be the one.
     pub fn renders(&self, group: &str, kind: &str) -> Vec<String> {
-        let written: Vec<Written> = self.written().unwrap_or_default().into_iter().filter(|written| written.root && written.group.as_deref() == Some(group)).collect();
+        let written: Vec<Written> = self
+            .written()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|written| written.root && written.group.as_deref() == Some(group))
+            .collect();
         let at = |wanted: Option<&str>| -> Vec<String> {
-            written.iter().filter(|written| written.kind.as_deref() == wanted).map(|written| written.at.clone()).collect()
+            written
+                .iter()
+                .filter(|written| written.kind.as_deref() == wanted)
+                .map(|written| written.at.clone())
+                .collect()
         };
         let stated = at(Some(kind));
-        if stated.is_empty() { at(None) } else { stated }
+        if stated.is_empty() {
+            at(None)
+        } else {
+            stated
+        }
     }
 
     /// Every `apiVersion:` and `kind:` this package's templates write next
     /// to each other.
     pub fn written(&self) -> Result<Vec<Written>, String> {
         let sources = template_sources(&self.root.join("functions"))?;
-        let all: String = sources.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        let all: String = sources
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let own = composite_variables(&all);
-        Ok(sources.iter().flat_map(|(path, text)| self.written_in(path, text, &own)).collect())
+        Ok(sources
+            .iter()
+            .flat_map(|(path, text)| self.written_in(path, text, &own))
+            .collect())
     }
 
     fn written_in(&self, path: &Path, text: &str, own: &[&str]) -> Vec<Written> {
@@ -186,11 +227,29 @@ impl Package {
         };
         let mut found = Vec::new();
         for index in 0..lines.len() {
-            let Some((indent, api_version)) = field(index, "apiVersion") else { continue };
-            let near = [index.checked_sub(1), Some(index + 1)].into_iter().flatten();
-            let Some((at, kind)) = near.filter_map(|at| Some((at, field(at, "kind").filter(|(near, _)| *near == indent)?.1))).next() else { continue };
+            let Some((indent, api_version)) = field(index, "apiVersion") else {
+                continue;
+            };
+            let near = [index.checked_sub(1), Some(index + 1)]
+                .into_iter()
+                .flatten();
+            let Some((at, kind)) = near
+                .filter_map(|at| {
+                    Some((at, field(at, "kind").filter(|(near, _)| *near == indent)?.1))
+                })
+                .next()
+            else {
+                continue;
+            };
             // The part before the first `/`; a bare version has no group.
-            let group = api_version.split_once('/').map_or(if is_expression(api_version) { api_version } else { "" }, |(group, _)| group);
+            let group = api_version.split_once('/').map_or(
+                if is_expression(api_version) {
+                    api_version
+                } else {
+                    ""
+                },
+                |(group, _)| group,
+            );
             found.push(Written {
                 at: format!("{}:{}", path.display(), at + 1),
                 root: indent == 0,
@@ -235,25 +294,41 @@ fn scalar(value: &str) -> &str {
     if is_expression(value) {
         return value;
     }
-    value.split(" #").next().unwrap_or_default().trim().trim_matches(['"', '\''])
+    value
+        .split(" #")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(['"', '\''])
 }
 
 /// True when `expression` is the XR's own `field`: `{{ $xr.kind }}`, with
 /// `$xr` one of the variables `own`. A template that states the XR's status
 /// names the XR so.
 fn is_own(expression: &str, field: &str, own: &[&str]) -> bool {
-    let inner = expression.trim_start_matches("{{").trim_end_matches("}}").trim_matches(['-', ' ']);
+    let inner = expression
+        .trim_start_matches("{{")
+        .trim_end_matches("}}")
+        .trim_matches(['-', ' ']);
     let value = inner.split('|').next().unwrap_or_default().trim();
-    value.strip_suffix(field).and_then(|value| value.strip_suffix('.')).is_some_and(|xr| {
-        xr.contains(GETTER) || xr.ends_with(OBSERVED) || xr.strip_prefix('$').is_some_and(|name| own.contains(&name))
-    })
+    value
+        .strip_suffix(field)
+        .and_then(|value| value.strip_suffix('.'))
+        .is_some_and(|xr| {
+            xr.contains(GETTER)
+                || xr.ends_with(OBSERVED)
+                || xr.strip_prefix('$').is_some_and(|name| own.contains(&name))
+        })
 }
 
 /// Every non-hidden file under `dir` as one template, the way
 /// function-go-templating's filesystem source builds it: in lexical order,
 /// each file followed by `\n---\n`.
 pub fn templates(dir: &Path) -> Result<String, String> {
-    Ok(template_sources(dir)?.into_iter().map(|(_, text)| text + "\n---\n").collect())
+    Ok(template_sources(dir)?
+        .into_iter()
+        .map(|(_, text)| text + "\n---\n")
+        .collect())
 }
 
 fn template_sources(dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
@@ -270,7 +345,11 @@ fn append_templates(dir: &Path, sources: &mut Vec<(PathBuf, String)>) -> Result<
         .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
         .collect();
     paths.sort();
     for path in paths {
@@ -296,14 +375,21 @@ const OBSERVED: &str = ".observed.composite.resource";
 /// The variable what is at `at` is assigned to: `$name := ...` or `$name = ...`.
 fn assigned_to(template: &str, at: usize) -> Option<&str> {
     let before = template[..at].trim_end();
-    let before = before.strip_suffix(":=").or_else(|| before.strip_suffix('=')).map(str::trim_end)?;
+    let before = before
+        .strip_suffix(":=")
+        .or_else(|| before.strip_suffix('='))
+        .map(str::trim_end)?;
     let name = &before[before.rfind('$')? + 1..];
     (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
 }
 
 /// The variables a template holds the XR in.
 fn composite_variables(template: &str) -> Vec<&str> {
-    [GETTER, OBSERVED].iter().flat_map(|source| template.match_indices(source)).filter_map(|(at, _)| assigned_to(template, at)).collect()
+    [GETTER, OBSERVED]
+        .iter()
+        .flat_map(|source| template.match_indices(source))
+        .filter_map(|(at, _)| assigned_to(template, at))
+        .collect()
 }
 
 /// Whether templates may read the status of the XR they render.
@@ -333,26 +419,33 @@ pub fn reads_own_status(template: &str) -> bool {
                 return false; // A longer name that starts the same.
             }
             let assigned = rest.trim_start();
-            let assigned = assigned.strip_prefix(":=").or_else(|| assigned.strip_prefix('='));
+            let assigned = assigned
+                .strip_prefix(":=")
+                .or_else(|| assigned.strip_prefix('='));
             if assigned.is_some_and(|value| value.trim_start().starts_with(GETTER)) {
                 return false;
             }
-            ![".spec", ".metadata", ".kind", ".apiVersion"].iter().any(|field| {
-                rest.strip_prefix(field)
-                    .is_some_and(|after| !after.starts_with(is_identifier))
-            })
+            ![".spec", ".metadata", ".kind", ".apiVersion"]
+                .iter()
+                .any(|field| {
+                    rest.strip_prefix(field)
+                        .is_some_and(|after| !after.starts_with(is_identifier))
+                })
         })
     })
 }
 
 fn find_definitions(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            if depth < MAX_DEPTH && !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_ref()) {
+            if depth < MAX_DEPTH && !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_ref())
+            {
                 find_definitions(&path, depth + 1, found);
             }
         } else if name == "definition.yaml"
@@ -372,7 +465,8 @@ pub(in crate::commands::scan) mod tests {
     use serde_json::json;
 
     pub fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hops-scan-verify-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("hops-scan-verify-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -415,10 +509,17 @@ pub(in crate::commands::scan) mod tests {
         let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
         let found = packages.find(&xr).unwrap().expect("the Account package");
         assert_eq!(found.root, package);
-        assert_eq!(found.composition, package.join("apis/accounts/composition.yaml"));
+        assert_eq!(
+            found.composition,
+            package.join("apis/accounts/composition.yaml")
+        );
 
-        let managed = json!({ "apiVersion": "organizations.aws.m.upbound.io/v1beta1", "kind": "Account" });
-        assert!(packages.find(&managed).unwrap().is_none(), "same kind, other group");
+        let managed =
+            json!({ "apiVersion": "organizations.aws.m.upbound.io/v1beta1", "kind": "Account" });
+        assert!(
+            packages.find(&managed).unwrap().is_none(),
+            "same kind, other group"
+        );
         assert!(packages.has_group("aws.hops.ops.com.ai"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -429,13 +530,23 @@ pub(in crate::commands::scan) mod tests {
         let template = "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: VPCEndpoint\n---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n---\napiVersion: protection.crossplane.io/v1beta1\nkind: Usage\nspec:\n  by:\n    apiVersion: ec2.aws.m.upbound.io/v1beta1\n    kind: {{ $association.kind }}\n";
         write_package(&dir, "network", "Network", template);
         let packages = Packages::discover(&dir).unwrap();
-        let package = packages.find(&json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" })).unwrap().unwrap();
+        let package = packages
+            .find(&json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" }))
+            .unwrap()
+            .unwrap();
         let lines = |group: &str, kind: &str| -> Vec<String> {
-            package.renders(group, kind).iter().map(|at| at.rsplit(':').next().unwrap().to_string()).collect()
+            package
+                .renders(group, kind)
+                .iter()
+                .map(|at| at.rsplit(':').next().unwrap().to_string())
+                .collect()
         };
         assert_eq!(lines("ec2.aws.m.upbound.io", "VPCEndpoint"), ["3"]);
         // Only what composes it, not the `Usage` that names it.
-        assert_eq!(lines("ec2.aws.m.upbound.io", "VPCEndpointSubnetAssociation"), ["6"]);
+        assert_eq!(
+            lines("ec2.aws.m.upbound.io", "VPCEndpointSubnetAssociation"),
+            ["6"]
+        );
         assert_eq!(lines("iam.aws.m.upbound.io", "Role"), Vec::<String>::new());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -444,7 +555,9 @@ pub(in crate::commands::scan) mod tests {
     fn only_spec_and_metadata_reads_leave_the_xr_status_unread() {
         let hops = "{{- $xr := getCompositeResource . }}\n{{- $spec := $xr.spec | default dict }}\nname: {{ $xr.metadata.name }}\nkind: {{ lower $xr.kind }}\n{{ $xrd := 1 }}{{ $resource.status.atProvider.id }}";
         assert!(!reads_own_status(hops));
-        assert!(!reads_own_status("no composite at all: {{ .observed.resources }}"));
+        assert!(!reads_own_status(
+            "no composite at all: {{ .observed.resources }}"
+        ));
         for reads in [
             "{{- $xr := getCompositeResource . }}{{ $xr.status.accountId }}",
             "{{- $xr := getCompositeResource . }}{{ $xr | toYaml }}",
@@ -460,8 +573,18 @@ pub(in crate::commands::scan) mod tests {
     #[test]
     fn a_package_records_whether_its_templates_read_the_xr_status() {
         let dir = temp_dir();
-        write_package(&dir, "account", "Account", "{{- $xr := getCompositeResource . }}{{ $xr.spec.email }}");
-        write_package(&dir, "network", "Network", "{{- $xr := getCompositeResource . }}{{ $xr.status.vpcId }}");
+        write_package(
+            &dir,
+            "account",
+            "Account",
+            "{{- $xr := getCompositeResource . }}{{ $xr.spec.email }}",
+        );
+        write_package(
+            &dir,
+            "network",
+            "Network",
+            "{{- $xr := getCompositeResource . }}{{ $xr.status.vpcId }}",
+        );
         let unknown = write_package(&dir, "other", "Other", "");
         fs::remove_dir_all(unknown.join("functions")).unwrap();
         let packages = Packages::discover(&dir).unwrap();
@@ -471,7 +594,10 @@ pub(in crate::commands::scan) mod tests {
         };
         assert!(!reads("Account"));
         assert!(reads("Network"));
-        assert!(reads("Other"), "templates that cannot be read are assumed to");
+        assert!(
+            reads("Other"),
+            "templates that cannot be read are assumed to"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -495,9 +621,14 @@ pub(in crate::commands::scan) mod tests {
         assert_eq!(root("Network"), main.join("network"));
 
         // Two overrides for one kind: nobody said which one wins.
-        let twice = Packages::discover_with(Some(&main), &[worktree.join("account"), account.clone()]).unwrap();
+        let twice =
+            Packages::discover_with(Some(&main), &[worktree.join("account"), account.clone()])
+                .unwrap();
         let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
-        assert!(twice.find(&xr).unwrap_err().contains("more than one package"));
+        assert!(twice
+            .find(&xr)
+            .unwrap_err()
+            .contains("more than one package"));
         assert!(Packages::discover_with(Some(&main), &[dir.join("missing")]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -518,7 +649,9 @@ pub(in crate::commands::scan) mod tests {
     fn a_directory_without_packages_is_an_error() {
         let dir = temp_dir();
         assert!(Packages::discover(&dir).unwrap_err().contains("no package"));
-        assert!(Packages::discover(&dir.join("missing")).unwrap_err().contains("does not exist"));
+        assert!(Packages::discover(&dir.join("missing"))
+            .unwrap_err()
+            .contains("does not exist"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

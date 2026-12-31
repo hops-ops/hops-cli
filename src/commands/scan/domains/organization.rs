@@ -329,7 +329,9 @@ pub struct Target {
 impl Inventory {
     /// Accounts a scan should look inside: active ones, management included.
     pub fn active_accounts(&self) -> impl Iterator<Item = &Account> {
-        self.accounts.iter().filter(|account| account.status == "ACTIVE")
+        self.accounts
+            .iter()
+            .filter(|account| account.status == "ACTIVE")
     }
 
     /// An account an import can be written for: active, and not the
@@ -361,15 +363,24 @@ fn items<'v>(value: &'v Option<Value>, key: &str) -> &'v [Value] {
 /// The tags of a root, unit or account. An answer that is not a list of
 /// tags counts as unread: "no tags" is only what AWS said in so many words.
 fn read_tags(ctx: &Ctx, resource_id: &str) -> Option<Tags> {
-    let call = AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", resource_id);
+    let call =
+        AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", resource_id);
     let answer = ctx.read(call.clone())?;
     let tags = answer["Tags"].as_array().and_then(|tags| {
         tags.iter()
-            .map(|tag| Some((tag["Key"].as_str()?.to_string(), tag["Value"].as_str()?.to_string())))
+            .map(|tag| {
+                Some((
+                    tag["Key"].as_str()?.to_string(),
+                    tag["Value"].as_str()?.to_string(),
+                ))
+            })
             .collect::<Option<Tags>>()
     });
     if tags.is_none() {
-        let error = AwsError::new("UnexpectedAnswer", "the answer has no Tags list of Key and Value");
+        let error = AwsError::new(
+            "UnexpectedAnswer",
+            "the answer has no Tags list of Key and Value",
+        );
         ctx.note_unread(&call, &error);
     }
     tags
@@ -379,13 +390,20 @@ fn read_tags(ctx: &Ctx, resource_id: &str) -> Option<Tags> {
 /// it has one. `Some(None)` when there is no such role, `None` when that
 /// could not be read.
 fn read_role(ctx: &Ctx, account: &str, name: &str) -> Option<Option<String>> {
-    let call = AwsCall::new("iam", "get-role").account(account).arg("--role-name", name);
+    let call = AwsCall::new("iam", "get-role")
+        .account(account)
+        .arg("--role-name", name);
     match ctx.try_read(&call) {
         // An answer without a role is no answer AWS gives: not known.
         Ok(answer) => {
             let role = &answer["Role"];
-            let (path, name) = (role["Path"].as_str().unwrap_or_default(), role["RoleName"].as_str()?);
-            Some(Some(format!("{path}{name}").trim_start_matches('/').to_string()))
+            let (path, name) = (
+                role["Path"].as_str().unwrap_or_default(),
+                role["RoleName"].as_str()?,
+            );
+            Some(Some(
+                format!("{path}{name}").trim_start_matches('/').to_string(),
+            ))
         }
         // "There is no such role" is an answer, not a failed read.
         Err(error) if error.code == "NoSuchEntity" => Some(None),
@@ -406,7 +424,10 @@ fn read_way_in(ctx: &Ctx, account: &str, stated: &str) -> (Option<bool>, Option<
     // fails: that the account cannot be read, every other read there says.
     let call = AwsCall::new("sts", "get-caller-identity").account(account);
     let identity = ctx.try_read(&call).unwrap_or_default();
-    if let Some(other) = identity["Account"].as_str().filter(|other| *other != account) {
+    if let Some(other) = identity["Account"]
+        .as_str()
+        .filter(|other| *other != account)
+    {
         let error = AwsError::new(
             "UnexpectedAnswer",
             format!("the credentials given for account {account} are for account {other}: all that was read as {account}'s is {other}'s"),
@@ -427,9 +448,9 @@ fn read_way_in(ctx: &Ctx, account: &str, stated: &str) -> (Option<bool>, Option<
     };
     let own = match session_of {
         // A role IAM Identity Center made lets in only the people it signs in.
-        Some(name) if found.is_none() => {
-            read_role(ctx, account, name).flatten().filter(|role| !role.starts_with("aws-reserved/"))
-        }
+        Some(name) if found.is_none() => read_role(ctx, account, name)
+            .flatten()
+            .filter(|role| !role.starts_with("aws-reserved/")),
         _ => None,
     };
     (Some(found.is_some()), own)
@@ -465,16 +486,21 @@ fn read_policies(ctx: &Ctx, kind: String, enabled: bool) -> Vec<Policy> {
         .collect();
     ctx.for_each_parallel(listed, |ctx, mut policy| {
         if !policy.aws_managed {
-            let describe = AwsCall::new("organizations", "describe-policy").arg("--policy-id", &policy.id);
+            let describe =
+                AwsCall::new("organizations", "describe-policy").arg("--policy-id", &policy.id);
             if let Some(answer) = ctx.read(describe.clone()) {
                 policy.content = answer["Policy"]["Content"].as_str().map(str::to_string);
                 if policy.content.is_none() {
-                    let error = AwsError::new("UnexpectedAnswer", "the answer has no Policy with its Content");
+                    let error = AwsError::new(
+                        "UnexpectedAnswer",
+                        "the answer has no Policy with its Content",
+                    );
                     ctx.note_unread(&describe, &error);
                 }
             }
             policy.tags = read_tags(ctx, &policy.id);
-            let call = AwsCall::new("organizations", "list-targets-for-policy").arg("--policy-id", &policy.id);
+            let call = AwsCall::new("organizations", "list-targets-for-policy")
+                .arg("--policy-id", &policy.id);
             policy.targets = ctx.read(call).map(|answer| {
                 let mut targets: Vec<Target> = items(&Some(answer), "Targets")
                     .iter()
@@ -540,7 +566,8 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         next = queue.len();
         let read = ctx.for_each_parallel(level, |ctx, (parent_id, parent_path)| {
             let accounts = ctx.read(
-                AwsCall::new("organizations", "list-accounts-for-parent").arg("--parent-id", &parent_id),
+                AwsCall::new("organizations", "list-accounts-for-parent")
+                    .arg("--parent-id", &parent_id),
             );
             let units = ctx.read(
                 AwsCall::new("organizations", "list-organizational-units-for-parent")
@@ -595,9 +622,14 @@ pub fn collect(ctx: &Ctx) -> Inventory {
     let members: Vec<usize> = (0..inventory.accounts.len())
         .filter(|&index| inventory.is_member(&inventory.accounts[index]))
         .collect();
-    let member_ids: Vec<String> = members.iter().map(|&index| inventory.accounts[index].id.clone()).collect();
+    let member_ids: Vec<String> = members
+        .iter()
+        .map(|&index| inventory.accounts[index].id.clone())
+        .collect();
     let role = inventory.assumed_role().to_string();
-    let read = ctx.for_each_parallel(member_ids, |ctx, id| (read_tags(ctx, &id), read_way_in(ctx, &id, &role)));
+    let read = ctx.for_each_parallel(member_ids, |ctx, id| {
+        (read_tags(ctx, &id), read_way_in(ctx, &id, &role))
+    });
     for (index, (tags, (access_role, own_role))) in members.into_iter().zip(read) {
         let account = &mut inventory.accounts[index];
         (account.tags, account.access_role, account.own_role) = (tags, access_role, own_role);
@@ -614,7 +646,10 @@ pub fn collect(ctx: &Ctx) -> Inventory {
         .collect();
     inventory.service_principals.sort();
 
-    let admins = ctx.read(AwsCall::new("organizations", "list-delegated-administrators"));
+    let admins = ctx.read(AwsCall::new(
+        "organizations",
+        "list-delegated-administrators",
+    ));
     let admins: Vec<String> = items(&admins, "DelegatedAdministrators")
         .iter()
         .map(|admin| text(admin, "Id"))
@@ -634,19 +669,29 @@ pub fn collect(ctx: &Ctx) -> Inventory {
             });
         }
     }
-    inventory
-        .delegated_admins
-        .sort_by(|a, b| (&a.service_principal, &a.account_id).cmp(&(&b.service_principal, &b.account_id)));
+    inventory.delegated_admins.sort_by(|a, b| {
+        (&a.service_principal, &a.account_id).cmp(&(&b.service_principal, &b.account_id))
+    });
 
-    let enabled = inventory.roots.first().map(|root| root.policy_types.clone()).unwrap_or_default();
+    let enabled = inventory
+        .roots
+        .first()
+        .map(|root| root.policy_types.clone())
+        .unwrap_or_default();
     // The enabled ones too, for AWS may have one this list does not know yet.
-    let types: BTreeSet<String> = POLICY_TYPES.map(String::from).into_iter().chain(enabled.iter().cloned()).collect();
+    let types: BTreeSet<String> = POLICY_TYPES
+        .map(String::from)
+        .into_iter()
+        .chain(enabled.iter().cloned())
+        .collect();
     let policies = ctx.for_each_parallel(types.into_iter().collect::<Vec<_>>(), |ctx, kind| {
         let enabled = enabled.contains(&kind);
         read_policies(ctx, kind, enabled)
     });
     inventory.policies = policies.into_iter().flatten().collect();
-    inventory.policies.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+    inventory
+        .policies
+        .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
 
     inventory
 }
@@ -655,7 +700,10 @@ pub fn collect(ctx: &Ctx) -> Inventory {
 /// another role (`--member-role`) than the one AWS makes: the generated
 /// provider configs assume it too. For the report's Notes.
 pub fn member_role_note(org: &Inventory) -> Option<String> {
-    let role = org.member_role.as_deref().filter(|role| *role != ACCESS_ROLE)?;
+    let role = org
+        .member_role
+        .as_deref()
+        .filter(|role| *role != ACCESS_ROLE)?;
     org.accounts.iter().any(|account| org.is_member(account)).then(|| {
         format!(
             "The scan read the member accounts through the role `{role}`, so the Foundation names it in `spec.memberAccountsProviderConfigs.roleName`: the ProviderConfig it creates for each member account assumes that role. That the scan could read through it does not show that it trusts the control plane, or that it can change anything. If the control plane should use another role, name that one there, or for one account in `accounts[].roleName`."
@@ -669,7 +717,14 @@ pub fn own_role_note(org: &Inventory) -> Option<String> {
     let own: Vec<String> = org
         .accounts
         .iter()
-        .filter_map(|account| Some(format!("{} ({}) through `{}`", account.id, account.name, account.own_role.as_ref()?)))
+        .filter_map(|account| {
+            Some(format!(
+                "{} ({}) through `{}`",
+                account.id,
+                account.name,
+                account.own_role.as_ref()?
+            ))
+        })
         .collect();
     (!own.is_empty()).then(|| {
         format!(
@@ -732,7 +787,11 @@ fn longest_object_name(resource_name: &str, before: &str) -> usize {
 /// Whether `name` can be a unit's key in a Foundation path as it stands:
 /// letters, digits and hyphens, and the resource name must not end in one.
 fn can_be_key(name: &str) -> bool {
-    !name.is_empty() && !name.ends_with('-') && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    !name.is_empty()
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 }
 
 /// `text` as a key: its letters and digits, with one hyphen for every run
@@ -768,9 +827,16 @@ fn as_key(text: &str) -> String {
 /// nearer the root first, then in id order. So which of two units keeps a
 /// contested key depends on the units alone, and a unit with a plain path
 /// keeps it whatever its neighbours are called.
-fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, Result<String, String>> {
+fn unit_paths<'o>(
+    org: &'o Inventory,
+    organization: &str,
+) -> BTreeMap<&'o str, Result<String, String>> {
     let is_root = |id: &str| org.roots.iter().any(|root| root.id == id);
-    let by_id: BTreeMap<&str, &Unit> = org.units.iter().map(|unit| (unit.id.as_str(), unit)).collect();
+    let by_id: BTreeMap<&str, &Unit> = org
+        .units
+        .iter()
+        .map(|unit| (unit.id.as_str(), unit))
+        .collect();
     // (some name on the way down is not a key, depth). `None` for a unit
     // that does not lead up to a root, which AWS never lists.
     let place = |unit: &Unit| {
@@ -785,19 +851,28 @@ fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, R
         }
         Some((renamed, depth))
     };
-    let mut order: Vec<((bool, usize), &Unit)> = org.units.iter().filter_map(|unit| Some((place(unit)?, unit))).collect();
+    let mut order: Vec<((bool, usize), &Unit)> = org
+        .units
+        .iter()
+        .filter_map(|unit| Some((place(unit)?, unit)))
+        .collect();
     order.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
 
     let mut taken = BTreeSet::new();
     let mut paths: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     for (_, unit) in order {
         let (name, id) = (as_key(&unit.name), as_key(&unit.id));
-        let both = if name.is_empty() || id.is_empty() { String::new() } else { format!("{name}-{id}") };
+        let both = if name.is_empty() || id.is_empty() {
+            String::new()
+        } else {
+            format!("{name}-{id}")
+        };
         // (path, what the package deletes the unit before), best first.
         let mut candidates: Vec<(String, String)> = Vec::new();
         if let Some(Ok(parent)) = paths.get(unit.parent_id.as_str()) {
             let before = unit_resource_name(parent);
-            candidates.extend([&name, &both, &id].map(|key| (format!("{parent}/{key}"), before.clone())));
+            candidates
+                .extend([&name, &both, &id].map(|key| (format!("{parent}/{key}"), before.clone())));
         } else if is_root(&unit.parent_id) {
             candidates.push((name.clone(), organization.to_string()));
             candidates.push((both.clone(), organization.to_string()));
@@ -805,10 +880,12 @@ fn unit_paths<'o>(org: &'o Inventory, organization: &str) -> BTreeMap<&'o str, R
         candidates.extend([id, both].map(|key| (key, organization.to_string())));
         candidates.retain(|(path, _)| !path.is_empty() && !path.ends_with('/'));
 
-        let length = |(path, before): &(String, String)| longest_object_name(&unit_resource_name(path), before);
-        let found = candidates
-            .iter()
-            .find(|one| length(one) <= LONGEST_NAME && !taken.contains(&unit_resource_name(&one.0)));
+        let length = |(path, before): &(String, String)| {
+            longest_object_name(&unit_resource_name(path), before)
+        };
+        let found = candidates.iter().find(|one| {
+            length(one) <= LONGEST_NAME && !taken.contains(&unit_resource_name(&one.0))
+        });
         let found = match (found, candidates.iter().map(length).min()) {
             (Some((path, _)), _) => {
                 taken.insert(unit_resource_name(path));
@@ -852,12 +929,16 @@ fn is_account_id(id: &str) -> bool {
 /// `^(r-[0-9a-z]{4,32}|ou-[0-9a-z]{4,32}-[0-9a-z]{8,32}|[0-9]{12})$`.
 fn can_be_target_id(id: &str) -> bool {
     let plain = |text: &str, least: usize| {
-        (least..=32).contains(&text.len()) && text.chars().all(|ch| ch.is_ascii_digit() || ch.is_ascii_lowercase())
+        (least..=32).contains(&text.len())
+            && text
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch.is_ascii_lowercase())
     };
     if let Some(root) = id.strip_prefix("r-") {
         plain(root, 4)
     } else if let Some(unit) = id.strip_prefix("ou-") {
-        unit.split_once('-').is_some_and(|(root, own)| plain(root, 4) && plain(own, 8))
+        unit.split_once('-')
+            .is_some_and(|(root, own)| plain(root, 4) && plain(own, 8))
     } else {
         is_account_id(id)
     }
@@ -917,12 +998,16 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         .map(|account| {
             let fate = if account.id == org.management_account_id {
                 Fate::OutOfScope(
-                    "management account: the Foundation reaches it through its own provider config".to_string(),
+                    "management account: the Foundation reaches it through its own provider config"
+                        .to_string(),
                 )
             } else if account.status != "ACTIVE" {
                 Fate::OutOfScope(format!("account status is {}", account.status))
             } else if account.email.is_empty() {
-                Fate::Misfit("AWS listed it without an email address, which a Foundation account must have".to_string())
+                Fate::Misfit(
+                    "AWS listed it without an email address, which a Foundation account must have"
+                        .to_string(),
+                )
             } else if is_root(&account.parent_id) {
                 Fate::Adopted(None)
             } else if let Some(Ok(path)) = paths.get(account.parent_id.as_str()) {
@@ -949,7 +1034,8 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         .collect();
     keyed.sort_by(|a, b| a.id.cmp(&b.id));
     for account in keyed {
-        out.accounts.assign(&account.id, &account_key_text(&account.name), "account");
+        out.accounts
+            .assign(&account.id, &account_key_text(&account.name), "account");
     }
 
     // The organization. What could not be read is left out, and then the
@@ -983,13 +1069,16 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         // Also when it holds nothing but its management account: the
         // Foundation renders the Organization its `externalName` states
         // (`foundation/functions/render/000-state-init.yaml.gotmpl:94`).
-        out.ledger.adopted(resource, &foundation, "spec.organization");
+        out.ledger
+            .adopted(resource, &foundation, "spec.organization");
     }
-    out.foundation.insert("organization".to_string(), organization);
+    out.foundation
+        .insert("organization".to_string(), organization);
 
     let mut units = Vec::new();
     for unit in &org.units {
-        let resource = Resource::new("organizations:organizational-unit", &unit.id).named(&unit.path);
+        let resource =
+            Resource::new("organizations:organizational-unit", &unit.id).named(&unit.path);
         match paths.get(unit.id.as_str()) {
             Some(Ok(path)) => {
                 let mut entry = json!({ "path": path, "externalName": unit.id });
@@ -1009,10 +1098,13 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                     entry["forProvider"] = Value::Object(for_provider);
                 }
                 units.push(entry);
-                out.ledger.adopted(resource, &foundation, "spec.organizationalUnits");
+                out.ledger
+                    .adopted(resource, &foundation, "spec.organizationalUnits");
             }
             Some(Err(reason)) => out.ledger.misfit(resource, reason.clone()),
-            None => out.ledger.misfit(resource, "its parent organizational unit is not known"),
+            None => out
+                .ledger
+                .misfit(resource, "its parent organizational unit is not known"),
         }
     }
     if !units.is_empty() {
@@ -1064,8 +1156,10 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             Some(name) => ("account", name.to_string()),
             None if is_account_id(&admin.account_id) => ("accountId", admin.account_id.clone()),
             None => {
-                out.ledger
-                    .misfit(resource, "AWS listed it with something that is not an account id");
+                out.ledger.misfit(
+                    resource,
+                    "AWS listed it with something that is not an account id",
+                );
                 continue;
             }
         };
@@ -1082,7 +1176,11 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
 
     // Policies. Keys in policy id order, like the accounts'.
     let mut keys = Names::default();
-    let mut written: Vec<&Policy> = org.policies.iter().filter(|policy| !policy.aws_managed && policy.content.is_some()).collect();
+    let mut written: Vec<&Policy> = org
+        .policies
+        .iter()
+        .filter(|policy| !policy.aws_managed && policy.content.is_some())
+        .collect();
     written.sort_by(|a, b| a.id.cmp(&b.id));
     for policy in written {
         keys.assign(&policy.id, &policy.name, "policy");
@@ -1096,8 +1194,11 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         let resource = Resource::new("organizations:policy", &policy.id).named(&policy.name);
         // The provider's identifier of a PolicyAttachment.
         let attachment = |target: &Target| {
-            Resource::new("organizations:policy-attachment", &format!("{}:{}", target.id, policy.id))
-                .named(&format!("{} on {}", policy.name, target.name))
+            Resource::new(
+                "organizations:policy-attachment",
+                &format!("{}:{}", target.id, policy.id),
+            )
+            .named(&format!("{} on {}", policy.name, target.name))
         };
         if policy.aws_managed {
             out.ledger.out_of_scope(
@@ -1107,10 +1208,13 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             continue;
         }
         let (Some(key), Some(content)) = (keys.get(&policy.id), &policy.content) else {
-            out.ledger
-                .misfit(resource, "the scan could not read its content, and a policy cannot be written without it");
+            out.ledger.misfit(
+                resource,
+                "the scan could not read its content, and a policy cannot be written without it",
+            );
             for target in policy.targets.iter().flatten() {
-                out.ledger.misfit(attachment(target), "its policy does not fit");
+                out.ledger
+                    .misfit(attachment(target), "its policy does not fit");
             }
             continue;
         };
@@ -1142,11 +1246,17 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
                     .get(&target.id)
                     .map(|account| (format!("account-{account}"), "accounts", json!(account)))
             };
-            let by_id = can_be_target_id(&target.id).then(|| (target.id.to_lowercase(), "targetIds", json!(target.id)));
-            let stated = declared.into_iter().chain(by_id).find_map(|(target_key, field, value)| {
-                let name = attachment_resource_name(key, &target_key);
-                (longest_attachment_name(key, &name) <= LONGEST_NAME && named.insert(name)).then_some((field, value))
-            });
+            let by_id = can_be_target_id(&target.id)
+                .then(|| (target.id.to_lowercase(), "targetIds", json!(target.id)));
+            let stated =
+                declared
+                    .into_iter()
+                    .chain(by_id)
+                    .find_map(|(target_key, field, value)| {
+                        let name = attachment_resource_name(key, &target_key);
+                        (longest_attachment_name(key, &name) <= LONGEST_NAME && named.insert(name))
+                            .then_some((field, value))
+                    });
             match stated {
                 Some(("root", value)) => {
                     attachments.insert("root".to_string(), value);
@@ -1174,6 +1284,7 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
         out.ledger.adopted(resource, &foundation, "spec.policies");
     }
     if !policies.is_empty() {
-        out.foundation.insert("policies".to_string(), Value::Array(policies));
+        out.foundation
+            .insert("policies".to_string(), Value::Array(policies));
     }
 }

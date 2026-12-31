@@ -123,7 +123,9 @@
 
 use super::Scope;
 use crate::commands::scan::aws::{AwsCall, AwsError, MemoryAws};
-use crate::commands::scan::core::{dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource};
+use crate::commands::scan::core::{
+    dns_label, observe_only, Ctx, Manifest, MapCtx, Names, Resource,
+};
 use crate::commands::scan::synth::DEMO_REGIONS;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -225,7 +227,10 @@ impl Pool {
     /// The CIDRs in the pool now. Empty also when they could not be read.
     pub fn provisioned(&self) -> Vec<&str> {
         let cidrs = self.cidrs.iter().flatten();
-        cidrs.filter(|cidr| cidr.state == "provisioned").map(|cidr| cidr.cidr.as_str()).collect()
+        cidrs
+            .filter(|cidr| cidr.state == "provisioned")
+            .map(|cidr| cidr.cidr.as_str())
+            .collect()
     }
 }
 
@@ -272,7 +277,10 @@ fn text(value: &Value, key: &str) -> String {
 }
 
 fn optional(value: &Value, key: &str) -> Option<String> {
-    value[key].as_str().filter(|text| !text.is_empty()).map(str::to_string)
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 fn items<'v>(answer: &'v Option<Value>, key: &str) -> &'v [Value] {
@@ -287,7 +295,13 @@ fn items<'v>(answer: &'v Option<Value>, key: &str) -> &'v [Value] {
 /// `[{ "key": .., "value": .. }]` from RAM, without the tags AWS sets itself
 /// (`aws:cloudformation:...`), which no provider compares or writes.
 fn tags(value: &Value, list: &str) -> BTreeMap<String, String> {
-    let field = |tag: &Value, upper: &str, lower: &str| tag[upper].as_str().or(tag[lower].as_str()).unwrap_or_default().to_string();
+    let field = |tag: &Value, upper: &str, lower: &str| {
+        tag[upper]
+            .as_str()
+            .or(tag[lower].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
     value[list]
         .as_array()
         .into_iter()
@@ -300,8 +314,12 @@ fn tags(value: &Value, list: &str) -> BTreeMap<String, String> {
 /// True for what `account` owns and manages from `region`. A missing key
 /// counts as a match: the answer came from that account and region.
 fn owned_here(item: &Value, account: &str, region: &str) -> bool {
-    item["OwnerId"].as_str().is_none_or(|owner| owner == account)
-        && item["IpamRegion"].as_str().is_none_or(|home| home == region)
+    item["OwnerId"]
+        .as_str()
+        .is_none_or(|owner| owner == account)
+        && item["IpamRegion"]
+            .as_str()
+            .is_none_or(|home| home == region)
 }
 
 /// An answer the scan could not make sense of is reported like a failed read.
@@ -310,7 +328,9 @@ fn odd(ctx: &Ctx, call: &AwsCall, what: &str) {
 }
 
 fn describe_ipams(account: &str, region: &str) -> AwsCall {
-    AwsCall::new("ec2", "describe-ipams").account(account).region(region)
+    AwsCall::new("ec2", "describe-ipams")
+        .account(account)
+        .region(region)
 }
 
 pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
@@ -329,7 +349,14 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
     let mut inventory = Inventory::default();
     let mut seen = BTreeSet::new();
     for (account, region, ipams, rest, shares) in read {
-        collect_ipams(&rest, &account, &region, ipams, &mut seen, &mut inventory.ipams);
+        collect_ipams(
+            &rest,
+            &account,
+            &region,
+            ipams,
+            &mut seen,
+            &mut inventory.ipams,
+        );
         inventory.shares.extend(shares);
     }
     inventory
@@ -344,7 +371,11 @@ fn collect_ipams(
     seen: &mut BTreeSet<String>,
     into: &mut Vec<Ipam>,
 ) {
-    let at = |operation: &str| AwsCall::new("ec2", operation).account(account).region(region);
+    let at = |operation: &str| {
+        AwsCall::new("ec2", operation)
+            .account(account)
+            .region(region)
+    };
 
     let call = describe_ipams(account, region);
     let mut ipams = Vec::new();
@@ -393,7 +424,10 @@ fn collect_ipams(
             continue;
         }
         let id = text(item, "IpamScopeId");
-        match ipams.iter_mut().find(|ipam| ipam.arn == text(item, "IpamArn")) {
+        match ipams
+            .iter_mut()
+            .find(|ipam| ipam.arn == text(item, "IpamArn"))
+        {
             Some(ipam) if !id.is_empty() => {
                 if seen.insert(id.clone()) {
                     ipam.scopes.push(IpamScope {
@@ -405,7 +439,11 @@ fn collect_ipams(
                     });
                 }
             }
-            _ => odd(ctx, &call, "a scope without an id, or of an IPAM that was not listed"),
+            _ => odd(
+                ctx,
+                &call,
+                "a scope without an id, or of an IPAM that was not listed",
+            ),
         }
     }
 
@@ -429,7 +467,11 @@ fn collect_ipams(
             .find(|ipam| ipam.arn == text(item, "IpamArn"))
             .and_then(|ipam| ipam.pools.as_mut());
         let Some(pools) = pools.filter(|_| !id.is_empty()) else {
-            odd(ctx, &call, "a pool without an id, or of an IPAM that was not listed");
+            odd(
+                ctx,
+                &call,
+                "a pool without an id, or of an IPAM that was not listed",
+            );
             continue;
         };
         if !seen.insert(id.clone()) {
@@ -493,7 +535,10 @@ fn collect_ipams(
                         cidrs.insert(cidr, state);
                     }
                 }
-                cidrs.into_iter().map(|(cidr, state)| PoolCidr { cidr, state }).collect()
+                cidrs
+                    .into_iter()
+                    .map(|(cidr, state)| PoolCidr { cidr, state })
+                    .collect()
             });
     });
 
@@ -501,7 +546,11 @@ fn collect_ipams(
 }
 
 fn collect_shares(ctx: &Ctx, account: &str, region: &str, into: &mut Vec<Share>) {
-    let at = |operation: &str| AwsCall::new("ram", operation).account(account).region(region);
+    let at = |operation: &str| {
+        AwsCall::new("ram", operation)
+            .account(account)
+            .region(region)
+    };
 
     let call = at("get-resource-shares").arg("--resource-owner", "SELF");
     let answer = ctx.read(call.clone());
@@ -554,10 +603,17 @@ fn collect_shares(ctx: &Ctx, account: &str, region: &str, into: &mut Vec<Share>)
             }
             let entity = text(item, "associatedEntity");
             if entity.is_empty() {
-                odd(ctx, &call, "an association that does not say what it associates");
+                odd(
+                    ctx,
+                    &call,
+                    "an association that does not say what it associates",
+                );
                 continue;
             }
-            if let Some(share) = shares.iter_mut().find(|share| share.arn == text(item, "resourceShareArn")) {
+            if let Some(share) = shares
+                .iter_mut()
+                .find(|share| share.arn == text(item, "resourceShareArn"))
+            {
                 list(share, kind).get_or_insert_default().push(entity);
             }
         }
@@ -604,7 +660,12 @@ const YAML_WORDS: &[&str] = &["y", "yes", "n", "no", "on", "off", "true", "false
 /// it stays text where a template writes it without quotes.
 fn name(names: &mut Names, id: &str, text: &str, kind: &str) -> String {
     let preferred = match dns_label(text) {
-        Some(label) if label.starts_with(|ch: char| ch.is_ascii_lowercase()) && !YAML_WORDS.contains(&label.as_str()) => label,
+        Some(label)
+            if label.starts_with(|ch: char| ch.is_ascii_lowercase())
+                && !YAML_WORDS.contains(&label.as_str()) =>
+        {
+            label
+        }
         Some(label) => format!("{kind}-{label}"),
         None => String::new(),
     };
@@ -617,7 +678,9 @@ fn name_tag(tags: &BTreeMap<String, String>) -> &str {
 
 /// A resource of `ipam`'s account and home region, named after its Name tag.
 fn tagged(kind: &str, id: &str, ipam: &Ipam, tags: &BTreeMap<String, String>) -> Resource {
-    let resource = Resource::new(kind, id).in_account(&ipam.account).in_region(&ipam.region);
+    let resource = Resource::new(kind, id)
+        .in_account(&ipam.account)
+        .in_region(&ipam.region);
     match tags.get("Name") {
         Some(name) => resource.named(name),
         None => resource,
@@ -662,7 +725,8 @@ pub(crate) fn association_resource(share: &Share, kind: &str, entity: &str) -> R
         .in_region(&share.region)
 }
 
-const DEFAULT_SCOPE: &str = "built-in default scope: it comes with its IPAM and is not a resource of its own";
+const DEFAULT_SCOPE: &str =
+    "built-in default scope: it comes with its IPAM and is not a resource of its own";
 
 fn is_default_scope(ipam: &Ipam, scope: &IpamScope) -> bool {
     scope.id == ipam.private_default_scope_id || scope.id == ipam.public_default_scope_id
@@ -672,9 +736,21 @@ fn is_default_scope(ipam: &Ipam, scope: &IpamScope) -> bool {
 /// `allocations.netmaskLength`, provider field, length.
 fn allocation_rules(pool: &Pool) -> Vec<(&'static str, &'static str, u64)> {
     [
-        ("default", "allocationDefaultNetmaskLength", pool.allocation_default_netmask_length),
-        ("min", "allocationMinNetmaskLength", pool.allocation_min_netmask_length),
-        ("max", "allocationMaxNetmaskLength", pool.allocation_max_netmask_length),
+        (
+            "default",
+            "allocationDefaultNetmaskLength",
+            pool.allocation_default_netmask_length,
+        ),
+        (
+            "min",
+            "allocationMinNetmaskLength",
+            pool.allocation_min_netmask_length,
+        ),
+        (
+            "max",
+            "allocationMaxNetmaskLength",
+            pool.allocation_max_netmask_length,
+        ),
     ]
     .into_iter()
     .filter_map(|(short, long, length)| Some((short, long, length?)))
@@ -693,7 +769,10 @@ fn own_settings(pool: &Pool) -> Map<String, Value> {
         settings.insert("autoImport".to_string(), json!(true));
     }
     if !pool.allocation_resource_tags.is_empty() {
-        settings.insert("allocationResourceTags".to_string(), json!(pool.allocation_resource_tags));
+        settings.insert(
+            "allocationResourceTags".to_string(),
+            json!(pool.allocation_resource_tags),
+        );
     }
     if pool.publicly_advertisable == Some(true) {
         settings.insert("publiclyAdvertisable".to_string(), json!(true));
@@ -718,7 +797,11 @@ fn cidr_id(cidr: &str, pool: &Pool) -> String {
 /// fills in for them.
 pub(crate) fn planning_entry(pool: &Pool, cidr: &str) -> Value {
     let mut settings = own_settings(pool);
-    settings.extend(allocation_rules(pool).into_iter().map(|(_, long, length)| (long.to_string(), json!(length))));
+    settings.extend(
+        allocation_rules(pool)
+            .into_iter()
+            .map(|(_, long, length)| (long.to_string(), json!(length))),
+    );
     let mut entry = json!({
         "enabled": true,
         "scopeId": pool.scope_id,
@@ -738,7 +821,12 @@ pub(crate) fn planning_entry(pool: &Pool, cidr: &str) -> Value {
 /// The spec entry of `pool`, or why the IPAM package cannot hold it.
 /// `parent` is the spec name of its source pool, `scopes` the spec names of
 /// the custom scopes in the spec, by scope id.
-fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String, String>) -> Result<Fit, String> {
+fn fit(
+    ipam: &Ipam,
+    pool: &Pool,
+    parent: Option<&str>,
+    scopes: &BTreeMap<String, String>,
+) -> Result<Fit, String> {
     if pool.state.starts_with("delete") {
         return Err(format!("is being deleted (state {})", pool.state));
     }
@@ -751,7 +839,11 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
         ("ipv4", _) => Family::Ipv4,
         ("ipv6", false) => Family::Ula,
         ("ipv6", true) => Family::Gua,
-        (other, _) => return Err(format!("its address family is \"{other}\", which the IPAM package does not know")),
+        (other, _) => {
+            return Err(format!(
+                "its address family is \"{other}\", which the IPAM package does not know"
+            ))
+        }
     };
 
     let mut entry = Map::new();
@@ -811,8 +903,13 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
         // The package sets both on such a pool, whatever the spec says. What
         // their fields cannot say goes over that: "" is unset.
         match pool.public_ip_source.as_deref() {
-            Some(source @ ("amazon" | "byoip")) => entry.insert("publicIpSource".to_string(), json!(source)),
-            other => overrides.insert("publicIpSource".to_string(), json!(other.unwrap_or_default())),
+            Some(source @ ("amazon" | "byoip")) => {
+                entry.insert("publicIpSource".to_string(), json!(source))
+            }
+            other => overrides.insert(
+                "publicIpSource".to_string(),
+                json!(other.unwrap_or_default()),
+            ),
         };
         match &pool.aws_service {
             Some(service) => entry.insert("awsService".to_string(), json!(service)),
@@ -832,10 +929,20 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
     let typed = rules.iter().all(|(_, _, length)| range.contains(length))
         && (family != Family::Gua || pool.allocation_default_netmask_length.is_some());
     if typed && !rules.is_empty() {
-        let lengths: Map<String, Value> = rules.iter().map(|(short, _, length)| (short.to_string(), json!(length))).collect();
-        entry.insert("allocations".to_string(), json!({ "netmaskLength": lengths }));
+        let lengths: Map<String, Value> = rules
+            .iter()
+            .map(|(short, _, length)| (short.to_string(), json!(length)))
+            .collect();
+        entry.insert(
+            "allocations".to_string(),
+            json!({ "netmaskLength": lengths }),
+        );
     } else {
-        overrides.extend(rules.iter().map(|(_, long, length)| (long.to_string(), json!(length))));
+        overrides.extend(
+            rules
+                .iter()
+                .map(|(_, long, length)| (long.to_string(), json!(length))),
+        );
     }
 
     let mut settings = own_settings(pool);
@@ -866,14 +973,23 @@ fn fit(ipam: &Ipam, pool: &Pool, parent: Option<&str>, scopes: &BTreeMap<String,
 /// Accounts for the CIDRs of `pool`. `adopted` is the CIDRs a spec states, the
 /// XR it is in and where in it; every other provisioned CIDR is a misfit for
 /// `reason`.
-fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&[&str], &str, &str)>, reason: &str) {
+fn cidr_entries(
+    out: &mut MapCtx,
+    ipam: &Ipam,
+    pool: &Pool,
+    adopted: Option<(&[&str], &str, &str)>,
+    reason: &str,
+) {
     for cidr in pool.cidrs.iter().flatten() {
         let resource = cidr_resource(ipam, pool, &cidr.cidr);
         match adopted {
-            _ if cidr.state != "provisioned" => out
-                .ledger
-                .out_of_scope(resource, format!("not in the pool now (state {})", cidr.state)),
-            Some((stated, xr, path)) if stated.contains(&cidr.cidr.as_str()) => out.ledger.adopted(resource, xr, path),
+            _ if cidr.state != "provisioned" => out.ledger.out_of_scope(
+                resource,
+                format!("not in the pool now (state {})", cidr.state),
+            ),
+            Some((stated, xr, path)) if stated.contains(&cidr.cidr.as_str()) => {
+                out.ledger.adopted(resource, xr, path)
+            }
             _ => out.ledger.misfit(resource, reason),
         }
     }
@@ -882,9 +998,26 @@ fn cidr_entries(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, adopted: Option<(&[&
 /// Accounts for a resource planning pool a Network holds, and for its CIDR
 /// (`cidr`, the only one in it): `xr` is that Network or the Foundation it is
 /// in, `path` where in its spec.
-pub(crate) fn enter_planning(out: &mut MapCtx, ipam: &Ipam, pool: &Pool, cidr: &str, xr: &str, path: &str) {
-    out.ledger.adopted(pool_resource(ipam, pool), xr, &format!("{path}.externalName"));
-    cidr_entries(out, ipam, pool, Some((&[cidr], xr, &format!("{path}.cidrExternalName"))), "");
+pub(crate) fn enter_planning(
+    out: &mut MapCtx,
+    ipam: &Ipam,
+    pool: &Pool,
+    cidr: &str,
+    xr: &str,
+    path: &str,
+) {
+    out.ledger.adopted(
+        pool_resource(ipam, pool),
+        xr,
+        &format!("{path}.externalName"),
+    );
+    cidr_entries(
+        out,
+        ipam,
+        pool,
+        Some((&[cidr], xr, &format!("{path}.cidrExternalName"))),
+        "",
+    );
 }
 
 /// Accounts for an IPAM that is left out, and for everything in it. The
@@ -894,13 +1027,21 @@ fn reject(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, reason: &st
     let inherited = format!("its IPAM {} is not adopted", ipam.id);
     for scope in &ipam.scopes {
         if is_default_scope(ipam, scope) {
-            out.ledger.out_of_scope(scope_resource(ipam, scope), DEFAULT_SCOPE);
+            out.ledger
+                .out_of_scope(scope_resource(ipam, scope), DEFAULT_SCOPE);
         } else {
-            out.ledger.misfit(scope_resource(ipam, scope), inherited.as_str());
+            out.ledger
+                .misfit(scope_resource(ipam, scope), inherited.as_str());
         }
     }
-    for pool in ipam.pools.iter().flatten().filter(|pool| !planned.contains(&pool.id)) {
-        out.ledger.misfit(pool_resource(ipam, pool), inherited.as_str());
+    for pool in ipam
+        .pools
+        .iter()
+        .flatten()
+        .filter(|pool| !planned.contains(&pool.id))
+    {
+        out.ledger
+            .misfit(pool_resource(ipam, pool), inherited.as_str());
         cidr_entries(out, ipam, pool, None, &inherited);
     }
 }
@@ -909,7 +1050,10 @@ fn reject(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, reason: &st
 /// Starts from the top-level pools, so a pool whose parent is missing (or
 /// that is its own ancestor) is never reached, and nothing loops.
 fn descend<'p>(parent: Option<&str>, pools: &[&'p Pool], ordered: &mut Vec<&'p Pool>) {
-    for pool in pools.iter().filter(|pool| pool.source_pool_id.as_deref() == parent) {
+    for pool in pools
+        .iter()
+        .filter(|pool| pool.source_pool_id.as_deref() == parent)
+    {
         ordered.push(pool);
         descend(Some(&pool.id), pools, ordered);
     }
@@ -918,7 +1062,12 @@ fn descend<'p>(parent: Option<&str>, pools: &[&'p Pool], ordered: &mut Vec<&'p P
 /// Accounts for the scopes of an IPAM written into `xr` under `root`. Returns
 /// the entries for its `scopes`, and the spec name of each scope in them by
 /// scope id.
-fn adopt_scopes(out: &mut MapCtx, ipam: &Ipam, xr: &str, root: &str) -> (Vec<Value>, BTreeMap<String, String>) {
+fn adopt_scopes(
+    out: &mut MapCtx,
+    ipam: &Ipam,
+    xr: &str,
+    root: &str,
+) -> (Vec<Value>, BTreeMap<String, String>) {
     // By name, then id, so the same scopes always get the same names.
     let mut sorted: Vec<&IpamScope> = ipam.scopes.iter().collect();
     sorted.sort_by_key(|scope| (dns_label(name_tag(&scope.tags)), scope.id.clone()));
@@ -929,8 +1078,10 @@ fn adopt_scopes(out: &mut MapCtx, ipam: &Ipam, xr: &str, root: &str) -> (Vec<Val
         if is_default_scope(ipam, scope) {
             out.ledger.out_of_scope(resource, DEFAULT_SCOPE);
         } else if scope.state.starts_with("delete") {
-            out.ledger
-                .misfit(resource, format!("is being deleted (state {})", scope.state));
+            out.ledger.misfit(
+                resource,
+                format!("is being deleted (state {})", scope.state),
+            );
         } else {
             let name = name(&mut names, &scope.id, name_tag(&scope.tags), "scope");
             out.ledger.adopted(resource, xr, &format!("{root}.scopes"));
@@ -949,9 +1100,20 @@ fn adopt_scopes(out: &mut MapCtx, ipam: &Ipam, xr: &str, root: &str) -> (Vec<Val
 /// accounts of everything in it: adopted by `xr`, at or under `root`
 /// (`spec.ipam` of the Foundation, `spec` of an IPAM of its own). `None` when
 /// it is left out. The pools among `planned` a Network holds, and enters.
-fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, root: &str) -> Option<Value> {
+fn adopt(
+    out: &mut MapCtx,
+    ipam: &Ipam,
+    planned: &BTreeSet<String>,
+    xr: &str,
+    root: &str,
+) -> Option<Value> {
     let Some(pools) = &ipam.pools else {
-        reject(out, ipam, planned, "its pools could not be read (see \"Could not read\")");
+        reject(
+            out,
+            ipam,
+            planned,
+            "its pools could not be read (see \"Could not read\")",
+        );
         return None;
     };
     out.ledger.adopted(ipam_resource(ipam), xr, root);
@@ -959,7 +1121,10 @@ fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, ro
 
     // Parents before children; siblings by name, then id. Names are given in
     // this order, so the same pools always get the same names.
-    let mut sorted: Vec<&Pool> = pools.iter().filter(|pool| !planned.contains(&pool.id)).collect();
+    let mut sorted: Vec<&Pool> = pools
+        .iter()
+        .filter(|pool| !planned.contains(&pool.id))
+        .collect();
     sorted.sort_by_key(|pool| (dns_label(name_tag(&pool.tags)), pool.id.clone()));
     let mut ordered = Vec::new();
     descend(None, &sorted, &mut ordered);
@@ -970,7 +1135,10 @@ fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, ro
     for pool in &ordered {
         let parent = match &pool.source_pool_id {
             None => Ok(None),
-            Some(parent) => names.get(parent).map(|name| Some(name.to_string())).ok_or("its parent pool does not fit".to_string()),
+            Some(parent) => names
+                .get(parent)
+                .map(|name| Some(name.to_string()))
+                .ok_or("its parent pool does not fit".to_string()),
         };
         match parent.and_then(|parent| fit(ipam, pool, parent.as_deref(), &scope_refs)) {
             Ok(fit) => {
@@ -978,7 +1146,10 @@ fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, ro
                 out.ledger.adopted(pool_resource(ipam, pool), xr, &path);
                 cidr_entries(out, ipam, pool, Some((&pool.provisioned(), xr, &path)), "");
                 let mut entry = Map::new();
-                entry.insert("name".to_string(), json!(name(&mut names, &pool.id, name_tag(&pool.tags), "pool")));
+                entry.insert(
+                    "name".to_string(),
+                    json!(name(&mut names, &pool.id, name_tag(&pool.tags), "pool")),
+                );
                 entry.extend(fit.entry);
                 lists[fit.family as usize].push(Value::Object(entry));
             }
@@ -990,8 +1161,10 @@ fn adopt(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, xr: &str, ro
     }
     for pool in sorted {
         if !ordered.iter().any(|reached| reached.id == pool.id) {
-            out.ledger
-                .misfit(pool_resource(ipam, pool), "its parent pool was not found in this IPAM");
+            out.ledger.misfit(
+                pool_resource(ipam, pool),
+                "its parent pool was not found in this IPAM",
+            );
             cidr_entries(out, ipam, pool, None, "its pool does not fit");
         }
     }
@@ -1048,7 +1221,13 @@ fn write_in_foundation(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>
 
 /// Writes an `IPAM` XR of its own, reached through `provider_config`. `names`
 /// holds the names of the IPAM XRs in the namespace.
-fn write_on_its_own(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, names: &mut Names, provider_config: &str) {
+fn write_on_its_own(
+    out: &mut MapCtx,
+    ipam: &Ipam,
+    planned: &BTreeSet<String>,
+    names: &mut Names,
+    provider_config: &str,
+) {
     // Never over 63 characters: it is also a label value.
     let name = name(names, &ipam.id, name_tag(&ipam.tags), "ipam");
     let Some(mut spec) = adopt(out, ipam, planned, &format!("IPAM/{name}"), "spec") else {
@@ -1059,7 +1238,9 @@ fn write_on_its_own(out: &mut MapCtx, ipam: &Ipam, planned: &BTreeSet<String>, n
     // Foundation name, `management`, or the id of an account that has neither.
     let account = match out.accounts.get(&ipam.account) {
         Some(account) => account.to_string(),
-        None if out.management_account.as_deref() == Some(ipam.account.as_str()) => "management".to_string(),
+        None if out.management_account.as_deref() == Some(ipam.account.as_str()) => {
+            "management".to_string()
+        }
         None => ipam.account.clone(),
     };
     out.manifests.push(Manifest {
@@ -1084,7 +1265,12 @@ pub fn pool_refs(out: &MapCtx) -> BTreeMap<String, String> {
     [&pools["ipv4"], &pools["ipv6"]["ula"], &pools["ipv6"]["gua"]]
         .into_iter()
         .flat_map(|list| list.as_array().into_iter().flatten())
-        .filter_map(|pool| Some((pool["externalName"].as_str()?.to_string(), pool["name"].as_str()?.to_string())))
+        .filter_map(|pool| {
+            Some((
+                pool["externalName"].as_str()?.to_string(),
+                pool["name"].as_str()?.to_string(),
+            ))
+        })
         .collect()
 }
 
@@ -1104,10 +1290,21 @@ fn shared_resource(arn: &str, pools: &BTreeMap<String, String>) -> Option<(Strin
         return None;
     }
     // arn:aws:ec2::<account>:ipam-pool/<pool id>
-    Some(match arn.split_once(":ipam-pool/").and_then(|(_, id)| pools.get(id)) {
-        Some(pool) => (pool.clone(), json!({ "ipamPoolRef": pool })),
-        None => (arn.rsplit(['/', ':']).next().unwrap_or_default().to_string(), json!({ "arn": arn })),
-    })
+    Some(
+        match arn
+            .split_once(":ipam-pool/")
+            .and_then(|(_, id)| pools.get(id))
+        {
+            Some(pool) => (pool.clone(), json!({ "ipamPoolRef": pool })),
+            None => (
+                arn.rsplit(['/', ':'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                json!({ "arn": arn }),
+            ),
+        },
+    )
 }
 
 /// How a principal is listed in a share, as [`shared_resource`] does, or why
@@ -1118,39 +1315,58 @@ fn shared_with(out: &MapCtx, principal: &str) -> Result<(String, Value), &'stati
     }
     if principal.len() == 12 && principal.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(match out.accounts.get(principal) {
-            Some(account) => (account.to_string(), json!({ "type": "account", "accountRef": account })),
-            None => (format!("account-{principal}"), json!({ "type": "account", "id": principal })),
+            Some(account) => (
+                account.to_string(),
+                json!({ "type": "account", "accountRef": account }),
+            ),
+            None => (
+                format!("account-{principal}"),
+                json!({ "type": "account", "id": principal }),
+            ),
         });
     }
     if let Some(service) = service_name(principal) {
-        return Ok((service.to_string(), json!({ "type": "service", "id": principal })));
+        return Ok((
+            service.to_string(),
+            json!({ "type": "service", "id": principal }),
+        ));
     }
     // arn:aws:organizations::<management account>:organization/o-...
     // arn:aws:organizations::<management account>:ou/o-.../ou-...
     // arn:aws:iam::<account>:role/<path/><name>, and the same for a user
     let fields: Vec<&str> = principal.splitn(6, ':').collect();
     let kind = match fields[..] {
-        ["arn", _, service, _, _, resource] => match (service, resource.split_once('/').map(|(kind, _)| kind)) {
-            ("organizations", Some("organization")) => Some("organization"),
-            ("organizations", Some("ou")) => Some("organizationalUnit"),
-            ("iam", Some("role")) => Some("iamRole"),
-            ("iam", Some("user")) => Some("iamUser"),
-            _ => None,
-        },
+        ["arn", _, service, _, _, resource] => {
+            match (service, resource.split_once('/').map(|(kind, _)| kind)) {
+                ("organizations", Some("organization")) => Some("organization"),
+                ("organizations", Some("ou")) => Some("organizationalUnit"),
+                ("iam", Some("role")) => Some("iamRole"),
+                ("iam", Some("user")) => Some("iamUser"),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let Some(kind) = kind.filter(|_| writable(principal)) else {
         return Err("is not an organization, an organizational unit, an account, an IAM role or user, or a service, and the RAM share package shares with those only. Its share is adopted without it");
     };
-    let name = if kind == "organization" { kind } else { principal.rsplit('/').next().unwrap_or_default() };
+    let name = if kind == "organization" {
+        kind
+    } else {
+        principal.rsplit('/').next().unwrap_or_default()
+    };
     Ok((name.to_string(), json!({ "type": kind, "arn": principal })))
 }
 
 /// `pca-connector-ad` of `pca-connector-ad.amazonaws.com`: what comes before
 /// the domain of a service principal. `None` for anything else.
 fn service_name(principal: &str) -> Option<&str> {
-    let service = principal.strip_suffix(".amazonaws.com").or(principal.strip_suffix(".amazonaws.com.cn"))?;
-    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.';
+    let service = principal
+        .strip_suffix(".amazonaws.com")
+        .or(principal.strip_suffix(".amazonaws.com.cn"))?;
+    let plain = |byte: u8| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.'
+    };
     (!service.is_empty() && service.bytes().all(plain)).then_some(service)
 }
 
@@ -1168,10 +1384,20 @@ fn left_out(out: &MapCtx, share: &Share) -> Option<(bool, String)> {
             ),
         ))
     } else if share.status != "ACTIVE" {
-        let status = if share.status.is_empty() { "not known" } else { &share.status };
-        Some((true, format!("share status is {status}, and only an active share is adopted")))
+        let status = if share.status.is_empty() {
+            "not known"
+        } else {
+            &share.status
+        };
+        Some((
+            true,
+            format!("share status is {status}, and only an active share is adopted"),
+        ))
     } else if share.resources.is_none() || share.principals.is_none() {
-        Some((true, "what it shares, or with whom, could not be read (see \"Could not read\")".to_string()))
+        Some((
+            true,
+            "what it shares, or with whom, could not be read (see \"Could not read\")".to_string(),
+        ))
     } else if out.provider_config_for(&share.account).is_none() {
         Some((
             true,
@@ -1185,7 +1411,10 @@ fn left_out(out: &MapCtx, share: &Share) -> Option<(bool, String)> {
 /// Accounts for the RAM shares and what is associated with each, and writes
 /// `spec.ramShares`.
 fn map_shares(shares: &[Share], out: &mut MapCtx) {
-    const ASSOCIATIONS: [(&str, &str); 2] = [("ram:resource-association", "resources"), ("ram:principal-association", "principals")];
+    const ASSOCIATIONS: [(&str, &str); 2] = [
+        ("ram:resource-association", "resources"),
+        ("ram:principal-association", "principals"),
+    ];
     let foundation = out.foundation_ref();
     let pools = pool_refs(out);
     // The rendered share is named `<foundation>-<name>`, in 63 characters.
@@ -1195,12 +1424,19 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
     for share in shares {
         let resource = share_resource(share);
         let association = |kind: &str, entity: &str| association_resource(share, kind, entity);
-        let associated = [share.resources.as_deref().unwrap_or_default(), share.principals.as_deref().unwrap_or_default()];
+        let associated = [
+            share.resources.as_deref().unwrap_or_default(),
+            share.principals.as_deref().unwrap_or_default(),
+        ];
 
         let mut reason = left_out(out, share);
         let mut share_name = String::new();
         if reason.is_none() {
-            let short: String = dns_label(&share.name).unwrap_or_default().chars().take(room).collect();
+            let short: String = dns_label(&share.name)
+                .unwrap_or_default()
+                .chars()
+                .take(room)
+                .collect();
             share_name = name(&mut names, &share.arn, &short, "share");
             if share_name.len() > room {
                 reason = Some((
@@ -1217,8 +1453,13 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
             let entities = ASSOCIATIONS
                 .iter()
                 .zip(associated)
-                .flat_map(|((kind, _), entities)| entities.iter().map(|entity| association(kind, entity)));
-            for (resource, reason) in [(resource, reason)].into_iter().chain(entities.map(|entity| (entity, inherited.clone()))) {
+                .flat_map(|((kind, _), entities)| {
+                    entities.iter().map(|entity| association(kind, entity))
+                });
+            for (resource, reason) in [(resource, reason)]
+                .into_iter()
+                .chain(entities.map(|entity| (entity, inherited.clone())))
+            {
                 if misfit {
                     out.ledger.misfit(resource, reason);
                 } else {
@@ -1248,14 +1489,20 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
             let mut listed = Vec::new();
             for entity in entities {
                 let (fallback, fit) = match key {
-                    "resources" => ("resource", shared_resource(entity, &pools).ok_or(UNWRITABLE)),
+                    "resources" => (
+                        "resource",
+                        shared_resource(entity, &pools).ok_or(UNWRITABLE),
+                    ),
                     _ => ("principal", shared_with(out, entity)),
                 };
                 match fit {
                     Ok((preferred, mut item)) => {
                         item["name"] = json!(name(&mut names, entity, &preferred, fallback));
-                        out.ledger
-                            .adopted(association(kind, entity), &foundation, &format!("spec.ramShares[{share_name}].{key}"));
+                        out.ledger.adopted(
+                            association(kind, entity),
+                            &foundation,
+                            &format!("spec.ramShares[{share_name}].{key}"),
+                        );
                         listed.push(item);
                     }
                     Err(reason) => out.ledger.misfit(association(kind, entity), reason),
@@ -1268,23 +1515,27 @@ fn map_shares(shares: &[Share], out: &mut MapCtx) {
         entries.push(entry);
     }
     if !entries.is_empty() {
-        out.foundation.insert("ramShares".to_string(), Value::Array(entries));
+        out.foundation
+            .insert("ramShares".to_string(), Value::Array(entries));
     }
 }
 
 pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
     let is_admin = |ipam: &Ipam| {
-        inventory
-            .organization
-            .delegated_admins
-            .iter()
-            .any(|admin| admin.service_principal == IPAM_SERVICE_PRINCIPAL && admin.account_id == ipam.account)
+        inventory.organization.delegated_admins.iter().any(|admin| {
+            admin.service_principal == IPAM_SERVICE_PRINCIPAL && admin.account_id == ipam.account
+        })
     };
     let planned = super::network::planning_pools(inventory, out);
     let mut candidates: Vec<(&Ipam, String)> = Vec::new();
     for ipam in &inventory.ipam.ipams {
         if ipam.state.starts_with("delete") {
-            reject(out, ipam, &planned, &format!("is being deleted (state {})", ipam.state));
+            reject(
+                out,
+                ipam,
+                &planned,
+                &format!("is being deleted (state {})", ipam.state),
+            );
         } else if let Some(provider_config) = out.provider_config_for(&ipam.account) {
             candidates.push((ipam, provider_config));
         } else {
@@ -1296,7 +1547,13 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
             );
         }
     }
-    candidates.sort_by_key(|(ipam, _)| (!is_admin(ipam), Reverse(ipam.pools.iter().flatten().count()), ipam.id.clone()));
+    candidates.sort_by_key(|(ipam, _)| {
+        (
+            !is_admin(ipam),
+            Reverse(ipam.pools.iter().flatten().count()),
+            ipam.id.clone(),
+        )
+    });
     let mut names = Names::default();
     // The IPAM XR the Foundation renders is in the same namespace
     // (`300-ipam.yaml.gotmpl:21` of the Foundation package).
@@ -1318,7 +1575,9 @@ pub fn map(inventory: &super::Inventory, out: &mut MapCtx) {
 /// Answers "nothing here" to the two reads every account and region gets.
 fn quiet(aws: &mut MemoryAws, account: &str, region: &str) {
     aws.answer(
-        AwsCall::new("ec2", "describe-ipams").account(account).region(region),
+        AwsCall::new("ec2", "describe-ipams")
+            .account(account)
+            .region(region),
         json!({ "Ipams": [] }),
     );
     aws.answer(
@@ -1339,7 +1598,11 @@ fn with(mut base: Value, extra: Value) -> Value {
 }
 
 fn demo_tags(name: Option<&str>) -> Value {
-    Value::Array(name.map(|name| json!({ "Key": "Name", "Value": name })).into_iter().collect())
+    Value::Array(
+        name.map(|name| json!({ "Key": "Name", "Value": name }))
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// An IPAM as `describe-ipams` lists it. Ids are derived from `stem` (16 hex
@@ -1408,7 +1671,9 @@ fn demo_pool(ipam: &Value, id: &str, name: Option<&str>, extra: Value) -> Value 
 }
 
 fn demo_cidr(cidr: &str, state: &str) -> Value {
-    let digest = cidr.bytes().fold(0u128, |digest, byte| digest.wrapping_mul(31).wrapping_add(byte.into()));
+    let digest = cidr.bytes().fold(0u128, |digest, byte| {
+        digest.wrapping_mul(31).wrapping_add(byte.into())
+    });
     json!({ "Cidr": cidr, "State": state, "IpamPoolCidrId": format!("ipam-pool-cidr-{digest:032x}") })
 }
 
@@ -1417,14 +1682,21 @@ fn demo_cidr(cidr: &str, state: &str) -> Value {
 /// listed (as a shared pool is) but gets no CIDR answer.
 fn install(aws: &mut MemoryAws, ipam: &Value, scopes: &[Value], pools: &[(Value, Vec<Value>)]) {
     let (account, region) = (text(ipam, "OwnerId"), text(ipam, "IpamRegion"));
-    let at = |operation: &str| AwsCall::new("ec2", operation).account(&account).region(&region);
+    let at = |operation: &str| {
+        AwsCall::new("ec2", operation)
+            .account(&account)
+            .region(&region)
+    };
     aws.answer(at("describe-ipams"), json!({ "Ipams": [ipam] }));
     let mut all_scopes = vec![
         demo_scope(ipam, &text(ipam, "PrivateDefaultScopeId"), "private"),
         demo_scope(ipam, &text(ipam, "PublicDefaultScopeId"), "public"),
     ];
     all_scopes.extend(scopes.iter().cloned());
-    aws.answer(at("describe-ipam-scopes"), json!({ "IpamScopes": all_scopes }));
+    aws.answer(
+        at("describe-ipam-scopes"),
+        json!({ "IpamScopes": all_scopes }),
+    );
     aws.answer(
         at("describe-ipam-pools"),
         json!({ "IpamPools": pools.iter().map(|(pool, _)| pool).collect::<Vec<_>>() }),
@@ -1470,7 +1742,11 @@ struct DemoShare<'a> {
 
 /// Answers the reads for the RAM shares one account owns in one region.
 fn install_shares(aws: &mut MemoryAws, account: &str, region: &str, shares: &[DemoShare]) {
-    let at = |operation: &str| AwsCall::new("ram", operation).account(account).region(region);
+    let at = |operation: &str| {
+        AwsCall::new("ram", operation)
+            .account(account)
+            .region(region)
+    };
     let arn = |id: &str| format!("arn:aws:ram:{region}:{account}:resource-share/{id}");
     aws.answer(
         at("get-resource-shares").arg("--resource-owner", "SELF"),
@@ -1490,7 +1766,11 @@ fn install_shares(aws: &mut MemoryAws, account: &str, region: &str, shares: &[De
         let associations: Vec<Value> = shares
             .iter()
             .flat_map(|share| {
-                let entities = if kind == "RESOURCE" { share.resources } else { share.principals };
+                let entities = if kind == "RESOURCE" {
+                    share.resources
+                } else {
+                    share.principals
+                };
                 entities.iter().map(|entity| {
                     let (entity, status) = match entity.split_at(1) {
                         ("!", entity) => (entity, "DISASSOCIATED"),
@@ -1554,7 +1834,12 @@ pub fn demo(aws: &mut MemoryAws) {
     let stem = "0a1b2c3d4e5f6a7b";
     let pool = |tail: &str| format!("ipam-pool-{stem}{tail}");
     let ipam = with(
-        demo_ipam(NETWORK, "us-east-1", stem, &["us-east-1", "eu-west-1", "us-west-2"]),
+        demo_ipam(
+            NETWORK,
+            "us-east-1",
+            stem,
+            &["us-east-1", "eu-west-1", "us-west-2"],
+        ),
         json!({ "Description": "Acme address plan", "ScopeCount": 3, "Tags": [
             { "Key": "Name", "Value": "acme" },
             { "Key": "CostCenter", "Value": "platform" },
@@ -1584,7 +1869,10 @@ pub fn demo(aws: &mut MemoryAws) {
                 "ResourceOwner": owner,
             },
         });
-        (demo_pool(&ipam, &pool(tail), None, with(base, extra)), vec![demo_cidr(cidr, "provisioned")])
+        (
+            demo_pool(&ipam, &pool(tail), None, with(base, extra)),
+            vec![demo_cidr(cidr, "provisioned")],
+        )
     };
     install(
         aws,
@@ -1595,7 +1883,12 @@ pub fn demo(aws: &mut MemoryAws) {
         )],
         &[
             (
-                demo_pool(&ipam, &pool("a"), Some("global"), json!({ "Description": "All of Acme: 10/8" })),
+                demo_pool(
+                    &ipam,
+                    &pool("a"),
+                    Some("global"),
+                    json!({ "Description": "All of Acme: 10/8" }),
+                ),
                 vec![demo_cidr("10.0.0.0/8", "provisioned")],
             ),
             (
@@ -1732,8 +2025,20 @@ pub fn demo(aws: &mut MemoryAws) {
                 "10.5.0.0/16",
                 json!({ "Description": "Subnets of checkout", "Tags": demo_tags(Some("checkout-ipv4")), "AllocationDefaultNetmaskLength": 20 }),
             ),
-            planning("7", "f", ("0a880001", "888888888888", "us-east-1"), "fd7a:c3e0:1210:1300::/56", json!({ "AddressFamily": "ipv6" })),
-            planning("8", "b", ("0a440004", NETWORK, "us-east-1"), "10.6.0.0/16", json!({ "AutoImport": true })),
+            planning(
+                "7",
+                "f",
+                ("0a880001", "888888888888", "us-east-1"),
+                "fd7a:c3e0:1210:1300::/56",
+                json!({ "AddressFamily": "ipv6" }),
+            ),
+            planning(
+                "8",
+                "b",
+                ("0a440004", NETWORK, "us-east-1"),
+                "10.6.0.0/16",
+                json!({ "AutoImport": true }),
+            ),
             planning(
                 "9",
                 "4",
@@ -1748,7 +2053,13 @@ pub fn demo(aws: &mut MemoryAws) {
                     "PubliclyAdvertisable": true,
                 }),
             ),
-            planning("3", "c", ("0e440001", NETWORK, "eu-west-1"), "10.41.0.0/16", json!({ "Tags": demo_tags(Some("core-eu-ipv4")) })),
+            planning(
+                "3",
+                "c",
+                ("0e440001", NETWORK, "eu-west-1"),
+                "10.41.0.0/16",
+                json!({ "Tags": demo_tags(Some("core-eu-ipv4")) }),
+            ),
         ],
     );
 
@@ -1763,7 +2074,12 @@ pub fn demo(aws: &mut MemoryAws) {
         &[],
         &[
             (
-                demo_pool(&team, "ipam-pool-0d0e0f0a0b0c0d0ea", Some("dev"), json!({ "Locale": "eu-west-1" })),
+                demo_pool(
+                    &team,
+                    "ipam-pool-0d0e0f0a0b0c0d0ea",
+                    Some("dev"),
+                    json!({ "Locale": "eu-west-1" }),
+                ),
                 vec![demo_cidr("192.168.0.0/16", "provisioned")],
             ),
             (
@@ -1798,7 +2114,12 @@ pub fn demo(aws: &mut MemoryAws) {
                 name: "ipam-pools",
                 id: "7ab63972-b505-4e2a-920d-6f5d3a1c0e11",
                 status: "ACTIVE",
-                resources: &[&pool_arn("b"), &pool_arn("c"), &pool_arn("f"), &format!("!{}", pool_arn("a"))],
+                resources: &[
+                    &pool_arn("b"),
+                    &pool_arn("c"),
+                    &pool_arn("f"),
+                    &format!("!{}", pool_arn("a")),
+                ],
                 principals: &["arn:aws:organizations::111111111111:organization/o-acme0demo1"],
                 ..Default::default()
             },
@@ -1810,7 +2131,11 @@ pub fn demo(aws: &mut MemoryAws) {
                 status: "ACTIVE",
                 external: true,
                 resources: &[&pool_arn("0")],
-                principals: &["arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod", "888888888888", "?210987654321"],
+                principals: &[
+                    "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod",
+                    "888888888888",
+                    "?210987654321",
+                ],
                 ..Default::default()
             },
         ],
@@ -1936,7 +2261,12 @@ mod tests {
     }
 
     fn disposition<'r>(result: &'r ScanResult, id: &str) -> &'r Disposition {
-        let entries: Vec<_> = result.ledger.entries.iter().filter(|entry| entry.resource.id == id).collect();
+        let entries: Vec<_> = result
+            .ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.resource.id == id)
+            .collect();
         assert_eq!(entries.len(), 1, "ledger entries for {id}");
         &entries[0].disposition
     }
@@ -1951,7 +2281,11 @@ mod tests {
 
     /// The `IPAM` XRs written on their own.
     fn own_ipams(result: &ScanResult) -> Vec<&Manifest> {
-        result.manifests.iter().filter(|manifest| manifest.document["kind"] == "IPAM").collect()
+        result
+            .manifests
+            .iter()
+            .filter(|manifest| manifest.document["kind"] == "IPAM")
+            .collect()
     }
 
     fn assert_adopted(result: &ScanResult, id: &str, expected_path: &str) {
@@ -1973,7 +2307,9 @@ mod tests {
 
     fn assert_out_of_scope(result: &ScanResult, id: &str, fragment: &str) {
         match disposition(result, id) {
-            Disposition::OutOfScope { reason } => assert!(reason.contains(fragment), "{id}: {reason}"),
+            Disposition::OutOfScope { reason } => {
+                assert!(reason.contains(fragment), "{id}: {reason}")
+            }
             other => panic!("{id} should be out of scope, got {other:?}"),
         }
     }
@@ -1984,12 +2320,18 @@ mod tests {
         let unread: Vec<_> = result
             .unread
             .iter()
-            .filter(|unread| unread.call.starts_with("ec2 describe-ipam")
-                || unread.call.starts_with("ec2 get-ipam")
-                || unread.call.starts_with("ram "))
+            .filter(|unread| {
+                unread.call.starts_with("ec2 describe-ipam")
+                    || unread.call.starts_with("ec2 get-ipam")
+                    || unread.call.starts_with("ram ")
+            })
             .collect();
         assert!(unread.is_empty(), "{unread:?}");
-        assert!(result.ledger.errors.is_empty(), "{:?}", result.ledger.errors);
+        assert!(
+            result.ledger.errors.is_empty(),
+            "{:?}",
+            result.ledger.errors
+        );
     }
 
     #[test]
@@ -2001,10 +2343,16 @@ mod tests {
         assert_eq!(ipam["externalName"], "ipam-0a1b2c3d4e5f6a7b0");
         assert_eq!(ipam["managementPolicies"], json!(["Observe"]));
         // Owned by the delegated administrator account, not the management account.
-        assert_eq!(ipam["providerConfigRef"], json!({ "name": "network", "kind": "ProviderConfig" }));
+        assert_eq!(
+            ipam["providerConfigRef"],
+            json!({ "name": "network", "kind": "ProviderConfig" })
+        );
         assert_eq!(ipam["region"], "us-east-1");
         // us-west-2 has no pool, so it must be stated; all three are, sorted.
-        assert_eq!(ipam["operatingRegions"], json!(["eu-west-1", "us-east-1", "us-west-2"]));
+        assert_eq!(
+            ipam["operatingRegions"],
+            json!(["eu-west-1", "us-east-1", "us-west-2"])
+        );
         assert_eq!(
             ipam["forProvider"],
             json!({ "description": "Acme address plan", "tags": { "Name": "acme", "CostCenter": "platform" }, "tier": "advanced" })
@@ -2277,18 +2625,40 @@ mod tests {
             .ledger
             .entries
             .iter()
-            .filter(|entry| entry.resource.kind.starts_with("ec2:ipam") || entry.resource.kind.starts_with("ram:"))
+            .filter(|entry| {
+                entry.resource.kind.starts_with("ec2:ipam")
+                    || entry.resource.kind.starts_with("ram:")
+            })
             .collect();
         let count = |kind: &str, state: fn(&Disposition) -> bool| {
-            mine.iter().filter(|entry| entry.resource.kind == kind && state(&entry.disposition)).count()
+            mine.iter()
+                .filter(|entry| entry.resource.kind == kind && state(&entry.disposition))
+                .count()
         };
-        let adopted = |disposition: &Disposition| matches!(disposition, Disposition::Adopted { .. });
+        let adopted =
+            |disposition: &Disposition| matches!(disposition, Disposition::Adopted { .. });
         let misfit = |disposition: &Disposition| matches!(disposition, Disposition::Misfit { .. });
-        let out_of_scope = |disposition: &Disposition| matches!(disposition, Disposition::OutOfScope { .. });
+        let out_of_scope =
+            |disposition: &Disposition| matches!(disposition, Disposition::OutOfScope { .. });
         assert_eq!(mine.len(), 65);
-        assert_eq!((count("ec2:ipam", adopted), count("ec2:ipam", misfit)), (2, 0));
-        assert_eq!((count("ec2:ipam-scope", adopted), count("ec2:ipam-scope", out_of_scope)), (1, 4));
-        assert_eq!((count("ec2:ipam-pool", adopted), count("ec2:ipam-pool", misfit)), (18, 0));
+        assert_eq!(
+            (count("ec2:ipam", adopted), count("ec2:ipam", misfit)),
+            (2, 0)
+        );
+        assert_eq!(
+            (
+                count("ec2:ipam-scope", adopted),
+                count("ec2:ipam-scope", out_of_scope)
+            ),
+            (1, 4)
+        );
+        assert_eq!(
+            (
+                count("ec2:ipam-pool", adopted),
+                count("ec2:ipam-pool", misfit)
+            ),
+            (18, 0)
+        );
         assert_eq!(
             (
                 count("ec2:ipam-pool-cidr", adopted),
@@ -2305,33 +2675,102 @@ mod tests {
             ),
             (3, 1, 1)
         );
-        assert_eq!((count("ram:resource-association", adopted), count("ram:resource-association", misfit)), (5, 1));
-        assert_eq!((count("ram:principal-association", adopted), count("ram:principal-association", misfit)), (9, 1));
+        assert_eq!(
+            (
+                count("ram:resource-association", adopted),
+                count("ram:resource-association", misfit)
+            ),
+            (5, 1)
+        );
+        assert_eq!(
+            (
+                count("ram:principal-association", adopted),
+                count("ram:principal-association", misfit)
+            ),
+            (9, 1)
+        );
 
         assert_adopted(&result, "ipam-0a1b2c3d4e5f6a7b0", "spec.ipam");
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7bb", "spec.ipam.pools.ipv4");
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7be", "spec.ipam.pools.ipv6.ula");
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7b4", "spec.ipam.pools.ipv6.gua");
-        assert_adopted(&result, "10.16.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "spec.ipam.pools.ipv4");
-        assert_adopted(&result, "fd7a:c3e0:1200::/40_ipam-pool-0a1b2c3d4e5f6a7be", "spec.ipam.pools.ipv6.ula");
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7bb",
+            "spec.ipam.pools.ipv4",
+        );
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7be",
+            "spec.ipam.pools.ipv6.ula",
+        );
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7b4",
+            "spec.ipam.pools.ipv6.gua",
+        );
+        assert_adopted(
+            &result,
+            "10.16.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc",
+            "spec.ipam.pools.ipv4",
+        );
+        assert_adopted(
+            &result,
+            "fd7a:c3e0:1200::/40_ipam-pool-0a1b2c3d4e5f6a7be",
+            "spec.ipam.pools.ipv6.ula",
+        );
 
-        assert_out_of_scope(&result, "ipam-scope-0a1b2c3d4e5f6a7b1", "built-in default scope");
-        assert_out_of_scope(&result, "ipam-scope-0a1b2c3d4e5f6a7b2", "built-in default scope");
+        assert_out_of_scope(
+            &result,
+            "ipam-scope-0a1b2c3d4e5f6a7b1",
+            "built-in default scope",
+        );
+        assert_out_of_scope(
+            &result,
+            "ipam-scope-0a1b2c3d4e5f6a7b2",
+            "built-in default scope",
+        );
         assert_adopted(&result, "ipam-scope-0a1b2c3d4e5f6a7b3", "spec.ipam.scopes");
-        assert_adopted(&result, "10.32.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "spec.ipam.pools.ipv4");
-        assert_out_of_scope(&result, "10.48.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc", "state deprovisioned");
+        assert_adopted(
+            &result,
+            "10.32.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc",
+            "spec.ipam.pools.ipv4",
+        );
+        assert_out_of_scope(
+            &result,
+            "10.48.0.0/12_ipam-pool-0a1b2c3d4e5f6a7bc",
+            "state deprovisioned",
+        );
 
         // The team's own IPAM, and all that is in it: a file of its own.
-        assert_eq!(adopted_by(&result, "ipam-0d0e0f0a0b0c0d0e0"), ("IPAM/ipam-c0d0e0", "spec"));
-        assert_out_of_scope(&result, "ipam-scope-0d0e0f0a0b0c0d0e1", "built-in default scope");
-        for (cidr, pool) in [("192.168.0.0/16", "a"), ("192.168.0.0/18", "b"), ("192.168.0.0/20", "c")] {
+        assert_eq!(
+            adopted_by(&result, "ipam-0d0e0f0a0b0c0d0e0"),
+            ("IPAM/ipam-c0d0e0", "spec")
+        );
+        assert_out_of_scope(
+            &result,
+            "ipam-scope-0d0e0f0a0b0c0d0e1",
+            "built-in default scope",
+        );
+        for (cidr, pool) in [
+            ("192.168.0.0/16", "a"),
+            ("192.168.0.0/18", "b"),
+            ("192.168.0.0/20", "c"),
+        ] {
             let pool = format!("ipam-pool-0d0e0f0a0b0c0d0e{pool}");
-            assert_eq!(adopted_by(&result, &pool), ("IPAM/ipam-c0d0e0", "spec.pools.ipv4"));
-            assert_eq!(adopted_by(&result, &format!("{cidr}_{pool}")), ("IPAM/ipam-c0d0e0", "spec.pools.ipv4"));
+            assert_eq!(
+                adopted_by(&result, &pool),
+                ("IPAM/ipam-c0d0e0", "spec.pools.ipv4")
+            );
+            assert_eq!(
+                adopted_by(&result, &format!("{cidr}_{pool}")),
+                ("IPAM/ipam-c0d0e0", "spec.pools.ipv4")
+            );
         }
 
         // Planning pools are where the network of their VPC is.
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7b6", "spec.networks[checkout].ipam.resourcePlanning.ipv4.externalName");
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7b6",
+            "spec.networks[checkout].ipam.resourcePlanning.ipv4.externalName",
+        );
         assert_adopted(
             &result,
             "fd7a:c3e0:1210:1300::/56_ipam-pool-0a1b2c3d4e5f6a7b7",
@@ -2339,18 +2778,29 @@ mod tests {
         );
         assert_eq!(
             adopted_by(&result, "ipam-pool-0a1b2c3d4e5f6a7b9"),
-            ("Foundation/acme", "spec.networks[billing].ipam.resourcePlanning.ipv6.externalName")
+            (
+                "Foundation/acme",
+                "spec.networks[billing].ipam.resourcePlanning.ipv6.externalName"
+            )
         );
 
         // The pool without a CIDR, and the share of it.
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7b0", "spec.ipam.pools.ipv6.gua");
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7b0",
+            "spec.ipam.pools.ipv6.gua",
+        );
         let byoip = "arn:aws:ram:us-east-1:444444444444:resource-share/5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f";
         assert_adopted(
             &result,
             &format!("{byoip},arn:aws:ec2::444444444444:ipam-pool/ipam-pool-0a1b2c3d4e5f6a7b0"),
             "spec.ramShares[byoip].resources",
         );
-        assert_adopted(&result, &format!("{byoip},210987654321"), "spec.ramShares[byoip].principals");
+        assert_adopted(
+            &result,
+            &format!("{byoip},210987654321"),
+            "spec.ramShares[byoip].principals",
+        );
 
         let pools = "arn:aws:ram:us-east-1:444444444444:resource-share/7ab63972-b505-4e2a-920d-6f5d3a1c0e11";
         assert_adopted(&result, pools, "spec.ramShares");
@@ -2365,14 +2815,29 @@ mod tests {
             "spec.ramShares[ipam-pools].principals",
         );
         // The pool that was taken out of the share is not an association any more.
-        assert!(!result.ledger.entries.iter().any(|entry| entry.resource.id.ends_with("ipam-pool-0a1b2c3d4e5f6a7ba")
+        assert!(!result.ledger.entries.iter().any(|entry| entry
+            .resource
+            .id
+            .ends_with("ipam-pool-0a1b2c3d4e5f6a7ba")
             && entry.resource.kind == "ram:resource-association"));
 
         let ca = "arn:aws:ram:us-east-1:555555555555:resource-share/3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7";
         assert_adopted(&result, ca, "spec.ramShares");
-        assert_adopted(&result, &format!("{ca},888888888888"), "spec.ramShares[private-ca].principals");
-        for principal in ["arn:aws:iam::777777777777:role/cert-issuer", "arn:aws:iam::777777777777:user/pki/alice", "pca-connector-ad.amazonaws.com"] {
-            assert_adopted(&result, &format!("{ca},{principal}"), "spec.ramShares[private-ca].principals");
+        assert_adopted(
+            &result,
+            &format!("{ca},888888888888"),
+            "spec.ramShares[private-ca].principals",
+        );
+        for principal in [
+            "arn:aws:iam::777777777777:role/cert-issuer",
+            "arn:aws:iam::777777777777:user/pki/alice",
+            "pca-connector-ad.amazonaws.com",
+        ] {
+            assert_adopted(
+                &result,
+                &format!("{ca},{principal}"),
+                "spec.ramShares[private-ca].principals",
+            );
         }
 
         // In an account the Foundation does not hold, with what is in it.
@@ -2380,10 +2845,16 @@ mod tests {
         assert_misfit(&result, partner, "not one of the Foundation's accounts");
         assert_misfit(
             &result,
-            &format!("{partner},arn:aws:ec2:us-east-1:151515151515:subnet/subnet-0f1e2d3c4b5a69788"),
+            &format!(
+                "{partner},arn:aws:ec2:us-east-1:151515151515:subnet/subnet-0f1e2d3c4b5a69788"
+            ),
             "its share partner-subnets is not adopted",
         );
-        assert_misfit(&result, &format!("{partner},666666666666"), "its share partner-subnets is not adopted");
+        assert_misfit(
+            &result,
+            &format!("{partner},666666666666"),
+            "its share partner-subnets is not adopted",
+        );
         assert_out_of_scope(
             &result,
             "arn:aws:ram:eu-west-1:444444444444:resource-share/1c2d3e4f-0a1b-4c2d-8e3f-4a5b6c7d8e9f",
@@ -2398,7 +2869,11 @@ mod tests {
         // fails on a second entry, and a read of its CIDRs from the Dev
         // account would have shown up as unread.
         clean(&result);
-        assert_adopted(&result, "ipam-pool-0a1b2c3d4e5f6a7bc", "spec.ipam.pools.ipv4");
+        assert_adopted(
+            &result,
+            "ipam-pool-0a1b2c3d4e5f6a7bc",
+            "spec.ipam.pools.ipv4",
+        );
         let pool = result
             .ledger
             .entries
@@ -2406,7 +2881,13 @@ mod tests {
             .find(|entry| entry.resource.id == "ipam-pool-0a1b2c3d4e5f6a7bc")
             .unwrap();
         assert_eq!(pool.resource.account.as_deref(), Some("444444444444"));
-        let team = result.inventory.ipam.ipams.iter().find(|ipam| ipam.account == "999999999999").unwrap();
+        let team = result
+            .inventory
+            .ipam
+            .ipams
+            .iter()
+            .find(|ipam| ipam.account == "999999999999")
+            .unwrap();
         assert_eq!(team.pools.as_ref().unwrap().len(), 3);
     }
 
@@ -2419,15 +2900,40 @@ mod tests {
             &[],
             &[
                 // Listed out of order: children before their parent.
-                ipv4("d", Some("Prod / East"), "10.2.0.0/16", json!({ "SourceIpamPoolId": pool_id("a") })),
-                ipv4("c", Some("prod-east"), "10.1.0.0/16", json!({ "SourceIpamPoolId": pool_id("a") })),
-                ipv4("b", Some("日本"), "10.3.0.0/16", json!({ "SourceIpamPoolId": pool_id("a") })),
+                ipv4(
+                    "d",
+                    Some("Prod / East"),
+                    "10.2.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("a") }),
+                ),
+                ipv4(
+                    "c",
+                    Some("prod-east"),
+                    "10.1.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("a") }),
+                ),
+                ipv4(
+                    "b",
+                    Some("日本"),
+                    "10.3.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("a") }),
+                ),
                 ipv4("a", Some("Global"), "10.0.0.0/8", json!({})),
                 // A name YAML would read as a number where it stands unquoted.
-                ipv4("f", Some("10"), "10.4.0.0/16", json!({ "SourceIpamPoolId": pool_id("a") })),
+                ipv4(
+                    "f",
+                    Some("10"),
+                    "10.4.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("a") }),
+                ),
                 // Same name as an IPv4 pool, in another list.
                 (
-                    demo_pool(&network_ipam(), &pool_id("e"), Some("global"), json!({ "AddressFamily": "ipv6" })),
+                    demo_pool(
+                        &network_ipam(),
+                        &pool_id("e"),
+                        Some("global"),
+                        json!({ "AddressFamily": "ipv6" }),
+                    ),
                     vec![demo_cidr("fd00:aa00::/40", "provisioned")],
                 ),
             ],
@@ -2439,7 +2945,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|pool| (pool["name"].as_str().unwrap(), pool["sourcePoolRef"].as_str().unwrap_or("")))
+            .map(|pool| {
+                (
+                    pool["name"].as_str().unwrap(),
+                    pool["sourcePoolRef"].as_str().unwrap_or(""),
+                )
+            })
             .collect();
         assert_eq!(
             ipv4,
@@ -2453,7 +2964,10 @@ mod tests {
                 ("prod-east-000aad", "global"),
             ]
         );
-        assert_eq!(spec(&result)["ipam"]["pools"]["ipv6"]["ula"][0]["name"], "global-000aae");
+        assert_eq!(
+            spec(&result)["ipam"]["pools"]["ipv6"]["ula"][0]["name"],
+            "global-000aae"
+        );
 
         // Scanning again gives the same names.
         assert_eq!(spec(&small_scan(&aws)), spec(&result));
@@ -2465,7 +2979,8 @@ mod tests {
         assert!(pool_refs(&out).is_empty());
 
         let result = demo_scan();
-        out.foundation.insert("ipam".to_string(), spec(&result)["ipam"].clone());
+        out.foundation
+            .insert("ipam".to_string(), spec(&result)["ipam"].clone());
         let refs = pool_refs(&out);
         // Eleven the Foundation's IPAM holds: not the four its networks hold.
         assert_eq!(refs.len(), 11);
@@ -2493,7 +3008,10 @@ mod tests {
             &mut aws,
             &ipam,
             &[],
-            &[(demo_pool(&ipam, &pool_id("a"), Some("global"), json!({})), vec![demo_cidr("10.0.0.0/8", "provisioned")])],
+            &[(
+                demo_pool(&ipam, &pool_id("a"), Some("global"), json!({})),
+                vec![demo_cidr("10.0.0.0/8", "provisioned")],
+            )],
         );
         let result = small_scan(&aws);
         clean(&result);
@@ -2501,7 +3019,10 @@ mod tests {
         assert_eq!(ipam["externalName"], format!("ipam-{STEM}0"));
         assert!(ipam.get("providerConfigRef").is_none());
         // A missing description and no tags are stated as empty, not left to the template.
-        assert_eq!(ipam["forProvider"], json!({ "description": "", "tags": {}, "tier": "advanced" }));
+        assert_eq!(
+            ipam["forProvider"],
+            json!({ "description": "", "tags": {}, "tier": "advanced" })
+        );
     }
 
     #[test]
@@ -2522,7 +3043,10 @@ mod tests {
             &mut aws,
             &ipam,
             &[],
-            &[(demo_pool(&ipam, &pool_id("a"), Some("global"), json!({})), vec![demo_cidr("10.0.0.0/8", "provisioned")])],
+            &[(
+                demo_pool(&ipam, &pool_id("a"), Some("global"), json!({})),
+                vec![demo_cidr("10.0.0.0/8", "provisioned")],
+            )],
         );
         install_shares(
             &mut aws,
@@ -2533,7 +3057,10 @@ mod tests {
                 id: "00000000-0000-4000-8000-000000000001",
                 status: "ACTIVE",
                 external: true,
-                resources: &[&format!("arn:aws:ec2::{MANAGEMENT}:ipam-pool/{}", pool_id("a"))],
+                resources: &[&format!(
+                    "arn:aws:ec2::{MANAGEMENT}:ipam-pool/{}",
+                    pool_id("a")
+                )],
                 principals: &["200000000002"],
                 ..Default::default()
             }],
@@ -2567,15 +3094,32 @@ mod tests {
         org.account(&root, NETWORK, "Network", "", "ACTIVE");
         let mut aws = org.build();
         quiet(&mut aws, MANAGEMENT, "us-east-1");
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         quiet_shares(&mut aws);
         let result = small_scan(&aws);
         clean(&result);
         assert!(spec(&result).get("ipam").is_none());
-        assert_misfit(&result, &format!("ipam-{STEM}0"), "not one of the Foundation's accounts");
+        assert_misfit(
+            &result,
+            &format!("ipam-{STEM}0"),
+            "not one of the Foundation's accounts",
+        );
         assert_misfit(&result, &pool_id("a"), "is not adopted");
-        assert_misfit(&result, &format!("10.0.0.0/8_{}", pool_id("a")), "is not adopted");
-        assert_out_of_scope(&result, &format!("ipam-scope-{STEM}1"), "built-in default scope");
+        assert_misfit(
+            &result,
+            &format!("10.0.0.0/8_{}", pool_id("a")),
+            "is not adopted",
+        );
+        assert_out_of_scope(
+            &result,
+            &format!("ipam-scope-{STEM}1"),
+            "built-in default scope",
+        );
     }
 
     /// `install` replaces the IPAM answer `quiet` gave, not the RAM one.
@@ -2592,37 +3136,78 @@ mod tests {
     #[test]
     fn the_delegated_administrators_ipam_wins_over_one_with_more_pools() {
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         let other = demo_ipam(MANAGEMENT, "us-east-1", "00000000000000bb", &["us-east-1"]);
         install(
             &mut aws,
             &other,
             &[],
             &[
-                (demo_pool(&other, "ipam-pool-00000000000000bba", Some("one"), json!({})), vec![]),
-                (demo_pool(&other, "ipam-pool-00000000000000bbb", Some("two"), json!({})), vec![]),
+                (
+                    demo_pool(
+                        &other,
+                        "ipam-pool-00000000000000bba",
+                        Some("one"),
+                        json!({}),
+                    ),
+                    vec![],
+                ),
+                (
+                    demo_pool(
+                        &other,
+                        "ipam-pool-00000000000000bbb",
+                        Some("two"),
+                        json!({}),
+                    ),
+                    vec![],
+                ),
             ],
         );
         let result = small_scan(&aws);
         clean(&result);
-        assert_eq!(spec(&result)["ipam"]["externalName"], format!("ipam-{STEM}0"));
+        assert_eq!(
+            spec(&result)["ipam"]["externalName"],
+            format!("ipam-{STEM}0")
+        );
         // The other one is not lost: it is an IPAM of its own.
-        assert_eq!(adopted_by(&result, "ipam-00000000000000bb0"), ("IPAM/ipam-000bb0", "spec"));
-        assert_eq!(adopted_by(&result, "ipam-pool-00000000000000bbb"), ("IPAM/ipam-000bb0", "spec.pools.ipv4"));
+        assert_eq!(
+            adopted_by(&result, "ipam-00000000000000bb0"),
+            ("IPAM/ipam-000bb0", "spec")
+        );
+        assert_eq!(
+            adopted_by(&result, "ipam-pool-00000000000000bbb"),
+            ("IPAM/ipam-000bb0", "spec.pools.ipv4")
+        );
     }
 
     #[test]
     fn an_ipam_the_foundation_does_not_hold_is_a_file_of_its_own() {
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         // Two in the management account, in two regions, both called what the
         // Foundation calls its own; one is free, one allows private GUAs.
         let named = |region: &str, stem: &str, extra: Value| {
             let ipam = demo_ipam(MANAGEMENT, region, stem, &[region]);
-            with(with(ipam, json!({ "Tags": demo_tags(Some("acme-ipam")) })), extra)
+            with(
+                with(ipam, json!({ "Tags": demo_tags(Some("acme-ipam")) })),
+                extra,
+            )
         };
         let free = named("us-east-1", "00000000000000bb", json!({ "Tier": "free" }));
-        let scope = with(demo_scope(&free, "ipam-scope-00000000000000bb3", "private"), json!({ "Tags": demo_tags(Some("lab")) }));
+        let scope = with(
+            demo_scope(&free, "ipam-scope-00000000000000bb3", "private"),
+            json!({ "Tags": demo_tags(Some("lab")) }),
+        );
         install(
             &mut aws,
             &free,
@@ -2639,7 +3224,11 @@ mod tests {
         );
         quiet(&mut aws, MANAGEMENT, "eu-west-1");
         quiet(&mut aws, NETWORK, "eu-west-1");
-        let gua = named("eu-west-1", "00000000000000cc", json!({ "EnablePrivateGua": true }));
+        let gua = named(
+            "eu-west-1",
+            "00000000000000cc",
+            json!({ "EnablePrivateGua": true }),
+        );
         install(&mut aws, &gua, &[], &[]);
         let result = scan(&aws, &options(&["us-east-1", "eu-west-1"])).unwrap();
         clean(&result);
@@ -2648,7 +3237,10 @@ mod tests {
         let paths: Vec<&str> = own.iter().map(|manifest| manifest.path.as_str()).collect();
         assert_eq!(
             paths,
-            ["ipams/management/us-east-1/acme-ipam-000bb0.yaml", "ipams/management/eu-west-1/acme-ipam-000cc0.yaml"]
+            [
+                "ipams/management/us-east-1/acme-ipam-000bb0.yaml",
+                "ipams/management/eu-west-1/acme-ipam-000cc0.yaml"
+            ]
         );
         assert_eq!(
             own[0].document,
@@ -2680,29 +3272,47 @@ mod tests {
                 },
             })
         );
-        assert_eq!(adopted_by(&result, "ipam-scope-00000000000000bb3"), ("IPAM/acme-ipam-000bb0", "spec.scopes"));
+        assert_eq!(
+            adopted_by(&result, "ipam-scope-00000000000000bb3"),
+            ("IPAM/acme-ipam-000bb0", "spec.scopes")
+        );
         // The IPAM package has no switch, unlike the Foundation's block.
         let gua = &own[1].document["spec"];
-        assert!(gua.get("enabled").is_none() && gua.get("pools").is_none(), "{gua}");
+        assert!(
+            gua.get("enabled").is_none() && gua.get("pools").is_none(),
+            "{gua}"
+        );
         assert_eq!(gua["forProvider"]["enablePrivateGua"], true);
-        assert!(own[0].document["spec"]["forProvider"].get("enablePrivateGua").is_none());
+        assert!(own[0].document["spec"]["forProvider"]
+            .get("enablePrivateGua")
+            .is_none());
     }
 
     #[test]
     fn two_ipams_of_one_long_name_are_told_apart_within_a_label() {
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         let long = "x".repeat(80);
         let ipam = |region: &str, stem: &str| {
-            with(demo_ipam(MANAGEMENT, region, stem, &[region]), json!({ "Tags": demo_tags(Some(&long)) }))
+            with(
+                demo_ipam(MANAGEMENT, region, stem, &[region]),
+                json!({ "Tags": demo_tags(Some(&long)) }),
+            )
         };
         install(&mut aws, &ipam("us-east-1", "00000000000000bb"), &[], &[]);
         quiet(&mut aws, NETWORK, "eu-west-1");
         quiet(&mut aws, MANAGEMENT, "eu-west-1");
         install(&mut aws, &ipam("eu-west-1", "00000000000000cc"), &[], &[]);
         let result = scan(&aws, &options(&["us-east-1", "eu-west-1"])).unwrap();
-        let names: BTreeSet<&str> =
-            own_ipams(&result).iter().map(|manifest| manifest.document["metadata"]["name"].as_str().unwrap()).collect();
+        let names: BTreeSet<&str> = own_ipams(&result)
+            .iter()
+            .map(|manifest| manifest.document["metadata"]["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names.len(), 2);
         assert!(names.iter().all(|name| name.len() <= 63), "{names:?}");
     }
@@ -2715,24 +3325,36 @@ mod tests {
             &network_ipam(),
             &[],
             &[(
-                demo_pool(&network_ipam(), &pool_id("a"), Some("ula"), json!({ "AddressFamily": "ipv6" })),
+                demo_pool(
+                    &network_ipam(),
+                    &pool_id("a"),
+                    Some("ula"),
+                    json!({ "AddressFamily": "ipv6" }),
+                ),
                 vec![demo_cidr("fd00:aa00::/40", "provisioned")],
             )],
         );
         let result = small_scan(&aws);
         clean(&result);
         let ipam = &spec(&result)["ipam"];
-        assert_eq!(ipam["pools"], json!({ "ipv6": { "ula": [{
+        assert_eq!(
+            ipam["pools"],
+            json!({ "ipv6": { "ula": [{
             "name": "ula",
             "externalName": pool_id("a"),
             "managementPolicies": ["Observe"],
             "cidr": "fd00:aa00::/40",
             "cidrExternalName": format!("fd00:aa00::/40_{}", pool_id("a")),
             "forProvider": { "description": "", "tags": { "Name": "ula" } },
-        }] } }));
+        }] } })
+        );
         assert!(ipam.get("enabled").is_none());
         assert_adopted(&result, &format!("ipam-{STEM}0"), "spec.ipam");
-        assert_adopted(&result, &format!("fd00:aa00::/40_{}", pool_id("a")), "spec.ipam.pools.ipv6.ula");
+        assert_adopted(
+            &result,
+            &format!("fd00:aa00::/40_{}", pool_id("a")),
+            "spec.ipam.pools.ipv6.ula",
+        );
 
         // No pools at all: the IPAM has to be turned on, or the Foundation leaves it out.
         let mut aws = small_org();
@@ -2755,7 +3377,17 @@ mod tests {
 
         // The same when none of its pools fits.
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("going"), "10.0.0.0/8", json!({ "State": "delete-in-progress" }))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4(
+                "a",
+                Some("going"),
+                "10.0.0.0/8",
+                json!({ "State": "delete-in-progress" }),
+            )],
+        );
         let result = small_scan(&aws);
         clean(&result);
         assert_eq!(spec(&result)["ipam"]["enabled"], true);
@@ -2767,36 +3399,75 @@ mod tests {
     fn custom_scopes_are_adopted_and_named_by_their_pools() {
         let ipam = network_ipam();
         let scope_id = |tail: &str| format!("ipam-scope-{STEM}{tail}");
-        let scope = |tail: &str, extra: Value| with(demo_scope(&ipam, &scope_id(tail), "private"), extra);
-        let in_scope = |id: &str| json!({ "IpamScopeArn": format!("arn:aws:ec2::{NETWORK}:ipam-scope/{id}") });
+        let scope =
+            |tail: &str, extra: Value| with(demo_scope(&ipam, &scope_id(tail), "private"), extra);
+        let in_scope =
+            |id: &str| json!({ "IpamScopeArn": format!("arn:aws:ec2::{NETWORK}:ipam-scope/{id}") });
         let mut aws = small_org();
         install(
             &mut aws,
             &ipam,
             &[
-                scope("3", json!({ "Description": "Lab: overlaps", "Tags": [
-                    { "Key": "Name", "Value": "Lab" },
-                    { "Key": "aws:cloudformation:stack-name", "Value": "lab" },
-                ]})),
+                scope(
+                    "3",
+                    json!({ "Description": "Lab: overlaps", "Tags": [
+                        { "Key": "Name", "Value": "Lab" },
+                        { "Key": "aws:cloudformation:stack-name", "Value": "lab" },
+                    ]}),
+                ),
                 // No name, no description, no tags.
                 scope("4", json!({})),
                 // The same name again.
                 scope("5", json!({ "Tags": demo_tags(Some("lab")) })),
-                scope("6", json!({ "Tags": demo_tags(Some("going")), "State": "delete-in-progress" })),
+                scope(
+                    "6",
+                    json!({ "Tags": demo_tags(Some("going")), "State": "delete-in-progress" }),
+                ),
             ],
             &[
                 ipv4("a", Some("lab"), "10.0.0.0/8", in_scope(&scope_id("3"))),
                 // A child is in its parent's scope, and does not say so.
-                ipv4("b", Some("lab-use1"), "10.1.0.0/16", with(in_scope(&scope_id("3")), json!({ "SourceIpamPoolId": pool_id("a") }))),
+                ipv4(
+                    "b",
+                    Some("lab-use1"),
+                    "10.1.0.0/16",
+                    with(
+                        in_scope(&scope_id("3")),
+                        json!({ "SourceIpamPoolId": pool_id("a") }),
+                    ),
+                ),
                 (
-                    demo_pool(&ipam, &pool_id("c"), Some("ula"), with(in_scope(&scope_id("4")), json!({ "AddressFamily": "ipv6" }))),
+                    demo_pool(
+                        &ipam,
+                        &pool_id("c"),
+                        Some("ula"),
+                        with(in_scope(&scope_id("4")), json!({ "AddressFamily": "ipv6" })),
+                    ),
                     vec![demo_cidr("fd00:aa00::/40", "provisioned")],
                 ),
                 // Scopes that cannot be named: one on its way out, one that
                 // was not listed, and the public scope for an IPv4 pool.
-                ipv4("d", Some("in-going"), "10.0.0.0/8", in_scope(&scope_id("6"))),
-                ipv4("e", Some("in-unlisted"), "10.0.0.0/8", in_scope("ipam-scope-0000000000000ffff")),
-                ipv4("f", Some("in-public"), "198.51.100.0/24", with(in_scope(&scope_id("2")), json!({ "IpamScopeType": "public" }))),
+                ipv4(
+                    "d",
+                    Some("in-going"),
+                    "10.0.0.0/8",
+                    in_scope(&scope_id("6")),
+                ),
+                ipv4(
+                    "e",
+                    Some("in-unlisted"),
+                    "10.0.0.0/8",
+                    in_scope("ipam-scope-0000000000000ffff"),
+                ),
+                ipv4(
+                    "f",
+                    Some("in-public"),
+                    "198.51.100.0/24",
+                    with(
+                        in_scope(&scope_id("2")),
+                        json!({ "IpamScopeType": "public" }),
+                    ),
+                ),
             ],
         );
         let result = small_scan(&aws);
@@ -2816,12 +3487,19 @@ mod tests {
         );
         assert_adopted(&result, &scope_id("3"), "spec.ipam.scopes");
         assert_adopted(&result, &scope_id("4"), "spec.ipam.scopes");
-        assert_misfit(&result, &scope_id("6"), "is being deleted (state delete-in-progress)");
+        assert_misfit(
+            &result,
+            &scope_id("6"),
+            "is being deleted (state delete-in-progress)",
+        );
         assert_out_of_scope(&result, &scope_id("1"), "built-in default scope");
 
         let pool = |name: &str| {
             let pools = [&ipam["pools"]["ipv4"], &ipam["pools"]["ipv6"]["ula"]];
-            let found = pools.into_iter().flat_map(|list| list.as_array().unwrap()).find(|pool| pool["name"] == name);
+            let found = pools
+                .into_iter()
+                .flat_map(|list| list.as_array().unwrap())
+                .find(|pool| pool["name"] == name);
             found.unwrap_or_else(|| panic!("no pool {name}")).clone()
         };
         assert_eq!(pool("lab")["scopeRef"], "lab");
@@ -2829,7 +3507,11 @@ mod tests {
         assert!(pool("lab-use1").get("scopeRef").is_none());
         assert_eq!(pool("lab-use1")["sourcePoolRef"], "lab");
         assert_eq!(pool("ula")["scopeRef"], "scope-000aa4");
-        for (name, scope) in [("in-going", scope_id("6")), ("in-unlisted", "ipam-scope-0000000000000ffff".to_string()), ("in-public", scope_id("2"))] {
+        for (name, scope) in [
+            ("in-going", scope_id("6")),
+            ("in-unlisted", "ipam-scope-0000000000000ffff".to_string()),
+            ("in-public", scope_id("2")),
+        ] {
             assert!(pool(name).get("scopeRef").is_none(), "{name}");
             assert_eq!(pool(name)["forProvider"]["ipamScopeId"], scope, "{name}");
         }
@@ -2841,14 +3523,20 @@ mod tests {
         // The scopes could not be read: nothing is said about them, and the
         // pools point at theirs by id.
         aws.fail(
-            AwsCall::new("ec2", "describe-ipam-scopes").account(NETWORK).region("us-east-1"),
+            AwsCall::new("ec2", "describe-ipam-scopes")
+                .account(NETWORK)
+                .region("us-east-1"),
             "UnauthorizedOperation",
             "You are not authorized.",
         );
         let result = small_scan(&aws);
         assert_eq!(result.unread.len(), 1);
         assert!(spec(&result)["ipam"].get("scopes").is_none());
-        let lab = spec(&result)["ipam"]["pools"]["ipv4"].as_array().unwrap().iter().find(|pool| pool["name"] == "lab");
+        let lab = spec(&result)["ipam"]["pools"]["ipv4"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pool| pool["name"] == "lab");
         assert_eq!(lab.unwrap()["forProvider"]["ipamScopeId"], scope_id("3"));
     }
 
@@ -2862,7 +3550,14 @@ mod tests {
             "PublicIpSource": "amazon",
             "AwsService": "ec2",
         });
-        let gua = |tail: &str, name: &str, extra: Value| demo_pool(&ipam, &pool_id(tail), Some(name), with(public.clone(), extra));
+        let gua = |tail: &str, name: &str, extra: Value| {
+            demo_pool(
+                &ipam,
+                &pool_id(tail),
+                Some(name),
+                with(public.clone(), extra),
+            )
+        };
         let mut aws = small_org();
         install(
             &mut aws,
@@ -2870,14 +3565,28 @@ mod tests {
             &[],
             &[
                 ipv4("a", Some("global"), "10.0.0.0/8", json!({})),
-                (gua("b", "v6", json!({})), vec![demo_cidr("2600:1f28:3d::/48", "provisioned")]),
+                (
+                    gua("b", "v6", json!({})),
+                    vec![demo_cidr("2600:1f28:3d::/48", "provisioned")],
+                ),
                 // A child states its CIDR like any other pool.
                 (
-                    gua("c", "v6-use1", json!({ "SourceIpamPoolId": pool_id("b"), "Locale": "us-east-1" })),
+                    gua(
+                        "c",
+                        "v6-use1",
+                        json!({ "SourceIpamPoolId": pool_id("b"), "Locale": "us-east-1" }),
+                    ),
                     vec![demo_cidr("2600:1f28:3d:1000::/52", "provisioned")],
                 ),
                 // A child with no CIDR yet states none.
-                (gua("6", "v6-bare", json!({ "SourceIpamPoolId": pool_id("b"), "Locale": "us-east-1" })), vec![]),
+                (
+                    gua(
+                        "6",
+                        "v6-bare",
+                        json!({ "SourceIpamPoolId": pool_id("b"), "Locale": "us-east-1" }),
+                    ),
+                    vec![],
+                ),
                 // A min without a default: the typed field would add a default of 56.
                 (
                     gua("d", "v6-min", json!({ "AllocationMinNetmaskLength": 52 })),
@@ -2885,15 +3594,25 @@ mod tests {
                 ),
                 // A top-level pool with no CIDR: the package would ask for one
                 // unless told not to.
-                (gua("e", "v6-empty", json!({})), vec![demo_cidr("2600:1f28:7d::/48", "pending-provision")]),
+                (
+                    gua("e", "v6-empty", json!({})),
+                    vec![demo_cidr("2600:1f28:7d::/48", "pending-provision")],
+                ),
                 // A length the package could not ask Amazon for; stated by value, it fits.
-                (gua("f", "v6-byoip", json!({ "PublicIpSource": "byoip" })), vec![demo_cidr("2001:db8::/32", "provisioned")]),
+                (
+                    gua("f", "v6-byoip", json!({ "PublicIpSource": "byoip" })),
+                    vec![demo_cidr("2001:db8::/32", "provisioned")],
+                ),
                 (
                     gua("4", "v6-no-service", json!({ "AwsService": null })),
                     vec![demo_cidr("2600:1f28:5d::/48", "provisioned")],
                 ),
                 (
-                    gua("5", "v6-odd-source", json!({ "PublicIpSource": "elsewhere" })),
+                    gua(
+                        "5",
+                        "v6-odd-source",
+                        json!({ "PublicIpSource": "elsewhere" }),
+                    ),
                     vec![demo_cidr("2600:1f28:6d::/48", "provisioned")],
                 ),
                 (
@@ -2905,11 +3624,26 @@ mod tests {
         let result = small_scan(&aws);
         clean(&result);
 
-        let gua = spec(&result)["ipam"]["pools"]["ipv6"]["gua"].as_array().unwrap();
-        let names: Vec<&str> = gua.iter().map(|pool| pool["name"].as_str().unwrap()).collect();
+        let gua = spec(&result)["ipam"]["pools"]["ipv6"]["gua"]
+            .as_array()
+            .unwrap();
+        let names: Vec<&str> = gua
+            .iter()
+            .map(|pool| pool["name"].as_str().unwrap())
+            .collect();
         assert_eq!(
             names,
-            ["v6", "v6-bare", "v6-use1", "v6-byoip", "v6-empty", "v6-min", "v6-no-service", "v6-no-source", "v6-odd-source"]
+            [
+                "v6",
+                "v6-bare",
+                "v6-use1",
+                "v6-byoip",
+                "v6-empty",
+                "v6-min",
+                "v6-no-service",
+                "v6-no-source",
+                "v6-odd-source"
+            ]
         );
         assert_eq!(gua[0]["cidr"], "2600:1f28:3d::/48");
         assert!(gua[0].get("netmaskLength").is_none());
@@ -2918,30 +3652,66 @@ mod tests {
         assert!(gua[1].get("cidrExternalName").is_none());
         assert_eq!(gua[2]["sourcePoolRef"], "v6");
         assert_eq!(gua[2]["cidr"], "2600:1f28:3d:1000::/52");
-        assert_eq!(gua[2]["cidrExternalName"], format!("2600:1f28:3d:1000::/52_{}", pool_id("c")));
+        assert_eq!(
+            gua[2]["cidrExternalName"],
+            format!("2600:1f28:3d:1000::/52_{}", pool_id("c"))
+        );
         assert_eq!(gua[3]["cidr"], "2001:db8::/32");
         assert_eq!(gua[3]["publicIpSource"], "byoip");
         assert!(gua[5].get("allocations").is_none());
         assert_eq!(gua[5]["forProvider"]["allocationMinNetmaskLength"], 52);
         // Only the top-level pool without a CIDR has to say so.
-        let empty: Vec<bool> = gua.iter().map(|pool| pool.get("provisionCidr") == Some(&json!(false))).collect();
-        assert_eq!(empty, [false, false, false, false, true, false, false, false, false]);
+        let empty: Vec<bool> = gua
+            .iter()
+            .map(|pool| pool.get("provisionCidr") == Some(&json!(false)))
+            .collect();
+        assert_eq!(
+            empty,
+            [false, false, false, false, true, false, false, false, false]
+        );
         assert!(gua[4].get("cidr").is_none());
         // Typed where the package's field can say it, over its default otherwise.
-        let said = |pool: &Value, key: &str| (pool.get(key).cloned(), pool["forProvider"].get(key).cloned());
-        assert_eq!(said(&gua[0], "publicIpSource"), (Some(json!("amazon")), None));
+        let said = |pool: &Value, key: &str| {
+            (
+                pool.get(key).cloned(),
+                pool["forProvider"].get(key).cloned(),
+            )
+        };
+        assert_eq!(
+            said(&gua[0], "publicIpSource"),
+            (Some(json!("amazon")), None)
+        );
         assert_eq!(said(&gua[0], "awsService"), (Some(json!("ec2")), None));
         assert_eq!(said(&gua[6], "awsService"), (None, Some(json!(""))));
         assert_eq!(said(&gua[7], "publicIpSource"), (None, Some(json!(""))));
-        assert_eq!(said(&gua[8], "publicIpSource"), (None, Some(json!("elsewhere"))));
+        assert_eq!(
+            said(&gua[8], "publicIpSource"),
+            (None, Some(json!("elsewhere")))
+        );
 
-        assert_adopted(&result, &format!("2600:1f28:3d:1000::/52_{}", pool_id("c")), "spec.ipam.pools.ipv6.gua");
-        assert_adopted(&result, &format!("2001:db8::/32_{}", pool_id("f")), "spec.ipam.pools.ipv6.gua");
+        assert_adopted(
+            &result,
+            &format!("2600:1f28:3d:1000::/52_{}", pool_id("c")),
+            "spec.ipam.pools.ipv6.gua",
+        );
+        assert_adopted(
+            &result,
+            &format!("2001:db8::/32_{}", pool_id("f")),
+            "spec.ipam.pools.ipv6.gua",
+        );
         for tail in ["e", "4", "5", "7"] {
             assert_adopted(&result, &pool_id(tail), "spec.ipam.pools.ipv6.gua");
         }
-        assert_out_of_scope(&result, &format!("2600:1f28:7d::/48_{}", pool_id("e")), "state pending-provision");
-        assert_adopted(&result, &format!("2600:1f28:5d::/48_{}", pool_id("4")), "spec.ipam.pools.ipv6.gua");
+        assert_out_of_scope(
+            &result,
+            &format!("2600:1f28:7d::/48_{}", pool_id("e")),
+            "state pending-provision",
+        );
+        assert_adopted(
+            &result,
+            &format!("2600:1f28:5d::/48_{}", pool_id("4")),
+            "spec.ipam.pools.ipv6.gua",
+        );
     }
 
     #[test]
@@ -2964,7 +3734,12 @@ mod tests {
                 ),
                 (
                     // Two CIDRs that come to the same name.
-                    demo_pool(&network_ipam(), &pool_id("b"), Some("v6"), json!({ "AddressFamily": "ipv6" })),
+                    demo_pool(
+                        &network_ipam(),
+                        &pool_id("b"),
+                        Some("v6"),
+                        json!({ "AddressFamily": "ipv6" }),
+                    ),
                     vec![
                         demo_cidr("fd00:1::/48", "provisioned"),
                         demo_cidr("fd00:2:3::/48", "provisioned"),
@@ -2985,17 +3760,28 @@ mod tests {
                 { "name": "172-16-0-0-12", "cidr": "172.16.0.0/12", "externalName": id("172.16.0.0/12", "a") },
             ])
         );
-        let names: Vec<&str> =
-            pools["ipv6"]["ula"][0]["additionalCidrs"].as_array().unwrap().iter().map(|cidr| cidr["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = pools["ipv6"]["ula"][0]["additionalCidrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cidr| cidr["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names.len(), 2);
         assert_ne!(names[0], names[1]);
-        for (cidr, tail, list) in
-            [("10.0.0.0/8", "a", "ipv4"), ("11.0.0.0/8", "a", "ipv4"), ("172.16.0.0/12", "a", "ipv4"), ("fd00:2:3::/48", "b", "ipv6.ula")]
-        {
+        for (cidr, tail, list) in [
+            ("10.0.0.0/8", "a", "ipv4"),
+            ("11.0.0.0/8", "a", "ipv4"),
+            ("172.16.0.0/12", "a", "ipv4"),
+            ("fd00:2:3::/48", "b", "ipv6.ula"),
+        ] {
             assert_adopted(&result, &id(cidr, tail), &format!("spec.ipam.pools.{list}"));
         }
         assert_out_of_scope(&result, &id("192.168.0.0/16", "a"), "state deprovisioned");
-        assert_out_of_scope(&result, &id("100.64.0.0/10", "a"), "state pending-provision");
+        assert_out_of_scope(
+            &result,
+            &id("100.64.0.0/10", "a"),
+            "state pending-provision",
+        );
     }
 
     #[test]
@@ -3006,17 +3792,35 @@ mod tests {
             &network_ipam(),
             &[],
             &[
-                ipv4("a", Some("in-range"), "10.0.0.0/8", json!({ "AllocationMinNetmaskLength": 8, "AllocationMaxNetmaskLength": 32 })),
-                ipv4("b", Some("out-of-range"), "11.0.0.0/8", json!({ "AllocationDefaultNetmaskLength": 16, "AllocationMinNetmaskLength": 0 })),
+                ipv4(
+                    "a",
+                    Some("in-range"),
+                    "10.0.0.0/8",
+                    json!({ "AllocationMinNetmaskLength": 8, "AllocationMaxNetmaskLength": 32 }),
+                ),
+                ipv4(
+                    "b",
+                    Some("out-of-range"),
+                    "11.0.0.0/8",
+                    json!({ "AllocationDefaultNetmaskLength": 16, "AllocationMinNetmaskLength": 0 }),
+                ),
             ],
         );
         let result = small_scan(&aws);
         clean(&result);
         let pools = &spec(&result)["ipam"]["pools"]["ipv4"];
-        assert_eq!(pools[0]["allocations"], json!({ "netmaskLength": { "min": 8, "max": 32 } }));
-        assert!(pools[0]["forProvider"].get("allocationMinNetmaskLength").is_none());
+        assert_eq!(
+            pools[0]["allocations"],
+            json!({ "netmaskLength": { "min": 8, "max": 32 } })
+        );
+        assert!(pools[0]["forProvider"]
+            .get("allocationMinNetmaskLength")
+            .is_none());
         assert!(pools[1].get("allocations").is_none());
-        assert_eq!(pools[1]["forProvider"]["allocationDefaultNetmaskLength"], 16);
+        assert_eq!(
+            pools[1]["forProvider"]["allocationDefaultNetmaskLength"],
+            16
+        );
         assert_eq!(pools[1]["forProvider"]["allocationMinNetmaskLength"], 0);
     }
 
@@ -3029,22 +3833,71 @@ mod tests {
             &[],
             &[
                 ipv4("a", Some("global"), "10.0.0.0/8", json!({})),
-                ipv4("b", Some("going"), "10.1.0.0/16", json!({ "SourceIpamPoolId": pool_id("a"), "State": "delete-in-progress" })),
-                ipv4("c", Some("below"), "10.1.0.0/20", json!({ "SourceIpamPoolId": pool_id("b") })),
-                ipv4("d", Some("orphan"), "10.9.0.0/16", json!({ "SourceIpamPoolId": "ipam-pool-0000000000000ffff" })),
+                ipv4(
+                    "b",
+                    Some("going"),
+                    "10.1.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("a"), "State": "delete-in-progress" }),
+                ),
+                ipv4(
+                    "c",
+                    Some("below"),
+                    "10.1.0.0/20",
+                    json!({ "SourceIpamPoolId": pool_id("b") }),
+                ),
+                ipv4(
+                    "d",
+                    Some("orphan"),
+                    "10.9.0.0/16",
+                    json!({ "SourceIpamPoolId": "ipam-pool-0000000000000ffff" }),
+                ),
                 // Each other's parent: never reached, and nothing loops.
-                ipv4("e", Some("loop-1"), "10.8.0.0/16", json!({ "SourceIpamPoolId": pool_id("f") })),
-                ipv4("f", Some("loop-2"), "10.8.0.0/20", json!({ "SourceIpamPoolId": pool_id("e") })),
-                ipv4("4", Some("carrier"), "10.7.0.0/16", json!({ "AddressFamily": "ipv5" })),
-                ipv4("5", Some("nowhere"), "10.6.0.0/16", json!({ "IpamScopeArn": null })),
+                ipv4(
+                    "e",
+                    Some("loop-1"),
+                    "10.8.0.0/16",
+                    json!({ "SourceIpamPoolId": pool_id("f") }),
+                ),
+                ipv4(
+                    "f",
+                    Some("loop-2"),
+                    "10.8.0.0/20",
+                    json!({ "SourceIpamPoolId": pool_id("e") }),
+                ),
+                ipv4(
+                    "4",
+                    Some("carrier"),
+                    "10.7.0.0/16",
+                    json!({ "AddressFamily": "ipv5" }),
+                ),
+                ipv4(
+                    "5",
+                    Some("nowhere"),
+                    "10.6.0.0/16",
+                    json!({ "IpamScopeArn": null }),
+                ),
             ],
         );
         let result = small_scan(&aws);
         clean(&result);
-        assert_eq!(spec(&result)["ipam"]["pools"]["ipv4"].as_array().unwrap().len(), 1);
-        assert_misfit(&result, &pool_id("b"), "is being deleted (state delete-in-progress)");
+        assert_eq!(
+            spec(&result)["ipam"]["pools"]["ipv4"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_misfit(
+            &result,
+            &pool_id("b"),
+            "is being deleted (state delete-in-progress)",
+        );
         assert_misfit(&result, &pool_id("c"), "its parent pool does not fit");
-        assert_misfit(&result, &format!("10.1.0.0/20_{}", pool_id("c")), "its pool does not fit");
+        assert_misfit(
+            &result,
+            &format!("10.1.0.0/20_{}", pool_id("c")),
+            "its pool does not fit",
+        );
         assert_misfit(&result, &pool_id("d"), "its parent pool was not found");
         assert_misfit(&result, &pool_id("e"), "its parent pool was not found");
         assert_misfit(&result, &pool_id("f"), "its parent pool was not found");
@@ -3071,17 +3924,35 @@ mod tests {
         );
         let result = small_scan(&aws);
         clean(&result);
-        assert_adopted(&result, &format!("10.0.0.0/8_{}", pool_id("a")), "spec.ipam.pools.ipv4");
-        assert_eq!(spec(&result)["ipam"]["pools"]["ipv4"][0]["cidr"], "10.0.0.0/8");
+        assert_adopted(
+            &result,
+            &format!("10.0.0.0/8_{}", pool_id("a")),
+            "spec.ipam.pools.ipv4",
+        );
+        assert_eq!(
+            spec(&result)["ipam"]["pools"]["ipv4"][0]["cidr"],
+            "10.0.0.0/8"
+        );
     }
 
     #[test]
     fn denied_reads_are_reported_and_nothing_is_guessed() {
-        let at = |operation: &str| AwsCall::new("ec2", operation).account(NETWORK).region("us-east-1");
-        let denied = |aws: &mut MemoryAws, call: AwsCall| aws.fail(call, "UnauthorizedOperation", "You are not authorized.");
+        let at = |operation: &str| {
+            AwsCall::new("ec2", operation)
+                .account(NETWORK)
+                .region("us-east-1")
+        };
+        let denied = |aws: &mut MemoryAws, call: AwsCall| {
+            aws.fail(call, "UnauthorizedOperation", "You are not authorized.")
+        };
         let pools = [
             ipv4("a", Some("global"), "10.0.0.0/8", json!({})),
-            ipv4("b", Some("use1"), "10.0.0.0/12", json!({ "SourceIpamPoolId": pool_id("a") })),
+            ipv4(
+                "b",
+                Some("use1"),
+                "10.0.0.0/12",
+                json!({ "SourceIpamPoolId": pool_id("a") }),
+            ),
         ];
 
         // The IPAMs of an account: nothing is known, nothing is claimed.
@@ -3099,13 +3970,20 @@ mod tests {
         denied(&mut aws, at("describe-ipam-pools"));
         let result = small_scan(&aws);
         assert_eq!(result.unread.len(), 1);
-        assert_misfit(&result, &format!("ipam-{STEM}0"), "its pools could not be read");
+        assert_misfit(
+            &result,
+            &format!("ipam-{STEM}0"),
+            "its pools could not be read",
+        );
         assert!(spec(&result).get("ipam").is_none());
 
         // The CIDRs of one pool: that pool and its children are left out.
         let mut aws = small_org();
         install(&mut aws, &network_ipam(), &[], &pools);
-        denied(&mut aws, at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &pool_id("b")));
+        denied(
+            &mut aws,
+            at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &pool_id("b")),
+        );
         let result = small_scan(&aws);
         assert_eq!(result.unread.len(), 1);
         assert_adopted(&result, &pool_id("a"), "spec.ipam.pools.ipv4");
@@ -3133,12 +4011,19 @@ mod tests {
 
     #[test]
     fn answers_with_missing_or_odd_keys_do_not_crash_the_scan() {
-        let at = |operation: &str| AwsCall::new("ec2", operation).account(NETWORK).region("us-east-1");
+        let at = |operation: &str| {
+            AwsCall::new("ec2", operation)
+                .account(NETWORK)
+                .region("us-east-1")
+        };
 
         // Bare minimum keys everywhere.
         let mut aws = small_org();
         let arn = format!("arn:aws:ec2::{NETWORK}:ipam/ipam-{STEM}0");
-        aws.answer(at("describe-ipams"), json!({ "Ipams": [{ "IpamId": format!("ipam-{STEM}0"), "IpamArn": arn }] }));
+        aws.answer(
+            at("describe-ipams"),
+            json!({ "Ipams": [{ "IpamId": format!("ipam-{STEM}0"), "IpamArn": arn }] }),
+        );
         aws.answer(at("describe-ipam-scopes"), json!({}));
         aws.answer(
             at("describe-ipam-pools"),
@@ -3149,24 +4034,44 @@ mod tests {
                 "not an object",
             ]}),
         );
-        aws.answer(at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &pool_id("a")), json!({ "IpamPoolCidrs": [{}] }));
+        aws.answer(
+            at("get-ipam-pool-cidrs").arg("--ipam-pool-id", &pool_id("a")),
+            json!({ "IpamPoolCidrs": [{}] }),
+        );
         let result = small_scan(&aws);
         // The pool has no scope to state, so it is not guessed into one, and
         // that leaves the IPAM without pools.
         assert_adopted(&result, &format!("ipam-{STEM}0"), "spec.ipam");
         assert_eq!(spec(&result)["ipam"]["enabled"], true);
         assert_misfit(&result, &pool_id("a"), "its scope could not be read");
-        assert_eq!(result.ledger.entries.iter().filter(|entry| entry.resource.kind.starts_with("ec2:ipam")).count(), 2);
+        assert_eq!(
+            result
+                .ledger
+                .entries
+                .iter()
+                .filter(|entry| entry.resource.kind.starts_with("ec2:ipam"))
+                .count(),
+            2
+        );
         // The three unusable pools are reported, not dropped.
         assert_eq!(result.unread.len(), 3, "{:?}", result.unread);
-        assert!(result.unread.iter().all(|unread| unread.code == "UnexpectedAnswer"));
+        assert!(result
+            .unread
+            .iter()
+            .all(|unread| unread.code == "UnexpectedAnswer"));
         assert!(result.ledger.errors.is_empty());
 
         // Lists that are not lists, and an IPAM without an id.
         let mut aws = small_org();
-        aws.answer(at("describe-ipams"), json!({ "Ipams": { "IpamId": "ipam-1" } }));
+        aws.answer(
+            at("describe-ipams"),
+            json!({ "Ipams": { "IpamId": "ipam-1" } }),
+        );
         assert!(small_scan(&aws).ledger.errors.is_empty());
-        aws.answer(at("describe-ipams"), json!({ "Ipams": [{ "Description": "no id" }] }));
+        aws.answer(
+            at("describe-ipams"),
+            json!({ "Ipams": [{ "Description": "no id" }] }),
+        );
         let result = small_scan(&aws);
         assert_eq!(result.unread.len(), 1);
         assert!(result.inventory.ipam.ipams.is_empty());
@@ -3175,7 +4080,12 @@ mod tests {
     #[test]
     fn regions_are_discovered_per_account_when_none_are_chosen() {
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         for account in [MANAGEMENT, NETWORK] {
             aws.answer(
                 AwsCall::new("ec2", "describe-regions").account(account).region("us-east-1"),
@@ -3190,26 +4100,50 @@ mod tests {
     #[test]
     fn a_pool_without_a_locale_or_in_the_wrong_region_is_read_as_such() {
         let mut aws = small_org();
-        let elsewhere = with(network_ipam(), json!({ "IpamId": "ipam-00000000000000cc0", "IpamRegion": "eu-west-1" }));
+        let elsewhere = with(
+            network_ipam(),
+            json!({ "IpamId": "ipam-00000000000000cc0", "IpamRegion": "eu-west-1" }),
+        );
         aws.answer(
-            AwsCall::new("ec2", "describe-ipams").account(NETWORK).region("us-east-1"),
+            AwsCall::new("ec2", "describe-ipams")
+                .account(NETWORK)
+                .region("us-east-1"),
             json!({ "Ipams": [elsewhere] }),
         );
         // An IPAM whose home is another region is left to that region's read.
         assert!(small_scan(&aws).inventory.ipam.ipams.is_empty());
 
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({ "Locale": "None" }))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4(
+                "a",
+                Some("global"),
+                "10.0.0.0/8",
+                json!({ "Locale": "None" }),
+            )],
+        );
         let result = small_scan(&aws);
         clean(&result);
-        assert!(spec(&result)["ipam"]["pools"]["ipv4"][0].get("locale").is_none());
+        assert!(spec(&result)["ipam"]["pools"]["ipv4"][0]
+            .get("locale")
+            .is_none());
     }
 
     fn share_arn(n: u8) -> String {
-        format!("arn:aws:ram:us-east-1:{NETWORK}:resource-share/00000000-0000-4000-8000-00000000000{n}")
+        format!(
+            "arn:aws:ram:us-east-1:{NETWORK}:resource-share/00000000-0000-4000-8000-00000000000{n}"
+        )
     }
 
     /// An active share of the Network account, number `n`.
-    fn share<'a>(n: u8, name: &'a str, resources: &'a [&'a str], principals: &'a [&'a str]) -> DemoShare<'a> {
+    fn share<'a>(
+        n: u8,
+        name: &'a str,
+        resources: &'a [&'a str],
+        principals: &'a [&'a str],
+    ) -> DemoShare<'a> {
         const IDS: [&str; 10] = [
             "00000000-0000-4000-8000-000000000000",
             "00000000-0000-4000-8000-000000000001",
@@ -3239,7 +4173,12 @@ mod tests {
     #[test]
     fn shares_of_other_things_and_removed_associations_are_accounted_for() {
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("global"), "10.0.0.0/8", json!({}))],
+        );
         let pool_arn = format!("arn:aws:ec2::{NETWORK}:ipam-pool/{}", pool_id("a"));
         let unknown_pool = format!("arn:aws:ec2::{NETWORK}:ipam-pool/ipam-pool-0000000000000ffff");
         let gateway = "arn:aws:ec2:us-east-1:100000000002:transit-gateway/tgw-0123456789abcdef0";
@@ -3250,8 +4189,16 @@ mod tests {
             &[
                 DemoShare {
                     external: true,
-                    tags: &[("Owner", "network"), ("aws:cloudformation:stack-name", "shares")],
-                    ..share(1, "Mixed: pools & gateways", &[&pool_arn, &unknown_pool, gateway], &[MANAGEMENT, "!100000000009"])
+                    tags: &[
+                        ("Owner", "network"),
+                        ("aws:cloudformation:stack-name", "shares"),
+                    ],
+                    ..share(
+                        1,
+                        "Mixed: pools & gateways",
+                        &[&pool_arn, &unknown_pool, gateway],
+                        &[MANAGEMENT, "!100000000009"],
+                    )
                 },
                 share(2, "empty", &[], &[]),
             ],
@@ -3295,11 +4242,26 @@ mod tests {
         );
         assert_adopted(&result, &share_arn(1), "spec.ramShares");
         assert_adopted(&result, &share_arn(2), "spec.ramShares");
-        assert_adopted(&result, &format!("{},{gateway}", share_arn(1)), "spec.ramShares[mixed-pools-gateways].resources");
-        assert_adopted(&result, &format!("{},{MANAGEMENT}", share_arn(1)), "spec.ramShares[mixed-pools-gateways].principals");
+        assert_adopted(
+            &result,
+            &format!("{},{gateway}", share_arn(1)),
+            "spec.ramShares[mixed-pools-gateways].resources",
+        );
+        assert_adopted(
+            &result,
+            &format!("{},{MANAGEMENT}", share_arn(1)),
+            "spec.ramShares[mixed-pools-gateways].principals",
+        );
         // What was taken out of the share is not read as part of it.
-        assert_eq!(result.inventory.ipam.shares[0].principals.as_deref(), Some(&[MANAGEMENT.to_string()][..]));
-        let associations = result.ledger.entries.iter().filter(|entry| entry.resource.kind.ends_with("-association"));
+        assert_eq!(
+            result.inventory.ipam.shares[0].principals.as_deref(),
+            Some(&[MANAGEMENT.to_string()][..])
+        );
+        let associations = result
+            .ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.resource.kind.ends_with("-association"));
         assert_eq!(associations.count(), 4);
     }
 
@@ -3315,7 +4277,15 @@ mod tests {
         let session = "arn:aws:sts::100000000002:assumed-role/Deploy/ci";
         let root = "arn:aws:iam::100000000002:root";
         let comma = "arn:aws:iam::100000000002:user/doe,jane";
-        let unknown = [policy, session, root, ".amazonaws.com", "Not A Service.amazonaws.com", "amazonaws.com", "not a principal"];
+        let unknown = [
+            policy,
+            session,
+            root,
+            ".amazonaws.com",
+            "Not A Service.amazonaws.com",
+            "amazonaws.com",
+            "not a principal",
+        ];
         let mut aws = small_org();
         install_shares(
             &mut aws,
@@ -3325,7 +4295,21 @@ mod tests {
                 1,
                 "ca",
                 &["arn:aws:acm-pca:us-east-1:100000000002:certificate-authority/12345"],
-                &[&[organization, unit, NETWORK, "200000000002", role, user, service, china, comma][..], &unknown].concat(),
+                &[
+                    &[
+                        organization,
+                        unit,
+                        NETWORK,
+                        "200000000002",
+                        role,
+                        user,
+                        service,
+                        china,
+                        comma,
+                    ][..],
+                    &unknown,
+                ]
+                .concat(),
             )],
         );
         let result = small_scan(&aws);
@@ -3349,22 +4333,43 @@ mod tests {
         assert_eq!(shares(&result)[0]["resources"][0]["name"], "resource-12345");
         assert_adopted(&result, &share_arn(1), "spec.ramShares");
         for principal in [unit, role, user, service, china] {
-            assert_adopted(&result, &format!("{},{principal}", share_arn(1)), "spec.ramShares[ca].principals");
+            assert_adopted(
+                &result,
+                &format!("{},{principal}", share_arn(1)),
+                "spec.ramShares[ca].principals",
+            );
         }
         for principal in unknown {
-            assert_misfit(&result, &format!("{},{principal}", share_arn(1)), "shares with those only. Its share is adopted without it");
+            assert_misfit(
+                &result,
+                &format!("{},{principal}", share_arn(1)),
+                "shares with those only. Its share is adopted without it",
+            );
         }
-        assert_misfit(&result, &format!("{},{comma}", share_arn(1)), "has a comma in it");
+        assert_misfit(
+            &result,
+            &format!("{},{comma}", share_arn(1)),
+            "has a comma in it",
+        );
     }
 
     #[test]
     fn names_in_shares_are_unique_and_safe_to_write_unquoted() {
         let subnet = |region: &str| format!("arn:aws:ec2:{region}:{NETWORK}:subnet/subnet-1");
-        let (east, west, south) = (subnet("us-east-1"), subnet("us-west-2"), subnet("sa-east-1"));
+        let (east, west, south) = (
+            subnet("us-east-1"),
+            subnet("us-west-2"),
+            subnet("sa-east-1"),
+        );
         let spaced = format!("arn:aws:glue:us-east-1:{NETWORK}:database/sales data");
         let long = "x".repeat(200);
         let mut aws = small_org();
-        install(&mut aws, &network_ipam(), &[], &[ipv4("a", Some("10"), "10.0.0.0/8", json!({}))]);
+        install(
+            &mut aws,
+            &network_ipam(),
+            &[],
+            &[ipv4("a", Some("10"), "10.0.0.0/8", json!({}))],
+        );
         let pool_arn = format!("arn:aws:ec2::{NETWORK}:ipam-pool/{}", pool_id("a"));
         install_shares(
             &mut aws,
@@ -3381,10 +4386,23 @@ mod tests {
         );
         let result = small_scan(&aws);
         clean(&result);
-        let names: Vec<&str> = shares(&result).iter().map(|share| share["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = shares(&result)
+            .iter()
+            .map(|share| share["name"].as_str().unwrap())
+            .collect();
         // A name taken twice, or one with nothing usable in it, gets a piece
         // of the share's id. "acme-" and the name fit in 63 characters.
-        assert_eq!(names, ["share-10", "share-no", "team-a", "team-a-0-0000", "share-0-0000", &"x".repeat(58)]);
+        assert_eq!(
+            names,
+            [
+                "share-10",
+                "share-no",
+                "team-a",
+                "team-a-0-0000",
+                "share-0-0000",
+                &"x".repeat(58)
+            ]
+        );
         assert_eq!(shares(&result)[5]["shareName"], long);
         assert_eq!(
             shares(&result)[0]["resources"],
@@ -3396,20 +4414,38 @@ mod tests {
                 { "name": "subnet-1-2", "arn": west },
             ])
         );
-        assert_misfit(&result, &format!("{},{spaced}", share_arn(1)), "white space");
+        assert_misfit(
+            &result,
+            &format!("{},{spaced}", share_arn(1)),
+            "white space",
+        );
         // Scanning again gives the same names.
         assert_eq!(spec(&small_scan(&aws)), spec(&result));
 
         // A Foundation whose own name leaves no room for the share's.
         let name: &'static str = "a-foundation-with-a-name-that-is-nearly-as-long-as-a-label";
-        let result = scan(&aws, &ScanOptions { name, ..options(&["us-east-1"]) }).unwrap();
+        let result = scan(
+            &aws,
+            &ScanOptions {
+                name,
+                ..options(&["us-east-1"])
+            },
+        )
+        .unwrap();
         clean(&result);
-        let names: Vec<&str> = shares(&result).iter().map(|share| share["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = shares(&result)
+            .iter()
+            .map(|share| share["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["team", "xxxx"]);
         for n in [1, 2, 4, 5] {
             assert_misfit(&result, &share_arn(n), "its name is too long");
         }
-        assert_misfit(&result, &format!("{},{east}", share_arn(1)), "its share 10 is not adopted");
+        assert_misfit(
+            &result,
+            &format!("{},{east}", share_arn(1)),
+            "its share 10 is not adopted",
+        );
     }
 
     #[test]
@@ -3421,29 +4457,73 @@ mod tests {
             NETWORK,
             "us-east-1",
             &[
-                DemoShare { status: "PENDING", ..share(1, "pending", &[&pool_arn], &[MANAGEMENT]) },
-                DemoShare { status: "FAILED", ..share(2, "failed", &[], &[]) },
-                DemoShare { status: "DELETING", ..share(3, "deleting", &[&pool_arn], &[]) },
-                DemoShare { feature_set: "CREATED_FROM_POLICY", ..share(4, "from-policy", &[&pool_arn], &[]) },
-                DemoShare { feature_set: "PROMOTING_TO_STANDARD", ..share(5, "promoting", &[], &[]) },
+                DemoShare {
+                    status: "PENDING",
+                    ..share(1, "pending", &[&pool_arn], &[MANAGEMENT])
+                },
+                DemoShare {
+                    status: "FAILED",
+                    ..share(2, "failed", &[], &[])
+                },
+                DemoShare {
+                    status: "DELETING",
+                    ..share(3, "deleting", &[&pool_arn], &[])
+                },
+                DemoShare {
+                    feature_set: "CREATED_FROM_POLICY",
+                    ..share(4, "from-policy", &[&pool_arn], &[])
+                },
+                DemoShare {
+                    feature_set: "PROMOTING_TO_STANDARD",
+                    ..share(5, "promoting", &[], &[])
+                },
             ],
         );
         let result = small_scan(&aws);
         clean(&result);
         assert!(spec(&result).get("ramShares").is_none());
-        assert_misfit(&result, &share_arn(1), "share status is PENDING, and only an active share is adopted");
-        assert_misfit(&result, &format!("{},{pool_arn}", share_arn(1)), "its share pending is not adopted");
-        assert_misfit(&result, &format!("{},{MANAGEMENT}", share_arn(1)), "its share pending is not adopted");
+        assert_misfit(
+            &result,
+            &share_arn(1),
+            "share status is PENDING, and only an active share is adopted",
+        );
+        assert_misfit(
+            &result,
+            &format!("{},{pool_arn}", share_arn(1)),
+            "its share pending is not adopted",
+        );
+        assert_misfit(
+            &result,
+            &format!("{},{MANAGEMENT}", share_arn(1)),
+            "its share pending is not adopted",
+        );
         assert_misfit(&result, &share_arn(2), "share status is FAILED");
         assert_out_of_scope(&result, &share_arn(3), "share status is DELETING");
-        assert_out_of_scope(&result, &format!("{},{pool_arn}", share_arn(3)), "its share deleting is not adopted");
-        assert_out_of_scope(&result, &share_arn(4), "made it from a resource policy (feature set CREATED_FROM_POLICY)");
-        assert_out_of_scope(&result, &format!("{},{pool_arn}", share_arn(4)), "its share from-policy is not adopted");
+        assert_out_of_scope(
+            &result,
+            &format!("{},{pool_arn}", share_arn(3)),
+            "its share deleting is not adopted",
+        );
+        assert_out_of_scope(
+            &result,
+            &share_arn(4),
+            "made it from a resource policy (feature set CREATED_FROM_POLICY)",
+        );
+        assert_out_of_scope(
+            &result,
+            &format!("{},{pool_arn}", share_arn(4)),
+            "its share from-policy is not adopted",
+        );
         assert_out_of_scope(&result, &share_arn(5), "feature set PROMOTING_TO_STANDARD");
 
         // What a share shares could not be read: it is not taken for an empty share.
         let mut aws = small_org();
-        install_shares(&mut aws, NETWORK, "us-east-1", &[share(1, "pools", &[&pool_arn], &[MANAGEMENT])]);
+        install_shares(
+            &mut aws,
+            NETWORK,
+            "us-east-1",
+            &[share(1, "pools", &[&pool_arn], &[MANAGEMENT])],
+        );
         aws.fail(
             AwsCall::new("ram", "get-resource-share-associations")
                 .account(NETWORK)
@@ -3456,12 +4536,20 @@ mod tests {
         assert_eq!(result.unread.len(), 1);
         assert!(spec(&result).get("ramShares").is_none());
         assert_misfit(&result, &share_arn(1), "could not be read");
-        assert_misfit(&result, &format!("{},{MANAGEMENT}", share_arn(1)), "its share pools is not adopted");
+        assert_misfit(
+            &result,
+            &format!("{},{MANAGEMENT}", share_arn(1)),
+            "its share pools is not adopted",
+        );
 
         // Bare minimum keys, a share without an ARN, and associations of
         // shares that were not listed.
         let mut aws = small_org();
-        let at = |operation: &str| AwsCall::new("ram", operation).account(NETWORK).region("us-east-1");
+        let at = |operation: &str| {
+            AwsCall::new("ram", operation)
+                .account(NETWORK)
+                .region("us-east-1")
+        };
         aws.answer(
             at("get-resource-shares").arg("--resource-owner", "SELF"),
             json!({ "resourceShares": [{ "resourceShareArn": share_arn(1) }, { "name": "no arn" }, "not an object"] }),
@@ -3479,10 +4567,21 @@ mod tests {
         }
         let result = small_scan(&aws);
         assert_misfit(&result, &share_arn(1), "share status is not known");
-        assert_eq!(result.ledger.entries.iter().filter(|entry| entry.resource.kind.starts_with("ram:")).count(), 1);
+        assert_eq!(
+            result
+                .ledger
+                .entries
+                .iter()
+                .filter(|entry| entry.resource.kind.starts_with("ram:"))
+                .count(),
+            1
+        );
         // The two unusable shares and, of each kind, the association of nothing.
         assert_eq!(result.unread.len(), 4, "{:?}", result.unread);
-        assert!(result.unread.iter().all(|unread| unread.code == "UnexpectedAnswer"));
+        assert!(result
+            .unread
+            .iter()
+            .all(|unread| unread.code == "UnexpectedAnswer"));
         assert!(result.ledger.errors.is_empty());
     }
 
@@ -3492,7 +4591,8 @@ mod tests {
         use crate::commands::scan::report;
         let mut aws = synth::acme();
         demo(&mut aws);
-        let dir = std::env::temp_dir().join(format!("hops-scan-ipam-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("hops-scan-ipam-test-{}", uuid::Uuid::new_v4()));
         aws.dump(&dir).unwrap();
         let live = scan(&aws, &options(DEMO_REGIONS)).unwrap();
         let replayed = scan(&ReplayAws::new(dir.clone()), &options(DEMO_REGIONS)).unwrap();

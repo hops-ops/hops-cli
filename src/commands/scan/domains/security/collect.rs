@@ -13,8 +13,9 @@
 //! `AccountPasswordPresent` (older summaries; read as "not said").
 
 use super::{
-    calls, AccessKey, AccountPosture, Analyzer, DefaultSecurityGroup, Fact, Inventory, PasswordPolicy,
-    PublicAccessBlock, RegionPosture, RootUser, ServiceControlPolicy, Trail, User, Users, USER_LIMIT,
+    calls, AccessKey, AccountPosture, Analyzer, DefaultSecurityGroup, Fact, Inventory,
+    PasswordPolicy, PublicAccessBlock, RegionPosture, RootUser, ServiceControlPolicy, Trail, User,
+    Users, USER_LIMIT,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
 use crate::commands::scan::core::Ctx;
@@ -82,9 +83,9 @@ pub fn collect(ctx: &Ctx, scope: &Scope) -> Inventory {
                 reads: &reads,
             };
             for (arn, home_region) in &listed.multi_region {
-                trail_logging
-                    .entry(arn.clone())
-                    .or_insert_with(|| reader.trail_logging(arn, home_region, &posture.account, &in_scope));
+                trail_logging.entry(arn.clone()).or_insert_with(|| {
+                    reader.trail_logging(arn, home_region, &posture.account, &in_scope)
+                });
             }
             if let Fact::Known(trails) = &mut posture.trails {
                 for trail in trails.iter_mut().filter(|trail| trail.multi_region) {
@@ -131,7 +132,11 @@ impl<'a> Reader<'_, 'a> {
     }
 
     /// Runs `f` on every item side by side, each with a reader of its own.
-    fn each<I: Send, T: Send>(&self, items: Vec<I>, f: impl Fn(&Reader<'_, 'a>, I) -> T + Sync) -> Vec<T> {
+    fn each<I: Send, T: Send>(
+        &self,
+        items: Vec<I>,
+        f: impl Fn(&Reader<'_, 'a>, I) -> T + Sync,
+    ) -> Vec<T> {
         let reads = self.reads;
         self.ctx
             .for_each_parallel(items, |ctx, item| f(&Reader { ctx, reads }, item))
@@ -145,11 +150,15 @@ impl<'a> Reader<'_, 'a> {
 
     /// The answer has a shape this code does not know: unknown, and said so.
     fn odd(&self, call: &AwsCall, what: &str) -> String {
-        self.failed(call, &AwsError::new(UNEXPECTED, format!("the answer has {what}")))
+        self.failed(
+            call,
+            &AwsError::new(UNEXPECTED, format!("the answer has {what}")),
+        )
     }
 
     fn read(&self, call: &AwsCall) -> Read<Value> {
-        self.attempt(call).map_err(|error| self.failed(call, &error))
+        self.attempt(call)
+            .map_err(|error| self.failed(call, &error))
     }
 
     /// `Ok(None)` when AWS answered with an error that `off` recognises as
@@ -176,7 +185,10 @@ impl<'a> Reader<'_, 'a> {
         let root = match self.attempt(&summary) {
             Ok(answer) => self.root_user(&summary, &answer).into(),
             Err(error) if cannot_enter(&error) => {
-                return (AccountPosture::unread(account, &self.failed(&summary, &error)), None);
+                return (
+                    AccountPosture::unread(account, &self.failed(&summary, &error)),
+                    None,
+                );
             }
             Err(error) => Fact::Unknown(self.failed(&summary, &error)),
         };
@@ -196,7 +208,9 @@ impl<'a> Reader<'_, 'a> {
             regions: if regions.is_empty() {
                 Fact::Unknown(NO_REGION.to_string())
             } else {
-                Fact::Known(self.each(regions.clone(), |reader, region| reader.region(account, &region)))
+                Fact::Known(self.each(regions.clone(), |reader, region| {
+                    reader.region(account, &region)
+                }))
             },
         };
         (posture, listed)
@@ -230,7 +244,11 @@ impl<'a> Reader<'_, 'a> {
         }))
     }
 
-    fn public_access_block(&self, account: &str, home: Option<&str>) -> Read<Option<PublicAccessBlock>> {
+    fn public_access_block(
+        &self,
+        account: &str,
+        home: Option<&str>,
+    ) -> Read<Option<PublicAccessBlock>> {
         let call = calls::public_access_block(account, home.ok_or(NO_REGION)?);
         let Some(answer) = self.read_unless(&call, no_public_access_block)? else {
             return Ok(None);
@@ -242,15 +260,21 @@ impl<'a> Reader<'_, 'a> {
             setting("BlockPublicPolicy"),
             setting("RestrictPublicBuckets"),
         ) {
-            (Some(block_public_acls), Some(ignore_public_acls), Some(block_public_policy), Some(restrict_public_buckets)) => {
-                Ok(Some(PublicAccessBlock {
-                    block_public_acls,
-                    ignore_public_acls,
-                    block_public_policy,
-                    restrict_public_buckets,
-                }))
-            }
-            _ => Err(self.odd(&call, "not all four PublicAccessBlockConfiguration settings")),
+            (
+                Some(block_public_acls),
+                Some(ignore_public_acls),
+                Some(block_public_policy),
+                Some(restrict_public_buckets),
+            ) => Ok(Some(PublicAccessBlock {
+                block_public_acls,
+                ignore_public_acls,
+                block_public_policy,
+                restrict_public_buckets,
+            })),
+            _ => Err(self.odd(
+                &call,
+                "not all four PublicAccessBlockConfiguration settings",
+            )),
         }
     }
 
@@ -308,7 +332,11 @@ impl<'a> Reader<'_, 'a> {
         self.list(&call, &answer, "AccessKeyMetadata")?
             .iter()
             .map(|key| {
-                match (key["AccessKeyId"].as_str(), key["Status"].as_str(), key["CreateDate"].as_str()) {
+                match (
+                    key["AccessKeyId"].as_str(),
+                    key["Status"].as_str(),
+                    key["CreateDate"].as_str(),
+                ) {
                     (Some(id), Some(status), Some(created)) => Ok(AccessKey {
                         id: id.to_string(),
                         active: status == "Active",
@@ -322,7 +350,12 @@ impl<'a> Reader<'_, 'a> {
 
     /// The account's trails, each multi-region one with `logging` still to
     /// be filled in from what `listed` is set to.
-    fn trails(&self, account: &str, home: Option<&str>, listed: &mut Option<ListedTrails<'a>>) -> Read<Vec<Trail>> {
+    fn trails(
+        &self,
+        account: &str,
+        home: Option<&str>,
+        listed: &mut Option<ListedTrails<'a>>,
+    ) -> Read<Vec<Trail>> {
         let region = home.ok_or(NO_REGION)?;
         let call = calls::trails(account, region);
         let answer = self.read(&call)?;
@@ -347,7 +380,9 @@ impl<'a> Reader<'_, 'a> {
             };
             if multi_region {
                 let home_region = trail["HomeRegion"].as_str().unwrap_or(region);
-                listed.multi_region.push((arn.to_string(), home_region.to_string()));
+                listed
+                    .multi_region
+                    .push((arn.to_string(), home_region.to_string()));
             }
             trails.push(Trail {
                 arn: arn.to_string(),
@@ -363,7 +398,13 @@ impl<'a> Reader<'_, 'a> {
         Ok(trails)
     }
 
-    fn trail_logging(&self, arn: &str, home_region: &str, viewer: &str, in_scope: &[String]) -> Fact<bool> {
+    fn trail_logging(
+        &self,
+        arn: &str,
+        home_region: &str,
+        viewer: &str,
+        in_scope: &[String],
+    ) -> Fact<bool> {
         // arn:aws:cloudtrail:<region>:<owner account>:trail/<name>. The owner
         // can always read its own trail; a member looking at the
         // organization's trail might not be allowed to.
@@ -374,7 +415,11 @@ impl<'a> Reader<'_, 'a> {
             .unwrap_or(viewer);
         let call = calls::trail_status(owner, home_region, arn);
         self.read(&call)
-            .and_then(|answer| answer["IsLogging"].as_bool().ok_or_else(|| self.odd(&call, "no IsLogging")))
+            .and_then(|answer| {
+                answer["IsLogging"]
+                    .as_bool()
+                    .ok_or_else(|| self.odd(&call, "no IsLogging"))
+            })
             .into()
     }
 
@@ -405,10 +450,14 @@ impl<'a> Reader<'_, 'a> {
         let answer = self.read(&call)?;
         let mut statuses = Vec::new();
         for id in self.list(&call, &answer, "DetectorIds")? {
-            let id = id.as_str().ok_or_else(|| self.odd(&call, "a detector id that is not text"))?;
+            let id = id
+                .as_str()
+                .ok_or_else(|| self.odd(&call, "a detector id that is not text"))?;
             let call = calls::detector(account, region, id);
             let detector = self.read(&call)?;
-            let status = detector["Status"].as_str().ok_or_else(|| self.odd(&call, "no Status"))?;
+            let status = detector["Status"]
+                .as_str()
+                .ok_or_else(|| self.odd(&call, "no Status"))?;
             statuses.push(status.to_string());
         }
         Ok(statuses)
@@ -443,13 +492,15 @@ impl<'a> Reader<'_, 'a> {
         let answer = self.read(&call)?;
         self.list(&call, &answer, "analyzers")?
             .iter()
-            .map(|analyzer| match (analyzer["type"].as_str(), analyzer["status"].as_str()) {
-                (Some(kind), Some(status)) => Ok(Analyzer {
-                    kind: kind.to_string(),
-                    status: status.to_string(),
-                }),
-                _ => Err(self.odd(&call, "an analyzer without type or status")),
-            })
+            .map(
+                |analyzer| match (analyzer["type"].as_str(), analyzer["status"].as_str()) {
+                    (Some(kind), Some(status)) => Ok(Analyzer {
+                        kind: kind.to_string(),
+                        status: status.to_string(),
+                    }),
+                    _ => Err(self.odd(&call, "an analyzer without type or status")),
+                },
+            )
             .collect()
     }
 
@@ -475,7 +526,11 @@ impl<'a> Reader<'_, 'a> {
             .map(str::to_string))
     }
 
-    fn default_security_groups(&self, account: &str, region: &str) -> Read<Vec<DefaultSecurityGroup>> {
+    fn default_security_groups(
+        &self,
+        account: &str,
+        region: &str,
+    ) -> Read<Vec<DefaultSecurityGroup>> {
         let call = calls::default_security_groups(account, region);
         let answer = self.read(&call)?;
         self.list(&call, &answer, "SecurityGroups")?
@@ -520,7 +575,9 @@ impl<'a> Reader<'_, 'a> {
         let answer = self.read(&call)?;
         let mut custom = Vec::new();
         for policy in self.list(&call, &answer, "Policies")? {
-            let (Some(id), Some(aws_managed)) = (policy["Id"].as_str(), policy["AwsManaged"].as_bool()) else {
+            let (Some(id), Some(aws_managed)) =
+                (policy["Id"].as_str(), policy["AwsManaged"].as_bool())
+            else {
                 return Err(self.odd(&call, "a policy without Id or AwsManaged"));
             };
             // `FullAWSAccess` is attached everywhere by default and restricts nothing.
@@ -588,8 +645,15 @@ mod tests {
     }
 
     /// Runs this domain alone, so everything unread is this domain's.
-    fn collect_in(aws: &dyn AwsReader, regions: &[&str], accounts: &[&str]) -> (Inventory, Vec<Unread>) {
-        let ctx = Ctx::new(aws, regions.iter().map(|region| region.to_string()).collect());
+    fn collect_in(
+        aws: &dyn AwsReader,
+        regions: &[&str],
+        accounts: &[&str],
+    ) -> (Inventory, Vec<Unread>) {
+        let ctx = Ctx::new(
+            aws,
+            regions.iter().map(|region| region.to_string()).collect(),
+        );
         let caller = Caller {
             account: ACCOUNT.to_string(),
             arn: String::new(),
@@ -606,7 +670,11 @@ mod tests {
     /// 2026-12-01T00:00:00Z, the scan time scores below are taken at.
     const NOW: u64 = 1_796_083_200;
 
-    fn scored(aws: &dyn AwsReader, accounts: &[&str], organization: organization::Inventory) -> (Score, Vec<Unread>) {
+    fn scored(
+        aws: &dyn AwsReader,
+        accounts: &[&str],
+        organization: organization::Inventory,
+    ) -> (Score, Vec<Unread>) {
         let (mut security, unread) = collect_in(aws, REGIONS, accounts);
         security.scanned_at = NOW;
         let whole = domains::Inventory {
@@ -660,10 +728,16 @@ mod tests {
         let regions = regions(&account);
         assert_eq!(regions.len(), 2);
         assert_eq!(regions[1].region, "eu-west-1");
-        assert_eq!(regions[1].guardduty_detectors, Fact::Known(vec!["ENABLED".to_string()]));
+        assert_eq!(
+            regions[1].guardduty_detectors,
+            Fact::Known(vec!["ENABLED".to_string()])
+        );
         assert_eq!(regions[1].security_hub, Fact::Known(true));
         assert_eq!(regions[1].config_recorders, Fact::Known(vec![true]));
-        assert_eq!(regions[1].imds_http_tokens, Fact::Known(Some("required".to_string())));
+        assert_eq!(
+            regions[1].imds_http_tokens,
+            Fact::Known(Some("required".to_string()))
+        );
         // No default security group: no VPC, so the default VPC was not asked for.
         assert_eq!(regions[1].default_vpcs, Fact::Known(Vec::new()));
     }
@@ -671,12 +745,20 @@ mod tests {
     #[test]
     fn no_password_policy_is_an_answer_and_a_denied_read_is_not() {
         let mut aws = tidy();
-        aws.fail(calls::password_policy(ACCOUNT), "NoSuchEntity", "cannot be found");
+        aws.fail(
+            calls::password_policy(ACCOUNT),
+            "NoSuchEntity",
+            "cannot be found",
+        );
         let (account, unread, _) = collect_one(&aws);
         assert_eq!(account.password_policy, Fact::Known(None));
         assert!(unread.is_empty(), "{unread:?}");
 
-        aws.fail(calls::password_policy(ACCOUNT), "AccessDenied", "not authorized");
+        aws.fail(
+            calls::password_policy(ACCOUNT),
+            "AccessDenied",
+            "not authorized",
+        );
         let (account, unread, _) = collect_one(&aws);
         assert_eq!(account.password_policy, unknown("AccessDenied"));
         assert_eq!(unread.len(), 1);
@@ -704,7 +786,11 @@ mod tests {
     fn no_public_access_block_is_an_answer_and_a_denied_read_is_not() {
         let mut aws = tidy();
         let call = calls::public_access_block(ACCOUNT, "us-east-1");
-        aws.fail(call.clone(), "NoSuchPublicAccessBlockConfiguration", "was not found");
+        aws.fail(
+            call.clone(),
+            "NoSuchPublicAccessBlockConfiguration",
+            "was not found",
+        );
         let (account, unread, _) = collect_one(&aws);
         assert_eq!(account.s3_public_access_block, Fact::Known(None));
         assert!(unread.is_empty(), "{unread:?}");
@@ -734,7 +820,11 @@ mod tests {
                 "Account 100000000001 is not subscribed to AWS Security Hub",
                 Fact::Known(false),
             ),
-            ("ResourceNotFoundException", "Hub not found", Fact::Known(false)),
+            (
+                "ResourceNotFoundException",
+                "Hub not found",
+                Fact::Known(false),
+            ),
             // The same code without the message is "no permission".
             (
                 "InvalidAccessException",
@@ -746,7 +836,11 @@ mod tests {
                 "not authorized to perform: securityhub:DescribeHub",
                 unknown("AccessDeniedException"),
             ),
-            ("ThrottlingException", "Rate exceeded", unknown("ThrottlingException")),
+            (
+                "ThrottlingException",
+                "Rate exceeded",
+                unknown("ThrottlingException"),
+            ),
         ] {
             let mut aws = tidy();
             aws.fail(calls::hub(ACCOUNT, "eu-west-1"), code, message);
@@ -763,8 +857,15 @@ mod tests {
     #[test]
     fn mfa_is_read_only_for_users_who_can_sign_in() {
         let mut aws = tidy();
-        aws.answer(calls::users(ACCOUNT), users(ACCOUNT, &["robot", "person", "hidden"]));
-        aws.fail(calls::login_profile(ACCOUNT, "robot"), "NoSuchEntity", "cannot be found");
+        aws.answer(
+            calls::users(ACCOUNT),
+            users(ACCOUNT, &["robot", "person", "hidden"]),
+        );
+        aws.fail(
+            calls::login_profile(ACCOUNT, "robot"),
+            "NoSuchEntity",
+            "cannot be found",
+        );
         aws.answer(
             calls::access_keys(ACCOUNT, "robot"),
             json!({ "AccessKeyMetadata": [
@@ -772,14 +873,28 @@ mod tests {
                 { "UserName": "robot", "AccessKeyId": "AKIA2", "Status": "Inactive", "CreateDate": "2020-01-02T03:04:05+00:00" },
             ]}),
         );
-        aws.answer(calls::login_profile(ACCOUNT, "person"), json!({ "LoginProfile": { "UserName": "person" } }));
+        aws.answer(
+            calls::login_profile(ACCOUNT, "person"),
+            json!({ "LoginProfile": { "UserName": "person" } }),
+        );
         aws.answer(
             calls::mfa_devices(ACCOUNT, "person"),
             json!({ "MFADevices": [{ "UserName": "person", "SerialNumber": "arn:aws:iam::100000000001:mfa/person" }] }),
         );
-        aws.answer(calls::access_keys(ACCOUNT, "person"), json!({ "AccessKeyMetadata": [] }));
-        aws.fail(calls::login_profile(ACCOUNT, "hidden"), "AccessDenied", "not authorized");
-        aws.fail(calls::access_keys(ACCOUNT, "hidden"), "AccessDenied", "not authorized");
+        aws.answer(
+            calls::access_keys(ACCOUNT, "person"),
+            json!({ "AccessKeyMetadata": [] }),
+        );
+        aws.fail(
+            calls::login_profile(ACCOUNT, "hidden"),
+            "AccessDenied",
+            "not authorized",
+        );
+        aws.fail(
+            calls::access_keys(ACCOUNT, "hidden"),
+            "AccessDenied",
+            "not authorized",
+        );
 
         let (account, unread, reads) = collect_one(&aws);
         // robot: 2 calls, person: 3, hidden: 2 (its MFA is not asked for).
@@ -797,8 +912,16 @@ mod tests {
         assert_eq!(
             robot.access_keys,
             Fact::Known(vec![
-                AccessKey { id: "AKIA1".into(), active: true, created: "2026-01-02T03:04:05+00:00".into() },
-                AccessKey { id: "AKIA2".into(), active: false, created: "2020-01-02T03:04:05+00:00".into() },
+                AccessKey {
+                    id: "AKIA1".into(),
+                    active: true,
+                    created: "2026-01-02T03:04:05+00:00".into()
+                },
+                AccessKey {
+                    id: "AKIA2".into(),
+                    active: false,
+                    created: "2020-01-02T03:04:05+00:00".into()
+                },
             ])
         );
         assert_eq!(person.console_password, Fact::Known(true));
@@ -815,8 +938,15 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         aws.answer(calls::users(ACCOUNT), users(ACCOUNT, &names));
         for name in &names {
-            aws.fail(calls::login_profile(ACCOUNT, name), "NoSuchEntity", "cannot be found");
-            aws.answer(calls::access_keys(ACCOUNT, name), json!({ "AccessKeyMetadata": [] }));
+            aws.fail(
+                calls::login_profile(ACCOUNT, name),
+                "NoSuchEntity",
+                "cannot be found",
+            );
+            aws.answer(
+                calls::access_keys(ACCOUNT, name),
+                json!({ "AccessKeyMetadata": [] }),
+            );
         }
         let (account, unread, reads) = collect_one(&aws);
         assert!(unread.is_empty(), "{unread:?}");
@@ -869,27 +999,49 @@ mod tests {
         let mut aws = tidy();
         // A list the CLI always prints is missing: must not read as "none".
         aws.answer(calls::detectors(ACCOUNT, "us-east-1"), json!({}));
-        aws.answer(calls::default_security_groups(ACCOUNT, "us-east-1"), json!({ "Groups": [] }));
-        aws.answer(calls::default_vpcs(ACCOUNT, "us-east-1"), json!({ "Vpcs": [] }));
-        aws.answer(calls::users(ACCOUNT), json!({ "Users": [{ "UserId": "AIDA" }] }));
-        aws.answer(calls::ebs_encryption(ACCOUNT, "us-east-1"), json!({ "EbsEncryptionByDefault": "yes" }));
+        aws.answer(
+            calls::default_security_groups(ACCOUNT, "us-east-1"),
+            json!({ "Groups": [] }),
+        );
+        aws.answer(
+            calls::default_vpcs(ACCOUNT, "us-east-1"),
+            json!({ "Vpcs": [] }),
+        );
+        aws.answer(
+            calls::users(ACCOUNT),
+            json!({ "Users": [{ "UserId": "AIDA" }] }),
+        );
+        aws.answer(
+            calls::ebs_encryption(ACCOUNT, "us-east-1"),
+            json!({ "EbsEncryptionByDefault": "yes" }),
+        );
         let (account, unread, _) = collect_one(&aws);
         let region = &regions(&account)[0];
         assert_eq!(region.guardduty_detectors, unknown("UnexpectedAnswer"));
         assert_eq!(region.default_security_groups, unknown("UnexpectedAnswer"));
         // The groups are unknown, so the default VPC is asked for after all.
         assert_eq!(region.default_vpcs, Fact::Known(Vec::new()));
-        assert_eq!(region.ebs_encryption_by_default, unknown("UnexpectedAnswer"));
+        assert_eq!(
+            region.ebs_encryption_by_default,
+            unknown("UnexpectedAnswer")
+        );
         assert!(matches!(&account.users, Fact::Unknown(why) if why == "UnexpectedAnswer"));
         assert_eq!(unread.len(), 4);
-        assert!(unread.iter().all(|unread| unread.code == "UnexpectedAnswer"));
-        assert!(unread.iter().any(|unread| unread.message.contains("no `DetectorIds` list")));
+        assert!(unread
+            .iter()
+            .all(|unread| unread.code == "UnexpectedAnswer"));
+        assert!(unread
+            .iter()
+            .any(|unread| unread.message.contains("no `DetectorIds` list")));
     }
 
     #[test]
     fn guardduty_with_no_detector_or_a_suspended_one() {
         let mut aws = tidy();
-        aws.answer(calls::detectors(ACCOUNT, "us-east-1"), json!({ "DetectorIds": [] }));
+        aws.answer(
+            calls::detectors(ACCOUNT, "us-east-1"),
+            json!({ "DetectorIds": [] }),
+        );
         aws.answer(
             calls::detector(ACCOUNT, "eu-west-1", "12abc34d567e8fa901bc2d34e56789f0"),
             json!({ "Status": "DISABLED", "ServiceRole": "arn:aws:iam::100000000001:role/x" }),
@@ -897,8 +1049,14 @@ mod tests {
         let (account, unread, reads) = collect_one(&aws);
         assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(reads, TIDY_READS - 1);
-        assert_eq!(regions(&account)[0].guardduty_detectors, Fact::Known(Vec::new()));
-        assert_eq!(regions(&account)[1].guardduty_detectors, Fact::Known(vec!["DISABLED".to_string()]));
+        assert_eq!(
+            regions(&account)[0].guardduty_detectors,
+            Fact::Known(Vec::new())
+        );
+        assert_eq!(
+            regions(&account)[1].guardduty_detectors,
+            Fact::Known(vec!["DISABLED".to_string()])
+        );
 
         aws.fail(
             calls::detector(ACCOUNT, "eu-west-1", "12abc34d567e8fa901bc2d34e56789f0"),
@@ -906,18 +1064,27 @@ mod tests {
             "not authorized",
         );
         let (account, unread, _) = collect_one(&aws);
-        assert_eq!(regions(&account)[1].guardduty_detectors, unknown("AccessDeniedException"));
+        assert_eq!(
+            regions(&account)[1].guardduty_detectors,
+            unknown("AccessDeniedException")
+        );
         assert_eq!(unread.len(), 1);
     }
 
     #[test]
     fn imds_defaults_that_are_not_set_are_an_answer() {
         let mut aws = tidy();
-        aws.answer(calls::metadata_defaults(ACCOUNT, "us-east-1"), json!({ "AccountLevel": {} }));
+        aws.answer(
+            calls::metadata_defaults(ACCOUNT, "us-east-1"),
+            json!({ "AccountLevel": {} }),
+        );
         aws.answer(calls::metadata_defaults(ACCOUNT, "eu-west-1"), json!({}));
         let (account, unread, _) = collect_one(&aws);
         assert_eq!(regions(&account)[0].imds_http_tokens, Fact::Known(None));
-        assert_eq!(regions(&account)[1].imds_http_tokens, unknown("UnexpectedAnswer"));
+        assert_eq!(
+            regions(&account)[1].imds_http_tokens,
+            unknown("UnexpectedAnswer")
+        );
         assert_eq!(unread.len(), 1);
     }
 
@@ -939,12 +1106,25 @@ mod tests {
         assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(reads, TIDY_READS + 1);
         let region = &regions(&account)[0];
-        assert_eq!(region.default_vpcs, Fact::Known(vec!["vpc-default".to_string()]));
+        assert_eq!(
+            region.default_vpcs,
+            Fact::Known(vec!["vpc-default".to_string()])
+        );
         assert_eq!(
             region.default_security_groups,
             Fact::Known(vec![
-                DefaultSecurityGroup { id: "sg-open".into(), vpc: "vpc-default".into(), inbound_rules: 1, outbound_rules: 1 },
-                DefaultSecurityGroup { id: "sg-shut".into(), vpc: "vpc-app".into(), inbound_rules: 0, outbound_rules: 0 },
+                DefaultSecurityGroup {
+                    id: "sg-open".into(),
+                    vpc: "vpc-default".into(),
+                    inbound_rules: 1,
+                    outbound_rules: 1
+                },
+                DefaultSecurityGroup {
+                    id: "sg-shut".into(),
+                    vpc: "vpc-app".into(),
+                    inbound_rules: 0,
+                    outbound_rules: 0
+                },
             ])
         );
     }
@@ -984,7 +1164,10 @@ mod tests {
         // The member is scanned first; the status is still read as the owner.
         let accounts = [MEMBER, ACCOUNT, OTHER];
         let mut aws = organization(&accounts, json!([trail]));
-        aws.answer(calls::trail_status(ACCOUNT, "us-east-1", arn), json!({ "IsLogging": true }));
+        aws.answer(
+            calls::trail_status(ACCOUNT, "us-east-1", arn),
+            json!({ "IsLogging": true }),
+        );
 
         let (inventory, unread) = collect_in(&aws, REGIONS, &accounts);
         assert!(unread.is_empty(), "{unread:?}");
@@ -993,8 +1176,15 @@ mod tests {
             let Fact::Known(trails) = &account.trails else {
                 panic!("trails are unknown");
             };
-            assert_eq!(trails[0].logging, Some(Fact::Known(true)), "{}", account.account);
-            assert!(trails[0].organization && trails[0].multi_region && trails[0].log_file_validation);
+            assert_eq!(
+                trails[0].logging,
+                Some(Fact::Known(true)),
+                "{}",
+                account.account
+            );
+            assert!(
+                trails[0].organization && trails[0].multi_region && trails[0].log_file_validation
+            );
             assert!(trails[0].kms_key.is_some());
         }
     }
@@ -1023,7 +1213,10 @@ mod tests {
         single["IsMultiRegionTrail"] = json!(false);
         single.as_object_mut().unwrap().remove("KmsKeyId");
         let mut aws = tidy();
-        aws.answer(calls::trails(ACCOUNT, "us-east-1"), json!({ "trailList": [single] }));
+        aws.answer(
+            calls::trails(ACCOUNT, "us-east-1"),
+            json!({ "trailList": [single] }),
+        );
         let (account, unread, reads) = collect_one(&aws);
         assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(reads, TIDY_READS);
@@ -1050,7 +1243,11 @@ mod tests {
             json!({ "Targets": [{ "TargetId": "r-1", "Type": "ROOT" }, { "TargetId": "ou-1", "Type": "ORGANIZATIONAL_UNIT" }] }),
         );
         aws.answer(calls::policy_targets("p-idle"), json!({ "Targets": [] }));
-        aws.fail(calls::policy_targets("p-hidden"), "AccessDeniedException", "not authorized");
+        aws.fail(
+            calls::policy_targets("p-hidden"),
+            "AccessDeniedException",
+            "not authorized",
+        );
 
         let (inventory, unread) = collect_in(&aws, REGIONS, &[ACCOUNT]);
         assert_eq!(inventory.reads, TIDY_READS + 1 + 3);
@@ -1058,15 +1255,30 @@ mod tests {
         assert_eq!(
             inventory.service_control_policies,
             Some(Fact::Known(vec![
-                ServiceControlPolicy { id: "p-used".into(), name: "guardrail".into(), targets: Fact::Known(2) },
-                ServiceControlPolicy { id: "p-idle".into(), name: "draft".into(), targets: Fact::Known(0) },
-                ServiceControlPolicy { id: "p-hidden".into(), name: "secret".into(), targets: unknown("AccessDeniedException") },
+                ServiceControlPolicy {
+                    id: "p-used".into(),
+                    name: "guardrail".into(),
+                    targets: Fact::Known(2)
+                },
+                ServiceControlPolicy {
+                    id: "p-idle".into(),
+                    name: "draft".into(),
+                    targets: Fact::Known(0)
+                },
+                ServiceControlPolicy {
+                    id: "p-hidden".into(),
+                    name: "secret".into(),
+                    targets: unknown("AccessDeniedException")
+                },
             ]))
         );
 
         aws.fail(calls::policies(), "AccessDeniedException", "not authorized");
         let (inventory, _) = collect_in(&aws, REGIONS, &[ACCOUNT]);
-        assert_eq!(inventory.service_control_policies, Some(unknown("AccessDeniedException")));
+        assert_eq!(
+            inventory.service_control_policies,
+            Some(unknown("AccessDeniedException"))
+        );
     }
 
     #[test]
@@ -1091,7 +1303,10 @@ mod tests {
                 { "Id": "p-2", "Name": "two", "AwsManaged": false },
             ]}),
         );
-        aws.answer(calls::policy_targets("p-1"), json!({ "Targets": [{ "TargetId": "r-1" }] }));
+        aws.answer(
+            calls::policy_targets("p-1"),
+            json!({ "Targets": [{ "TargetId": "r-1" }] }),
+        );
         aws.answer(calls::policy_targets("p-2"), json!({ "Targets": [] }));
 
         let (inventory, unread) = collect_in(&aws, &regions, &ids);
@@ -1104,19 +1319,29 @@ mod tests {
     #[test]
     fn the_summary_must_say_both_root_facts() {
         let mut aws = tidy();
-        aws.answer(calls::account_summary(ACCOUNT), json!({ "SummaryMap": { "AccountMFAEnabled": 1 } }));
+        aws.answer(
+            calls::account_summary(ACCOUNT),
+            json!({ "SummaryMap": { "AccountMFAEnabled": 1 } }),
+        );
         let (account, unread, _) = collect_one(&aws);
         assert_eq!(account.root, unknown("UnexpectedAnswer"));
         assert_eq!(unread.len(), 1);
 
         // An older summary without AccountPasswordPresent is still usable.
         let mut summary = account_summary(true, false, true);
-        summary["SummaryMap"].as_object_mut().unwrap().remove("AccountPasswordPresent");
+        summary["SummaryMap"]
+            .as_object_mut()
+            .unwrap()
+            .remove("AccountPasswordPresent");
         aws.answer(calls::account_summary(ACCOUNT), summary);
         let (account, _, _) = collect_one(&aws);
         assert_eq!(
             account.root,
-            Fact::Known(RootUser { mfa: true, access_keys: false, password: None })
+            Fact::Known(RootUser {
+                mfa: true,
+                access_keys: false,
+                password: None
+            })
         );
     }
 
@@ -1125,12 +1350,21 @@ mod tests {
         let error = |code: &str, message: &str| AwsError::new(code, message);
         assert!(no_such_entity(&error("NoSuchEntity", "")));
         assert!(!no_such_entity(&error("AccessDenied", "NoSuchEntity")));
-        assert!(no_public_access_block(&error("NoSuchPublicAccessBlockConfiguration", "")));
+        assert!(no_public_access_block(&error(
+            "NoSuchPublicAccessBlockConfiguration",
+            ""
+        )));
         assert!(!no_public_access_block(&error("NoSuchEntity", "")));
         assert!(cannot_enter(&error("NoCredentials", "")));
-        assert!(!cannot_enter(&error("AccessDenied", "not authorized to perform: iam:GetAccountSummary")));
+        assert!(!cannot_enter(&error(
+            "AccessDenied",
+            "not authorized to perform: iam:GetAccountSummary"
+        )));
         // A recording with no answer is a gap in the recording, not a locked account.
-        assert!(!cannot_enter(&error("NotRecorded", "no answer for iam get-account-summary")));
+        assert!(!cannot_enter(&error(
+            "NotRecorded",
+            "no answer for iam get-account-summary"
+        )));
     }
 
     /// Answers `{}` to every call: "nothing there", as a made-up organization
@@ -1162,18 +1396,26 @@ mod tests {
                 assert_eq!(region.security_hub, unknown("UnexpectedAnswer"));
                 assert_eq!(region.config_recorders, unknown("UnexpectedAnswer"));
                 assert_eq!(region.analyzers, unknown("UnexpectedAnswer"));
-                assert_eq!(region.ebs_encryption_by_default, unknown("UnexpectedAnswer"));
+                assert_eq!(
+                    region.ebs_encryption_by_default,
+                    unknown("UnexpectedAnswer")
+                );
                 assert_eq!(region.imds_http_tokens, unknown("UnexpectedAnswer"));
                 assert_eq!(region.default_vpcs, unknown("UnexpectedAnswer"));
                 assert_eq!(region.default_security_groups, unknown("UnexpectedAnswer"));
             }
         }
-        assert_eq!(inventory.service_control_policies, Some(unknown("UnexpectedAnswer")));
+        assert_eq!(
+            inventory.service_control_policies,
+            Some(unknown("UnexpectedAnswer"))
+        );
         // Every read is reported, none is taken for "nothing there":
         // 2 x (5 + 2 x 8) for the accounts and 1 for the policies.
         assert_eq!(inventory.reads, 43);
         assert_eq!(unread.len(), 43);
-        assert!(unread.iter().all(|unread| unread.code == "UnexpectedAnswer"));
+        assert!(unread
+            .iter()
+            .all(|unread| unread.code == "UnexpectedAnswer"));
 
         let (score, _) = scored(&Nothing, &accounts, organization);
         assert_eq!((score.passed, score.failed), (0, 0));
@@ -1188,9 +1430,15 @@ mod tests {
         let arn = trail["TrailARN"].as_str().unwrap().to_string();
         let mut aws = MemoryAws::default();
         tidy_account(&mut aws, ACCOUNT, REGIONS, json!([trail]));
-        aws.answer(calls::trail_status(ACCOUNT, "us-east-1", &arn), json!({ "IsLogging": true }));
+        aws.answer(
+            calls::trail_status(ACCOUNT, "us-east-1", &arn),
+            json!({ "IsLogging": true }),
+        );
         aws.answer(calls::users(ACCOUNT), users(ACCOUNT, &["ann"]));
-        aws.answer(calls::login_profile(ACCOUNT, "ann"), json!({ "LoginProfile": { "UserName": "ann" } }));
+        aws.answer(
+            calls::login_profile(ACCOUNT, "ann"),
+            json!({ "LoginProfile": { "UserName": "ann" } }),
+        );
         aws.answer(
             calls::mfa_devices(ACCOUNT, "ann"),
             json!({ "MFADevices": [{ "UserName": "ann", "SerialNumber": "arn:aws:iam::100000000001:mfa/ann" }] }),
@@ -1205,7 +1453,10 @@ mod tests {
             calls::policies(),
             json!({ "Policies": [{ "Id": "p-1", "Name": "guardrail", "AwsManaged": false }] }),
         );
-        aws.answer(calls::policy_targets("p-1"), json!({ "Targets": [{ "TargetId": "r-1", "Type": "ROOT" }] }));
+        aws.answer(
+            calls::policy_targets("p-1"),
+            json!({ "Targets": [{ "TargetId": "r-1", "Type": "ROOT" }] }),
+        );
 
         let mut made = vec![
             calls::account_summary(ACCOUNT),
@@ -1262,12 +1513,16 @@ mod tests {
             // Had `{}` been taken for "enabled" or "none", nothing would be
             // unknown; had it been taken for "off", something would fail.
             assert_eq!(score.failed, 0, "{call}");
-            assert!(score.unknown >= 1, "{call}: an empty answer was taken for a fact");
+            assert!(
+                score.unknown >= 1,
+                "{call}: an empty answer was taken for a fact"
+            );
             assert_eq!(score.passed + score.unknown, 20, "{call}");
             assert!(
                 unread
                     .iter()
-                    .any(|unread| unread.call == call.to_string() && unread.code == "UnexpectedAnswer"),
+                    .any(|unread| unread.call == call.to_string()
+                        && unread.code == "UnexpectedAnswer"),
                 "{call}: {unread:?}"
             );
         }
@@ -1281,11 +1536,17 @@ mod tests {
         let (inventory, unread) = collect_in(&aws, REGIONS, &[ACCOUNT]);
         let account = &inventory.accounts[0];
         assert_eq!(regions(account)[0].security_hub, Fact::Known(true));
-        assert_eq!(regions(account)[1].security_hub, unknown("UnexpectedAnswer"));
+        assert_eq!(
+            regions(account)[1].security_hub,
+            unknown("UnexpectedAnswer")
+        );
         let Fact::Known(users) = &account.users else {
             panic!("users are unknown");
         };
-        assert_eq!(users.examined[0].console_password, unknown("UnexpectedAnswer"));
+        assert_eq!(
+            users.examined[0].console_password,
+            unknown("UnexpectedAnswer")
+        );
         // Whether she can sign in is unknown, so her MFA was not asked for.
         assert_eq!(users.examined[0].mfa_devices, None);
         assert_eq!(unread.len(), 2);

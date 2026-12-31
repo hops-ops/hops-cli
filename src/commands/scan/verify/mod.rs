@@ -156,7 +156,10 @@ fn check_with(
         .and_then(|foundation| foundation.document["spec"]["providerConfigRef"]["name"].as_str())
         .and_then(|own| {
             let member_account = live::ambiguous_provider_config(inventory, own)?;
-            Some(plan::Ambiguous { provider_config: own.to_string(), member_account })
+            Some(plan::Ambiguous {
+                provider_config: own.to_string(),
+                member_account,
+            })
         });
     let ambiguous = ambiguous.as_ref();
     let at_provider = |resource: &serde_json::Value, siblings: &[serde_json::Value]| {
@@ -184,7 +187,12 @@ fn check_with(
         .iter()
         .map(|(owner, resource)| references::Rendered { owner, resource })
         .collect();
-    let context = plan::Context { inventory, pool: &pool, packages, ambiguous };
+    let context = plan::Context {
+        inventory,
+        pool: &pool,
+        packages,
+        ambiguous,
+    };
     let xrs = expansions
         .iter()
         .map(|(manifest, expansion)| plan::xr_plan(&manifest.path, expansion, &context))
@@ -197,7 +205,11 @@ fn check_with(
 }
 
 /// The Hops XRs an expansion composed, at any depth, as rendered.
-fn composed_xrs(expansion: &expand::Expansion, manifest: &str, into: &mut Vec<(String, serde_json::Value)>) {
+fn composed_xrs(
+    expansion: &expand::Expansion,
+    manifest: &str,
+    into: &mut Vec<(String, serde_json::Value)>,
+) {
     for composed in &expansion.composed {
         if let expand::Composed::Xr(xr, child) = composed {
             into.push((manifest.to_string(), xr.clone()));
@@ -208,19 +220,25 @@ fn composed_xrs(expansion: &expand::Expansion, manifest: &str, into: &mut Vec<(S
 
 #[cfg(test)]
 mod tests {
+    use super::compare::Why;
     use super::expand::tests::{composed, FakeRenderer, ORGANIZATIONS};
     use super::packages::tests::{temp_dir, write_package};
-    use super::compare::Why;
     use super::plan::Status;
     use super::render::{parse_output, Rendered};
-    use super::*;
     use super::testing::{demo, demo_organization as demo_scan, package_overrides, packages_dir};
+    use super::*;
     use crate::commands::scan::{scan, synth, ScanOptions};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    fn managed(kind: &str, name: &str, external_name: Option<&str>, policies: Value, for_provider: Value) -> Value {
+    fn managed(
+        kind: &str,
+        name: &str,
+        external_name: Option<&str>,
+        policies: Value,
+        for_provider: Value,
+    ) -> Value {
         let mut resource = composed(
             ORGANIZATIONS,
             kind,
@@ -229,7 +247,8 @@ mod tests {
             json!({ "managementPolicies": policies, "forProvider": for_provider }),
         );
         if let Some(external_name) = external_name {
-            resource["metadata"]["annotations"]["crossplane.io/external-name"] = json!(external_name);
+            resource["metadata"]["annotations"]["crossplane.io/external-name"] =
+                json!(external_name);
         }
         resource
     }
@@ -238,34 +257,88 @@ mod tests {
     fn every_outcome() -> Vec<Value> {
         let observe = json!(["Observe"]);
         vec![
-            managed("Organization", "acme", Some("o-acme0demo1"), observe.clone(), json!({
-                "featureSet": "ALL",
-                // Another order than the inventory holds: AWS treats these as a set.
-                "awsServiceAccessPrincipals": ["sso.amazonaws.com", "ram.amazonaws.com", "ipam.amazonaws.com", "cloudtrail.amazonaws.com"],
-                "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY", "TAG_POLICY"],
-            })),
-            managed("OrganizationalUnit", "ou-security", Some("ou-demo-security"), observe.clone(), json!({
-                "name": "Security", "parentId": "r-demo",
-            })),
-            managed("Account", "log-archive", Some("222222222222"), observe.clone(), json!({
-                "name": "log-archive", "email": "aws+logs@acme.example", "parentId": "ou-demo-security",
-                "tags": { "hops.ops.com.ai/managed": "true" },
-            })),
-            managed("Account", "audit", Some("333333333333"), json!(["*"]), json!({
-                "name": "Audit", "email": "aws+audit@acme.example",
-            })),
-            managed("Account", "ghost", Some("000000000000"), observe.clone(), json!({ "name": "Ghost" })),
-            managed("DelegatedAdministrator", "delegated-admin-0", None, observe.clone(), json!({
-                "servicePrincipal": "ipam.amazonaws.com",
-            })),
-            managed("ResourcePolicy", "delegation", Some("rp-demo"), observe.clone(), json!({ "content": "{}" })),
-            composed("kubernetes.m.crossplane.io/v1alpha1", "Object", "acme-pc-audit", "account-pc-audit", json!({
-                "managementPolicies": ["*"],
-                "forProvider": { "manifest": { "kind": "ProviderConfig" } },
-            })),
+            managed(
+                "Organization",
+                "acme",
+                Some("o-acme0demo1"),
+                observe.clone(),
+                json!({
+                    "featureSet": "ALL",
+                    // Another order than the inventory holds: AWS treats these as a set.
+                    "awsServiceAccessPrincipals": ["sso.amazonaws.com", "ram.amazonaws.com", "ipam.amazonaws.com", "cloudtrail.amazonaws.com"],
+                    "enabledPolicyTypes": ["SERVICE_CONTROL_POLICY", "TAG_POLICY"],
+                }),
+            ),
+            managed(
+                "OrganizationalUnit",
+                "ou-security",
+                Some("ou-demo-security"),
+                observe.clone(),
+                json!({
+                    "name": "Security", "parentId": "r-demo",
+                }),
+            ),
+            managed(
+                "Account",
+                "log-archive",
+                Some("222222222222"),
+                observe.clone(),
+                json!({
+                    "name": "log-archive", "email": "aws+logs@acme.example", "parentId": "ou-demo-security",
+                    "tags": { "hops.ops.com.ai/managed": "true" },
+                }),
+            ),
+            managed(
+                "Account",
+                "audit",
+                Some("333333333333"),
+                json!(["*"]),
+                json!({
+                    "name": "Audit", "email": "aws+audit@acme.example",
+                }),
+            ),
+            managed(
+                "Account",
+                "ghost",
+                Some("000000000000"),
+                observe.clone(),
+                json!({ "name": "Ghost" }),
+            ),
+            managed(
+                "DelegatedAdministrator",
+                "delegated-admin-0",
+                None,
+                observe.clone(),
+                json!({
+                    "servicePrincipal": "ipam.amazonaws.com",
+                }),
+            ),
+            managed(
+                "ResourcePolicy",
+                "delegation",
+                Some("rp-demo"),
+                observe.clone(),
+                json!({ "content": "{}" }),
+            ),
+            composed(
+                "kubernetes.m.crossplane.io/v1alpha1",
+                "Object",
+                "acme-pc-audit",
+                "account-pc-audit",
+                json!({
+                    "managementPolicies": ["*"],
+                    "forProvider": { "manifest": { "kind": "ProviderConfig" } },
+                }),
+            ),
             // The management account: live, but the scan left it out of scope
             // and reads no tags of it, so what leaving them out does is not known.
-            managed("Account", "management", Some("111111111111"), observe, json!({ "name": "Management" })),
+            managed(
+                "Account",
+                "management",
+                Some("111111111111"),
+                observe,
+                json!({ "name": "Management" }),
+            ),
         ]
     }
 
@@ -276,7 +349,10 @@ mod tests {
         write_package(&dir, "foundation", "Foundation", template);
         let packages = Packages::discover(&dir).unwrap();
         let renderer = FakeRenderer::new(move |xr: &Value, _: &BTreeMap<String, Value>| {
-            Ok(Rendered { xr: xr.clone(), resources: resources.clone() })
+            Ok(Rendered {
+                xr: xr.clone(),
+                resources: resources.clone(),
+            })
         });
         let report = check_with(result, &packages, &renderer, &|_| true);
         std::fs::remove_dir_all(dir).unwrap();
@@ -317,13 +393,28 @@ mod tests {
         let totals = &report.totals;
         assert_eq!(totals.managed_resources, 9);
         assert_eq!(
-            (totals.adopted_exact, totals.adopted_with_differences, totals.would_create, totals.would_not_find),
+            (
+                totals.adopted_exact,
+                totals.adopted_with_differences,
+                totals.would_create,
+                totals.would_not_find
+            ),
             (2, 2, 1, 0)
         );
-        assert_eq!((totals.not_observe_only, totals.could_not_check, totals.outside_aws), (1, 2, 1));
+        assert_eq!(
+            (
+                totals.not_observe_only,
+                totals.could_not_check,
+                totals.outside_aws
+            ),
+            (1, 2, 1)
+        );
         assert_eq!(
             report.unchecked_kinds,
-            BTreeMap::from([("ResourcePolicy.organizations.aws.m.upbound.io".to_string(), 1)])
+            BTreeMap::from([(
+                "ResourcePolicy.organizations.aws.m.upbound.io".to_string(),
+                1
+            )])
         );
     }
 
@@ -337,7 +428,10 @@ mod tests {
         // counted: the ledger did not adopt it.
         assert_eq!(report.headline.exact, 2);
         assert_eq!(report.headline.modeled, adopted + misfit);
-        assert_eq!(report.headline.percent, Some(200.0 / (adopted + misfit) as f64));
+        assert_eq!(
+            report.headline.percent,
+            Some(200.0 / (adopted + misfit) as f64)
+        );
 
         // Adopted by the ledger, imported by nothing rendered: everything but
         // the organization, the Security OU, and the two accounts.
@@ -356,27 +450,55 @@ mod tests {
     fn findings_say_what_is_wrong() {
         let report = check_fixed(&demo_scan(), every_outcome());
         let resources = &report.xrs[0].resources;
-        let named = |name: &str| resources.iter().find(|resource| resource.name == name).unwrap();
+        let named = |name: &str| {
+            resources
+                .iter()
+                .find(|resource| resource.name == name)
+                .unwrap()
+        };
 
         let log_archive = named("log-archive");
-        let paths: Vec<&str> = log_archive.differences.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec!["spec.forProvider.name", "spec.forProvider.tags[hops.ops.com.ai/managed]"]);
+        let paths: Vec<&str> = log_archive
+            .differences
+            .iter()
+            .map(|d| d.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "spec.forProvider.name",
+                "spec.forProvider.tags[hops.ops.com.ai/managed]"
+            ]
+        );
         assert_eq!(log_archive.differences[0].live, Some(json!("Log Archive")));
 
         // Not observe-only is the finding, even though it does import a live account.
         let audit = named("audit");
-        assert!(audit.detail.starts_with("managementPolicies is [*]"), "{}", audit.detail);
+        assert!(
+            audit.detail.starts_with("managementPolicies is [*]"),
+            "{}",
+            audit.detail
+        );
         assert_eq!(audit.live.as_ref().unwrap().id, "333333333333");
 
-        assert!(named("ghost").detail.contains("no live Account with the id `000000000000`"));
-        assert!(named("delegated-admin-0").detail.contains("`accountId` is not set"));
-        assert!(named("delegation").detail.contains("no plan check is registered for ResourcePolicy.organizations.aws.m.upbound.io"));
+        assert!(named("ghost")
+            .detail
+            .contains("no live Account with the id `000000000000`"));
+        assert!(named("delegated-admin-0")
+            .detail
+            .contains("`accountId` is not set"));
+        assert!(named("delegation").detail.contains(
+            "no plan check is registered for ResourcePolicy.organizations.aws.m.upbound.io"
+        ));
     }
 
     #[test]
     fn absent_management_policies_mean_every_action() {
         let mut resources = every_outcome();
-        resources[0]["spec"].as_object_mut().unwrap().remove("managementPolicies");
+        resources[0]["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("managementPolicies");
         let report = check_fixed(&demo_scan(), resources);
         assert_eq!(status_of(&report, "acme"), Status::NotObserveOnly);
         assert_eq!(report.headline.exact, 1);
@@ -393,11 +515,20 @@ mod tests {
     #[test]
     fn two_imports_of_one_live_resource_must_both_be_exact() {
         let mut resources = every_outcome();
-        resources.push(managed("OrganizationalUnit", "ou-security-again", Some("ou-demo-security"), json!(["Observe"]), json!({
-            "name": "security",
-        })));
+        resources.push(managed(
+            "OrganizationalUnit",
+            "ou-security-again",
+            Some("ou-demo-security"),
+            json!(["Observe"]),
+            json!({
+                "name": "security",
+            }),
+        ));
         let report = check_fixed(&demo_scan(), resources);
-        assert_eq!(report.headline.exact, 1, "only the organization is still proven exact");
+        assert_eq!(
+            report.headline.exact, 1,
+            "only the organization is still proven exact"
+        );
     }
 
     #[test]
@@ -406,15 +537,23 @@ mod tests {
         let dir = temp_dir();
         write_package(&dir, "foundation", "Foundation", "");
         let packages = Packages::discover(&dir).unwrap();
-        let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("template: line 3: boom".to_string()));
+        let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| {
+            Err("template: line 3: boom".to_string())
+        });
 
         let report = check_with(&result, &packages, &renderer, &|_| true);
 
         assert_eq!(report.headline.exact, 0);
         assert_eq!(report.totals.problems, 1);
-        assert_eq!(report.xrs[0].problems, vec!["Foundation/acme: pass 1: template: line 3: boom"]);
+        assert_eq!(
+            report.xrs[0].problems,
+            vec!["Foundation/acme: pass 1: template: line 3: boom"]
+        );
         let markdown = report.markdown();
-        assert!(markdown.contains("This plan is incomplete (problems: 1;"), "{markdown}");
+        assert!(
+            markdown.contains("This plan is incomplete (problems: 1;"),
+            "{markdown}"
+        );
         assert!(markdown.contains("template: line 3: boom"), "{markdown}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -425,9 +564,14 @@ mod tests {
         let dir = temp_dir();
         write_package(&dir, "account", "Account", "");
         let packages = Packages::discover(&dir).unwrap();
-        let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("never called".to_string()));
+        let renderer = FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| {
+            Err("never called".to_string())
+        });
         let report = check_with(&result, &packages, &renderer, &|_| true);
-        assert_eq!(report.xrs[0].problems, vec!["Foundation/acme: no package defines Foundation/acme"]);
+        assert_eq!(
+            report.xrs[0].problems,
+            vec!["Foundation/acme: no package defines Foundation/acme"]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -435,7 +579,9 @@ mod tests {
     fn a_scan_that_saw_nothing_hops_models_has_no_percentage() {
         let report = plan::report(Vec::new(), &crate::commands::scan::core::Ledger::default());
         assert_eq!(report.headline, plan::Headline::default());
-        assert!(report.markdown().contains("found no live resources of kinds Hops models"));
+        assert!(report
+            .markdown()
+            .contains("found no live resources of kinds Hops models"));
     }
 
     #[test]
@@ -466,8 +612,14 @@ mod tests {
 
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["headline"]["exact"], 2);
-        assert_eq!(json["xrs"][0]["resources"][2]["status"], "adopted-with-differences");
-        assert_eq!(json["xrs"][0]["resources"][2]["differences"][0]["why"], "differs");
+        assert_eq!(
+            json["xrs"][0]["resources"][2]["status"],
+            "adopted-with-differences"
+        );
+        assert_eq!(
+            json["xrs"][0]["resources"][2]["differences"][0]["why"],
+            "differs"
+        );
         assert_eq!(json["xrs"][0]["resources"][2]["live"]["id"], "222222222222");
     }
 
@@ -476,26 +628,45 @@ mod tests {
         let result = demo_scan();
         let observe = || json!(["Observe"]);
         let policy = |name: &str, id: Option<&str>, content: Value| {
-            managed("Policy", name, id, observe(), json!({
-                "name": "deny-leaving-the-organization", "type": "SERVICE_CONTROL_POLICY", "content": content, "tags": {},
-            }))
+            managed(
+                "Policy",
+                name,
+                id,
+                observe(),
+                json!({
+                    "name": "deny-leaving-the-organization", "type": "SERVICE_CONTROL_POLICY", "content": content, "tags": {},
+                }),
+            )
         };
         // The external name is what the package wrote; the provider goes by the fields.
         let attachment = |name: &str, target: &str, policy: &str| {
-            managed("PolicyAttachment", name, Some("r-demo:p-demo0001"), observe(), json!({ "targetId": target, "policyId": policy }))
+            managed(
+                "PolicyAttachment",
+                name,
+                Some("r-demo:p-demo0001"),
+                observe(),
+                json!({ "targetId": target, "policyId": policy }),
+            )
         };
         let leaving = "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    { \"Sid\": \"DenyLeaving\", \"Effect\": \"Deny\", \"Action\": \"organizations:LeaveOrganization\", \"Resource\": \"*\" }\n  ]\n}\n";
-        let report = check_fixed(&result, vec![
-            policy("written-another-way", Some("p-demo0001"), json!(leaving)),
-            policy("another-action", Some("p-demo0001"), json!(leaving.replace("LeaveOrganization", "CreateAccount"))),
-            policy("another-policy", Some("p-demo0002"), json!(leaving)),
-            policy("no-such-policy", Some("p-demo9999"), json!(leaving)),
-            policy("no-id", None, json!(leaving)),
-            policy("aws-own", Some("p-FullAWSAccess"), json!(leaving)),
-            attachment("on-the-root", "r-demo", "p-demo0001"),
-            attachment("on-another-unit", "ou-demo-prod", "p-demo0001"),
-            attachment("of-another-policy", "r-demo", "p-demo0002"),
-        ]);
+        let report = check_fixed(
+            &result,
+            vec![
+                policy("written-another-way", Some("p-demo0001"), json!(leaving)),
+                policy(
+                    "another-action",
+                    Some("p-demo0001"),
+                    json!(leaving.replace("LeaveOrganization", "CreateAccount")),
+                ),
+                policy("another-policy", Some("p-demo0002"), json!(leaving)),
+                policy("no-such-policy", Some("p-demo9999"), json!(leaving)),
+                policy("no-id", None, json!(leaving)),
+                policy("aws-own", Some("p-FullAWSAccess"), json!(leaving)),
+                attachment("on-the-root", "r-demo", "p-demo0001"),
+                attachment("on-another-unit", "ou-demo-prod", "p-demo0001"),
+                attachment("of-another-policy", "r-demo", "p-demo0002"),
+            ],
+        );
         for (name, status) in [
             ("written-another-way", Status::AdoptedExact),
             ("another-action", Status::AdoptedWithDifferences),
@@ -510,14 +681,29 @@ mod tests {
             assert_eq!(status_of(&report, name), status, "{name}");
         }
         let differences = |name: &str| {
-            let resource = report.xrs[0].resources.iter().find(|resource| resource.name == name).unwrap();
-            resource.differences.iter().map(|found| (found.path.as_str(), found.why)).collect::<Vec<_>>()
+            let resource = report.xrs[0]
+                .resources
+                .iter()
+                .find(|resource| resource.name == name)
+                .unwrap();
+            resource
+                .differences
+                .iter()
+                .map(|found| (found.path.as_str(), found.why))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(differences("another-action"), [("spec.forProvider.content", Why::Differs)]);
+        assert_eq!(
+            differences("another-action"),
+            [("spec.forProvider.content", Why::Differs)]
+        );
         // That one has a description, which the package does not state.
         assert_eq!(
             differences("another-policy"),
-            [("spec.forProvider.content", Why::Differs), ("spec.forProvider.description", Why::Unstated), ("spec.forProvider.name", Why::Differs)]
+            [
+                ("spec.forProvider.content", Why::Differs),
+                ("spec.forProvider.description", Why::Unstated),
+                ("spec.forProvider.name", Why::Differs)
+            ]
         );
     }
 
@@ -525,28 +711,59 @@ mod tests {
     fn a_field_left_out_that_the_provider_would_change_is_not_exact() {
         // Live, it aggregates for 60 seconds; the provider's default is 600.
         let flow_log = |name: &str, for_provider: Value| {
-            in_data("ec2.aws.m.upbound.io", "FlowLog", name, Some("fl-0e440001"), json!(["Observe"]), for_provider)
+            in_data(
+                "ec2.aws.m.upbound.io",
+                "FlowLog",
+                name,
+                Some("fl-0e440001"),
+                json!(["Observe"]),
+                for_provider,
+            )
         };
         // And a subnet whose answer is from before EC2 had DNS64.
         let mut result = demo();
         for scan in &mut result.inventory.network.regions {
-            scan.subnets.iter_mut().for_each(|subnet| subnet.settings.clear());
+            scan.subnets
+                .iter_mut()
+                .for_each(|subnet| subnet.settings.clear());
         }
-        let report = check_fixed(&result, vec![
-            flow_log("silent", json!({ "region": "eu-west-1" })),
-            flow_log("stated", json!({ "region": "eu-west-1", "maxAggregationInterval": 60 })),
-            in_data("ec2.aws.m.upbound.io", "Subnet", "untold", Some("subnet-0e770001pria"), json!(["Observe"]), json!({ "region": "eu-west-1" })),
-        ]);
+        let report = check_fixed(
+            &result,
+            vec![
+                flow_log("silent", json!({ "region": "eu-west-1" })),
+                flow_log(
+                    "stated",
+                    json!({ "region": "eu-west-1", "maxAggregationInterval": 60 }),
+                ),
+                in_data(
+                    "ec2.aws.m.upbound.io",
+                    "Subnet",
+                    "untold",
+                    Some("subnet-0e770001pria"),
+                    json!(["Observe"]),
+                    json!({ "region": "eu-west-1" }),
+                ),
+            ],
+        );
         let interval = |name: &str| {
             let found = &resource_of(&report, name).differences;
-            found.iter().find(|difference| difference.path == "spec.forProvider.maxAggregationInterval").cloned()
+            found
+                .iter()
+                .find(|difference| difference.path == "spec.forProvider.maxAggregationInterval")
+                .cloned()
         };
         let found = interval("silent").expect("the interval is left out");
         assert_eq!((found.why, found.live), (Why::Unstated, Some(json!(60))));
         assert_eq!(interval("stated"), None);
-        assert_eq!(resource_of(&report, "silent").status, Status::AdoptedWithDifferences);
+        assert_eq!(
+            resource_of(&report, "silent").status,
+            Status::AdoptedWithDifferences
+        );
         // The reason outlives the notes about references, and is in the report.
-        assert_eq!(found.note.as_deref(), Some("not set: the provider would plan `600`"));
+        assert_eq!(
+            found.note.as_deref(),
+            Some("not set: the provider would plan `600`")
+        );
         let markdown = report.markdown();
         assert!(
             markdown.contains("| `FlowLog` | `spec.forProvider.maxAggregationInterval` | 1 | `silent` | not set: the provider would plan `600` | `60` |"),
@@ -561,32 +778,57 @@ mod tests {
         let mut resources = every_outcome();
         resources[1]["metadata"]["annotations"]["crossplane.io/external-name"] = Value::Null;
         let report = check_fixed(&demo_scan(), resources);
-        let unit = report.xrs[0].resources.iter().find(|resource| resource.name == "ou-security").unwrap();
+        let unit = report.xrs[0]
+            .resources
+            .iter()
+            .find(|resource| resource.name == "ou-security")
+            .unwrap();
         assert_eq!(unit.status, Status::WouldNotFind);
         assert!(unit.detail.starts_with("would not find the live resource: the package renders no external name and the provider cannot derive one"));
         assert!(unit.detail.contains("provider-upjet-aws v2.11.0 config/externalname.go line 2310: `aws_organizations_organizational_unit` is `config.IdentifierFromProvider`"), "{}", unit.detail);
         assert_eq!(unit.template.len(), 1);
-        assert!(unit.template[0].ends_with("foundation/functions/render/100-main.yaml.gotmpl:3"), "{:?}", unit.template);
+        assert!(
+            unit.template[0].ends_with("foundation/functions/render/100-main.yaml.gotmpl:3"),
+            "{:?}",
+            unit.template
+        );
         assert_eq!(unit.external_name, None);
         assert_eq!(report.totals.would_not_find, 1);
         let markdown = report.markdown();
         assert!(markdown.contains("### Would not find the live resource"));
-        assert!(markdown.contains("foundation/functions/render/100-main.yaml.gotmpl:3`"), "{markdown}");
+        assert!(
+            markdown.contains("foundation/functions/render/100-main.yaml.gotmpl:3`"),
+            "{markdown}"
+        );
         // It is not counted as adopted with zero planned change.
         assert_eq!(report.headline.exact, 1);
     }
 
     /// A managed resource of the account the demo's `data-prod` provider
     /// config reaches (777777777777).
-    fn in_data(group: &str, kind: &str, name: &str, external_name: Option<&str>, policies: Value, for_provider: Value) -> Value {
-        let mut resource = composed(&format!("{group}/v1beta1"), kind, name, name, json!({
-            "managementPolicies": policies,
-            "forProvider": for_provider,
-            "providerConfigRef": { "name": "data-prod", "kind": "ProviderConfig" },
-        }));
+    fn in_data(
+        group: &str,
+        kind: &str,
+        name: &str,
+        external_name: Option<&str>,
+        policies: Value,
+        for_provider: Value,
+    ) -> Value {
+        let mut resource = composed(
+            &format!("{group}/v1beta1"),
+            kind,
+            name,
+            name,
+            json!({
+                "managementPolicies": policies,
+                "forProvider": for_provider,
+                "providerConfigRef": { "name": "data-prod", "kind": "ProviderConfig" },
+            }),
+        );
         resource["metadata"]["namespace"] = json!("default");
         if let Some(external_name) = external_name {
-            resource["metadata"]["annotations"]["crossplane.io/external-name"] = json!(external_name);
+            resource["metadata"]["annotations"]["crossplane.io/external-name"] =
+                json!(external_name);
         }
         resource
     }
@@ -607,31 +849,51 @@ mod tests {
     fn a_live_resource_is_not_proven_while_a_part_of_it_cannot_be_found() {
         let observe = json!(["Observe"]);
         let identified = |name: &str, id: Option<&str>, policy: &str| {
-            in_data(IAM, "RolePolicyAttachment", name, id, observe.clone(), json!({
-                "role": "data-controlplane",
-                "policyArn": format!("arn:aws:iam::aws:policy/{policy}"),
-            }))
+            in_data(
+                IAM,
+                "RolePolicyAttachment",
+                name,
+                id,
+                observe.clone(),
+                json!({
+                    "role": "data-controlplane",
+                    "policyArn": format!("arn:aws:iam::aws:policy/{policy}"),
+                }),
+            )
         };
         let attachment = |name: &str, policy: &str| identified(name, None, policy);
         // The import that stands for the role: an attachment of it that can
         // be found. The role's own import is not exact, whatever it states:
         // the scan does not read two of the fields it leaves out.
-        let found = identified("found", Some("data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"), "AmazonEKSClusterPolicy");
+        let found = identified(
+            "found",
+            Some("data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"),
+            "AmazonEKSClusterPolicy",
+        );
         let result = demo();
         let alone = check_fixed(&result, vec![found.clone()]);
         assert_eq!(resource_of(&alone, "found").status, Status::AdoptedExact);
 
-        let report = check_fixed(&result, vec![
-            found,
-            attachment("cluster-policy", "AmazonEKSClusterPolicy"),
-            // Not attached to the live role: it stands in nothing's way.
-            attachment("not-attached", "AmazonSSMManagedInstanceCore"),
-        ]);
+        let report = check_fixed(
+            &result,
+            vec![
+                found,
+                attachment("cluster-policy", "AmazonEKSClusterPolicy"),
+                // Not attached to the live role: it stands in nothing's way.
+                attachment("not-attached", "AmazonSSMManagedInstanceCore"),
+            ],
+        );
         let found = resource_of(&report, "cluster-policy");
         assert_eq!(found.status, Status::WouldNotFind);
         assert_eq!(found.live, None);
         let blocked = found.blocks.as_ref().expect("the role it is attached to");
-        assert_eq!((blocked.kind.as_str(), blocked.id.as_str()), ("iam:role", "arn:aws:iam::777777777777:role/data-controlplane"));
+        assert_eq!(
+            (blocked.kind.as_str(), blocked.id.as_str()),
+            (
+                "iam:role",
+                "arn:aws:iam::777777777777:role/data-controlplane"
+            )
+        );
         assert!(
             found.detail.ends_with("the external name it needs is `data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy`, and until it has one iam:role `arn:aws:iam::777777777777:role/data-controlplane` is not proven"),
             "{}",
@@ -647,7 +909,10 @@ mod tests {
             markdown.contains("- iam:role `arn:aws:iam::777777777777:role/data-controlplane`: 1 `RolePolicyAttachment` (`cluster-policy`)"),
             "{markdown}"
         );
-        assert_eq!(serde_json::to_value(found).unwrap()["blocks"]["id"], "arn:aws:iam::777777777777:role/data-controlplane");
+        assert_eq!(
+            serde_json::to_value(found).unwrap()["blocks"]["id"],
+            "arn:aws:iam::777777777777:role/data-controlplane"
+        );
     }
 
     /// One import of every shape of IPAM and share the demo has: as it is,
@@ -657,58 +922,152 @@ mod tests {
         let pool = |tail: &str| format!("ipam-pool-0a1b2c3d4e5f6a7b{tail}");
         let team = |tail: &str| format!("ipam-pool-0d0e0f0a0b0c0d0e{tail}");
         let pool_arn = |tail: &str| format!("arn:aws:ec2::444444444444:ipam-pool/{}", pool(tail));
-        let vpc = |id: &str, owner: &str, region: &str| {
-            json!({ "resourceId": id, "resourceOwner": owner, "resourceRegion": region, "resourceType": "vpc" })
-        };
+        let vpc = |id: &str, owner: &str, region: &str| json!({ "resourceId": id, "resourceOwner": owner, "resourceRegion": region, "resourceType": "vpc" });
         let byoip = "arn:aws:ram:us-east-1:444444444444:resource-share/5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f";
-        let with_principal = |principal: &str| json!({ "resourceShareArn": byoip, "principal": principal });
+        let with_principal =
+            |principal: &str| json!({ "resourceShareArn": byoip, "principal": principal });
         let unit = "arn:aws:organizations::111111111111:ou/o-acme0demo1/ou-demo-prod";
 
         // What it is, kind, provider config, external name, fields; and the
         // field that is wrong, with its wrong value.
         let mut cases = [
-            ("second-ipam", "VPCIpam", "dev", "ipam-0d0e0f0a0b0c0d0e0".to_string(), json!({ "tier": "free" }), "tier", json!("advanced")),
+            (
+                "second-ipam",
+                "VPCIpam",
+                "dev",
+                "ipam-0d0e0f0a0b0c0d0e0".to_string(),
+                json!({ "tier": "free" }),
+                "tier",
+                json!("advanced"),
+            ),
             // Three deep: the pool above its parent is not its parent.
-            ("third-level", "VPCIpamPool", "dev", team("c"), json!({ "sourceIpamPoolId": team("b") }), "sourceIpamPoolId", json!(team("a"))),
+            (
+                "third-level",
+                "VPCIpamPool",
+                "dev",
+                team("c"),
+                json!({ "sourceIpamPoolId": team("b") }),
+                "sourceIpamPoolId",
+                json!(team("a")),
+            ),
             // A pool with two CIDRs: the name of one, the range of the other.
             (
-                "one-of-two-cidrs", "VPCIpamPoolCidr", "network", format!("10.16.0.0/12_{}", pool("c")),
-                json!({ "cidr": "10.16.0.0/12", "ipamPoolId": pool("c") }), "cidr", json!("10.32.0.0/12"),
+                "one-of-two-cidrs",
+                "VPCIpamPoolCidr",
+                "network",
+                format!("10.16.0.0/12_{}", pool("c")),
+                json!({ "cidr": "10.16.0.0/12", "ipamPoolId": pool("c") }),
+                "cidr",
+                json!("10.32.0.0/12"),
             ),
-            ("public-ipv4", "VPCIpamPool", "network", pool("1"), json!({ "publicIpSource": "amazon" }), "publicIpSource", json!("byoip")),
-            ("advertisable", "VPCIpamPool", "network", pool("4"), json!({ "publiclyAdvertisable": true }), "publiclyAdvertisable", json!(false)),
             (
-                "planning-pool", "VPCIpamPool", "network", pool("6"),
+                "public-ipv4",
+                "VPCIpamPool",
+                "network",
+                pool("1"),
+                json!({ "publicIpSource": "amazon" }),
+                "publicIpSource",
+                json!("byoip"),
+            ),
+            (
+                "advertisable",
+                "VPCIpamPool",
+                "network",
+                pool("4"),
+                json!({ "publiclyAdvertisable": true }),
+                "publiclyAdvertisable",
+                json!(false),
+            ),
+            (
+                "planning-pool",
+                "VPCIpamPool",
+                "network",
+                pool("6"),
                 json!({ "sourceResource": vpc("vpc-0a880001", "888888888888", "us-east-1") }),
                 // The account of the IPAM, not of the VPC.
-                "sourceResource", vpc("vpc-0a880001", "444444444444", "us-east-1"),
+                "sourceResource",
+                vpc("vpc-0a880001", "444444444444", "us-east-1"),
             ),
             (
-                "planning-cidr", "VPCIpamPoolCidr", "network", format!("10.5.0.0/16_{}", pool("6")),
-                json!({ "cidr": "10.5.0.0/16", "ipamPoolId": pool("6") }), "ipamPoolId", json!(pool("b")),
+                "planning-cidr",
+                "VPCIpamPoolCidr",
+                "network",
+                format!("10.5.0.0/16_{}", pool("6")),
+                json!({ "cidr": "10.5.0.0/16", "ipamPoolId": pool("6") }),
+                "ipamPoolId",
+                json!(pool("b")),
             ),
             (
-                "planning-in-the-ipam", "VPCIpamPool", "network", pool("3"),
+                "planning-in-the-ipam",
+                "VPCIpamPool",
+                "network",
+                pool("3"),
                 json!({ "sourceResource": vpc("vpc-0e440001", "444444444444", "eu-west-1") }),
-                "sourceResource", vpc("vpc-0e440001", "444444444444", "us-east-1"),
+                "sourceResource",
+                vpc("vpc-0e440001", "444444444444", "us-east-1"),
             ),
-            ("account", "PrincipalAssociation", "network", format!("{byoip},888888888888"), with_principal("888888888888"), "principal", json!("999999999999")),
-            ("unit", "PrincipalAssociation", "network", format!("{byoip},{unit}"), with_principal(unit), "principal", json!(format!("{unit}-2"))),
-            ("invited", "PrincipalAssociation", "network", format!("{byoip},210987654321"), with_principal("210987654321"), "principal", json!("210987654322")),
             (
-                "pool-not-adopted", "ResourceAssociation", "network", format!("{byoip},{}", pool_arn("0")),
-                json!({ "resourceShareArn": byoip, "resourceArn": pool_arn("0") }), "resourceArn", json!(pool_arn("1")),
+                "account",
+                "PrincipalAssociation",
+                "network",
+                format!("{byoip},888888888888"),
+                with_principal("888888888888"),
+                "principal",
+                json!("999999999999"),
+            ),
+            (
+                "unit",
+                "PrincipalAssociation",
+                "network",
+                format!("{byoip},{unit}"),
+                with_principal(unit),
+                "principal",
+                json!(format!("{unit}-2")),
+            ),
+            (
+                "invited",
+                "PrincipalAssociation",
+                "network",
+                format!("{byoip},210987654321"),
+                with_principal("210987654321"),
+                "principal",
+                json!("210987654322"),
+            ),
+            (
+                "pool-not-adopted",
+                "ResourceAssociation",
+                "network",
+                format!("{byoip},{}", pool_arn("0")),
+                json!({ "resourceShareArn": byoip, "resourceArn": pool_arn("0") }),
+                "resourceArn",
+                json!(pool_arn("1")),
             ),
         ];
-        let import = |name: String, kind: &str, config: &str, external_name: &str, fields: &Value| {
-            let group = if kind.starts_with("VPC") { "ec2.aws.m.upbound.io" } else { "ram.aws.m.upbound.io" };
-            let mut resource = in_data(group, kind, &name, Some(external_name), json!(["Observe"]), fields.clone());
-            resource["spec"]["providerConfigRef"]["name"] = json!(config);
-            resource
-        };
+        let import =
+            |name: String, kind: &str, config: &str, external_name: &str, fields: &Value| {
+                let group = if kind.starts_with("VPC") {
+                    "ec2.aws.m.upbound.io"
+                } else {
+                    "ram.aws.m.upbound.io"
+                };
+                let mut resource = in_data(
+                    group,
+                    kind,
+                    &name,
+                    Some(external_name),
+                    json!(["Observe"]),
+                    fields.clone(),
+                );
+                resource["spec"]["providerConfigRef"]["name"] = json!(config);
+                resource
+            };
         // The cases name the fields that make the shape. What they leave out
         // and the provider would change, the check says, and is stated here.
-        let bare = cases.iter().map(|(name, kind, config, external_name, fields, ..)| import(name.to_string(), kind, config, external_name, fields));
+        let bare = cases
+            .iter()
+            .map(|(name, kind, config, external_name, fields, ..)| {
+                import(name.to_string(), kind, config, external_name, fields)
+            });
         let bare = check_fixed(&demo(), bare.collect());
         for (name, _, _, _, fields, ..) in &mut cases {
             for left_out in &resource_of(&bare, name).differences {
@@ -719,38 +1078,100 @@ mod tests {
         }
         let mut resources = Vec::new();
         for (name, kind, config, external_name, fields, field, wrong) in &cases {
-            resources.push(import(format!("{name}-right"), kind, config, external_name, fields));
+            resources.push(import(
+                format!("{name}-right"),
+                kind,
+                config,
+                external_name,
+                fields,
+            ));
             let mut bent = fields.clone();
             bent[*field] = wrong.clone();
-            resources.push(import(format!("{name}-wrong"), kind, config, external_name, &bent));
+            resources.push(import(
+                format!("{name}-wrong"),
+                kind,
+                config,
+                external_name,
+                &bent,
+            ));
             // Through a provider config that reaches another account.
-            resources.push(import(format!("{name}-elsewhere"), kind, "data-prod", external_name, fields));
+            resources.push(import(
+                format!("{name}-elsewhere"),
+                kind,
+                "data-prod",
+                external_name,
+                fields,
+            ));
         }
         // The CIDR of a planning pool, named as if in the pool above it.
         let fields = json!({ "cidr": "10.5.0.0/16", "ipamPoolId": pool("6") });
-        resources.push(import("misnamed".to_string(), "VPCIpamPoolCidr", "network", &format!("10.5.0.0/16_{}", pool("b")), &fields));
+        resources.push(import(
+            "misnamed".to_string(),
+            "VPCIpamPoolCidr",
+            "network",
+            &format!("10.5.0.0/16_{}", pool("b")),
+            &fields,
+        ));
 
         let report = check_fixed(&demo(), resources);
         for (name, kind, _, _, _, field, _) in &cases {
             let right = resource_of(&report, &format!("{name}-right"));
-            assert_eq!(right.status, Status::AdoptedExact, "{name}: {} {:?}", right.detail, right.differences);
+            assert_eq!(
+                right.status,
+                Status::AdoptedExact,
+                "{name}: {} {:?}",
+                right.detail,
+                right.differences
+            );
             let wrong = resource_of(&report, &format!("{name}-wrong"));
             if kind.ends_with("Association") {
                 // Its fields are its name: with one wrong it is another one.
-                assert_eq!(wrong.status, Status::WouldCreate, "{name}: {}", wrong.detail);
+                assert_eq!(
+                    wrong.status,
+                    Status::WouldCreate,
+                    "{name}: {}",
+                    wrong.detail
+                );
             } else {
-                assert_eq!(wrong.status, Status::AdoptedWithDifferences, "{name}: {}", wrong.detail);
-                assert_eq!(wrong.differences.len(), 1, "{name}: {:?}", wrong.differences);
-                assert!(wrong.differences[0].path.starts_with(&format!("spec.forProvider.{field}")), "{:?}", wrong.differences);
+                assert_eq!(
+                    wrong.status,
+                    Status::AdoptedWithDifferences,
+                    "{name}: {}",
+                    wrong.detail
+                );
+                assert_eq!(
+                    wrong.differences.len(),
+                    1,
+                    "{name}: {:?}",
+                    wrong.differences
+                );
+                assert!(
+                    wrong.differences[0]
+                        .path
+                        .starts_with(&format!("spec.forProvider.{field}")),
+                    "{:?}",
+                    wrong.differences
+                );
             }
-            assert_eq!(resource_of(&report, &format!("{name}-elsewhere")).status, Status::WouldCreate, "{name}");
+            assert_eq!(
+                resource_of(&report, &format!("{name}-elsewhere")).status,
+                Status::WouldCreate,
+                "{name}"
+            );
         }
         assert_eq!(resource_of(&report, "misnamed").status, Status::WouldCreate);
     }
 
     #[test]
     fn a_kind_that_changes_nothing_in_aws_is_outside_it_and_said_to_write() {
-        let auth = in_data(EKS, "ClusterAuth", "data-auth", None, json!(["*"]), json!({ "clusterName": "data", "region": "eu-west-1" }));
+        let auth = in_data(
+            EKS,
+            "ClusterAuth",
+            "data-auth",
+            None,
+            json!(["*"]),
+            json!({ "clusterName": "data", "region": "eu-west-1" }),
+        );
         let report = check_fixed(&demo(), vec![auth]);
         let auth = resource_of(&report, "data-auth");
         assert_eq!(auth.status, Status::OutsideAws);
@@ -760,52 +1181,108 @@ mod tests {
         assert!(markdown.contains(line), "{markdown}");
         // While expanding it is observed as applied, like anything outside AWS.
         let inventory = &demo().inventory;
-        let resource = in_data(EKS, "ClusterAuth", "data-auth", None, json!(["*"]), json!({ "clusterName": "data" }));
-        assert_eq!(plan::observed_at_provider(&resource, &[], inventory, None), Some(json!({ "clusterName": "data" })));
+        let resource = in_data(
+            EKS,
+            "ClusterAuth",
+            "data-auth",
+            None,
+            json!(["*"]),
+            json!({ "clusterName": "data" }),
+        );
+        assert_eq!(
+            plan::observed_at_provider(&resource, &[], inventory, None),
+            Some(json!({ "clusterName": "data" }))
+        );
     }
 
     #[test]
     fn what_aws_never_returns_is_listed_with_the_value_the_package_sets() {
-        let key = in_data("kms.aws.m.upbound.io", "Key", "secrets", Some("9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f"), json!(["Observe"]), json!({
-            "region": "eu-west-1",
-            "deletionWindowInDays": 7,
-        }));
+        let key = in_data(
+            "kms.aws.m.upbound.io",
+            "Key",
+            "secrets",
+            Some("9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f"),
+            json!(["Observe"]),
+            json!({
+                "region": "eu-west-1",
+                "deletionWindowInDays": 7,
+            }),
+        );
         let report = check_fixed(&demo(), vec![key]);
         let key = resource_of(&report, "secrets");
         // Nothing it sets is a difference; what it leaves out is another matter.
-        assert!(key.differences.iter().all(|difference| difference.rendered.is_null()), "{:?}", key.differences);
+        assert!(
+            key.differences
+                .iter()
+                .all(|difference| difference.rendered.is_null()),
+            "{:?}",
+            key.differences
+        );
         assert_eq!(key.write_only.len(), 1);
-        assert_eq!(key.write_only[0].path, "spec.forProvider.deletionWindowInDays");
+        assert_eq!(
+            key.write_only[0].path,
+            "spec.forProvider.deletionWindowInDays"
+        );
         let markdown = report.markdown();
-        assert!(markdown.contains("### Set by the package, cannot be read back from AWS"), "{markdown}");
-        assert!(markdown.contains("| `Key` | `spec.forProvider.deletionWindowInDays` | 1 | `7` | nothing |"), "{markdown}");
+        assert!(
+            markdown.contains("### Set by the package, cannot be read back from AWS"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(
+                "| `Key` | `spec.forProvider.deletionWindowInDays` | 1 | `7` | nothing |"
+            ),
+            "{markdown}"
+        );
         let json = serde_json::to_value(key).unwrap();
         assert_eq!(json["writeOnly"][0]["rendered"], 7);
     }
 
     #[test]
     fn the_providers_tags_are_not_compared_and_their_rewrite_is_counted() {
-        let cluster = |name: &str| in_data(EKS, "Cluster", name, Some("data"), json!(["Observe"]), json!({
-            "region": "eu-west-1",
-            "version": "1.32",
-            "tags": {
-                "Name": "data",
-                "cost-center": "data-platform",
-                "environment": "prod",
-                "hops.ops.com.ai/ekscluster": "data",
-                "hops.ops.com.ai/managed": "true",
-            },
-        }));
+        let cluster = |name: &str| {
+            in_data(
+                EKS,
+                "Cluster",
+                name,
+                Some("data"),
+                json!(["Observe"]),
+                json!({
+                    "region": "eu-west-1",
+                    "version": "1.32",
+                    "tags": {
+                        "Name": "data",
+                        "cost-center": "data-platform",
+                        "environment": "prod",
+                        "hops.ops.com.ai/ekscluster": "data",
+                        "hops.ops.com.ai/managed": "true",
+                    },
+                }),
+            )
+        };
         // The live cluster was `data`, under provider config `data-prod`.
         let report = check_fixed(&demo(), vec![cluster("data-cluster")]);
         let found = resource_of(&report, "data-cluster");
         // The fields it leaves out are differences; no tag is one.
-        assert!(found.differences.iter().all(|difference| !difference.path.contains("tags")), "{:?}", found.differences);
-        let rewrites: Vec<(&str, &str)> =
-            found.provider_tags.iter().map(|tag| (tag.key.as_str(), tag.would_write.as_str())).collect();
+        assert!(
+            found
+                .differences
+                .iter()
+                .all(|difference| !difference.path.contains("tags")),
+            "{:?}",
+            found.differences
+        );
+        let rewrites: Vec<(&str, &str)> = found
+            .provider_tags
+            .iter()
+            .map(|tag| (tag.key.as_str(), tag.would_write.as_str()))
+            .collect();
         assert_eq!(rewrites, [("crossplane-name", "data-cluster")]);
         let markdown = report.markdown();
-        assert!(markdown.contains("### The provider's own tags"), "{markdown}");
+        assert!(
+            markdown.contains("### The provider's own tags"),
+            "{markdown}"
+        );
         assert!(
             markdown.contains("1 live resources already carry one of them with another value than would be written, and would have it rewritten. For example Cluster `data-cluster`: `crossplane-name` is `\"data\"` and would become `data-cluster`."),
             "{markdown}"
@@ -821,48 +1298,111 @@ mod tests {
     #[test]
     fn references_are_resolved_before_a_resource_is_identified_and_compared() {
         let observe = json!(["Observe"]);
-        let mut account = managed("Account", "log-archive", Some("222222222222"), observe.clone(), json!({
-            "name": "Log Archive",
-            // Not a reference the provider resolves: it stays, with the reason.
-            "parentIdRef": { "name": "ou-security" },
-        }));
-        let network = managed("Account", "network", Some("444444444444"), observe.clone(), json!({ "name": "Network" }));
+        let mut account = managed(
+            "Account",
+            "log-archive",
+            Some("222222222222"),
+            observe.clone(),
+            json!({
+                "name": "Log Archive",
+                // Not a reference the provider resolves: it stays, with the reason.
+                "parentIdRef": { "name": "ou-security" },
+            }),
+        );
+        let network = managed(
+            "Account",
+            "network",
+            Some("444444444444"),
+            observe.clone(),
+            json!({ "name": "Network" }),
+        );
         account["spec"]["initProvider"] = json!({ "email": "someone-else@acme.example" });
         let delegated = |account: &str| {
             // The provider derives this identifier from fields, one of them a reference.
-            managed("DelegatedAdministrator", &format!("delegated-{account}"), None, observe.clone(), json!({
-                "servicePrincipal": "ipam.amazonaws.com",
-                "accountIdRef": { "name": account },
-            }))
+            managed(
+                "DelegatedAdministrator",
+                &format!("delegated-{account}"),
+                None,
+                observe.clone(),
+                json!({
+                    "servicePrincipal": "ipam.amazonaws.com",
+                    "accountIdRef": { "name": account },
+                }),
+            )
         };
-        let resources = vec![account, network, delegated("network"), delegated("log-archive"), delegated("nobody")];
+        let resources = vec![
+            account,
+            network,
+            delegated("network"),
+            delegated("log-archive"),
+            delegated("nobody"),
+        ];
         let report = check_fixed(&demo_scan(), resources);
-        let named = |name: &str| report.xrs[0].resources.iter().find(|resource| resource.name == name).unwrap();
+        let named = |name: &str| {
+            report.xrs[0]
+                .resources
+                .iter()
+                .find(|resource| resource.name == name)
+                .unwrap()
+        };
 
         // Resolved, identified, found live and compared, with no external name rendered.
         let found = named("delegated-network");
-        assert_eq!(found.external_name.as_deref(), Some("444444444444/ipam.amazonaws.com"));
-        assert_eq!((found.status, found.differences.len()), (Status::AdoptedExact, 0));
-        assert_eq!(found.live.as_ref().unwrap().kind, "organizations:delegated-administrator");
+        assert_eq!(
+            found.external_name.as_deref(),
+            Some("444444444444/ipam.amazonaws.com")
+        );
+        assert_eq!(
+            (found.status, found.differences.len()),
+            (Status::AdoptedExact, 0)
+        );
+        assert_eq!(
+            found.live.as_ref().unwrap().kind,
+            "organizations:delegated-administrator"
+        );
         // Resolved to an account that is not a delegated administrator.
         let other = named("delegated-log-archive");
-        assert_eq!(other.external_name.as_deref(), Some("222222222222/ipam.amazonaws.com"));
+        assert_eq!(
+            other.external_name.as_deref(),
+            Some("222222222222/ipam.amazonaws.com")
+        );
         assert_eq!(other.status, Status::WouldCreate);
         // Not resolvable, so not identifiable; the reason travels with it.
         let lost = named("delegated-nobody");
-        assert_eq!((lost.status, lost.external_name.as_deref()), (Status::CouldNotCheck, None));
-        assert!(lost.detail.contains("`accountId` is not set"), "{}", lost.detail);
+        assert_eq!(
+            (lost.status, lost.external_name.as_deref()),
+            (Status::CouldNotCheck, None)
+        );
+        assert!(
+            lost.detail.contains("`accountId` is not set"),
+            "{}",
+            lost.detail
+        );
         assert!(lost.detail.contains("`spec.forProvider.accountIdRef` is unresolved: no Account named `nobody` was rendered"), "{}", lost.detail);
 
         let account = named("log-archive");
         assert_eq!(account.status, Status::AdoptedWithDifferences);
-        let found: Vec<(&str, Why)> = account.differences.iter().map(|d| (d.path.as_str(), d.why)).collect();
+        let found: Vec<(&str, Why)> = account
+            .differences
+            .iter()
+            .map(|d| (d.path.as_str(), d.why))
+            .collect();
         assert_eq!(
             found,
-            [("spec.forProvider.parentIdRef", Why::Reference), ("spec.initProvider.email", Why::Differs)]
+            [
+                ("spec.forProvider.parentIdRef", Why::Reference),
+                ("spec.initProvider.email", Why::Differs)
+            ]
         );
-        assert!(account.differences[0].note.as_deref().unwrap().contains("no resolver for it is known"));
-        assert_eq!(account.differences[1].live, Some(json!("aws+logs@acme.example")));
+        assert!(account.differences[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("no resolver for it is known"));
+        assert_eq!(
+            account.differences[1].live,
+            Some(json!("aws+logs@acme.example"))
+        );
     }
 
     #[test]
@@ -871,13 +1411,18 @@ mod tests {
         scan.manifests[0].document["spec"]["providerConfigRef"]["name"] = json!("log-archive");
         let mut resources = every_outcome();
         for resource in &mut resources {
-            resource["spec"]["providerConfigRef"] = json!({ "name": "log-archive", "kind": "ProviderConfig" });
+            resource["spec"]["providerConfigRef"] =
+                json!({ "name": "log-archive", "kind": "ProviderConfig" });
         }
         // One that uses another provider config is judged as ever.
         resources[1]["spec"]["providerConfigRef"]["name"] = json!("default");
         let report = check_fixed(&scan, resources);
         assert_eq!(status_of(&report, "ou-security"), Status::AdoptedExact);
-        let organization = report.xrs[0].resources.iter().find(|resource| resource.name == "acme").unwrap();
+        let organization = report.xrs[0]
+            .resources
+            .iter()
+            .find(|resource| resource.name == "acme")
+            .unwrap();
         assert_eq!(organization.status, Status::CouldNotCheck);
         assert_eq!(
             organization.detail,
@@ -890,8 +1435,14 @@ mod tests {
     fn the_three_figures_add_up() {
         let report = check_fixed(&demo_scan(), every_outcome());
         let headline = &report.headline;
-        assert_eq!((headline.modeled, headline.adopted, headline.exact), (44, 43, 2));
-        assert_eq!(headline.adopted, headline.exact + headline.not_exact + headline.not_imported);
+        assert_eq!(
+            (headline.modeled, headline.adopted, headline.exact),
+            (44, 43, 2)
+        );
+        assert_eq!(
+            headline.adopted,
+            headline.exact + headline.not_exact + headline.not_imported
+        );
         assert_eq!(headline.not_imported, report.adopted_but_not_imported.len());
     }
 
@@ -899,15 +1450,34 @@ mod tests {
     fn what_was_not_imported_says_which_xr_and_why() {
         let scan = demo_scan();
         // Nothing of the kind rendered at all: a gate, or no resource for it.
-        let report = check_fixed(&scan, every_outcome().into_iter().filter(|resource| resource["kind"] != "OrganizationalUnit").collect());
+        let report = check_fixed(
+            &scan,
+            every_outcome()
+                .into_iter()
+                .filter(|resource| resource["kind"] != "OrganizationalUnit")
+                .collect(),
+        );
         let unit = report
             .adopted_but_not_imported
             .iter()
             .find(|missing| missing.live.kind == "organizations:organizational-unit")
             .unwrap();
-        assert_eq!((unit.xr.as_str(), unit.path.as_str()), ("Foundation/acme", "spec.organizationalUnits"));
-        assert!(unit.reason.contains("rendered no OrganizationalUnit.organizations.aws.m.upbound.io"), "{}", unit.reason);
-        assert!(unit.reason.contains("(2 of its resources could not be checked"), "{}", unit.reason);
+        assert_eq!(
+            (unit.xr.as_str(), unit.path.as_str()),
+            ("Foundation/acme", "spec.organizationalUnits")
+        );
+        assert!(
+            unit.reason
+                .contains("rendered no OrganizationalUnit.organizations.aws.m.upbound.io"),
+            "{}",
+            unit.reason
+        );
+        assert!(
+            unit.reason
+                .contains("(2 of its resources could not be checked"),
+            "{}",
+            unit.reason
+        );
 
         // Rendered, but without an external name.
         let mut resources = every_outcome();
@@ -918,11 +1488,20 @@ mod tests {
             .iter()
             .find(|missing| missing.live.kind == "organizations:organizational-unit")
             .unwrap();
-        assert!(unit.reason.contains("1 without an external name, which the provider could not find"), "{}", unit.reason);
+        assert!(
+            unit.reason
+                .contains("1 without an external name, which the provider could not find"),
+            "{}",
+            unit.reason
+        );
 
         // A ledger kind no registered managed resource kind imports.
         let mut ledger = crate::commands::scan::core::Ledger::default();
-        ledger.adopted(crate::commands::scan::core::Resource::new("test:thing", "t-1"), "Foundation/acme", "spec.things");
+        ledger.adopted(
+            crate::commands::scan::core::Resource::new("test:thing", "t-1"),
+            "Foundation/acme",
+            "spec.things",
+        );
         let report = plan::report(check_fixed(&scan, every_outcome()).xrs, &ledger);
         assert_eq!(
             report.adopted_but_not_imported[0].reason,
@@ -930,8 +1509,15 @@ mod tests {
         );
 
         // The XR that adopted it was not rendered.
-        let report = check_with(&scan, &Packages::default(), &FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("unused".to_string())), &|_| false);
-        assert!(report.adopted_but_not_imported[0].reason.contains("is not among the XRs this check rendered"));
+        let report = check_with(
+            &scan,
+            &Packages::default(),
+            &FakeRenderer::new(|_: &Value, _: &BTreeMap<String, Value>| Err("unused".to_string())),
+            &|_| false,
+        );
+        assert!(report.adopted_but_not_imported[0]
+            .reason
+            .contains("is not among the XRs this check rendered"));
     }
 
     #[test]
@@ -945,18 +1531,28 @@ mod tests {
         result.plan = Some(check_fixed(&result, every_outcome()));
         let markdown = report::markdown(&result);
         assert!(!markdown.contains("Not yet checked"));
-        assert!(markdown.contains("### Plan check\n\nOf 44 live resources of kinds Hops models, the scan adopted 43"), "{markdown}");
+        assert!(
+            markdown.contains(
+                "### Plan check\n\nOf 44 live resources of kinds Hops models, the scan adopted 43"
+            ),
+            "{markdown}"
+        );
         assert!(markdown.contains("| Proven: its rendered import plans no change | 2 |"));
         // The findings are in plan.md, not repeated here.
         assert!(!markdown.contains("### Differences"));
         let json = report::json(&result);
         assert_eq!(json["summary"]["planChecked"], true);
         assert_eq!(json["plan"]["headline"]["exact"], 2);
-        assert_eq!(json["plan"]["adoptedButNotImported"][0]["xr"], "Foundation/acme");
+        assert_eq!(
+            json["plan"]["adoptedButNotImported"][0]["xr"],
+            "Foundation/acme"
+        );
 
         let dir = temp_dir();
         write_output(&dir.join("with"), &result).unwrap();
-        assert!(std::fs::read_to_string(dir.join("with/report/plan.md")).unwrap().contains("### Differences"));
+        assert!(std::fs::read_to_string(dir.join("with/report/plan.md"))
+            .unwrap()
+            .contains("### Differences"));
         result.plan = None;
         write_output(&dir.join("without"), &result).unwrap();
         assert!(!dir.join("without/report/plan.md").exists());
@@ -989,7 +1585,9 @@ mod tests {
         };
         let error = run(&args(None)).unwrap_err().to_string();
         assert!(error.contains("--plan needs the Hops packages"), "{error}");
-        let error = run(&args(Some(dir.join("missing")))).unwrap_err().to_string();
+        let error = run(&args(Some(dir.join("missing"))))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not exist"), "{error}");
         // Nothing was scanned or written on the way to either error.
         assert!(!dir.join("out").exists());
@@ -1043,8 +1641,10 @@ mod tests {
     #[test]
     #[ignore = "needs crossplane, Docker and the foundation package at commit 7499739"]
     fn crossplane_render_matches_up_composition_render() {
-        let xr: Value = serde_yaml::from_str(include_str!("fixtures/foundation-acme.xr.yaml")).unwrap();
-        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
+        let xr: Value =
+            serde_yaml::from_str(include_str!("fixtures/foundation-acme.xr.yaml")).unwrap();
+        let packages =
+            Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
         let package = packages.find(&xr).unwrap().expect("the foundation package");
         let renderer = CrossplaneRender::new().unwrap();
 
@@ -1052,9 +1652,20 @@ mod tests {
         let rendered = renderer.render(package, &xr, &[]).unwrap();
         println!("one crossplane render: {:.1?}", started.elapsed());
 
-        let expected = parse_output(include_str!("fixtures/foundation-acme-first-pass.up.yaml"), &xr).unwrap();
-        assert_eq!(rendered.resources.len(), 1, "first layer: the Organization XR");
-        assert_eq!(without_transition_times(rendered.xr), without_transition_times(expected.xr));
+        let expected = parse_output(
+            include_str!("fixtures/foundation-acme-first-pass.up.yaml"),
+            &xr,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.resources.len(),
+            1,
+            "first layer: the Organization XR"
+        );
+        assert_eq!(
+            without_transition_times(rendered.xr),
+            without_transition_times(expected.xr)
+        );
         assert_eq!(rendered.resources, expected.resources);
     }
 
@@ -1064,11 +1675,19 @@ mod tests {
     #[test]
     #[ignore = "needs the Hops packages"]
     fn which_packages_may_read_their_own_status() {
-        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
+        let packages =
+            Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
         for kind in ["Foundation", "Organization", "Account"] {
             let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": kind });
-            let package = packages.find(&xr).unwrap().unwrap_or_else(|| panic!("no package for {kind}"));
-            println!("{kind}: {} reads its own status: {}", package.root.display(), package.reads_own_status);
+            let package = packages
+                .find(&xr)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no package for {kind}"));
+            println!(
+                "{kind}: {} reads its own status: {}",
+                package.root.display(),
+                package.reads_own_status
+            );
             assert!(!package.reads_own_status, "{kind}");
         }
     }
@@ -1099,7 +1718,10 @@ mod tests {
         let replay = std::env::var("HOPS_SCAN_REPLAY").ok();
         let mut regions = list("HOPS_SCAN_REGIONS");
         if replay.is_none() && regions.is_empty() {
-            regions = synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect();
+            regions = synth::DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect();
         }
         let options = ScanOptions {
             name: &name,
@@ -1110,8 +1732,14 @@ mod tests {
         };
         let result = match &replay {
             Some(dir) => {
-                assert!(Path::new(dir).is_dir(), "HOPS_SCAN_REPLAY {dir} is not a directory");
-                scan(&crate::commands::scan::aws::ReplayAws::new(PathBuf::from(dir)), &options)
+                assert!(
+                    Path::new(dir).is_dir(),
+                    "HOPS_SCAN_REPLAY {dir} is not a directory"
+                );
+                scan(
+                    &crate::commands::scan::aws::ReplayAws::new(PathBuf::from(dir)),
+                    &options,
+                )
             }
             None => {
                 let demo = synth::acme();
@@ -1125,10 +1753,15 @@ mod tests {
         println!("{} generated XRs", result.manifests.len());
 
         let started = Instant::now();
-        let report = Checker::new(Some(&packages_dir()), &package_overrides()).unwrap().check(&result);
+        let report = Checker::new(Some(&packages_dir()), &package_overrides())
+            .unwrap()
+            .check(&result);
         let elapsed = started.elapsed();
         println!("{}", report.markdown());
-        println!("plan check: {elapsed:.1?} for {} render passes", report.totals.render_passes);
+        println!(
+            "plan check: {elapsed:.1?} for {} render passes",
+            report.totals.render_passes
+        );
         if let Ok(out) = std::env::var("HOPS_PLAN_OUT") {
             std::fs::create_dir_all(&out).unwrap();
             std::fs::write(Path::new(&out).join("plan.md"), report.markdown()).unwrap();
@@ -1138,6 +1771,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(report.xrs.len(), result.manifests.len(), "every generated XR is in the plan");
+        assert_eq!(
+            report.xrs.len(),
+            result.manifests.len(),
+            "every generated XR is in the plan"
+        );
     }
 }

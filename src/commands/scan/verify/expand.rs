@@ -131,17 +131,26 @@ impl Driver<'_> {
             Err(error) => return failed(error),
         };
         if depth > MAX_DEPTH {
-            return failed(format!("{} is nested more than {MAX_DEPTH} XRs deep", label(xr)));
+            return failed(format!(
+                "{} is nested more than {MAX_DEPTH} XRs deep",
+                label(xr)
+            ));
         }
 
         let mut input = xr.clone();
         let mut observed: Vec<Value> = Vec::new();
         // Composition resource name -> (child XR as rendered, its expansion).
         let mut children: BTreeMap<String, (Value, Expansion)> = BTreeMap::new();
-        let mut state = Expansion { xr: xr.clone(), ..Expansion::default() };
+        let mut state = Expansion {
+            xr: xr.clone(),
+            ..Expansion::default()
+        };
 
         for pass in 1..=self.max_passes {
-            let Rendered { xr: rendered_xr, resources } = match self.renderer.render(package, &input, &observed) {
+            let Rendered {
+                xr: rendered_xr,
+                resources,
+            } = match self.renderer.render(package, &input, &observed) {
                 Ok(rendered) => rendered,
                 Err(error) => {
                     state.problems.push(format!("pass {pass}: {error}"));
@@ -156,12 +165,16 @@ impl Driver<'_> {
             let mut next_observed = Vec::new();
             for resource in resources.iter().cloned() {
                 let name = resource_name(&resource).to_string();
-                if let Some((_, expansion)) = children.get(&name).filter(|(child, _)| *child == resource) {
+                if let Some((_, expansion)) =
+                    children.get(&name).filter(|(child, _)| *child == resource)
+                {
                     next_observed.push(with_status(&resource, expansion.xr["status"].clone()));
                     composed.push(Composed::Xr(resource, expansion.clone()));
                 } else if resource["spec"]["forProvider"].is_object() {
                     let status = match (self.at_provider)(&resource, &resources) {
-                        Some(at_provider) => json!({ "atProvider": at_provider, "conditions": ready_conditions() }),
+                        Some(at_provider) => {
+                            json!({ "atProvider": at_provider, "conditions": ready_conditions() })
+                        }
                         None => Value::Null,
                     };
                     next_observed.push(with_status(&resource, status));
@@ -180,7 +193,10 @@ impl Driver<'_> {
                         }
                         next_observed.push(resource.clone());
                     } else {
-                        next_observed.push(with_status(&resource, json!({ "conditions": ready_conditions() })));
+                        next_observed.push(with_status(
+                            &resource,
+                            json!({ "conditions": ready_conditions() }),
+                        ));
                     }
                     composed.push(Composed::Other(resource));
                 }
@@ -195,7 +211,12 @@ impl Driver<'_> {
                 next_input["status"] = without_times(rendered_xr["status"].clone());
             }
             let settled = next_observed == observed && next_input == input;
-            state = Expansion { xr: rendered_xr, passes: pass, problems, composed };
+            state = Expansion {
+                xr: rendered_xr,
+                passes: pass,
+                problems,
+                composed,
+            };
             if settled {
                 return state;
             }
@@ -251,7 +272,10 @@ impl Driver<'_> {
                     .collect()
             });
             for (child, expansion) in batch.iter().zip(expansions) {
-                children.insert(resource_name(child).to_string(), ((*child).clone(), expansion));
+                children.insert(
+                    resource_name(child).to_string(),
+                    ((*child).clone(), expansion),
+                );
             }
         }
     }
@@ -272,11 +296,16 @@ pub(super) mod tests {
 
     impl<F: Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync> FakeRenderer<F> {
         pub fn new(render: F) -> Self {
-            Self { render, calls: Mutex::new(Vec::new()) }
+            Self {
+                render,
+                calls: Mutex::new(Vec::new()),
+            }
         }
     }
 
-    impl<F: Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync> Renderer for FakeRenderer<F> {
+    impl<F: Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync> Renderer
+        for FakeRenderer<F>
+    {
         fn render(&self, _: &Package, xr: &Value, observed: &[Value]) -> Result<Rendered, String> {
             self.calls.lock().unwrap().push(label(xr));
             let by_name = observed
@@ -287,7 +316,13 @@ pub(super) mod tests {
         }
     }
 
-    pub fn composed(api_version: &str, kind: &str, name: &str, resource_name: &str, spec: Value) -> Value {
+    pub fn composed(
+        api_version: &str,
+        kind: &str,
+        name: &str,
+        resource_name: &str,
+        spec: Value,
+    ) -> Value {
         json!({
             "apiVersion": api_version,
             "kind": kind,
@@ -316,8 +351,15 @@ pub(super) mod tests {
 
     /// With the XR's own conditions as `crossplane render` writes them: ready
     /// when every composed resource is observed ready.
-    fn rendered(xr: &Value, status: Value, resources: Vec<Value>, observed: &BTreeMap<String, Value>) -> Rendered {
-        let ready = resources.iter().all(|resource| is_ready(observed, resource_name(resource)));
+    fn rendered(
+        xr: &Value,
+        status: Value,
+        resources: Vec<Value>,
+        observed: &BTreeMap<String, Value>,
+    ) -> Rendered {
+        let ready = resources
+            .iter()
+            .all(|resource| is_ready(observed, resource_name(resource)));
         let mut status = status;
         status["conditions"] = json!([{
             "type": "Ready",
@@ -355,10 +397,21 @@ pub(super) mod tests {
                                 "ready": is_ready(observed, &resource_name),
                             }));
                         }
-                        resources.push(composed(HOPS, "Child", name, &resource_name, json!({ "id": name, "parentId": root })));
+                        resources.push(composed(
+                            HOPS,
+                            "Child",
+                            name,
+                            &resource_name,
+                            json!({ "id": name, "parentId": root }),
+                        ));
                     }
                 }
-                Ok(rendered(xr, json!({ "accounts": accounts }), resources, observed))
+                Ok(rendered(
+                    xr,
+                    json!({ "accounts": accounts }),
+                    resources,
+                    observed,
+                ))
             }
             Some("Child") => {
                 let account = composed(
@@ -412,15 +465,29 @@ pub(super) mod tests {
     fn gated_layers_and_child_xrs_expand_to_a_fixed_point() {
         let (dir, packages) = model_packages();
         let renderer = FakeRenderer::new(model);
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
-        let parent = xr("Parent", "p", json!({ "organization": "o-1", "children": ["a", "b"] }));
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
+        let parent = xr(
+            "Parent",
+            "p",
+            json!({ "organization": "o-1", "children": ["a", "b"] }),
+        );
 
         let expansion = driver.expand(&parent);
 
         assert_eq!(expansion.problems, Vec::<String>::new());
-        assert_eq!(managed(&expansion), vec!["Organization/org", "Account/a", "Account/b"]);
+        assert_eq!(
+            managed(&expansion),
+            vec!["Organization/org", "Account/a", "Account/b"]
+        );
         // The id flowed from live, through the observed organization, into the children.
-        let Composed::Xr(child, child_expansion) = &expansion.composed[1] else { panic!("a child XR") };
+        let Composed::Xr(child, child_expansion) = &expansion.composed[1] else {
+            panic!("a child XR")
+        };
         assert_eq!(child["spec"]["parentId"], "r-1");
         assert_eq!(child_expansion.xr["status"]["accountId"], "a");
         // And the children's status flowed back up into the parent's.
@@ -434,7 +501,10 @@ pub(super) mod tests {
         assert_eq!(child_expansion.passes, 2);
         // A child is expanded once, not once per parent pass.
         let calls = renderer.calls.lock().unwrap();
-        assert_eq!(calls.iter().filter(|call| *call == "Child/a").count(), child_expansion.passes);
+        assert_eq!(
+            calls.iter().filter(|call| *call == "Child/a").count(),
+            child_expansion.passes
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -442,28 +512,55 @@ pub(super) mod tests {
     fn a_resource_that_imports_nothing_live_is_never_ready_and_gates_what_follows() {
         let (dir, packages) = model_packages();
         let renderer = FakeRenderer::new(model);
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
-        let parent = xr("Parent", "p", json!({ "organization": "o-gone", "children": ["a"] }));
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
+        let parent = xr(
+            "Parent",
+            "p",
+            json!({ "organization": "o-gone", "children": ["a"] }),
+        );
 
         let expansion = driver.expand(&parent);
 
         assert_eq!(expansion.problems, Vec::<String>::new());
-        assert_eq!(managed(&expansion), vec!["Organization/org"], "children wait for the organization");
+        assert_eq!(
+            managed(&expansion),
+            vec!["Organization/org"],
+            "children wait for the organization"
+        );
         assert_eq!(expansion.xr["status"]["conditions"][0]["status"], "False");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A package whose template reads the XR's own status, and a renderer
     /// that counts passes in that status up to `limit`.
-    fn status_reader(limit: u64) -> (std::path::PathBuf, Packages, FakeRenderer<impl Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync>) {
+    fn status_reader(
+        limit: u64,
+    ) -> (
+        std::path::PathBuf,
+        Packages,
+        FakeRenderer<impl Fn(&Value, &BTreeMap<String, Value>) -> Result<Rendered, String> + Sync>,
+    ) {
         let dir = temp_dir();
-        write_package(&dir, "parent", "Parent", "{{ $xr := getCompositeResource . }}{{ $xr.status.pass }}");
+        write_package(
+            &dir,
+            "parent",
+            "Parent",
+            "{{ $xr := getCompositeResource . }}{{ $xr.status.pass }}",
+        );
         let packages = Packages::discover(&dir).unwrap();
         let renderer = FakeRenderer::new(move |xr: &Value, _: &BTreeMap<String, Value>| {
             let pass = (xr["status"]["pass"].as_u64().unwrap_or(0) + 1).min(limit);
             let mut xr = xr.clone();
             xr["status"] = json!({ "pass": pass });
-            Ok(Rendered { xr, resources: Vec::new() })
+            Ok(Rendered {
+                xr,
+                resources: Vec::new(),
+            })
         });
         (dir, packages, renderer)
     }
@@ -471,7 +568,12 @@ pub(super) mod tests {
     #[test]
     fn a_package_that_reads_its_own_status_is_given_it_back() {
         let (dir, packages, renderer) = status_reader(3);
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
 
         let expansion = driver.expand(&xr("Parent", "p", json!({})));
 
@@ -485,9 +587,19 @@ pub(super) mod tests {
     #[test]
     fn a_package_that_does_not_read_its_status_is_not_rendered_again_for_it() {
         let (dir, _, renderer) = status_reader(3);
-        write_package(&dir, "parent", "Parent", "{{ $xr := getCompositeResource . }}{{ $xr.spec.name }}");
+        write_package(
+            &dir,
+            "parent",
+            "Parent",
+            "{{ $xr := getCompositeResource . }}{{ $xr.spec.name }}",
+        );
         let packages = Packages::discover(&dir).unwrap();
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
 
         let expansion = driver.expand(&xr("Parent", "p", json!({})));
 
@@ -498,13 +610,22 @@ pub(super) mod tests {
     #[test]
     fn a_composition_that_never_settles_is_reported_not_looped_on() {
         let (dir, packages, renderer) = status_reader(u64::MAX);
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: 5 };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: 5,
+        };
 
         let expansion = driver.expand(&xr("Parent", "p", json!({})));
 
         assert_eq!(expansion.passes, 5);
         assert_eq!(renderer.calls.lock().unwrap().len(), 5);
-        assert!(expansion.problems[0].contains("did not settle after 5 render passes"), "{:?}", expansion.problems);
+        assert!(
+            expansion.problems[0].contains("did not settle after 5 render passes"),
+            "{:?}",
+            expansion.problems
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -517,12 +638,23 @@ pub(super) mod tests {
             }
             model(xr, observed)
         });
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
 
-        let expansion = driver.expand(&xr("Parent", "p", json!({ "organization": "o-1", "children": ["a"] })));
+        let expansion = driver.expand(&xr(
+            "Parent",
+            "p",
+            json!({ "organization": "o-1", "children": ["a"] }),
+        ));
 
         assert_eq!(managed(&expansion), vec!["Organization/org"]);
-        let Composed::Xr(_, child) = &expansion.composed[1] else { panic!("a child XR") };
+        let Composed::Xr(_, child) = &expansion.composed[1] else {
+            panic!("a child XR")
+        };
         assert_eq!(child.problems, vec!["pass 1: template: boom"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -534,14 +666,23 @@ pub(super) mod tests {
             let stray = composed(HOPS, "Network", "n", "network", json!({}));
             Ok(rendered(xr, json!({}), vec![stray], observed))
         });
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
 
         let top = driver.expand(&xr("Network", "n", json!({})));
         assert_eq!(top.problems, vec!["no package defines Network/n"]);
         assert_eq!(top.passes, 0);
 
         let nested = driver.expand(&xr("Parent", "p", json!({})));
-        assert!(nested.problems[0].contains("no package defines Network/n"), "{:?}", nested.problems);
+        assert!(
+            nested.problems[0].contains("no package defines Network/n"),
+            "{:?}",
+            nested.problems
+        );
         assert!(matches!(nested.composed[0], Composed::Other(_)));
         // Not observed ready: nothing may wait on it as if it existed.
         assert_eq!(nested.xr["status"]["conditions"][0]["status"], "False");
@@ -552,10 +693,21 @@ pub(super) mod tests {
     fn other_resources_are_observed_ready() {
         let (dir, packages) = model_packages();
         let renderer = FakeRenderer::new(|xr: &Value, observed: &BTreeMap<String, Value>| {
-            let usage = composed("protection.crossplane.io/v1beta1", "Usage", "u", "usage", json!({}));
+            let usage = composed(
+                "protection.crossplane.io/v1beta1",
+                "Usage",
+                "u",
+                "usage",
+                json!({}),
+            );
             Ok(rendered(xr, json!({}), vec![usage], observed))
         });
-        let driver = Driver { packages: &packages, renderer: &renderer, at_provider: &live, max_passes: MAX_PASSES };
+        let driver = Driver {
+            packages: &packages,
+            renderer: &renderer,
+            at_provider: &live,
+            max_passes: MAX_PASSES,
+        };
 
         let expansion = driver.expand(&xr("Parent", "p", json!({})));
         assert_eq!(expansion.problems, Vec::<String>::new());

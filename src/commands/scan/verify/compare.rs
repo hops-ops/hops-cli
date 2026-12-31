@@ -283,7 +283,10 @@ pub const OPENID_URL_ASSUMED: &str = "**An IAM OIDC provider's `url`** is the sa
 /// registry's test holds every kind to it.
 #[cfg(test)]
 pub fn is_unknown_rule(entry: &str) -> bool {
-    entry.contains(':') && ![POLICY, WRITE_ONLY, OPENID_URL, JSON, UNSTATED].iter().any(|prefix| entry.starts_with(prefix))
+    entry.contains(':')
+        && ![POLICY, WRITE_ONLY, OPENID_URL, JSON, UNSTATED]
+            .iter()
+            .any(|prefix| entry.starts_with(prefix))
 }
 
 /// `verify.JSONStringsEqual`: both texts are JSON, and the values they hold
@@ -293,14 +296,21 @@ fn same_json(rendered: &str, live: &str) -> bool {
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+            }
             (Value::Object(a), Value::Object(b)) => {
-                a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
             }
             (a, b) => a == b,
         }
     }
-    match (serde_json::from_str::<Value>(rendered), serde_json::from_str::<Value>(live)) {
+    match (
+        serde_json::from_str::<Value>(rendered),
+        serde_json::from_str::<Value>(live),
+    ) {
         (Ok(rendered), Ok(live)) => same(&rendered, &live),
         _ => false,
     }
@@ -384,7 +394,11 @@ pub fn differences(for_provider: &Value, live: &Live, sets: &[&str]) -> Vec<Diff
 pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]) -> Compared {
     // Asked once, of what the managed resource states for good.
     let rules = Rules::of(sets, root == "spec.forProvider");
-    let mut walk = Walk { rules: &rules, unread: live.unread, found: Compared::default() };
+    let mut walk = Walk {
+        rules: &rules,
+        unread: live.unread,
+        found: Compared::default(),
+    };
     walk.value(root, "", parameters, Some(&live.at_provider));
     // By path, so the report does not depend on map iteration order.
     walk.found.differences.sort_by(|a, b| a.path.cmp(&b.path));
@@ -395,14 +409,35 @@ pub fn differences_at(root: &str, parameters: &Value, live: &Live, sets: &[&str]
 /// [`differences_at`] for a resource its provider observed: `observed` holds
 /// `status.atProvider`, `scanned` what the scan read of the same live
 /// resource, if it has it. See "A field left out, in a real cluster".
-pub fn differences_observed(root: &str, parameters: &Value, observed: &Live, scanned: Option<&Live>, sets: &[&str]) -> Compared {
+pub fn differences_observed(
+    root: &str,
+    parameters: &Value,
+    observed: &Live,
+    scanned: Option<&Live>,
+    sets: &[&str],
+) -> Compared {
     let mut found = differences_at(root, parameters, observed, sets);
-    let scan = scanned.map(|scanned| differences_at(root, parameters, scanned, sets).silences).unwrap_or_default();
+    let scan = scanned
+        .map(|scanned| differences_at(root, parameters, scanned, sets).silences)
+        .unwrap_or_default();
     for silence in std::mem::take(&mut found.silences) {
-        let scan = scan.iter().find(|scan| scan.path == silence.path && scan.read);
+        let scan = scan
+            .iter()
+            .find(|scan| scan.path == silence.path && scan.read);
         if let Some(scan) = scan {
-            if !(scan.none && silence.none) && !same_reading(&silence.path, scan.live.as_ref(), silence.live.as_ref(), sets) {
-                found.disputed.push(Disputed { path: silence.path.clone(), scan: scan.live.clone(), provider: silence.live.clone() });
+            if !(scan.none && silence.none)
+                && !same_reading(
+                    &silence.path,
+                    scan.live.as_ref(),
+                    silence.live.as_ref(),
+                    sets,
+                )
+            {
+                found.disputed.push(Disputed {
+                    path: silence.path.clone(),
+                    scan: scan.live.clone(),
+                    provider: silence.live.clone(),
+                });
             }
         }
         let nothing_there = scan.is_some_and(|scan| scan.none);
@@ -411,7 +446,9 @@ pub fn differences_observed(root: &str, parameters: &Value, observed: &Live, sca
         if silence.live.is_some() || nothing_there || no_tags {
             continue;
         }
-        found.differences.retain(|difference| difference.path != silence.path);
+        found
+            .differences
+            .retain(|difference| difference.path != silence.path);
         found.differences.push(Difference {
             path: silence.path,
             rendered: Value::Null,
@@ -428,7 +465,12 @@ pub fn differences_observed(root: &str, parameters: &Value, observed: &Live, sca
 /// True when two readings of the live value at `path`, the scan's and the
 /// provider's, are the same by the rules of the kind's `sets`. A block is
 /// compared over the fields the scan has.
-pub fn same_reading(path: &str, scan: Option<&Value>, provider: Option<&Value>, sets: &[&str]) -> bool {
+pub fn same_reading(
+    path: &str,
+    scan: Option<&Value>,
+    provider: Option<&Value>,
+    sets: &[&str],
+) -> bool {
     let (Some(scan), Some(provider)) = (scan, provider) else {
         return is_nothing(scan) && is_nothing(provider);
     };
@@ -444,16 +486,25 @@ pub fn same_reading(path: &str, scan: Option<&Value>, provider: Option<&Value>, 
         (Value::Object(_), Value::Array(items)) if items.len() == 1 => (scan, &items[0]),
         both => both,
     };
-    let mut walk = Walk { rules: &rules, unread: &[], found: Compared::default() };
+    let mut walk = Walk {
+        rules: &rules,
+        unread: &[],
+        found: Compared::default(),
+    };
     walk.value("", &schema, scan, Some(provider));
     // Terraform cannot tell a zero from nothing inside a block either.
-    walk.found.differences.iter().all(|difference| is_nothing(Some(&difference.rendered)) && is_nothing(difference.live.as_ref()))
+    walk.found.differences.iter().all(|difference| {
+        is_nothing(Some(&difference.rendered)) && is_nothing(difference.live.as_ref())
+    })
 }
 
 /// The dotted path below `forProvider`, without list indexes and map keys in
 /// brackets: `spec.forProvider.rule[1].port` is `rule.port`.
 fn schema_of(path: &str) -> String {
-    let below = path.strip_prefix("spec.forProvider.").or_else(|| path.strip_prefix("spec.initProvider.")).unwrap_or(path);
+    let below = path
+        .strip_prefix("spec.forProvider.")
+        .or_else(|| path.strip_prefix("spec.initProvider."))
+        .unwrap_or(path);
     let mut schema = String::new();
     let mut inside = false;
     for ch in below.chars() {
@@ -480,9 +531,17 @@ struct Rules<'a> {
 
 impl<'a> Rules<'a> {
     fn of(sets: &[&'a str], silence: bool) -> Self {
-        let rule = |prefix: &str| sets.iter().filter_map(|entry| entry.strip_prefix(prefix)).collect::<Vec<&'a str>>();
+        let rule = |prefix: &str| {
+            sets.iter()
+                .filter_map(|entry| entry.strip_prefix(prefix))
+                .collect::<Vec<&'a str>>()
+        };
         Self {
-            sets: sets.iter().copied().filter(|entry| !entry.contains(':')).collect(),
+            sets: sets
+                .iter()
+                .copied()
+                .filter(|entry| !entry.contains(':'))
+                .collect(),
             policies: rule(POLICY),
             write_only: rule(WRITE_ONLY),
             openid_urls: rule(OPENID_URL),
@@ -504,7 +563,9 @@ struct Unstated<'a> {
 
 impl<'a> Unstated<'a> {
     fn parse(entry: &'a str) -> Self {
-        let (path, keeps) = entry.split_once('=').map_or((entry, None), |(path, keeps)| (path, Some(keeps)));
+        let (path, keeps) = entry
+            .split_once('=')
+            .map_or((entry, None), |(path, keeps)| (path, Some(keeps)));
         let (block, key) = path.rsplit_once('.').unwrap_or(("", path));
         Self { block, key, keeps }
     }
@@ -522,13 +583,23 @@ impl<'a> Unstated<'a> {
     /// nothing beside it: `None` of `locale=None|`, which the scan may leave
     /// out and the provider states.
     fn none(&self, live: Option<&Value>) -> bool {
-        let planned = self.keeps.filter(|values| values.split('|').any(str::is_empty)).and_then(|values| values.split('|').next());
-        is_nothing(live) || live.zip(planned).is_some_and(|(live, planned)| is_value(live, planned))
+        let planned = self
+            .keeps
+            .filter(|values| values.split('|').any(str::is_empty))
+            .and_then(|values| values.split('|').next());
+        is_nothing(live)
+            || live
+                .zip(planned)
+                .is_some_and(|(live, planned)| is_value(live, planned))
     }
 
     /// What the provider takes the silence to be, for the report.
     fn note(&self) -> String {
-        match self.keeps.and_then(|values| values.split('|').next()).filter(|value| !value.is_empty()) {
+        match self
+            .keeps
+            .and_then(|values| values.split('|').next())
+            .filter(|value| !value.is_empty())
+        {
             Some(value) => format!("not set: the provider would plan `{value}`"),
             None => "not set: the provider would plan no value".to_string(),
         }
@@ -548,7 +619,9 @@ fn is_block_of(live: &Value, wanted: &str) -> bool {
         other => other,
     };
     match serde_json::from_str(wanted) {
-        Ok(Value::Object(fields)) => fields.iter().all(|(key, value)| scalar_text(&block[key]) == scalar_text(value)),
+        Ok(Value::Object(fields)) => fields
+            .iter()
+            .all(|(key, value)| scalar_text(&block[key]) == scalar_text(value)),
         _ => false,
     }
 }
@@ -572,7 +645,9 @@ fn is_empty(value: &Value) -> bool {
 /// No value, an empty one, `false` or zero: the same to the provider for a
 /// field with no default.
 fn is_nothing(live: Option<&Value>) -> bool {
-    live.is_none_or(|live| is_empty(live) || *live == Value::Bool(false) || live.as_f64() == Some(0.0))
+    live.is_none_or(|live| {
+        is_empty(live) || *live == Value::Bool(false) || live.as_f64() == Some(0.0)
+    })
 }
 
 fn is_reference(key: &str) -> bool {
@@ -596,7 +671,10 @@ fn scalar_text(value: &Value) -> Option<String> {
 }
 
 fn child_path(path: &str, key: &str) -> String {
-    if key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+    if key
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
         format!("{path}.{key}")
     } else {
         format!("{path}[{key}]")
@@ -625,7 +703,11 @@ impl Walk<'_> {
     /// `schema` is the path below `forProvider` without list indexes. A field
     /// is unread when it is named so, or a block it is in is.
     fn missing(&self, schema: &str) -> Why {
-        let within = |field: &str| schema.strip_prefix(field).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let within = |field: &str| {
+            schema
+                .strip_prefix(field)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
         if self.unread.iter().any(|field| within(field)) {
             Why::NotRead
         } else {
@@ -636,7 +718,8 @@ impl Walk<'_> {
     /// A field's value.
     fn value(&mut self, path: &str, schema: &str, rendered: &Value, live: Option<&Value>) {
         let is_tags = schema.rsplit('.').next() == Some("tags");
-        if let (true, Value::Object(map)) = (is_tags || self.rules.sets.contains(&schema), rendered) {
+        if let (true, Value::Object(map)) = (is_tags || self.rules.sets.contains(&schema), rendered)
+        {
             return self.map(path, schema, map, live, is_tags);
         }
         if let (true, Value::String(document), Some(Value::String(observed))) =
@@ -680,7 +763,11 @@ impl Walk<'_> {
                         self.note(&path, value, None, Why::Reference);
                     } else if self.rules.write_only.contains(&schema.as_str()) {
                         if !is_empty(value) {
-                            self.found.write_only.push(WriteOnly { path, rendered: value.clone(), held: live.cloned() });
+                            self.found.write_only.push(WriteOnly {
+                                path,
+                                rendered: value.clone(),
+                                held: live.cloned(),
+                            });
                         }
                     } else if key != "tagsAll" {
                         self.value(&path, &schema, value, live);
@@ -732,16 +819,20 @@ impl Walk<'_> {
             // A live `null` is no value: the scan may not have read it.
             let observed = live.get(rule.key).filter(|live| !live.is_null());
             // A `null` is a field left out; against a live value it differs already.
-            let stated = fields.get(rule.key).is_some_and(|value| !value.is_null() || observed.is_some());
+            let stated = fields
+                .get(rule.key)
+                .is_some_and(|value| !value.is_null() || observed.is_some());
             // `subnetIdRefs` for `subnetIds`: unresolved, so reported already.
-            let referred = |key: &String| is_reference(key) && key.starts_with(rule.key.trim_end_matches('s'));
+            let referred =
+                |key: &String| is_reference(key) && key.starts_with(rule.key.trim_end_matches('s'));
             if stated || fields.keys().any(referred) {
                 continue;
             }
             self.silence(Silence {
                 path: child_path(path, rule.key),
                 live: observed.cloned(),
-                read: observed.is_some() || self.missing(&child_schema(schema, rule.key)) != Why::NotRead,
+                read: observed.is_some()
+                    || self.missing(&child_schema(schema, rule.key)) != Why::NotRead,
                 none: rule.none(observed),
                 keeps: rule.keeps(observed),
                 note: rule.note(),
@@ -755,7 +846,11 @@ impl Walk<'_> {
                 path: silence.path.clone(),
                 rendered: Value::Null,
                 live: silence.live.clone(),
-                why: if silence.read { Why::Unstated } else { Why::NotRead },
+                why: if silence.read {
+                    Why::Unstated
+                } else {
+                    Why::NotRead
+                },
                 note: Some(silence.note.clone()),
             });
         }
@@ -766,12 +861,18 @@ impl Walk<'_> {
     /// own alone. A `null` against live tags differs already.
     fn tags_left_out(&mut self, path: &str, fields: &Map<String, Value>, live: &Value) {
         let observed = live.get("tags").filter(|tags| !tags.is_null());
-        if fields.get("tags").is_some_and(|tags| !tags.is_null() || observed.is_some()) {
+        if fields
+            .get("tags")
+            .is_some_and(|tags| !tags.is_null() || observed.is_some())
+        {
             return;
         }
         let removed: Option<Map<String, Value>> = observed.and_then(Value::as_object).map(|tags| {
             let theirs = |key: &str| key.starts_with("aws:") || PROVIDER_TAGS.contains(&key);
-            tags.iter().filter(|(key, _)| !theirs(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+            tags.iter()
+                .filter(|(key, _)| !theirs(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
         });
         let none = removed.as_ref().is_none_or(Map::is_empty);
         self.silence(Silence {
@@ -811,18 +912,34 @@ impl Walk<'_> {
     /// A map the provider replaces whole. `aws_owned`: these are AWS tags,
     /// where live `aws:` entries are nobody's to set or remove and the
     /// provider's own are not a composition's.
-    fn map(&mut self, path: &str, schema: &str, tags: &Map<String, Value>, live: Option<&Value>, aws_owned: bool) {
+    fn map(
+        &mut self,
+        path: &str,
+        schema: &str,
+        tags: &Map<String, Value>,
+        live: Option<&Value>,
+        aws_owned: bool,
+    ) {
         let empty = Map::new();
         let live_tags = match live {
             None | Some(Value::Null) => &empty,
             Some(Value::Object(live_tags)) => live_tags,
-            Some(other) => return self.note(path, &Value::Object(tags.clone()), Some(other), Why::Differs),
+            Some(other) => {
+                return self.note(
+                    path,
+                    &Value::Object(tags.clone()),
+                    Some(other),
+                    Why::Differs,
+                )
+            }
         };
         let skipped = |key: &str| aws_owned && PROVIDER_TAGS.contains(&key);
         for (key, value) in tags.iter().filter(|(key, _)| !skipped(key)) {
             let path = child_path(path, key);
             match live_tags.get(key) {
-                Some(live_value) if scalar_text(value) == scalar_text(live_value) && scalar_text(value).is_some() => {}
+                Some(live_value)
+                    if scalar_text(value) == scalar_text(live_value)
+                        && scalar_text(value).is_some() => {}
                 Some(live_value) => self.note(&path, value, Some(live_value), Why::Differs),
                 None if live.is_none() => {
                     let why = self.missing(schema);
@@ -833,7 +950,12 @@ impl Walk<'_> {
         }
         for (key, live_value) in live_tags {
             if !tags.contains_key(key) && !(aws_owned && key.starts_with("aws:")) && !skipped(key) {
-                self.note(&child_path(path, key), &Value::Null, Some(live_value), Why::Differs);
+                self.note(
+                    &child_path(path, key),
+                    &Value::Null,
+                    Some(live_value),
+                    Why::Differs,
+                );
             }
         }
     }
@@ -847,7 +969,11 @@ impl Walk<'_> {
         let mut unmatched: Vec<&Value> = live_items.iter().collect();
         items.iter().all(|item| {
             let found = unmatched.iter().position(|live_item| {
-                let mut probe = Walk { rules: self.rules, unread: self.unread, found: Compared::default() };
+                let mut probe = Walk {
+                    rules: self.rules,
+                    unread: self.unread,
+                    found: Compared::default(),
+                };
                 probe.item("", schema, item, Some(live_item));
                 probe.found.differences.is_empty()
             });
@@ -863,17 +989,25 @@ mod tests {
     use serde_json::json;
 
     fn live(at_provider: Value) -> Live {
-        Live { resource: Resource::new("test:thing", "t-1"), at_provider, unread: &[] }
+        Live {
+            resource: Resource::new("test:thing", "t-1"),
+            at_provider,
+            unread: &[],
+        }
     }
 
     fn paths(found: &[Difference]) -> Vec<(&str, Why)> {
-        found.iter().map(|difference| (difference.path.as_str(), difference.why)).collect()
+        found
+            .iter()
+            .map(|difference| (difference.path.as_str(), difference.why))
+            .collect()
     }
 
     #[test]
     fn only_fields_the_composition_sets_are_compared() {
         let rendered = json!({ "name": "Prod", "parentId": "r-1" });
-        let observed = live(json!({ "name": "Prod", "parentId": "r-1", "arn": "arn:aws:...", "id": "ou-1" }));
+        let observed =
+            live(json!({ "name": "Prod", "parentId": "r-1", "arn": "arn:aws:...", "id": "ou-1" }));
         assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
     }
 
@@ -896,9 +1030,14 @@ mod tests {
     #[test]
     fn nested_objects_and_ordered_lists_are_compared_in_place() {
         let rendered = json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/8" }, { "port": 80 }] });
-        let observed = live(json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/16", "id": "x" }, { "port": 80 }] }));
+        let observed = live(
+            json!({ "rule": [{ "port": 443, "cidr": "10.0.0.0/16", "id": "x" }, { "port": 80 }] }),
+        );
         let found = differences(&rendered, &observed, &[]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].cidr", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.rule[0].cidr", Why::Differs)]
+        );
     }
 
     #[test]
@@ -906,7 +1045,13 @@ mod tests {
         let rendered = json!({ "principals": ["b", "a"], "zones": ["b", "a"] });
         let observed = live(json!({ "principals": ["a", "b"], "zones": ["a", "b"] }));
         let found = differences(&rendered, &observed, &["principals"]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.zones[0]", Why::Differs), ("spec.forProvider.zones[1]", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![
+                ("spec.forProvider.zones[0]", Why::Differs),
+                ("spec.forProvider.zones[1]", Why::Differs)
+            ]
+        );
     }
 
     #[test]
@@ -918,24 +1063,40 @@ mod tests {
         assert_eq!(more[0].live, Some(json!(["SCP"])));
         // A multiset: a duplicate is not the same as one.
         let twice = live(json!({ "types": ["SCP", "SCP"] }));
-        assert_eq!(differences(&json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(), 1);
-        assert_eq!(differences(&json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]), Vec::new());
+        assert_eq!(
+            differences(&json!({ "types": ["SCP", "TAG"] }), &twice, &["types"]).len(),
+            1
+        );
+        assert_eq!(
+            differences(&json!({ "types": ["SCP", "SCP"] }), &twice, &["types"]),
+            Vec::new()
+        );
     }
 
     #[test]
     fn a_set_of_objects_matches_each_rendered_item_to_its_own_live_item() {
         let rendered = json!({ "route": [{ "cidr": "0.0.0.0/0", "gateway": "igw-1" }, { "cidr": "10.0.0.0/8" }] });
-        let same = live(json!({ "route": [{ "cidr": "10.0.0.0/8", "gateway": "local" }, { "cidr": "0.0.0.0/0", "gateway": "igw-1" }] }));
+        let same = live(
+            json!({ "route": [{ "cidr": "10.0.0.0/8", "gateway": "local" }, { "cidr": "0.0.0.0/0", "gateway": "igw-1" }] }),
+        );
         assert_eq!(differences(&rendered, &same, &["route"]), Vec::new());
-        let other = live(json!({ "route": [{ "cidr": "10.0.0.0/8" }, { "cidr": "0.0.0.0/0", "gateway": "igw-2" }] }));
-        assert_eq!(paths(&differences(&rendered, &other, &["route"])), vec![("spec.forProvider.route", Why::Differs)]);
+        let other = live(
+            json!({ "route": [{ "cidr": "10.0.0.0/8" }, { "cidr": "0.0.0.0/0", "gateway": "igw-2" }] }),
+        );
+        assert_eq!(
+            paths(&differences(&rendered, &other, &["route"])),
+            vec![("spec.forProvider.route", Why::Differs)]
+        );
     }
 
     #[test]
     fn a_shorter_or_longer_list_is_one_difference() {
         let observed = live(json!({ "zones": ["a", "b"] }));
         let found = differences(&json!({ "zones": ["a"] }), &observed, &[]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.zones", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.zones", Why::Differs)]
+        );
     }
 
     #[test]
@@ -954,19 +1115,22 @@ mod tests {
                     path: "spec.forProvider.tags.cost-center".to_string(),
                     rendered: Value::Null,
                     live: Some(json!("42")),
-                    why: Why::Differs, note: None,
+                    why: Why::Differs,
+                    note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags.team".to_string(),
                     rendered: json!("platform"),
                     live: Some(json!("data")),
-                    why: Why::Differs, note: None,
+                    why: Why::Differs,
+                    note: None,
                 },
                 Difference {
                     path: "spec.forProvider.tags[hops.ops.com.ai/managed]".to_string(),
                     rendered: json!("true"),
                     live: None,
-                    why: Why::NoLiveValue, note: None,
+                    why: Why::NoLiveValue,
+                    note: None,
                 },
             ]
         );
@@ -986,15 +1150,24 @@ mod tests {
             paths(&found),
             vec![
                 ("spec.forProvider.resourceTags.team", Why::Differs),
-                ("spec.forProvider.resourceTags[aws:created-by]", Why::Differs),
+                (
+                    "spec.forProvider.resourceTags[aws:created-by]",
+                    Why::Differs
+                ),
             ]
         );
         // Declared by its path, so not a map of the same name elsewhere.
         let nested = json!({ "rule": [{ "resourceTags": {} }] });
         let observed = live(json!({ "rule": [{ "resourceTags": { "team": "data" } }] }));
-        assert_eq!(differences(&nested, &observed, &["resourceTags"]), Vec::new());
+        assert_eq!(
+            differences(&nested, &observed, &["resourceTags"]),
+            Vec::new()
+        );
         let found = differences(&nested, &observed, &["rule.resourceTags"]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.rule[0].resourceTags.team", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.rule[0].resourceTags.team", Why::Differs)]
+        );
     }
 
     #[test]
@@ -1010,10 +1183,19 @@ mod tests {
             "launchTemplate": { "tags": { "team": "platform", "aws:eks:cluster-name": "core" } },
         }));
         let found = differences(&rendered, &observed, &[]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications[0].tags.team", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![(
+                "spec.forProvider.tagSpecifications[0].tags.team",
+                Why::Differs
+            )]
+        );
         // Inside a set too: the item with other tags is not the same item.
         let found = differences(&rendered, &observed, &["tagSpecifications"]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.tagSpecifications", Why::Differs)]);
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.tagSpecifications", Why::Differs)]
+        );
     }
 
     #[test]
@@ -1024,7 +1206,10 @@ mod tests {
             "tags": [{ "key": "team", "value": "data", "propagateAtLaunch": true }],
             "rule": [{ "port": 80, "id": "r-1" }],
         }));
-        assert_eq!(differences(&rendered, &observed, &["rule", "tags"]), Vec::new());
+        assert_eq!(
+            differences(&rendered, &observed, &["rule", "tags"]),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -1042,34 +1227,86 @@ mod tests {
         // Only as AWS tags: in a declared map they are entries like any other.
         let rendered = json!({ "labels": {} });
         let observed = live(json!({ "labels": { "crossplane-name": "core" } }));
-        assert_eq!(paths(&differences(&rendered, &observed, &["labels"])), vec![("spec.forProvider.labels.crossplane-name", Why::Differs)]);
+        assert_eq!(
+            paths(&differences(&rendered, &observed, &["labels"])),
+            vec![("spec.forProvider.labels.crossplane-name", Why::Differs)]
+        );
     }
 
     #[test]
     fn a_declared_policy_document_is_compared_by_meaning() {
         let document = |action: Value| json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": action, "Resource": "*" }] });
         let pretty = serde_json::to_string_pretty(&document(json!("s3:GetObject"))).unwrap();
-        let observed = live(json!({ "policy": document(json!(["s3:GetObject"])).to_string(), "inline": [{ "policy": document(json!("s3:GetObject")).to_string() }] }));
+        let observed = live(
+            json!({ "policy": document(json!(["s3:GetObject"])).to_string(), "inline": [{ "policy": document(json!("s3:GetObject")).to_string() }] }),
+        );
         let rendered = json!({ "policy": pretty, "inline": [{ "policy": pretty }] });
         // Undeclared, it is text, and the text differs.
         assert_eq!(differences(&rendered, &observed, &[]).len(), 2);
-        assert_eq!(differences(&rendered, &observed, &["policy:policy", "policy:inline.policy"]), Vec::new());
+        assert_eq!(
+            differences(
+                &rendered,
+                &observed,
+                &["policy:policy", "policy:inline.policy"]
+            ),
+            Vec::new()
+        );
         // In an item of a set too.
-        assert_eq!(differences(&rendered, &observed, &["inline", "policy:policy", "policy:inline.policy"]), Vec::new());
+        assert_eq!(
+            differences(
+                &rendered,
+                &observed,
+                &["inline", "policy:policy", "policy:inline.policy"]
+            ),
+            Vec::new()
+        );
 
         let other = json!({ "policy": document(json!("s3:PutObject")).to_string() });
         let found = differences(&other, &observed, &["policy:policy"]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.policy", Why::Differs)]);
-        assert_eq!(found[0].rendered, json!({ "Statement": [{ "Effect": "Allow", "Action": "s3:PutObject", "Resource": "*" }] }));
-        assert_eq!(found[0].live, Some(json!({ "Statement": [{ "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "*" }] })));
-        assert!(found[0].note.as_deref().unwrap().starts_with("policy documents that do not mean the same"));
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.policy", Why::Differs)]
+        );
+        assert_eq!(
+            found[0].rendered,
+            json!({ "Statement": [{ "Effect": "Allow", "Action": "s3:PutObject", "Resource": "*" }] })
+        );
+        assert_eq!(
+            found[0].live,
+            Some(
+                json!({ "Statement": [{ "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "*" }] })
+            )
+        );
+        assert!(found[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .starts_with("policy documents that do not mean the same"));
         // Text that is no document differs as text.
-        let found = differences(&json!({ "policy": "nonsense" }), &observed, &["policy:policy"]);
+        let found = differences(
+            &json!({ "policy": "nonsense" }),
+            &observed,
+            &["policy:policy"],
+        );
         assert_eq!(found[0].note.as_deref(), Some("not a JSON policy document"));
-        assert_eq!(differences(&json!({ "policy": "nonsense" }), &live(json!({ "policy": "nonsense" })), &["policy:policy"]), Vec::new());
+        assert_eq!(
+            differences(
+                &json!({ "policy": "nonsense" }),
+                &live(json!({ "policy": "nonsense" })),
+                &["policy:policy"]
+            ),
+            Vec::new()
+        );
         // No live document is still "no live value".
-        let found = differences(&json!({ "policy": pretty }), &live(json!({})), &["policy:policy"]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.policy", Why::NoLiveValue)]);
+        let found = differences(
+            &json!({ "policy": pretty }),
+            &live(json!({})),
+            &["policy:policy"],
+        );
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.policy", Why::NoLiveValue)]
+        );
     }
 
     #[test]
@@ -1077,33 +1314,81 @@ mod tests {
         let held = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:*"],"Resource":"*","Count":1}]}"#;
         let observed = live(json!({ "content": held }));
         let rule = ["json:content"];
-        let found = |content: &str| paths(&differences(&json!({ "content": content }), &observed, &rule)).len();
+        let found = |content: &str| {
+            paths(&differences(
+                &json!({ "content": content }),
+                &observed,
+                &rule,
+            ))
+            .len()
+        };
         // Whitespace and the order of keys are nothing, nor is 1 against 1.0.
         let rewritten = "{\n\t\"Statement\": [ { \"Count\": 1.0, \"Resource\": \"*\", \"Action\": [\"s3:*\"], \"Effect\": \"Deny\" } ],\n\t\"Version\": \"2012-10-17\"\n}\n";
         assert_eq!(found(rewritten), 0);
         // Undeclared, it is text, and the text differs.
-        assert_eq!(differences(&json!({ "content": rewritten }), &observed, &[]).len(), 1);
+        assert_eq!(
+            differences(&json!({ "content": rewritten }), &observed, &[]).len(),
+            1
+        );
         // What an IAM policy comparison would let pass is a difference here:
         // a single value for a list of one, and another letter case.
         assert_eq!(found(&held.replace(r#"["s3:*"]"#, r#""s3:*""#)), 1);
         assert_eq!(found(&held.replace("Deny", "deny")), 1);
-        assert_eq!(differences(&json!({ "content": held.replace(r#"["s3:*"]"#, r#""s3:*""#) }), &observed, &["policy:content"]), Vec::new());
+        assert_eq!(
+            differences(
+                &json!({ "content": held.replace(r#"["s3:*"]"#, r#""s3:*""#) }),
+                &observed,
+                &["policy:content"]
+            ),
+            Vec::new()
+        );
         // Another meaning, and a list in another order.
         assert_eq!(found(&held.replace("s3:*", "ec2:*")), 1);
         let two = live(json!({ "content": r#"{"a":[1,2]}"# }));
-        assert_eq!(differences(&json!({ "content": r#"{"a":[2,1]}"# }), &two, &rule).len(), 1);
+        assert_eq!(
+            differences(&json!({ "content": r#"{"a":[2,1]}"# }), &two, &rule).len(),
+            1
+        );
         // Text that is not JSON is the same only as text.
-        assert_eq!(differences(&json!({ "content": "nonsense" }), &live(json!({ "content": "nonsense" })), &rule), Vec::new());
-        assert_eq!(differences(&json!({ "content": "nonsense" }), &live(json!({ "content": "nonsense " })), &rule).len(), 1);
+        assert_eq!(
+            differences(
+                &json!({ "content": "nonsense" }),
+                &live(json!({ "content": "nonsense" })),
+                &rule
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            differences(
+                &json!({ "content": "nonsense" }),
+                &live(json!({ "content": "nonsense " })),
+                &rule
+            )
+            .len(),
+            1
+        );
         // No live document is still "no live value".
-        assert_eq!(paths(&differences(&json!({ "content": held }), &live(json!({})), &rule)), vec![("spec.forProvider.content", Why::NoLiveValue)]);
+        assert_eq!(
+            paths(&differences(
+                &json!({ "content": held }),
+                &live(json!({})),
+                &rule
+            )),
+            vec![("spec.forProvider.content", Why::NoLiveValue)]
+        );
     }
 
     #[test]
     fn a_parameter_aws_never_returns_is_listed_not_compared() {
         let rendered = json!({ "deletionWindowInDays": 7, "bootstrap": false, "pool": "ipam-pool-1", "unset": "", "block": [{ "secret": "x" }] });
         let observed = live(json!({ "pool": "ipam-pool-2", "block": [{}] }));
-        let sets = ["write-only:deletionWindowInDays", "write-only:bootstrap", "write-only:pool", "write-only:unset", "write-only:block.secret"];
+        let sets = [
+            "write-only:deletionWindowInDays",
+            "write-only:bootstrap",
+            "write-only:pool",
+            "write-only:unset",
+            "write-only:block.secret",
+        ];
         let compared = differences_at("spec.forProvider", &rendered, &observed, &sets);
         assert_eq!(compared.differences, Vec::new());
         let listed: Vec<(&str, Value, Option<Value>)> = compared
@@ -1118,11 +1403,19 @@ mod tests {
                 ("spec.forProvider.bootstrap", json!(false), None),
                 ("spec.forProvider.deletionWindowInDays", json!(7), None),
                 // What the scan read elsewhere is shown beside it, and decides nothing.
-                ("spec.forProvider.pool", json!("ipam-pool-1"), Some(json!("ipam-pool-2"))),
+                (
+                    "spec.forProvider.pool",
+                    json!("ipam-pool-1"),
+                    Some(json!("ipam-pool-2"))
+                ),
             ]
         );
         assert!(is_unknown_rule("polcy:policy"));
-        assert!(!is_unknown_rule("policy:policy") && !is_unknown_rule("write-only:x") && !is_unknown_rule("rule.filters"));
+        assert!(
+            !is_unknown_rule("policy:policy")
+                && !is_unknown_rule("write-only:x")
+                && !is_unknown_rule("rule.filters")
+        );
         assert!(!is_unknown_rule("openid-url:url") && is_unknown_rule("openid:url"));
         assert!(!is_unknown_rule("json:content"));
     }
@@ -1138,9 +1431,15 @@ mod tests {
         let same = configured(&format!("https://{stored}"));
         assert_eq!(differences(&same, &observed, &rule), Vec::new());
         // Undeclared, the two are different text.
-        assert_eq!(paths(&differences(&same, &observed, &[])), vec![("spec.forProvider.url", Why::Differs)]);
+        assert_eq!(
+            paths(&differences(&same, &observed, &[])),
+            vec![("spec.forProvider.url", Why::Differs)]
+        );
         // The same text is the same, declared or not.
-        assert_eq!(differences(&configured(stored), &observed, &rule), Vec::new());
+        assert_eq!(
+            differences(&configured(stored), &observed, &rule),
+            Vec::new()
+        );
         // Nothing else is forgiven: another host, path, scheme or letter
         // case, a trailing slash, or the scheme on the stored side only.
         for other in [
@@ -1151,32 +1450,61 @@ mod tests {
             "HTTPS://oidc.eks.eu-west-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
             "https://",
         ] {
-            assert_eq!(paths(&differences(&configured(other), &observed, &rule)), vec![("spec.forProvider.url", Why::Differs)], "{other}");
+            assert_eq!(
+                paths(&differences(&configured(other), &observed, &rule)),
+                vec![("spec.forProvider.url", Why::Differs)],
+                "{other}"
+            );
         }
         let with_scheme = live(json!({ "url": format!("https://{stored}") }));
-        assert_eq!(paths(&differences(&configured(stored), &with_scheme, &rule)), vec![("spec.forProvider.url", Why::Differs)]);
+        assert_eq!(
+            paths(&differences(&configured(stored), &with_scheme, &rule)),
+            vec![("spec.forProvider.url", Why::Differs)]
+        );
         // A stored value Go would not read as a bare path is compared as text:
         // a port or scheme, an escape, a query, a leading slash, nothing.
-        for odd in ["localhost:8443/id/x", "http://example.com/x", "example.com/a%20b", "example.com/x?y", "/example.com/x", "//example.com/x", ""] {
+        for odd in [
+            "localhost:8443/id/x",
+            "http://example.com/x",
+            "example.com/a%20b",
+            "example.com/x?y",
+            "/example.com/x",
+            "//example.com/x",
+            "",
+        ] {
             let observed = live(json!({ "url": odd }));
             let found = differences(&configured(&format!("https://{odd}")), &observed, &rule);
-            assert_eq!(paths(&found), vec![("spec.forProvider.url", Why::Differs)], "{odd}");
+            assert_eq!(
+                paths(&found),
+                vec![("spec.forProvider.url", Why::Differs)],
+                "{odd}"
+            );
         }
         // No stored value is still "no live value".
-        assert_eq!(paths(&differences(&same, &live(json!({})), &rule)), vec![("spec.forProvider.url", Why::NoLiveValue)]);
+        assert_eq!(
+            paths(&differences(&same, &live(json!({})), &rule)),
+            vec![("spec.forProvider.url", Why::NoLiveValue)]
+        );
     }
 
     #[test]
     fn empty_rendered_tags_still_remove_live_tags() {
         let observed = live(json!({ "tags": { "team": "data" } }));
         let found = differences(&json!({ "tags": {} }), &observed, &[]);
-        assert_eq!(paths(&found), vec![("spec.forProvider.tags.team", Why::Differs)]);
-        assert_eq!(differences(&json!({ "tags": {} }), &live(json!({})), &[]), Vec::new());
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.tags.team", Why::Differs)]
+        );
+        assert_eq!(
+            differences(&json!({ "tags": {} }), &live(json!({})), &[]),
+            Vec::new()
+        );
     }
 
     #[test]
     fn a_field_the_scan_does_not_read_is_not_called_absent() {
-        let rendered = json!({ "tags": { "a": "1" }, "roleName": "Admin", "nested": { "deep": true } });
+        let rendered =
+            json!({ "tags": { "a": "1" }, "roleName": "Admin", "nested": { "deep": true } });
         let mut observed = live(json!({}));
         observed.unread = &["tags", "nested"];
         let found = differences(&rendered, &observed, &[]);
@@ -1193,17 +1521,23 @@ mod tests {
     #[test]
     fn numbers_booleans_and_their_exact_text_are_the_same() {
         let rendered = json!({ "duration": "3600", "port": 443, "ratio": 3600.0, "enabled": "true", "flag": false });
-        let observed = live(json!({ "duration": 3600, "port": "443", "ratio": 3600, "enabled": true, "flag": "false" }));
+        let observed = live(
+            json!({ "duration": 3600, "port": "443", "ratio": 3600, "enabled": true, "flag": "false" }),
+        );
         assert_eq!(differences(&rendered, &observed, &[]), Vec::new());
     }
 
     #[test]
     fn nothing_else_is_coerced() {
-        let rendered = json!({ "account": 12345678901u64, "name": "prod", "count": "1.0", "on": "True" });
-        let observed = live(json!({ "account": "012345678901", "name": "Prod", "count": 1, "on": true }));
+        let rendered =
+            json!({ "account": 12345678901u64, "name": "prod", "count": "1.0", "on": "True" });
+        let observed =
+            live(json!({ "account": "012345678901", "name": "Prod", "count": 1, "on": true }));
         let found = differences(&rendered, &observed, &[]);
         assert_eq!(found.len(), 4, "{found:?}");
-        assert!(found.iter().all(|difference| difference.why == Why::Differs));
+        assert!(found
+            .iter()
+            .all(|difference| difference.why == Why::Differs));
     }
 
     #[test]
@@ -1212,10 +1546,17 @@ mod tests {
         let found = differences(&rendered, &live(json!({ "principals": [] })), &[]);
         assert_eq!(
             paths(&found),
-            vec![("spec.forProvider.count", Why::NoLiveValue), ("spec.forProvider.enabled", Why::NoLiveValue)]
+            vec![
+                ("spec.forProvider.count", Why::NoLiveValue),
+                ("spec.forProvider.enabled", Why::NoLiveValue)
+            ]
         );
         // Empty against something is still a difference.
-        let found = differences(&json!({ "principals": [], "description": "" }), &live(json!({ "principals": ["a"], "description": "x" })), &[]);
+        let found = differences(
+            &json!({ "principals": [], "description": "" }),
+            &live(json!({ "principals": ["a"], "description": "x" })),
+            &[],
+        );
         assert_eq!(found.len(), 2);
     }
 
@@ -1239,52 +1580,116 @@ mod tests {
 
     /// What leaving `field` out is, with live `observed` and the kind's `rule`.
     fn silence(rule: &str, observed: Value) -> Vec<(Why, Option<Value>)> {
-        let found = differences(&json!({ "name": "a" }), &live(json!({ "name": "a", "field": observed })), &[rule]);
-        assert!(found.iter().all(|difference| difference.path == "spec.forProvider.field" && difference.rendered.is_null()), "{found:?}");
-        found.into_iter().map(|difference| (difference.why, difference.live)).collect()
+        let found = differences(
+            &json!({ "name": "a" }),
+            &live(json!({ "name": "a", "field": observed })),
+            &[rule],
+        );
+        assert!(
+            found
+                .iter()
+                .all(|difference| difference.path == "spec.forProvider.field"
+                    && difference.rendered.is_null()),
+            "{found:?}"
+        );
+        found
+            .into_iter()
+            .map(|difference| (difference.why, difference.live))
+            .collect()
     }
 
     #[test]
     fn a_field_left_out_with_a_default_is_planned_as_the_default() {
         let rule = "unstated:field=600";
-        assert_eq!(silence(rule, json!(60)), vec![(Why::Unstated, Some(json!(60)))]);
+        assert_eq!(
+            silence(rule, json!(60)),
+            vec![(Why::Unstated, Some(json!(60)))]
+        );
         assert_eq!(silence(rule, json!(600)), vec![]);
         // Live has none, and the provider plans one.
         assert_eq!(silence(rule, json!(null)), vec![(Why::Unstated, None)]);
-        assert_eq!(silence("unstated:field=true", json!(false)), vec![(Why::Unstated, Some(json!(false)))]);
+        assert_eq!(
+            silence("unstated:field=true", json!(false)),
+            vec![(Why::Unstated, Some(json!(false)))]
+        );
         assert_eq!(silence("unstated:field=true", json!(true)), vec![]);
         // No rule, no difference.
         assert_eq!(silence("field", json!(60)), vec![]);
 
         // Stated, it is compared as it always was, whatever the default is.
         let observed = live(json!({ "field": 60 }));
-        assert_eq!(differences(&json!({ "field": 60 }), &observed, &[rule]), Vec::new());
-        assert_eq!(paths(&differences(&json!({ "field": 600 }), &observed, &[rule])), vec![("spec.forProvider.field", Why::Differs)]);
+        assert_eq!(
+            differences(&json!({ "field": 60 }), &observed, &[rule]),
+            Vec::new()
+        );
+        assert_eq!(
+            paths(&differences(&json!({ "field": 600 }), &observed, &[rule])),
+            vec![("spec.forProvider.field", Why::Differs)]
+        );
         let nothing = live(json!({}));
-        assert_eq!(paths(&differences(&json!({ "field": 600 }), &nothing, &[rule])), vec![("spec.forProvider.field", Why::NoLiveValue)]);
+        assert_eq!(
+            paths(&differences(&json!({ "field": 600 }), &nothing, &[rule])),
+            vec![("spec.forProvider.field", Why::NoLiveValue)]
+        );
 
         let found = differences(&json!({}), &observed, &[rule]);
-        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan `600`"));
+        assert_eq!(
+            found[0].note.as_deref(),
+            Some("not set: the provider would plan `600`")
+        );
     }
 
     #[test]
     fn a_field_left_out_with_no_default_is_planned_away() {
         let rule = "unstated:field";
-        for held in [json!("x"), json!("0"), json!("false"), json!(["a"]), json!({ "a": 1 }), json!([{}]), json!(true), json!(16), json!(-0.5)] {
-            assert_eq!(silence(rule, held.clone()), vec![(Why::Unstated, Some(held))]);
+        for held in [
+            json!("x"),
+            json!("0"),
+            json!("false"),
+            json!(["a"]),
+            json!({ "a": 1 }),
+            json!([{}]),
+            json!(true),
+            json!(16),
+            json!(-0.5),
+        ] {
+            assert_eq!(
+                silence(rule, held.clone()),
+                vec![(Why::Unstated, Some(held))]
+            );
         }
         // Nothing and zero are the same to the provider.
-        for nothing in [json!(null), json!(""), json!([]), json!({}), json!(false), json!(0), json!(0.0)] {
+        for nothing in [
+            json!(null),
+            json!(""),
+            json!([]),
+            json!({}),
+            json!(false),
+            json!(0),
+            json!(0.0),
+        ] {
             assert_eq!(silence(rule, nothing), vec![]);
         }
-        assert_eq!(differences(&json!({}), &live(json!({})), &[rule]), Vec::new());
+        assert_eq!(
+            differences(&json!({}), &live(json!({})), &[rule]),
+            Vec::new()
+        );
         let found = differences(&json!({}), &live(json!({ "field": "x" })), &[rule]);
-        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan no value"));
+        assert_eq!(
+            found[0].note.as_deref(),
+            Some("not set: the provider would plan no value")
+        );
         // A map is one value here too, and `{}` states it.
         let labels = live(json!({ "labels": { "team": "data" } }));
         let rules = ["labels", "unstated:labels"];
-        assert_eq!(paths(&differences(&json!({}), &labels, &rules)), vec![("spec.forProvider.labels", Why::Unstated)]);
-        assert_eq!(paths(&differences(&json!({ "labels": {} }), &labels, &rules)), vec![("spec.forProvider.labels.team", Why::Differs)]);
+        assert_eq!(
+            paths(&differences(&json!({}), &labels, &rules)),
+            vec![("spec.forProvider.labels", Why::Unstated)]
+        );
+        assert_eq!(
+            paths(&differences(&json!({ "labels": {} }), &labels, &rules)),
+            vec![("spec.forProvider.labels.team", Why::Differs)]
+        );
     }
 
     #[test]
@@ -1302,8 +1707,17 @@ mod tests {
 
         // A block is what it has in the named fields, as an object or a list of one.
         let block = r#"unstated:field={"type":"AES256","on":false}|"#;
-        assert_eq!(silence(block, json!([{ "type": "AES256", "on": false, "key": null }])), vec![]);
-        assert_eq!(silence(block, json!({ "type": "AES256", "on": false })), vec![]);
+        assert_eq!(
+            silence(
+                block,
+                json!([{ "type": "AES256", "on": false, "key": null }])
+            ),
+            vec![]
+        );
+        assert_eq!(
+            silence(block, json!({ "type": "AES256", "on": false })),
+            vec![]
+        );
         assert_eq!(silence(block, json!(null)), vec![]);
         for other in [
             json!([{ "type": "KMS", "on": false }]),
@@ -1318,17 +1732,33 @@ mod tests {
 
     #[test]
     fn a_field_left_out_that_the_scan_does_not_read_is_not_called_unchanged() {
-        let rules = ["unstated:tier=advanced", "unstated:vpc.groups", "unstated:vpc.zones"];
+        let rules = [
+            "unstated:tier=advanced",
+            "unstated:vpc.groups",
+            "unstated:vpc.zones",
+        ];
         let mut observed = live(json!({ "vpc": {} }));
         observed.unread = &["tier", "vpc.groups"];
         let found = differences(&json!({ "vpc": { "id": null } }), &observed, &rules);
-        assert_eq!(paths(&found), vec![("spec.forProvider.tier", Why::NotRead), ("spec.forProvider.vpc.groups", Why::NotRead)]);
-        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan `advanced`"));
+        assert_eq!(
+            paths(&found),
+            vec![
+                ("spec.forProvider.tier", Why::NotRead),
+                ("spec.forProvider.vpc.groups", Why::NotRead)
+            ]
+        );
+        assert_eq!(
+            found[0].note.as_deref(),
+            Some("not set: the provider would plan `advanced`")
+        );
         // A rendered `null` is a field left out, and a live one is not a value.
         let found = differences(&json!({ "tier": null }), &observed, &rules);
         assert_eq!(paths(&found), vec![("spec.forProvider.tier", Why::NotRead)]);
         observed.at_provider = json!({ "tier": null });
-        assert_eq!(paths(&differences(&json!({}), &observed, &rules)), vec![("spec.forProvider.tier", Why::NotRead)]);
+        assert_eq!(
+            paths(&differences(&json!({}), &observed, &rules)),
+            vec![("spec.forProvider.tier", Why::NotRead)]
+        );
         // Known after all, so compared.
         observed.at_provider = json!({ "tier": "advanced" });
         assert_eq!(differences(&json!({}), &observed, &rules), Vec::new());
@@ -1337,38 +1767,65 @@ mod tests {
     #[test]
     fn a_field_inside_a_block_is_left_out_only_of_a_stated_block() {
         let rules = ["unstated:remote.key", "unstated:rule.port=80"];
-        let observed = live(json!({ "remote": { "key": "k", "groups": ["g"] }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }));
+        let observed = live(
+            json!({ "remote": { "key": "k", "groups": ["g"] }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }),
+        );
         assert_eq!(differences(&json!({}), &observed, &rules), Vec::new());
-        let rendered = json!({ "remote": { "groups": ["g"] }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
+        let rendered =
+            json!({ "remote": { "groups": ["g"] }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
         assert_eq!(
             paths(&differences(&rendered, &observed, &rules)),
-            vec![("spec.forProvider.remote.key", Why::Unstated), ("spec.forProvider.rule[1].port", Why::Unstated)]
+            vec![
+                ("spec.forProvider.remote.key", Why::Unstated),
+                ("spec.forProvider.rule[1].port", Why::Unstated)
+            ]
         );
         // In a set, the item whose silence is a change is not the live item.
         let in_a_set = ["rule", "unstated:rule.port=80"];
-        assert_eq!(paths(&differences(&rendered, &observed, &in_a_set)), vec![("spec.forProvider.rule", Why::Differs)]);
+        assert_eq!(
+            paths(&differences(&rendered, &observed, &in_a_set)),
+            vec![("spec.forProvider.rule", Why::Differs)]
+        );
         let stated = json!({ "rule": [{ "cidr": "b", "port": 443 }, { "cidr": "a" }] });
         assert_eq!(differences(&stated, &observed, &in_a_set), Vec::new());
         // A block live does not have has nothing in it to change.
-        let found = differences(&json!({ "remote": { "groups": ["g"] } }), &live(json!({})), &rules);
-        assert_eq!(paths(&found), vec![("spec.forProvider.remote.groups", Why::NoLiveValue)]);
+        let found = differences(
+            &json!({ "remote": { "groups": ["g"] } }),
+            &live(json!({})),
+            &rules,
+        );
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.remote.groups", Why::NoLiveValue)]
+        );
     }
 
     #[test]
     fn silence_is_asked_of_for_provider_once_and_not_of_an_unresolved_reference() {
         let observed = live(json!({ "subnetIds": ["s-1"], "roleArn": "arn:x" }));
         let rules = ["unstated:subnetIds", "unstated:roleArn"];
-        assert_eq!(differences_at("spec.initProvider", &json!({ "x": null }), &observed, &rules), Compared::default());
+        assert_eq!(
+            differences_at(
+                "spec.initProvider",
+                &json!({ "x": null }),
+                &observed,
+                &rules
+            ),
+            Compared::default()
+        );
         let rendered = json!({ "subnetIdRefs": [{ "name": "a" }], "roleArnSelector": { "matchControllerRef": true } });
         let found = differences(&rendered, &observed, &rules);
         assert_eq!(found.len(), 2);
-        assert!(found.iter().all(|difference| difference.why == Why::Reference));
+        assert!(found
+            .iter()
+            .all(|difference| difference.why == Why::Reference));
         assert!(!is_unknown_rule("unstated:a=b") && is_unknown_rule("unset:a"));
     }
 
     #[test]
     fn tags_left_out_altogether_are_replaced_by_the_providers_own() {
-        let left_out = |observed: &Live| differences(&json!({ "name": "a", "nested": {} }), observed, &[]);
+        let left_out =
+            |observed: &Live| differences(&json!({ "name": "a", "nested": {} }), observed, &[]);
         let tagged = live(json!({
             "name": "a",
             "tags": { "team": "data", "aws:cloudformation:stack-name": "s", "crossplane-kind": "thing" },
@@ -1377,119 +1834,336 @@ mod tests {
         }));
         // No kind declares it, and only what would go is shown.
         let found = left_out(&tagged);
-        assert_eq!(paths(&found), vec![("spec.forProvider.tags", Why::Unstated)]);
+        assert_eq!(
+            paths(&found),
+            vec![("spec.forProvider.tags", Why::Unstated)]
+        );
         assert_eq!(found[0].live, Some(json!({ "team": "data" })));
-        assert_eq!(found[0].note.as_deref(), Some("not set: the provider would plan its own tags alone"));
+        assert_eq!(
+            found[0].note.as_deref(),
+            Some("not set: the provider would plan its own tags alone")
+        );
 
         // Nothing would go: no tags, AWS's and the provider's alone.
-        for tags in [json!(null), json!({}), json!({ "aws:cloudformation:stack-name": "s", "crossplane-name": "a" })] {
-            assert_eq!(left_out(&live(json!({ "name": "a", "tags": tags }))), Vec::new(), "{tags}");
+        for tags in [
+            json!(null),
+            json!({}),
+            json!({ "aws:cloudformation:stack-name": "s", "crossplane-name": "a" }),
+        ] {
+            assert_eq!(
+                left_out(&live(json!({ "name": "a", "tags": tags }))),
+                Vec::new(),
+                "{tags}"
+            );
         }
         // Not known to go.
         let mut unread = live(json!({ "name": "a" }));
         unread.unread = &["tags"];
-        assert_eq!(paths(&left_out(&unread)), vec![("spec.forProvider.tags", Why::NotRead)]);
+        assert_eq!(
+            paths(&left_out(&unread)),
+            vec![("spec.forProvider.tags", Why::NotRead)]
+        );
 
         // Said once, however they are left out, and not when they are stated.
         assert_eq!(differences(&json!({ "tags": null }), &tagged, &[]).len(), 1);
-        assert_eq!(paths(&differences(&json!({ "tags": null }), &unread, &[])), vec![("spec.forProvider.tags", Why::NotRead)]);
-        assert_eq!(paths(&differences(&json!({ "tags": {} }), &tagged, &[])), vec![("spec.forProvider.tags.team", Why::Differs)]);
-        assert_eq!(differences(&json!({ "tags": { "team": "data" } }), &tagged, &[]), Vec::new());
-        assert_eq!(differences_at("spec.initProvider", &json!({}), &tagged, &[]), Compared::default());
+        assert_eq!(
+            paths(&differences(&json!({ "tags": null }), &unread, &[])),
+            vec![("spec.forProvider.tags", Why::NotRead)]
+        );
+        assert_eq!(
+            paths(&differences(&json!({ "tags": {} }), &tagged, &[])),
+            vec![("spec.forProvider.tags.team", Why::Differs)]
+        );
+        assert_eq!(
+            differences(&json!({ "tags": { "team": "data" } }), &tagged, &[]),
+            Vec::new()
+        );
+        assert_eq!(
+            differences_at("spec.initProvider", &json!({}), &tagged, &[]),
+            Compared::default()
+        );
     }
 
     /// What a cluster shows for `rule` left out: the differences, and whether
     /// the two readings part. `None` is a field `atProvider` has not, or the
     /// scan did not read.
     fn observed(rule: &str, provider: Option<Value>, scan: Option<Value>) -> (Vec<Why>, bool) {
-        let holding = |value: Option<Value>| live(value.map_or_else(|| json!({ "id": "a" }), |value| json!({ "id": "a", "field": value })));
+        let holding = |value: Option<Value>| {
+            live(value.map_or_else(
+                || json!({ "id": "a" }),
+                |value| json!({ "id": "a", "field": value }),
+            ))
+        };
         let mut scanned = holding(scan.clone());
         if scan.is_none() {
             scanned.unread = &["field"];
         }
-        let found = differences_observed("spec.forProvider", &json!({}), &holding(provider), Some(&scanned), &[rule]);
-        assert!(found.differences.iter().all(|difference| difference.note.as_deref().is_some_and(|note| note.starts_with("not set: "))));
-        (found.differences.into_iter().map(|difference| difference.why).collect(), !found.disputed.is_empty())
+        let found = differences_observed(
+            "spec.forProvider",
+            &json!({}),
+            &holding(provider),
+            Some(&scanned),
+            &[rule],
+        );
+        assert!(found.differences.iter().all(|difference| difference
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("not set: "))));
+        (
+            found
+                .differences
+                .into_iter()
+                .map(|difference| difference.why)
+                .collect(),
+            !found.disputed.is_empty(),
+        )
     }
 
     #[test]
     fn in_a_cluster_the_provider_answers_for_a_field_left_out_and_the_scan_for_what_it_omits() {
         let rule = "unstated:field=600";
         // The provider's value decides, whatever the scan has.
-        assert_eq!(observed(rule, Some(json!(600)), Some(json!(600))), (vec![], false));
+        assert_eq!(
+            observed(rule, Some(json!(600)), Some(json!(600))),
+            (vec![], false)
+        );
         assert_eq!(observed(rule, Some(json!(600)), None), (vec![], false));
-        assert_eq!(observed(rule, Some(json!(600)), Some(json!(60))), (vec![], true));
-        assert_eq!(observed(rule, Some(json!(60)), Some(json!("60"))), (vec![Why::Unstated], false));
-        assert_eq!(observed(rule, Some(json!(60)), Some(json!(600))), (vec![Why::Unstated], true));
+        assert_eq!(
+            observed(rule, Some(json!(600)), Some(json!(60))),
+            (vec![], true)
+        );
+        assert_eq!(
+            observed(rule, Some(json!(60)), Some(json!("60"))),
+            (vec![Why::Unstated], false)
+        );
+        assert_eq!(
+            observed(rule, Some(json!(60)), Some(json!(600))),
+            (vec![Why::Unstated], true)
+        );
         // It has none. The scan knows, or nobody does.
         assert_eq!(observed(rule, None, None), (vec![Why::NotRead], false));
-        assert_eq!(observed(rule, None, Some(json!(600))), (vec![Why::NotRead], true));
+        assert_eq!(
+            observed(rule, None, Some(json!(600))),
+            (vec![Why::NotRead], true)
+        );
         // Both say there is nothing, and the provider would plan a default.
-        assert_eq!(observed(rule, None, Some(json!(null))), (vec![Why::Unstated], false));
+        assert_eq!(
+            observed(rule, None, Some(json!(null))),
+            (vec![Why::Unstated], false)
+        );
 
         // Nothing, zero and empty are one thing to a rule with no default.
         let bare = "unstated:field";
-        for provider in [None, Some(json!("")), Some(json!(false)), Some(json!(0)), Some(json!([]))] {
+        for provider in [
+            None,
+            Some(json!("")),
+            Some(json!(false)),
+            Some(json!(0)),
+            Some(json!([])),
+        ] {
             for scan in [json!(null), json!(""), json!(false), json!(0), json!([])] {
-                assert_eq!(observed(bare, provider.clone(), Some(scan.clone())), (vec![], false), "{provider:?} {scan}");
+                assert_eq!(
+                    observed(bare, provider.clone(), Some(scan.clone())),
+                    (vec![], false),
+                    "{provider:?} {scan}"
+                );
             }
         }
         assert_eq!(observed(bare, None, None), (vec![Why::NotRead], false));
-        assert_eq!(observed(bare, Some(json!("")), Some(json!("x"))), (vec![], true));
+        assert_eq!(
+            observed(bare, Some(json!("")), Some(json!("x"))),
+            (vec![], true)
+        );
 
         // A default the scan writes as nothing and the provider in full is
         // one reading; a value the provider lets pass is not nothing.
-        assert_eq!(observed("unstated:field=None|", Some(json!("None")), Some(json!(null))), (vec![], false));
-        assert_eq!(observed("unstated:field=None|", None, Some(json!(null))), (vec![], false));
-        assert_eq!(observed("unstated:field=|byoip", Some(json!("byoip")), Some(json!(null))), (vec![], true));
+        assert_eq!(
+            observed(
+                "unstated:field=None|",
+                Some(json!("None")),
+                Some(json!(null))
+            ),
+            (vec![], false)
+        );
+        assert_eq!(
+            observed("unstated:field=None|", None, Some(json!(null))),
+            (vec![], false)
+        );
+        assert_eq!(
+            observed(
+                "unstated:field=|byoip",
+                Some(json!("byoip")),
+                Some(json!(null))
+            ),
+            (vec![], true)
+        );
 
         // The scan has no such live resource: only the provider can say.
-        let alone = |provider: Value| paths(&differences_observed("spec.forProvider", &json!({}), &live(provider), None, &[bare]).differences).len();
-        assert_eq!((alone(json!({ "field": "" })), alone(json!({ "field": "x" })), alone(json!({ "id": "a" }))), (0, 1, 1));
+        let alone = |provider: Value| {
+            paths(
+                &differences_observed(
+                    "spec.forProvider",
+                    &json!({}),
+                    &live(provider),
+                    None,
+                    &[bare],
+                )
+                .differences,
+            )
+            .len()
+        };
+        assert_eq!(
+            (
+                alone(json!({ "field": "" })),
+                alone(json!({ "field": "x" })),
+                alone(json!({ "id": "a" }))
+            ),
+            (0, 1, 1)
+        );
         // And what is stated is compared with the provider alone.
-        let stated = differences_observed("spec.forProvider", &json!({ "field": "x" }), &live(json!({ "field": "x" })), Some(&live(json!({ "field": "y" }))), &[bare]);
+        let stated = differences_observed(
+            "spec.forProvider",
+            &json!({ "field": "x" }),
+            &live(json!({ "field": "x" })),
+            Some(&live(json!({ "field": "y" }))),
+            &[bare],
+        );
         assert_eq!((stated.differences.len(), stated.disputed.len()), (0, 0));
     }
 
     #[test]
     fn a_field_left_out_of_a_block_is_held_against_the_same_block_the_scan_read() {
-        let sets = ["block.groups", "unstated:block.groups", "unstated:rule.port=80"];
-        let rendered = json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
-        let provider = live(json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }));
-        let rules = |second: u16| json!([{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": second }]);
+        let sets = [
+            "block.groups",
+            "unstated:block.groups",
+            "unstated:rule.port=80",
+        ];
+        let rendered =
+            json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a" }, { "cidr": "b" }] });
+        let provider = live(
+            json!({ "block": { "id": "a" }, "rule": [{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": 443 }] }),
+        );
+        let rules =
+            |second: u16| json!([{ "cidr": "a", "port": 80 }, { "cidr": "b", "port": second }]);
         let found = |scan: Value| {
-            let found = differences_observed("spec.forProvider", &rendered, &provider, Some(&live(scan)), &sets);
-            let disputed: Vec<String> = found.disputed.iter().map(|disputed| disputed.path.clone()).collect();
-            (found.differences.into_iter().map(|difference| (difference.path, difference.why)).collect::<Vec<_>>(), disputed)
+            let found = differences_observed(
+                "spec.forProvider",
+                &rendered,
+                &provider,
+                Some(&live(scan)),
+                &sets,
+            );
+            let disputed: Vec<String> = found
+                .disputed
+                .iter()
+                .map(|disputed| disputed.path.clone())
+                .collect();
+            (
+                found
+                    .differences
+                    .into_iter()
+                    .map(|difference| (difference.path, difference.why))
+                    .collect::<Vec<_>>(),
+                disputed,
+            )
         };
         let port = ("spec.forProvider.rule[1].port".to_string(), Why::Unstated);
-        assert_eq!(found(json!({ "block": { "id": "a", "groups": [] }, "rule": rules(443) })), (vec![port.clone()], vec![]));
-        assert_eq!(found(json!({ "block": { "id": "a" }, "rule": rules(8080) })), (vec![port.clone()], vec!["spec.forProvider.rule[1].port".to_string()]));
+        assert_eq!(
+            found(json!({ "block": { "id": "a", "groups": [] }, "rule": rules(443) })),
+            (vec![port.clone()], vec![])
+        );
+        assert_eq!(
+            found(json!({ "block": { "id": "a" }, "rule": rules(8080) })),
+            (
+                vec![port.clone()],
+                vec!["spec.forProvider.rule[1].port".to_string()]
+            )
+        );
         // The scan has no such block, so it did not look inside.
         let groups = ("spec.forProvider.block.groups".to_string(), Why::NotRead);
-        assert_eq!(found(json!({ "rule": rules(443) })), (vec![groups, port], vec![]));
+        assert_eq!(
+            found(json!({ "rule": rules(443) })),
+            (vec![groups, port], vec![])
+        );
     }
 
     #[test]
     fn two_readings_are_the_same_by_the_rules_of_the_kind() {
-        let same = |path: &str, scan: Value, provider: Value, sets: &[&str]| same_reading(&format!("spec.forProvider.{path}"), Some(&scan), Some(&provider), sets);
-        assert!(same("groups", json!(["a", "b"]), json!(["b", "a"]), &["groups"]));
+        let same = |path: &str, scan: Value, provider: Value, sets: &[&str]| {
+            same_reading(
+                &format!("spec.forProvider.{path}"),
+                Some(&scan),
+                Some(&provider),
+                sets,
+            )
+        };
+        assert!(same(
+            "groups",
+            json!(["a", "b"]),
+            json!(["b", "a"]),
+            &["groups"]
+        ));
         assert!(!same("groups", json!(["a", "b"]), json!(["b", "a"]), &[]));
-        assert!(!same("groups", json!(["a"]), json!(["b", "a"]), &["groups"]));
+        assert!(!same(
+            "groups",
+            json!(["a"]),
+            json!(["b", "a"]),
+            &["groups"]
+        ));
         // The path of an item is its list's, and a map's key is not in it.
-        assert!(same("rule[3].groups", json!(["a", "b"]), json!(["b", "a"]), &["rule.groups"]));
-        assert_eq!(schema_of("spec.forProvider.rule[3].tags[hops.ops.com.ai/managed]"), "rule.tags");
+        assert!(same(
+            "rule[3].groups",
+            json!(["a", "b"]),
+            json!(["b", "a"]),
+            &["rule.groups"]
+        ));
+        assert_eq!(
+            schema_of("spec.forProvider.rule[3].tags[hops.ops.com.ai/managed]"),
+            "rule.tags"
+        );
         // One block, as an object and as a list; a zero and nothing inside it.
-        assert!(same("options", json!([{ "format": "text", "hive": false, "key": null }]), json!({ "format": "text" }), &[]));
-        assert!(same("options", json!({ "format": "text" }), json!([{ "format": "text", "id": "x" }]), &[]));
-        assert!(!same("options", json!({ "format": "text" }), json!([{ "format": "parquet" }]), &[]));
+        assert!(same(
+            "options",
+            json!([{ "format": "text", "hive": false, "key": null }]),
+            json!({ "format": "text" }),
+            &[]
+        ));
+        assert!(same(
+            "options",
+            json!({ "format": "text" }),
+            json!([{ "format": "text", "id": "x" }]),
+            &[]
+        ));
+        assert!(!same(
+            "options",
+            json!({ "format": "text" }),
+            json!([{ "format": "parquet" }]),
+            &[]
+        ));
         // Policy documents, whole and as a difference holds them.
-        let (one, list) = (json!({ "Statement": [{ "Effect": "Allow", "Action": "a:B" }] }), json!({ "Statement": [{ "Effect": "Allow", "Action": ["a:B"] }] }));
-        assert!(same("policy", json!(one.to_string()), json!(list.to_string()), &["policy:policy"]));
-        assert!(same("policy", one.clone(), list.clone(), &["policy:policy"]) && !same("policy", one, list, &[]));
+        let (one, list) = (
+            json!({ "Statement": [{ "Effect": "Allow", "Action": "a:B" }] }),
+            json!({ "Statement": [{ "Effect": "Allow", "Action": ["a:B"] }] }),
+        );
+        assert!(same(
+            "policy",
+            json!(one.to_string()),
+            json!(list.to_string()),
+            &["policy:policy"]
+        ));
+        assert!(
+            same("policy", one.clone(), list.clone(), &["policy:policy"])
+                && !same("policy", one, list, &[])
+        );
         // Tags are one value, both ways.
-        assert!(!same("tags", json!({}), json!({ "team": "data" }), &[]) && !same("tags", json!({ "team": "data" }), json!({}), &[]));
-        assert!(same_reading("spec.forProvider.a", None, Some(&json!([])), &[]) && !same_reading("spec.forProvider.a", None, Some(&json!("x")), &[]));
+        assert!(
+            !same("tags", json!({}), json!({ "team": "data" }), &[])
+                && !same("tags", json!({ "team": "data" }), json!({}), &[])
+        );
+        assert!(
+            same_reading("spec.forProvider.a", None, Some(&json!([])), &[])
+                && !same_reading("spec.forProvider.a", None, Some(&json!("x")), &[])
+        );
     }
 
     #[test]

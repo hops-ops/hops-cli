@@ -66,7 +66,12 @@ pub fn hub(account: &str, region: &str) -> AwsCall {
 
 /// With no recorder named, this answers for the customer-managed recorder.
 pub fn recorder_status(account: &str, region: &str) -> AwsCall {
-    regional("configservice", "describe-configuration-recorder-status", account, region)
+    regional(
+        "configservice",
+        "describe-configuration-recorder-status",
+        account,
+        region,
+    )
 }
 
 pub fn analyzers(account: &str, region: &str) -> AwsCall {
@@ -82,7 +87,8 @@ pub fn metadata_defaults(account: &str, region: &str) -> AwsCall {
 }
 
 pub fn default_vpcs(account: &str, region: &str) -> AwsCall {
-    regional("ec2", "describe-vpcs", account, region).arg("--filters", "Name=is-default,Values=true")
+    regional("ec2", "describe-vpcs", account, region)
+        .arg("--filters", "Name=is-default,Values=true")
 }
 
 /// Every VPC has exactly one security group named `default`, and no other

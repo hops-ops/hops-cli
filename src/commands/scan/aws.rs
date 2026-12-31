@@ -177,7 +177,11 @@ pub fn ensure_read_only(service: &str, operation: &str) -> Result<(), AwsError> 
             format!("refused `aws {service} {operation}`: {why}"),
         ))
     };
-    if !READ_PREFIXES.iter().any(|prefix| operation.starts_with(prefix)) && !NAMED_READS.contains(&(service, operation)) {
+    if !READ_PREFIXES
+        .iter()
+        .any(|prefix| operation.starts_with(prefix))
+        && !NAMED_READS.contains(&(service, operation))
+    {
         return refuse("operation name is not read-only");
     }
     if DENIED_READS.contains(&(service, operation)) {
@@ -316,7 +320,12 @@ impl LiveAws {
         ))
     }
 
-    fn assume_role(&self, account: &str, partition: &str, role: &str) -> Result<SessionCredentials, AwsError> {
+    fn assume_role(
+        &self,
+        account: &str,
+        partition: &str,
+        role: &str,
+    ) -> Result<SessionCredentials, AwsError> {
         // AssumeRole is the one call outside the allowlist. It changes
         // nothing in AWS, and the session policy caps the session at
         // ReadOnlyAccess whatever the role itself allows.
@@ -342,7 +351,9 @@ impl LiveAws {
             answer["Credentials"][name]
                 .as_str()
                 .map(str::to_string)
-                .ok_or_else(|| AwsError::new("CliError", format!("assume-role answer has no {name}")))
+                .ok_or_else(|| {
+                    AwsError::new("CliError", format!("assume-role answer has no {name}"))
+                })
         };
         Ok(SessionCredentials {
             access_key_id: field("AccessKeyId")?,
@@ -383,9 +394,15 @@ impl AwsReader for LiveAws {
     }
 }
 
-fn run_aws(credentials: &Credentials, region: Option<&str>, args: &[&str]) -> Result<Value, AwsError> {
+fn run_aws(
+    credentials: &Credentials,
+    region: Option<&str>,
+    args: &[&str],
+) -> Result<Value, AwsError> {
     let mut command = Command::new("aws");
-    command.args(args).args(["--output", "json", "--no-cli-pager"]);
+    command
+        .args(args)
+        .args(["--output", "json", "--no-cli-pager"]);
     if let Some(region) = region {
         command.args(["--region", region]);
     }
@@ -488,9 +505,12 @@ pub fn record_flags(root: &Path, flags: &ScanFlags) -> std::io::Result<()> {
 pub fn recorded_flags(root: &Path) -> Result<Option<ScanFlags>, String> {
     let path = root.join(FLAGS_FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|error| format!("{} does not say which flags the recording was made with: {error}", path.display())),
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+            format!(
+                "{} does not say which flags the recording was made with: {error}",
+                path.display()
+            )
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),
     }
@@ -515,7 +535,11 @@ pub fn write_transcript(
     // threads recording the same call leave one whole answer, never parts of
     // both, and a reader never finds half a file.
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    let unique = format!("{}.{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed));
+    let unique = format!(
+        "{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    );
     let unfinished = path.with_extension(format!("{unique}.tmp"));
     fs::write(&unfinished, text + "\n")?;
     fs::rename(&unfinished, &path).inspect_err(|_| {
@@ -555,7 +579,10 @@ impl AwsReader for ReplayAws {
             )
         })?;
         let transcript: Transcript = serde_json::from_str(&text).map_err(|err| {
-            AwsError::new("CliError", format!("{} is not a transcript: {err}", path.display()))
+            AwsError::new(
+                "CliError",
+                format!("{} is not a transcript: {err}", path.display()),
+            )
         })?;
         match (transcript.response, transcript.error) {
             (_, Some(error)) => Err(error),
@@ -579,12 +606,15 @@ pub struct MemoryAws {
 
 impl MemoryAws {
     pub fn answer(&mut self, call: AwsCall, response: Value) {
-        self.answers.insert(call.transcript_path(), (call, Ok(response)));
+        self.answers
+            .insert(call.transcript_path(), (call, Ok(response)));
     }
 
     pub fn fail(&mut self, call: AwsCall, code: &str, message: &str) {
-        self.answers
-            .insert(call.transcript_path(), (call, Err(AwsError::new(code, message))));
+        self.answers.insert(
+            call.transcript_path(),
+            (call, Err(AwsError::new(code, message))),
+        );
     }
 
     /// Writes every answer as a transcript directory, usable with `--replay`.
@@ -607,7 +637,10 @@ impl AwsReader for MemoryAws {
         match self.answers.get(&call.transcript_path()) {
             Some((_, result)) => result.clone(),
             None if self.quiet => Ok(json!({})),
-            None => Err(AwsError::new("NotRecorded", format!("no answer for {call}"))),
+            None => Err(AwsError::new(
+                "NotRecorded",
+                format!("no answer for {call}"),
+            )),
         }
     }
 }
@@ -654,7 +687,9 @@ mod tests {
                         }}))
                     }
                     // A member account is only ever read with its own session.
-                    ("ec2", "describe-vpcs", Credentials::Session(key, _, _)) => Ok(json!({ "ReadWith": key })),
+                    ("ec2", "describe-vpcs", Credentials::Session(key, _, _)) => {
+                        Ok(json!({ "ReadWith": key }))
+                    }
                     _ => Err(AwsError::new("Unexpected", args.join(" "))),
                 }
             });
@@ -668,8 +703,13 @@ mod tests {
                 for _ in 0..threads {
                     scope.spawn(|| {
                         start.wait();
-                        let call = AwsCall::new("ec2", "describe-vpcs").account(account).region("us-east-1");
-                        assert_eq!(self.live.call(&call), Ok(json!({ "ReadWith": format!("key-{account}") })));
+                        let call = AwsCall::new("ec2", "describe-vpcs")
+                            .account(account)
+                            .region("us-east-1");
+                        assert_eq!(
+                            self.live.call(&call),
+                            Ok(json!({ "ReadWith": format!("key-{account}") }))
+                        );
                     });
                 }
             });
@@ -677,7 +717,10 @@ mod tests {
 
         fn ran(&self, prefix: &str) -> Vec<String> {
             let ran = self.ran.lock().unwrap();
-            ran.iter().filter(|line| line.starts_with(prefix)).cloned().collect()
+            ran.iter()
+                .filter(|line| line.starts_with(prefix))
+                .cloned()
+                .collect()
         }
     }
 
@@ -708,11 +751,16 @@ mod tests {
         let run = std::mem::replace(&mut fake.live.run, Box::new(|_, _, _| Ok(json!({}))));
         fake.live.run = Box::new(move |credentials, region, args| {
             if args[1] == "assume-role" && counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(AwsError::new("AccessDenied", "not authorized to perform: sts:AssumeRole"));
+                return Err(AwsError::new(
+                    "AccessDenied",
+                    "not authorized to perform: sts:AssumeRole",
+                ));
             }
             run(credentials, region, args)
         });
-        let call = AwsCall::new("ec2", "describe-vpcs").account("200000000002").region("us-east-1");
+        let call = AwsCall::new("ec2", "describe-vpcs")
+            .account("200000000002")
+            .region("us-east-1");
         assert_eq!(fake.live.call(&call).unwrap_err().code, "AccessDenied");
         assert!(fake.live.call(&call).is_ok());
         assert!(fake.live.call(&call).is_ok());
@@ -722,9 +770,13 @@ mod tests {
     #[test]
     fn threads_recording_one_call_at_once_leave_one_whole_transcript() {
         let root = std::env::temp_dir().join(format!("hops-scan-test-{}", uuid::Uuid::new_v4()));
-        let call = AwsCall::new("ec2", "describe-vpcs").account("200000000002").region("us-east-1");
+        let call = AwsCall::new("ec2", "describe-vpcs")
+            .account("200000000002")
+            .region("us-east-1");
         // Long enough that a write takes more than one system call.
-        let answers: Vec<Value> = (0..8).map(|writer| json!({ "Vpcs": vec![writer; 20_000] })).collect();
+        let answers: Vec<Value> = (0..8)
+            .map(|writer| json!({ "Vpcs": vec![writer; 20_000] }))
+            .collect();
         let path = root.join(call.transcript_path());
         thread::scope(|scope| {
             for answer in &answers {
@@ -732,7 +784,8 @@ mod tests {
                     for _ in 0..20 {
                         write_transcript(&root, &call, &Ok(answer.clone())).unwrap();
                         // Whatever is there at any moment is one writer's whole answer.
-                        let transcript: Transcript = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                        let transcript: Transcript =
+                            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
                         assert!(answers.contains(&transcript.response.unwrap()));
                     }
                 });
@@ -742,7 +795,11 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(left, [path.file_name().unwrap()], "only the transcript is left behind");
+        assert_eq!(
+            left,
+            [path.file_name().unwrap()],
+            "only the transcript is left behind"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

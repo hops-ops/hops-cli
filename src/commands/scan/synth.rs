@@ -57,7 +57,13 @@ impl OrgBuilder {
             policies: Vec::new(),
         };
         let root = builder.root_id.clone();
-        builder.account(&root, management_account, "Management", "aws@acme.example", "ACTIVE");
+        builder.account(
+            &root,
+            management_account,
+            "Management",
+            "aws@acme.example",
+            "ACTIVE",
+        );
         builder
     }
 
@@ -135,7 +141,14 @@ impl OrgBuilder {
     /// A policy the owner wrote, attached to nothing yet. `content` is the
     /// document as AWS holds it, which is as it was written. Tag it with
     /// [`OrgBuilder::tag`]. Returns its id.
-    pub fn policy(&mut self, id: &str, name: &str, kind: &'static str, description: &str, content: &str) -> String {
+    pub fn policy(
+        &mut self,
+        id: &str,
+        name: &str,
+        kind: &'static str,
+        description: &str,
+        content: &str,
+    ) -> String {
         self.policies.push(DemoPolicy {
             id: id.to_string(),
             name: name.to_string(),
@@ -157,7 +170,11 @@ impl OrgBuilder {
     /// A target as `list-targets-for-policy` lists it.
     fn target(&self, id: &str) -> Value {
         let named = |listed: &BTreeMap<String, Vec<Value>>| {
-            listed.values().flatten().find(|one| one["Id"] == id).map(|one| one["Name"].clone())
+            listed
+                .values()
+                .flatten()
+                .find(|one| one["Id"] == id)
+                .map(|one| one["Name"].clone())
         };
         let (kind, path, name) = if id == self.root_id {
             ("ROOT", "root", Some(json!("Root")))
@@ -212,7 +229,8 @@ impl OrgBuilder {
         );
         for parent in &self.parents {
             aws.answer(
-                AwsCall::new("organizations", "list-accounts-for-parent").arg("--parent-id", parent),
+                AwsCall::new("organizations", "list-accounts-for-parent")
+                    .arg("--parent-id", parent),
                 json!({ "Accounts": self.accounts.get(parent).cloned().unwrap_or_default() }),
             );
             aws.answer(
@@ -235,7 +253,10 @@ impl OrgBuilder {
         );
         let tags_of = |id: &str| {
             let tags = self.tags.get(id).map(Vec::as_slice).unwrap_or_default();
-            let tags: Vec<Value> = tags.iter().map(|(key, value)| json!({ "Key": key, "Value": value })).collect();
+            let tags: Vec<Value> = tags
+                .iter()
+                .map(|(key, value)| json!({ "Key": key, "Value": value }))
+                .collect();
             json!({ "Tags": tags })
         };
         // Each policy type has the policy AWS makes with it, where it makes
@@ -249,7 +270,12 @@ impl OrgBuilder {
                 "Type": "SERVICE_CONTROL_POLICY",
                 "AwsManaged": true,
             });
-            let mut policies = if self.policy_types.contains(kind) && *kind == "SERVICE_CONTROL_POLICY" { vec![full_access] } else { Vec::new() };
+            let mut policies =
+                if self.policy_types.contains(kind) && *kind == "SERVICE_CONTROL_POLICY" {
+                    vec![full_access]
+                } else {
+                    Vec::new()
+                };
             for policy in self.policies.iter().filter(|policy| policy.kind == *kind) {
                 let summary = json!({
                     "Id": policy.id,
@@ -271,7 +297,8 @@ impl OrgBuilder {
                     json!({ "Targets": policy.targets.iter().map(|target| self.target(target)).collect::<Vec<_>>() }),
                 );
                 aws.answer(
-                    AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", &policy.id),
+                    AwsCall::new("organizations", "list-tags-for-resource")
+                        .arg("--resource-id", &policy.id),
                     tags_of(&policy.id),
                 );
                 policies.push(summary);
@@ -294,14 +321,16 @@ impl OrgBuilder {
             for account in accounts {
                 let id = account["Id"].as_str().unwrap_or_default();
                 aws.answer(
-                    AwsCall::new("organizations", "list-tags-for-resource").arg("--resource-id", id),
+                    AwsCall::new("organizations", "list-tags-for-resource")
+                        .arg("--resource-id", id),
                     tags_of(id),
                 );
                 let role = AwsCall::new("iam", "get-role")
                     .account(id)
                     .arg("--role-name", "OrganizationAccountAccessRole");
                 if self.without_access_role.iter().any(|without| without == id) {
-                    let message = "The role with name OrganizationAccountAccessRole cannot be found.";
+                    let message =
+                        "The role with name OrganizationAccountAccessRole cannot be found.";
                     aws.fail(role, "NoSuchEntity", message);
                 } else {
                     aws.answer(
@@ -325,7 +354,9 @@ impl OrgBuilder {
                     );
                 }
                 aws.answer(
-                    AwsCall::new("ec2", "describe-regions").account(id).region("us-east-1"),
+                    AwsCall::new("ec2", "describe-regions")
+                        .account(id)
+                        .region("us-east-1"),
                     json!({ "Regions": DEMO_REGIONS.iter().map(|region| json!({
                         "RegionName": region,
                         "Endpoint": format!("ec2.{region}.amazonaws.com"),
@@ -359,30 +390,96 @@ pub fn acme() -> MemoryAws {
     let root = org.root();
 
     let security = org.unit(&root, "ou-demo-security", "Security");
-    org.account(&security, "222222222222", "Log Archive", "aws+logs@acme.example", "ACTIVE");
-    org.account(&security, "333333333333", "Audit", "aws+audit@acme.example", "ACTIVE");
+    org.account(
+        &security,
+        "222222222222",
+        "Log Archive",
+        "aws+logs@acme.example",
+        "ACTIVE",
+    );
+    org.account(
+        &security,
+        "333333333333",
+        "Audit",
+        "aws+audit@acme.example",
+        "ACTIVE",
+    );
 
     let infrastructure = org.unit(&root, "ou-demo-infra", "Infrastructure");
-    org.account(&infrastructure, "444444444444", "Network", "aws+network@acme.example", "ACTIVE");
-    org.account(&infrastructure, "555555555555", "Shared Services", "aws+shared@acme.example", "ACTIVE");
+    org.account(
+        &infrastructure,
+        "444444444444",
+        "Network",
+        "aws+network@acme.example",
+        "ACTIVE",
+    );
+    org.account(
+        &infrastructure,
+        "555555555555",
+        "Shared Services",
+        "aws+shared@acme.example",
+        "ACTIVE",
+    );
 
     let workloads = org.unit(&root, "ou-demo-workloads", "Workloads");
     let prod = org.unit(&workloads, "ou-demo-prod", "Prod");
-    org.account(&prod, "666666666666", "Storefront Prod", "aws+store-prod@acme.example", "ACTIVE");
-    org.account(&prod, "777777777777", "Data Prod", "aws+data-prod@acme.example", "ACTIVE");
+    org.account(
+        &prod,
+        "666666666666",
+        "Storefront Prod",
+        "aws+store-prod@acme.example",
+        "ACTIVE",
+    );
+    org.account(
+        &prod,
+        "777777777777",
+        "Data Prod",
+        "aws+data-prod@acme.example",
+        "ACTIVE",
+    );
     let nonprod = org.unit(&workloads, "ou-demo-nonprod", "NonProd");
-    org.account(&nonprod, "888888888888", "Storefront Staging", "aws+store-staging@acme.example", "ACTIVE");
-    org.account(&nonprod, "999999999999", "Dev", "aws+dev@acme.example", "ACTIVE");
+    org.account(
+        &nonprod,
+        "888888888888",
+        "Storefront Staging",
+        "aws+store-staging@acme.example",
+        "ACTIVE",
+    );
+    org.account(
+        &nonprod,
+        "999999999999",
+        "Dev",
+        "aws+dev@acme.example",
+        "ACTIVE",
+    );
 
     // Untidy corners. A unit whose name cannot be a path key: it is written
     // under a key of its own, with its name stated.
     let sandbox = org.unit(&root, "ou-demo-sandbox", "Sandbox Area");
-    org.account(&sandbox, "121212121212", "Sandbox", "aws+sandbox@acme.example", "ACTIVE");
+    org.account(
+        &sandbox,
+        "121212121212",
+        "Sandbox",
+        "aws+sandbox@acme.example",
+        "ACTIVE",
+    );
     // Legacy App came with a company that was bought, at the bottom of a tree
     // of units, the last of them too deep to be written under its path.
     let awaiting = org.unit_too_deep_to_name();
-    org.account(&awaiting, "131313131313", "Legacy App", "aws+legacy@acme.example", "ACTIVE");
-    org.account(&nonprod, "141414141414", "Old Experiment", "aws+old@acme.example", "SUSPENDED");
+    org.account(
+        &awaiting,
+        "131313131313",
+        "Legacy App",
+        "aws+legacy@acme.example",
+        "ACTIVE",
+    );
+    org.account(
+        &nonprod,
+        "141414141414",
+        "Old Experiment",
+        "aws+old@acme.example",
+        "SUSPENDED",
+    );
     // It was invited into the organization, so AWS made no access role in it.
     org.without_access_role("131313131313");
     // Partner Lab stays outside the Foundation, which cannot hold an account
@@ -416,7 +513,8 @@ pub fn acme() -> MemoryAws {
     // Policies, as an organization a few years old has them.
     org.policy_types(&["SERVICE_CONTROL_POLICY", "TAG_POLICY"]);
     let statement = |sid: &str, action: Value, more: Value| {
-        let mut statement = json!({ "Sid": sid, "Effect": "Deny", "Action": action, "Resource": "*" });
+        let mut statement =
+            json!({ "Sid": sid, "Effect": "Deny", "Action": action, "Resource": "*" });
         if let (Some(statement), Value::Object(more)) = (statement.as_object_mut(), more) {
             statement.extend(more);
         }
@@ -428,7 +526,11 @@ pub fn acme() -> MemoryAws {
         "deny-leaving-the-organization",
         "SERVICE_CONTROL_POLICY",
         "",
-        &statement("DenyLeaving", json!("organizations:LeaveOrganization"), json!({})),
+        &statement(
+            "DenyLeaving",
+            json!("organizations:LeaveOrganization"),
+            json!({}),
+        ),
     );
     org.attach(&leaving, &root);
     // Written and never attached.
@@ -437,7 +539,11 @@ pub fn acme() -> MemoryAws {
         "region-guardrail-draft",
         "SERVICE_CONTROL_POLICY",
         "Draft: not attached anywhere yet",
-        &statement("DenyOtherRegions", json!("*"), json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1"] } } })),
+        &statement(
+            "DenyOtherRegions",
+            json!("*"),
+            json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1"] } } }),
+        ),
     );
     // A name that is no key, a description, tags, and one of each kind of
     // target: the root, a unit and an account.
@@ -446,7 +552,11 @@ pub fn acme() -> MemoryAws {
         "Deny Root User",
         "SERVICE_CONTROL_POLICY",
         "Nobody signs in as root in a member account",
-        &statement("DenyRoot", json!("*"), json!({ "Condition": { "StringLike": { "aws:PrincipalArn": "arn:aws:iam::*:root" } } })),
+        &statement(
+            "DenyRoot",
+            json!("*"),
+            json!({ "Condition": { "StringLike": { "aws:PrincipalArn": "arn:aws:iam::*:root" } } }),
+        ),
     );
     org.tag(&root_user, "Owner", "Team: Security");
     for target in [root.as_str(), prod.as_str(), "999999999999"] {
@@ -462,13 +572,25 @@ pub fn acme() -> MemoryAws {
         "",
         &statement("DenyOtherRegions", json!("*"), json!({ "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "eu-west-1"] } } })),
     );
-    for target in [awaiting.as_str(), "131313131313", "141414141414", "151515151515", "111111111111"] {
+    for target in [
+        awaiting.as_str(),
+        "131313131313",
+        "141414141414",
+        "151515151515",
+        "111111111111",
+    ] {
         org.attach(&guardrail, target);
     }
     // The second as an editor left it: indented with tabs, keys in no
     // order, a line break at the end.
     let by_hand = "{\n\t\"Statement\": [\n\t\t{\n\t\t\t\"Resource\": \"*\",\n\t\t\t\"Action\": [\n\t\t\t\t\"ec2:RunInstances\"\n\t\t\t],\n\t\t\t\"Effect\": \"Deny\",\n\t\t\t\"Sid\": \"DenyLargeInstances\",\n\t\t\t\"Condition\": {\n\t\t\t\t\"StringLike\": {\n\t\t\t\t\t\"ec2:InstanceType\": \"*.metal\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t],\n\t\"Version\": \"2012-10-17\"\n}\n";
-    let by_hand = org.policy("p-demo0005", "region_guardrail", "SERVICE_CONTROL_POLICY", "", by_hand);
+    let by_hand = org.policy(
+        "p-demo0005",
+        "region_guardrail",
+        "SERVICE_CONTROL_POLICY",
+        "",
+        by_hand,
+    );
     org.attach(&by_hand, &sandbox);
     // Another type of policy than a service control policy.
     let cost_center = org.policy(
@@ -476,7 +598,8 @@ pub fn acme() -> MemoryAws {
         "require-cost-center",
         "TAG_POLICY",
         "The CostCenter tag is spelled one way",
-        &json!({ "tags": { "CostCenter": { "tag_key": { "@@assign": "CostCenter" } } } }).to_string(),
+        &json!({ "tags": { "CostCenter": { "tag_key": { "@@assign": "CostCenter" } } } })
+            .to_string(),
     );
     org.attach(&cost_center, &root);
     // One of a type that is not enabled any more.
@@ -500,7 +623,9 @@ pub fn acme() -> MemoryAws {
         }),
     );
     aws.answer(
-        AwsCall::new("iam", "get-role").account("131313131313").arg("--role-name", "LegacyReadOnly"),
+        AwsCall::new("iam", "get-role")
+            .account("131313131313")
+            .arg("--role-name", "LegacyReadOnly"),
         json!({ "Role": {
             "Path": "/",
             "RoleName": "LegacyReadOnly",

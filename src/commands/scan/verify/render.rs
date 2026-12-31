@@ -52,7 +52,12 @@ const AUTO_READY_NAME: &str = "function-auto-ready";
 const PARALLEL_RENDERS: usize = 8;
 const RENDER_TIMEOUT: &str = "3m";
 /// What `crossplane render` must support; older CLIs lack some of these.
-const RENDER_FLAGS: &[&str] = &["--include-full-xr", "--xrd", "--observed-resources", "--crossplane-docker-network"];
+const RENDER_FLAGS: &[&str] = &[
+    "--include-full-xr",
+    "--xrd",
+    "--observed-resources",
+    "--crossplane-docker-network",
+];
 
 pub const RESOURCE_NAME_ANNOTATION: &str = "crossplane.io/composition-resource-name";
 
@@ -68,14 +73,18 @@ pub struct Rendered {
 pub trait Renderer: Sync {
     /// Renders `xr` through `package`'s composition, with `observed` as the
     /// composed resources Crossplane would see in the cluster.
-    fn render(&self, package: &Package, xr: &Value, observed: &[Value]) -> Result<Rendered, String>;
+    fn render(&self, package: &Package, xr: &Value, observed: &[Value])
+        -> Result<Rendered, String>;
 }
 
 /// The Composition `crossplane render` runs, and the Functions it needs.
 pub fn pipeline(package: &Package) -> Result<(Value, Vec<Value>), String> {
     let mut composition = read_yaml(&package.composition)?;
     if composition["spec"]["mode"] != "Pipeline" {
-        return Err(format!("{} is not a Pipeline composition", package.composition.display()));
+        return Err(format!(
+            "{} is not a Pipeline composition",
+            package.composition.display()
+        ));
     }
     let function_dirs = function_dirs(&package.root);
     let Some(steps) = composition["spec"]["pipeline"].as_array_mut() else {
@@ -83,7 +92,10 @@ pub fn pipeline(package: &Package) -> Result<(Value, Vec<Value>), String> {
     };
     let mut images = BTreeMap::new();
     for step in steps {
-        let name = step["functionRef"]["name"].as_str().unwrap_or_default().to_string();
+        let name = step["functionRef"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         // The longest directory name wins, so `functions/render` is not
         // mistaken for the function of `functions/prerender`.
         let embedded = function_dirs
@@ -129,7 +141,9 @@ pub fn pipeline(package: &Package) -> Result<(Value, Vec<Value>), String> {
 }
 
 fn function_dirs(root: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(root.join("functions")) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(root.join("functions")) else {
+        return Vec::new();
+    };
     entries
         .flatten()
         .filter(|entry| entry.path().is_dir())
@@ -147,8 +161,9 @@ fn function_dirs(root: &Path) -> Vec<String> {
 pub fn parse_output(output: &str, xr: &Value) -> Result<Rendered, String> {
     let mut documents = Vec::new();
     for document in serde_yaml::Deserializer::from_str(output) {
-        let document = Value::deserialize(document)
-            .map_err(|error| format!("crossplane render printed something that is not YAML: {error}"))?;
+        let document = Value::deserialize(document).map_err(|error| {
+            format!("crossplane render printed something that is not YAML: {error}")
+        })?;
         if !document.is_null() {
             documents.push(document);
         }
@@ -172,7 +187,10 @@ pub fn parse_output(output: &str, xr: &Value) -> Result<Rendered, String> {
             stray["kind"].as_str().unwrap_or("document without a kind")
         ));
     }
-    Ok(Rendered { xr: rendered_xr, resources })
+    Ok(Rendered {
+        xr: rendered_xr,
+        resources,
+    })
 }
 
 /// Counting semaphore: at most `free` holders at a time.
@@ -183,14 +201,23 @@ struct Slots {
 
 impl Slots {
     fn run<T>(&self, work: impl FnOnce() -> T) -> T {
-        let mut free = self.free.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         while *free == 0 {
-            free = self.released.wait(free).unwrap_or_else(|poisoned| poisoned.into_inner());
+            free = self
+                .released
+                .wait(free)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         *free -= 1;
         drop(free);
         let result = work();
-        *self.free.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        *self
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
         self.released.notify_one();
         result
     }
@@ -216,7 +243,9 @@ struct Prepared {
 
 fn tool(program: &str, args: &[&str], needed_for: &str) -> Result<String, String> {
     match Command::new(program).args(args).output() {
-        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
         Ok(output) => Err(format!(
             "the plan check needs {needed_for}, but `{program} {}` failed: {}",
             args.join(" "),
@@ -230,7 +259,10 @@ fn tool(program: &str, args: &[&str], needed_for: &str) -> Result<String, String
 }
 
 fn function_name(function: &Value) -> String {
-    function["metadata"]["name"].as_str().unwrap_or_default().to_string()
+    function["metadata"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 impl CrossplaneRender {
@@ -244,13 +276,19 @@ impl CrossplaneRender {
                 "the plan check needs {crossplane}, but the `crossplane` on PATH is too old: its `render` has no {flag}"
             ));
         }
-        let docker = "a running Docker daemon (crossplane render runs composition functions in containers)";
-        tool("docker", &["version", "--format", "{{.Server.Version}}"], docker)?;
+        let docker =
+            "a running Docker daemon (crossplane render runs composition functions in containers)";
+        tool(
+            "docker",
+            &["version", "--format", "{{.Server.Version}}"],
+            docker,
+        )?;
 
         let id = uuid::Uuid::new_v4().simple().to_string();
         let network = format!("hops-scan-{}", &id[..12]);
         let work = std::env::temp_dir().join(&network);
-        fs::create_dir_all(&work).map_err(|error| format!("cannot create {}: {error}", work.display()))?;
+        fs::create_dir_all(&work)
+            .map_err(|error| format!("cannot create {}: {error}", work.display()))?;
         if let Err(error) = tool("docker", &["network", "create", &network], docker) {
             let _ = fs::remove_dir_all(&work);
             return Err(error);
@@ -291,13 +329,20 @@ impl CrossplaneRender {
             }
             write(&dir.join("composition.json"), &composition.to_string())?;
             write(&dir.join("functions.yaml"), &documents(&functions))?;
-            Ok(Prepared { dir, functions: functions.iter().map(function_name).collect() })
+            Ok(Prepared {
+                dir,
+                functions: functions.iter().map(function_name).collect(),
+            })
         })();
         prepared.insert(package.root.clone(), result.clone());
         result
     }
 
-    fn crossplane_render(&self, command: &mut Command, functions: &BTreeSet<String>) -> std::io::Result<Output> {
+    fn crossplane_render(
+        &self,
+        command: &mut Command,
+        functions: &BTreeSet<String>,
+    ) -> std::io::Result<Output> {
         // The first render that needs a function creates its container.
         // Two renders doing that at once would fight over the name, so
         // renders wait here until every function they need is up.
@@ -315,12 +360,15 @@ impl CrossplaneRender {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
     fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
@@ -335,9 +383,16 @@ fn documents(values: &[Value]) -> String {
 }
 
 impl Renderer for CrossplaneRender {
-    fn render(&self, package: &Package, xr: &Value, observed: &[Value]) -> Result<Rendered, String> {
+    fn render(
+        &self,
+        package: &Package,
+        xr: &Value,
+        observed: &[Value],
+    ) -> Result<Rendered, String> {
         let prepared = self.prepare(package)?;
-        let scratch = self.work.join(format!("render-{}", uuid::Uuid::new_v4().simple()));
+        let scratch = self
+            .work
+            .join(format!("render-{}", uuid::Uuid::new_v4().simple()));
         write(&scratch.join("xr.json"), &xr.to_string())?;
 
         let mut command = Command::new("crossplane");
@@ -354,7 +409,9 @@ impl Renderer for CrossplaneRender {
             .arg(&package.xrd);
         if !observed.is_empty() {
             write(&scratch.join("observed.yaml"), &documents(observed))?;
-            command.arg("--observed-resources").arg(scratch.join("observed.yaml"));
+            command
+                .arg("--observed-resources")
+                .arg(scratch.join("observed.yaml"));
         }
 
         let output = self.crossplane_render(&mut command, &prepared.functions);
@@ -383,18 +440,32 @@ impl Drop for CrossplaneRender {
             .collect();
         let mut removals: Vec<Vec<String>> = functions
             .iter()
-            .map(|function| vec!["rm".to_string(), "--force".to_string(), self.container(function)])
+            .map(|function| {
+                vec![
+                    "rm".to_string(),
+                    "--force".to_string(),
+                    self.container(function),
+                ]
+            })
             .collect();
-        removals.push(vec!["network".to_string(), "rm".to_string(), self.network.clone()]);
+        removals.push(vec![
+            "network".to_string(),
+            "rm".to_string(),
+            self.network.clone(),
+        ]);
         for removal in removals {
             // A busy daemon can refuse; say what is left rather than leave it
             // silently. A container that was never created is not left.
             let removed = Command::new("docker").args(&removal).output();
             let gone = removed.is_ok_and(|output| {
-                output.status.success() || String::from_utf8_lossy(&output.stderr).contains("No such container")
+                output.status.success()
+                    || String::from_utf8_lossy(&output.stderr).contains("No such container")
             });
             if !gone {
-                log::warn!("The plan check could not clean up after itself; run `docker {}`", removal.join(" "));
+                log::warn!(
+                    "The plan check could not clean up after itself; run `docker {}`",
+                    removal.join(" ")
+                );
             }
         }
         let _ = fs::remove_dir_all(&self.work);
@@ -410,7 +481,12 @@ mod tests {
     fn account_package(dir: &Path) -> Package {
         write_package(dir, "account", "Account", "first");
         let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account" });
-        Packages::discover(dir).unwrap().find(&xr).unwrap().unwrap().clone()
+        Packages::discover(dir)
+            .unwrap()
+            .find(&xr)
+            .unwrap()
+            .unwrap()
+            .clone()
     }
 
     #[test]
@@ -426,11 +502,20 @@ mod tests {
         assert_eq!(steps[0]["functionRef"]["name"], GO_TEMPLATING_NAME);
         assert_eq!(steps[0]["input"]["source"], "Inline");
         // Lexical order, each file closed by a document separator, hidden files left out.
-        assert_eq!(steps[0]["input"]["inline"]["template"], "zero\n---\nfirst\n---\n");
+        assert_eq!(
+            steps[0]["input"]["inline"]["template"],
+            "zero\n---\nfirst\n---\n"
+        );
         assert_eq!(steps[1]["functionRef"]["name"], AUTO_READY_NAME);
         // The composition keeps its own name: templates can see it.
-        assert_eq!(composition["metadata"]["name"], "accounts.aws.hops.ops.com.ai");
-        let images: Vec<&str> = functions.iter().filter_map(|f| f["spec"]["package"].as_str()).collect();
+        assert_eq!(
+            composition["metadata"]["name"],
+            "accounts.aws.hops.ops.com.ai"
+        );
+        let images: Vec<&str> = functions
+            .iter()
+            .filter_map(|f| f["spec"]["package"].as_str())
+            .collect();
         assert_eq!(images, vec![AUTO_READY, GO_TEMPLATING]);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -453,7 +538,9 @@ mod tests {
         let dir = temp_dir();
         let package = account_package(&dir);
         fs::remove_file(package.root.join("functions/render/100-main.yaml.gotmpl")).unwrap();
-        assert!(pipeline(&package).unwrap_err().contains("holds no templates"));
+        assert!(pipeline(&package)
+            .unwrap_err()
+            .contains("holds no templates"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -465,7 +552,10 @@ mod tests {
         // A quoted account id stays a string, leading zero and all.
         assert_eq!(rendered.xr["status"]["accountId"], "012345678901");
         assert_eq!(rendered.resources.len(), 1);
-        assert_eq!(rendered.resources[0]["apiVersion"], "organizations.aws.m.upbound.io/v1beta1");
+        assert_eq!(
+            rendered.resources[0]["apiVersion"],
+            "organizations.aws.m.upbound.io/v1beta1"
+        );
     }
 
     #[test]
@@ -481,16 +571,29 @@ mod tests {
     #[test]
     fn output_without_the_xr_or_with_strays_is_an_error() {
         let xr = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Account", "metadata": { "name": "a" } });
-        assert!(parse_output("", &xr).unwrap_err().contains("did not print the XR"));
-        let other = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: b\n";
-        assert!(parse_output(other, &xr).unwrap_err().contains("did not print the XR"));
+        assert!(parse_output("", &xr)
+            .unwrap_err()
+            .contains("did not print the XR"));
+        let other =
+            "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: b\n";
+        assert!(parse_output(other, &xr)
+            .unwrap_err()
+            .contains("did not print the XR"));
         let stray = "apiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Account\nmetadata:\n  name: a\n---\napiVersion: v1\nkind: ConfigMap\n";
         assert!(parse_output(stray, &xr).unwrap_err().contains("ConfigMap"));
     }
 
     #[test]
     fn a_missing_tool_is_named() {
-        let error = tool("hops-scan-no-such-tool", &["version"], "a tool that does not exist").unwrap_err();
-        assert!(error.contains("`hops-scan-no-such-tool` is not on PATH"), "{error}");
+        let error = tool(
+            "hops-scan-no-such-tool",
+            &["version"],
+            "a tool that does not exist",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("`hops-scan-no-such-tool` is not on PATH"),
+            "{error}"
+        );
     }
 }

@@ -98,12 +98,23 @@ pub trait Cluster {
     fn context(&self) -> &str;
     /// Every object of one kind, in one namespace or (for `None`) cluster-wide.
     /// A kind the cluster does not serve is an error of its own.
-    fn list(&self, api_version: &str, kind: &str, namespace: Option<&str>) -> Result<Vec<Value>, Unread>;
+    fn list(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> Result<Vec<Value>, Unread>;
     /// Server-side apply of one object. The error is the API server's reason.
     fn apply(&self, object: &Value) -> Result<(), String>;
     /// Asks for one object to be deleted, by name, without waiting for its
     /// finalizers. One that is not there is not an error.
-    fn delete(&self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<(), String>;
+    fn delete(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<(), String>;
 }
 
 /// Refuses a target that is not the harness's own, before anything is run.
@@ -115,7 +126,10 @@ pub fn guard(kubeconfig: &Path, context: &str, home: Option<&Path>) -> Result<()
         ));
     }
     if !kubeconfig.is_absolute() {
-        return Err(format!("--kubeconfig {} must be an absolute path", kubeconfig.display()));
+        return Err(format!(
+            "--kubeconfig {} must be an absolute path",
+            kubeconfig.display()
+        ));
     }
     let refused = || {
         format!(
@@ -155,7 +169,10 @@ pub fn is_local(server: &str) -> bool {
 /// The API server of `context` in what `kubectl config view -o json` printed.
 pub fn server_of(config: &Value, context: &str) -> Result<String, String> {
     let named = |list: &Value, name: &str| -> Option<Value> {
-        list.as_array()?.iter().find(|entry| entry["name"] == name).cloned()
+        list.as_array()?
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .cloned()
     };
     let entry = named(&config["contexts"], context)
         .ok_or_else(|| format!("the kubeconfig has no context named `{context}`"))?;
@@ -200,7 +217,10 @@ fn no_answer(line: &str) -> bool {
     if line.contains("error parsing") {
         return false;
     }
-    let line = line.split("; if you choose to ignore these errors").next().unwrap_or_default();
+    let line = line
+        .split("; if you choose to ignore these errors")
+        .next()
+        .unwrap_or_default();
     let line = line.trim_end().trim_end_matches('"');
     // A connection the server is closing: the frame's details follow.
     NO_ANSWER.iter().any(|ending| line.ends_with(ending)) || line.contains("GOAWAY")
@@ -222,15 +242,34 @@ pub fn transient(stderr: &str) -> Option<&str> {
         }
         if let Some(answer) = line.strip_prefix("Error from server") {
             // These stay so however often they are asked.
-            if ["denied the request", "is too large", "larger than max"].iter().any(|refusal| answer.contains(refusal)) {
+            if ["denied the request", "is too large", "larger than max"]
+                .iter()
+                .any(|refusal| answer.contains(refusal))
+            {
                 return None;
             }
-            let reason = answer.strip_prefix(" (").and_then(|rest| rest.split_once(')')).map(|(reason, _)| reason);
+            let reason = answer
+                .strip_prefix(" (")
+                .and_then(|rest| rest.split_once(')'))
+                .map(|(reason, _)| reason);
             let passes = match reason {
-                Some(reason) => matches!(reason, "TooManyRequests" | "InternalError" | "ServiceUnavailable" | "Timeout" | "ServerTimeout"),
+                Some(reason) => matches!(
+                    reason,
+                    "TooManyRequests"
+                        | "InternalError"
+                        | "ServiceUnavailable"
+                        | "Timeout"
+                        | "ServerTimeout"
+                ),
                 None => {
                     no_answer(line)
-                        || ["etcdserver: request timed out", "etcdserver: leader changed", "code = Unavailable"].iter().any(|text| answer.contains(text))
+                        || [
+                            "etcdserver: request timed out",
+                            "etcdserver: leader changed",
+                            "code = Unavailable",
+                        ]
+                        .iter()
+                        .any(|text| answer.contains(text))
                 }
             };
             return passes.then_some(line);
@@ -245,7 +284,10 @@ pub fn transient(stderr: &str) -> Option<&str> {
 /// True when `error`, from a `kubectl get` of a whole kind, is the API
 /// server's answer that it does not have the kind.
 fn not_served(error: &str) -> bool {
-    error.lines().any(|line| line.starts_with("error: the server doesn't have a resource type") || line.starts_with("Error from server (NotFound)"))
+    error.lines().any(|line| {
+        line.starts_with("error: the server doesn't have a resource type")
+            || line.starts_with("Error from server (NotFound)")
+    })
 }
 
 /// How one attempt at a command failed.
@@ -275,7 +317,8 @@ struct Process {
 impl Runner for Process {
     fn attempt(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Failed> {
         let started = Instant::now();
-        let local = |error: std::io::Error| Failed::Local(format!("could not run kubectl: {error}"));
+        let local =
+            |error: std::io::Error| Failed::Local(format!("could not run kubectl: {error}"));
         let mut child = Command::new("kubectl")
             .env("KUBECONFIG", &self.kubeconfig)
             .arg("--kubeconfig")
@@ -283,7 +326,11 @@ impl Runner for Process {
             .arg("--context")
             .arg(&self.context)
             .args(args)
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -311,10 +358,17 @@ impl Runner for Process {
         let text = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| match reader.join() {
             Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
             Ok(Err(error)) => Err(local(error)),
-            Err(_) => Err(Failed::Local("could not read what kubectl printed".to_string())),
+            Err(_) => Err(Failed::Local(
+                "could not read what kubectl printed".to_string(),
+            )),
         };
         let (stdout, stderr) = (text(stdout)?, text(stderr)?);
-        log::debug!("kubectl --context {} {}: {status} in {} ms", self.context, args.join(" "), started.elapsed().as_millis());
+        log::debug!(
+            "kubectl --context {} {}: {status} in {} ms",
+            self.context,
+            args.join(" "),
+            started.elapsed().as_millis()
+        );
         match status.success() {
             true => Ok(stdout),
             false => Err(Failed::Exit(stderr.trim().to_string())),
@@ -330,7 +384,9 @@ impl Runner for Process {
     }
 }
 
-fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+fn read_all(
+    pipe: Option<impl Read + Send + 'static>,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
@@ -351,7 +407,10 @@ impl Kubectl {
     pub fn new(kubeconfig: &Path, context: &str) -> Result<Self, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         guard(kubeconfig, context, home.as_deref())?;
-        let runner = Process { kubeconfig: kubeconfig.to_path_buf(), context: context.to_string() };
+        let runner = Process {
+            kubeconfig: kubeconfig.to_path_buf(),
+            context: context.to_string(),
+        };
         let kubectl = Self::with(Box::new(runner), context);
         // Without --raw: credentials are not printed.
         let config = kubectl.json("read the kubeconfig", &["config", "view", "-o", "json"])?;
@@ -365,7 +424,11 @@ impl Kubectl {
     }
 
     fn with(runner: Box<dyn Runner>, context: &str) -> Self {
-        Self { context: context.to_string(), runner, lost: Cell::new(Duration::ZERO) }
+        Self {
+            context: context.to_string(),
+            runner,
+            lost: Cell::new(Duration::ZERO),
+        }
     }
 
     /// Runs `kubectl <args>` with `stdin` until it is answered or the time
@@ -403,12 +466,21 @@ impl Kubectl {
             failing_since.get_or_insert(now);
             // Only the line that says so: whatever else kubectl printed is
             // not to be read as the server's answer.
-            let give_up = |why: String| Err(format!("{reason} ({what}: no answer from the API server in {attempts} attempts over {}s; {why})", lost.as_secs()));
+            let give_up = |why: String| {
+                Err(format!("{reason} ({what}: no answer from the API server in {attempts} attempts over {}s; {why})", lost.as_secs()))
+            };
             if lost + pause > CALL_LIMIT {
-                return give_up(format!("no call is tried for longer than {}s", CALL_LIMIT.as_secs()));
+                return give_up(format!(
+                    "no call is tried for longer than {}s",
+                    CALL_LIMIT.as_secs()
+                ));
             }
             if before + lost + pause > STEP_LIMIT {
-                return give_up(format!("this step has lost {}s to such calls, and may lose {}s", (before + lost).as_secs(), STEP_LIMIT.as_secs()));
+                return give_up(format!(
+                    "this step has lost {}s to such calls, and may lose {}s",
+                    (before + lost).as_secs(),
+                    STEP_LIMIT.as_secs()
+                ));
             }
             log::warn!("{what}: no answer from the API server, trying again in {}s (attempt {attempts} failed: {reason})", pause.as_secs());
             self.runner.pause(pause);
@@ -418,7 +490,8 @@ impl Kubectl {
 
     fn json(&self, what: &str, args: &[&str]) -> Result<Value, String> {
         let text = self.run(what, args, None)?;
-        serde_json::from_str(&text).map_err(|error| format!("kubectl {} printed invalid JSON: {error}", args.join(" ")))
+        serde_json::from_str(&text)
+            .map_err(|error| format!("kubectl {} printed invalid JSON: {error}", args.join(" ")))
     }
 }
 
@@ -436,7 +509,12 @@ impl Cluster for Kubectl {
         &self.context
     }
 
-    fn list(&self, api_version: &str, kind: &str, namespace: Option<&str>) -> Result<Vec<Value>, Unread> {
+    fn list(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> Result<Vec<Value>, Unread> {
         let resource = resource_argument(api_version, kind);
         let mut args = vec!["get", resource.as_str(), "-o", "json"];
         // kubectl ignores either flag for a cluster-scoped kind.
@@ -444,30 +522,61 @@ impl Cluster for Kubectl {
             Some(namespace) => args.extend(["--namespace", namespace]),
             None => args.push("--all-namespaces"),
         }
-        let listed = self.json(&format!("list {resource}"), &args).map_err(|error| match not_served(&error) {
-            true => Unread::NotServed(error),
-            false => Unread::Failed(error),
-        })?;
+        let listed =
+            self.json(&format!("list {resource}"), &args)
+                .map_err(|error| match not_served(&error) {
+                    true => Unread::NotServed(error),
+                    false => Unread::Failed(error),
+                })?;
         // No list at all is not an empty one.
-        listed["items"].as_array().cloned().ok_or_else(|| Unread::Failed(format!("kubectl {} printed no list", args.join(" "))))
+        listed["items"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Unread::Failed(format!("kubectl {} printed no list", args.join(" "))))
     }
 
     fn apply(&self, object: &Value) -> Result<(), String> {
         let body = serde_json::to_vec(object).map_err(|error| error.to_string())?;
         let text = |value: &Value| value.as_str().unwrap_or("?").to_string();
         self.run(
-            &format!("apply {}/{}", text(&object["kind"]), text(&object["metadata"]["name"])),
-            &["apply", "--server-side", "--force-conflicts", "--field-manager", FIELD_MANAGER, "-f", "-"],
+            &format!(
+                "apply {}/{}",
+                text(&object["kind"]),
+                text(&object["metadata"]["name"])
+            ),
+            &[
+                "apply",
+                "--server-side",
+                "--force-conflicts",
+                "--field-manager",
+                FIELD_MANAGER,
+                "-f",
+                "-",
+            ],
             Some(&body),
         )
         .map(|_| ())
     }
 
-    fn delete(&self, api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<(), String> {
+    fn delete(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<(), String> {
         let resource = resource_argument(api_version, kind);
         self.run(
             &format!("delete {kind} {namespace}/{name}"),
-            &["delete", resource.as_str(), name, "--namespace", namespace, "--ignore-not-found", "--wait=false"],
+            &[
+                "delete",
+                resource.as_str(),
+                name,
+                "--namespace",
+                namespace,
+                "--ignore-not-found",
+                "--wait=false",
+            ],
             None,
         )
         .map(|_| ())
@@ -503,7 +612,12 @@ pub mod tests {
             "kind-hops-scan-check-test"
         }
 
-        fn list(&self, api_version: &str, kind: &str, namespace: Option<&str>) -> Result<Vec<Value>, Unread> {
+        fn list(
+            &self,
+            api_version: &str,
+            kind: &str,
+            namespace: Option<&str>,
+        ) -> Result<Vec<Value>, Unread> {
             self.listed.lock().unwrap().insert(kind.to_string());
             if let Some(unread) = self.unreadable.get(kind) {
                 return Err(unread.clone());
@@ -512,7 +626,12 @@ pub mod tests {
                 .objects
                 .iter()
                 .filter(|object| object["apiVersion"] == api_version && object["kind"] == kind)
-                .filter(|object| namespace.is_none() || object["metadata"]["namespace"].as_str().is_none_or(|own| Some(own) == namespace))
+                .filter(|object| {
+                    namespace.is_none()
+                        || object["metadata"]["namespace"]
+                            .as_str()
+                            .is_none_or(|own| Some(own) == namespace)
+                })
                 .cloned()
                 .collect())
         }
@@ -530,8 +649,17 @@ pub mod tests {
             Ok(())
         }
 
-        fn delete(&self, _api_version: &str, kind: &str, namespace: &str, name: &str) -> Result<(), String> {
-            self.deleted.lock().unwrap().push(format!("{kind}/{namespace}/{name}"));
+        fn delete(
+            &self,
+            _api_version: &str,
+            kind: &str,
+            namespace: &str,
+            name: &str,
+        ) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push(format!("{kind}/{namespace}/{name}"));
             Ok(())
         }
     }
@@ -568,15 +696,26 @@ pub mod tests {
         }
     }
 
-    fn timed(answer: impl FnMut(&str) -> (Duration, Result<String, Failed>) + 'static) -> (Kubectl, Rc<Asked>) {
+    fn timed(
+        answer: impl FnMut(&str) -> (Duration, Result<String, Failed>) + 'static,
+    ) -> (Kubectl, Rc<Asked>) {
         let asked = Rc::new(Asked::default());
-        let runner = Scripted { answer: RefCell::new(answer), asked: asked.clone(), began: Instant::now() };
-        (Kubectl::with(Box::new(runner), "kind-hops-scan-check-test"), asked)
+        let runner = Scripted {
+            answer: RefCell::new(answer),
+            asked: asked.clone(),
+            began: Instant::now(),
+        };
+        (
+            Kubectl::with(Box::new(runner), "kind-hops-scan-check-test"),
+            asked,
+        )
     }
 
     /// The real wrapper over a `kubectl` that prints what `answer` says to
     /// the arguments it is given; an `Err` is its stderr.
-    pub fn scripted(mut answer: impl FnMut(&str) -> Result<String, String> + 'static) -> (Kubectl, Rc<Asked>) {
+    pub fn scripted(
+        mut answer: impl FnMut(&str) -> Result<String, String> + 'static,
+    ) -> (Kubectl, Rc<Asked>) {
         timed(move |call| (Duration::ZERO, answer(call).map_err(Failed::Exit)))
     }
 
@@ -647,11 +786,22 @@ pub mod tests {
     /// Every call a step can make, by the wrapper's own methods.
     fn each_call() -> [(&'static str, fn(&Kubectl) -> Result<(), String>); 3] {
         [
-            ("get Pod -o json --all-namespaces", |kubectl| kubectl.list("v1", "Pod", None).map(|pods| assert!(pods.is_empty())).map_err(String::from)),
-            ("apply --server-side --force-conflicts --field-manager hops-scan-check -f -", |kubectl| {
-                kubectl.apply(&json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": "a" } }))
+            ("get Pod -o json --all-namespaces", |kubectl| {
+                kubectl
+                    .list("v1", "Pod", None)
+                    .map(|pods| assert!(pods.is_empty()))
+                    .map_err(String::from)
             }),
-            ("delete Secret a --namespace default --ignore-not-found --wait=false", |kubectl| kubectl.delete("v1", "Secret", "default", "a")),
+            (
+                "apply --server-side --force-conflicts --field-manager hops-scan-check -f -",
+                |kubectl| {
+                    kubectl.apply(&json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": "a" } }))
+                },
+            ),
+            (
+                "delete Secret a --namespace default --ignore-not-found --wait=false",
+                |kubectl| kubectl.delete("v1", "Secret", "default", "a"),
+            ),
         ]
     }
 
@@ -662,7 +812,11 @@ pub mod tests {
                 let mut left = 3;
                 let (kubectl, asked) = scripted(move |_| {
                     left -= 1;
-                    if left >= 0 { Err(message.to_string()) } else { Ok(EMPTY.to_string()) }
+                    if left >= 0 {
+                        Err(message.to_string())
+                    } else {
+                        Ok(EMPTY.to_string())
+                    }
                 });
                 assert_eq!(call(&kubectl), Ok(()), "{message}");
                 // The same command each time, after 1, 2 and 4 seconds.
@@ -684,7 +838,14 @@ pub mod tests {
         }
         // Nor when it answers after a drop.
         let mut first = true;
-        let (kubectl, asked) = scripted(move |_| Err(if std::mem::take(&mut first) { RESET } else { PERMANENT[3] }.to_string()));
+        let (kubectl, asked) = scripted(move |_| {
+            Err(if std::mem::take(&mut first) {
+                RESET
+            } else {
+                PERMANENT[3]
+            }
+            .to_string())
+        });
         assert_eq!(kubectl.apply(&json!({})), Err(PERMANENT[3].to_string()));
         assert_eq!(asked.calls.borrow().len(), 2);
     }
@@ -695,7 +856,10 @@ pub mod tests {
             for (command, call) in each_call() {
                 let (kubectl, asked) = scripted(move |_| Err(message.to_string()));
                 let error = call(&kubectl).unwrap_err();
-                assert!(error.contains("no answer from the API server in 8 attempts over 91s"), "{error}");
+                assert!(
+                    error.contains("no answer from the API server in 8 attempts over 91s"),
+                    "{error}"
+                );
                 assert_eq!(*asked.calls.borrow(), [command; 8], "{message}");
                 assert_eq!(asked.time.get(), Duration::from_secs(91));
             }
@@ -704,13 +868,29 @@ pub mod tests {
         for (_, call) in each_call() {
             let (kubectl, asked) = timed(|_| (ATTEMPT_LIMIT, Err(Failed::Slow)));
             let error = call(&kubectl).unwrap_err();
-            assert!(error.starts_with("kubectl had not ended after 120s"), "{error}");
+            assert!(
+                error.starts_with("kubectl had not ended after 120s"),
+                "{error}"
+            );
             let after_the_first = asked.time.get() - ATTEMPT_LIMIT;
-            assert!(after_the_first <= CALL_LIMIT + ATTEMPT_LIMIT, "{after_the_first:?}");
+            assert!(
+                after_the_first <= CALL_LIMIT + ATTEMPT_LIMIT,
+                "{after_the_first:?}"
+            );
         }
         // One that cannot be run at all is not waited for.
-        let (kubectl, asked) = timed(|_| (Duration::ZERO, Err(Failed::Local("could not run kubectl: no such file".to_string()))));
-        assert_eq!(kubectl.apply(&json!({})), Err("could not run kubectl: no such file".to_string()));
+        let (kubectl, asked) = timed(|_| {
+            (
+                Duration::ZERO,
+                Err(Failed::Local(
+                    "could not run kubectl: no such file".to_string(),
+                )),
+            )
+        });
+        assert_eq!(
+            kubectl.apply(&json!({})),
+            Err("could not run kubectl: no such file".to_string())
+        );
         assert_eq!(asked.calls.borrow().len(), 1);
     }
 
@@ -721,7 +901,11 @@ pub mod tests {
         let mut hangs = false;
         let (kubectl, asked) = timed(move |_| {
             hangs = !hangs;
-            if hangs { (ATTEMPT_LIMIT, Err(Failed::Slow)) } else { (Duration::from_secs(50), Ok(EMPTY.to_string())) }
+            if hangs {
+                (ATTEMPT_LIMIT, Err(Failed::Slow))
+            } else {
+                (Duration::from_secs(50), Ok(EMPTY.to_string()))
+            }
         });
         let mut answered: u32 = 0;
         let error = loop {
@@ -733,23 +917,43 @@ pub mod tests {
         };
         // 51 seconds from a first failure to the answer.
         assert_eq!(answered, 12, "{error}");
-        assert!(error.contains("this step has lost 612s to such calls, and may lose 600s"), "{error}");
+        assert!(
+            error.contains("this step has lost 612s to such calls, and may lose 600s"),
+            "{error}"
+        );
         assert!(kubectl.lost.get() <= STEP_LIMIT + ATTEMPT_LIMIT);
-        assert_eq!(asked.calls.borrow().len(), 25, "the last call is tried once");
+        assert_eq!(
+            asked.calls.borrow().len(),
+            25,
+            "the last call is tried once"
+        );
     }
 
     #[test]
     fn a_kind_is_not_served_only_when_the_server_says_so() {
-        let list = |message: &'static str| scripted(move |_| Err(message.to_string())).0.list("ec2.aws.m.upbound.io/v1beta1", "VPC", None).unwrap_err();
-        assert_eq!(list(PERMANENT[0]), Unread::NotServed(PERMANENT[0].to_string()));
-        assert_eq!(list(PERMANENT[2]), Unread::NotServed(PERMANENT[2].to_string()));
+        let list = |message: &'static str| {
+            scripted(move |_| Err(message.to_string()))
+                .0
+                .list("ec2.aws.m.upbound.io/v1beta1", "VPC", None)
+                .unwrap_err()
+        };
+        assert_eq!(
+            list(PERMANENT[0]),
+            Unread::NotServed(PERMANENT[0].to_string())
+        );
+        assert_eq!(
+            list(PERMANENT[2]),
+            Unread::NotServed(PERMANENT[2].to_string())
+        );
         for message in PERMANENT[3..].iter().chain(&TRANSIENT) {
             assert!(matches!(list(message), Unread::Failed(_)), "{message}");
         }
         // kubectl prints an empty list when it fails, and only its status
         // tells; an answer that holds no list is not an empty one either.
         let (kubectl, _) = scripted(|_| Ok("{}".to_string()));
-        assert!(matches!(kubectl.list("v1", "Pod", None), Err(Unread::Failed(error)) if error.ends_with("printed no list")));
+        assert!(
+            matches!(kubectl.list("v1", "Pod", None), Err(Unread::Failed(error)) if error.ends_with("printed no list"))
+        );
     }
 
     fn temp_file(name: &str) -> PathBuf {
@@ -764,9 +968,19 @@ pub mod tests {
     fn only_the_harness_own_context_is_accepted() {
         let file = temp_file("config");
         assert_eq!(guard(&file, "kind-hops-scan-check-a1", None), Ok(()));
-        for other in ["pat-local", "kind-hops", "arn:aws:eks:us-east-1:111111111111:cluster/prod", "", "hops-scan-check-a1", "xkind-hops-scan-check"] {
+        for other in [
+            "pat-local",
+            "kind-hops",
+            "arn:aws:eks:us-east-1:111111111111:cluster/prod",
+            "",
+            "hops-scan-check-a1",
+            "xkind-hops-scan-check",
+        ] {
             let error = guard(&file, other, None).unwrap_err();
-            assert!(error.starts_with(&format!("refusing context `{other}`")), "{error}");
+            assert!(
+                error.starts_with(&format!("refusing context `{other}`")),
+                "{error}"
+            );
         }
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
@@ -785,19 +999,32 @@ pub mod tests {
         {
             let link = home.join("link");
             std::os::unix::fs::symlink(&default, &link).unwrap();
-            assert!(guard(&link, context, Some(&home)).unwrap_err().contains("default kubeconfig"));
+            assert!(guard(&link, context, Some(&home))
+                .unwrap_err()
+                .contains("default kubeconfig"));
         }
         // A file of its own is fine; a missing or relative one is not.
         assert_eq!(guard(&home.join("unused"), context, Some(&home)), Ok(()));
-        assert!(guard(&home.join("missing"), context, Some(&home)).unwrap_err().contains("cannot read kubeconfig"));
-        assert!(guard(Path::new("config"), context, Some(&home)).unwrap_err().contains("absolute"));
-        assert!(guard(&home, context, Some(&home)).unwrap_err().contains("is not a file"));
+        assert!(guard(&home.join("missing"), context, Some(&home))
+            .unwrap_err()
+            .contains("cannot read kubeconfig"));
+        assert!(guard(Path::new("config"), context, Some(&home))
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(guard(&home, context, Some(&home))
+            .unwrap_err()
+            .contains("is not a file"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn the_api_server_must_be_on_this_machine() {
-        for local in ["https://127.0.0.1:52011", "https://localhost:6443", "https://[::1]:6443", "https://0.0.0.0:6443/"] {
+        for local in [
+            "https://127.0.0.1:52011",
+            "https://localhost:6443",
+            "https://[::1]:6443",
+            "https://0.0.0.0:6443/",
+        ] {
             assert!(is_local(local), "{local}");
         }
         for remote in [
@@ -816,14 +1043,24 @@ pub mod tests {
             ],
             "clusters": [{ "name": "kind-hops-scan-check-a1", "cluster": { "server": "https://127.0.0.1:52011" } }],
         });
-        assert_eq!(server_of(&config, "kind-hops-scan-check-a1").unwrap(), "https://127.0.0.1:52011");
-        assert!(server_of(&config, "kind-hops-scan-check-b2").unwrap_err().contains("names no cluster"));
-        assert!(server_of(&config, "prod").unwrap_err().contains("no context named `prod`"));
+        assert_eq!(
+            server_of(&config, "kind-hops-scan-check-a1").unwrap(),
+            "https://127.0.0.1:52011"
+        );
+        assert!(server_of(&config, "kind-hops-scan-check-b2")
+            .unwrap_err()
+            .contains("names no cluster"));
+        assert!(server_of(&config, "prod")
+            .unwrap_err()
+            .contains("no context named `prod`"));
     }
 
     #[test]
     fn a_kind_is_named_with_its_version_and_group() {
-        assert_eq!(resource_argument("ec2.aws.m.upbound.io/v1beta1", "VPC"), "VPC.v1beta1.ec2.aws.m.upbound.io");
+        assert_eq!(
+            resource_argument("ec2.aws.m.upbound.io/v1beta1", "VPC"),
+            "VPC.v1beta1.ec2.aws.m.upbound.io"
+        );
         assert_eq!(resource_argument("v1", "Secret"), "Secret");
     }
 }

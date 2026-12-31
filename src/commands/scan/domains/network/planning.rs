@@ -58,15 +58,32 @@ pub struct Planning<'a> {
 impl<'a> Planning<'a> {
     /// The planning pools of `vpc` that its network, `plan`, renders as they
     /// are. `None` when there are none.
-    pub fn of(out: &MapCtx, scan: &RegionScan, vpc: &'a Vpc, plan: &Plan, pools: &Pools<'a>) -> Option<Self> {
-        let Form::Layout { subnet_ipv4_pool, subnet_ipv6_pool, .. } = &plan.form else {
+    pub fn of(
+        out: &MapCtx,
+        scan: &RegionScan,
+        vpc: &'a Vpc,
+        plan: &Plan,
+        pools: &Pools<'a>,
+    ) -> Option<Self> {
+        let Form::Layout {
+            subnet_ipv4_pool,
+            subnet_ipv6_pool,
+            ..
+        } = &plan.form
+        else {
             return None;
         };
         // Family, the pool the VPC's range is from, that range, the pool the
         // subnets' ranges are from, and whether these are public addresses.
         let mut families = Vec::new();
         if let Ipv4::Pool { pool, .. } = &plan.ipv4 {
-            families.push(("ipv4", pool, vpc.cidr.as_str(), subnet_ipv4_pool.as_ref(), false));
+            families.push((
+                "ipv4",
+                pool,
+                vpc.cidr.as_str(),
+                subnet_ipv4_pool.as_ref(),
+                false,
+            ));
         }
         if let (Ipv6::Pool { pool, public, .. }, Some(block)) = (&plan.ipv6, vpc.ipv6.first()) {
             let subnets = subnet_ipv6_pool.as_ref().map(|(pool, _)| pool);
@@ -74,30 +91,52 @@ impl<'a> Planning<'a> {
         }
 
         // One provider config for both families, so both from one IPAM.
-        pools.ipam.ipams.iter().filter(|ipam| ipam.region == scan.region).find_map(|ipam| {
-            let known = ipam.pools.as_deref().unwrap_or_default();
-            let is_held = |pool: &ipam::Pool, family: &str, source: &str, cidr: &str, subnets: Option<&String>, public: bool| {
-                pool.source_resource.as_ref().is_some_and(|of| {
-                    of.kind == "vpc" && of.id == vpc.id && of.region == scan.region && of.owner == vpc.owner_id
-                }) && pool.address_family == family
-                    && pool.source_pool_id.as_deref() == Some(source)
-                    && pool.locale.as_deref() == Some(scan.region.as_str())
-                    && !pool.state.starts_with("delete")
-                    && pool.provisioned() == [cidr]
-                    && (plan.zones.is_empty() || subnets == Some(&pool.id))
-                    && (!public || (pool.public_ip_source.is_some() && pool.aws_service.is_some()))
-                    && !known.iter().any(|child| child.source_pool_id.as_ref() == Some(&pool.id))
-            };
-            let held: Vec<_> = families
-                .iter()
-                .filter_map(|(family, source, cidr, subnets, public)| {
-                    let pool = known.iter().find(|pool| is_held(pool, family, source, cidr, *subnets, *public))?;
-                    Some((*family, pool, *cidr))
+        pools
+            .ipam
+            .ipams
+            .iter()
+            .filter(|ipam| ipam.region == scan.region)
+            .find_map(|ipam| {
+                let known = ipam.pools.as_deref().unwrap_or_default();
+                let is_held = |pool: &ipam::Pool,
+                               family: &str,
+                               source: &str,
+                               cidr: &str,
+                               subnets: Option<&String>,
+                               public: bool| {
+                    pool.source_resource.as_ref().is_some_and(|of| {
+                        of.kind == "vpc"
+                            && of.id == vpc.id
+                            && of.region == scan.region
+                            && of.owner == vpc.owner_id
+                    }) && pool.address_family == family
+                        && pool.source_pool_id.as_deref() == Some(source)
+                        && pool.locale.as_deref() == Some(scan.region.as_str())
+                        && !pool.state.starts_with("delete")
+                        && pool.provisioned() == [cidr]
+                        && (plan.zones.is_empty() || subnets == Some(&pool.id))
+                        && (!public
+                            || (pool.public_ip_source.is_some() && pool.aws_service.is_some()))
+                        && !known
+                            .iter()
+                            .any(|child| child.source_pool_id.as_ref() == Some(&pool.id))
+                };
+                let held: Vec<_> = families
+                    .iter()
+                    .filter_map(|(family, source, cidr, subnets, public)| {
+                        let pool = known
+                            .iter()
+                            .find(|pool| is_held(pool, family, source, cidr, *subnets, *public))?;
+                        Some((*family, pool, *cidr))
+                    })
+                    .collect();
+                let provider_config = out.provider_config_for(&ipam.account)?;
+                (!held.is_empty()).then_some(Self {
+                    ipam,
+                    provider_config,
+                    pools: held,
                 })
-                .collect();
-            let provider_config = out.provider_config_for(&ipam.account)?;
-            (!held.is_empty()).then_some(Self { ipam, provider_config, pools: held })
-        })
+            })
     }
 
     /// `ipam.resourcePlanning` of the network.

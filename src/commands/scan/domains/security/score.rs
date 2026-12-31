@@ -309,14 +309,28 @@ pub fn score(inventory: &Inventory) -> Score {
             Decide::Region(decide) => security
                 .accounts
                 .iter()
-                .map(|account| named(account, every_region(account, |region| decide(region, inventory))))
+                .map(|account| {
+                    named(
+                        account,
+                        every_region(account, |region| decide(region, inventory)),
+                    )
+                })
                 .collect(),
         };
         if results.is_empty() {
             continue;
         }
-        let count = |outcome| results.iter().filter(|result| result.outcome == outcome).count();
-        let (passed, failed, unknown) = (count(Outcome::Pass), count(Outcome::Fail), count(Outcome::Unknown));
+        let count = |outcome| {
+            results
+                .iter()
+                .filter(|result| result.outcome == outcome)
+                .count()
+        };
+        let (passed, failed, unknown) = (
+            count(Outcome::Pass),
+            count(Outcome::Fail),
+            count(Outcome::Unknown),
+        );
         score.passed += passed;
         score.failed += failed;
         score.unknown += unknown;
@@ -374,7 +388,10 @@ impl Score {
             self.reads
         );
 
-        let _ = writeln!(md, "\n| Check | CIS | Security Hub | Pass | Fail | Unknown |");
+        let _ = writeln!(
+            md,
+            "\n| Check | CIS | Security Hub | Pass | Fail | Unknown |"
+        );
         let _ = writeln!(md, "|---|---|---|---:|---:|---:|");
         for check in &self.checks {
             let _ = writeln!(
@@ -392,7 +409,11 @@ impl Score {
         self.list(&mut md, "Failed", Outcome::Fail);
         self.list(&mut md, "Could not be decided", Outcome::Unknown);
 
-        let set_by_hops: Vec<&CheckScore> = self.checks.iter().filter(|check| check.hops.is_some()).collect();
+        let set_by_hops: Vec<&CheckScore> = self
+            .checks
+            .iter()
+            .filter(|check| check.hops.is_some())
+            .collect();
         if !set_by_hops.is_empty() {
             let _ = writeln!(md, "\n### Covered by a Hops package\n");
             let _ = writeln!(
@@ -409,7 +430,11 @@ impl Score {
     fn list(&self, md: &mut String, heading: &str, outcome: Outcome) {
         let mut wrote_heading = false;
         for check in &self.checks {
-            let results: Vec<&CheckResult> = check.results.iter().filter(|result| result.outcome == outcome).collect();
+            let results: Vec<&CheckResult> = check
+                .results
+                .iter()
+                .filter(|result| result.outcome == outcome)
+                .collect();
             if results.is_empty() {
                 continue;
             }
@@ -419,7 +444,11 @@ impl Score {
             }
             let _ = writeln!(md, "\n**{}** (`{}`)\n", check.title, check.id);
             for result in results {
-                let name = result.name.as_ref().map(|name| format!(" ({name})")).unwrap_or_default();
+                let name = result
+                    .name
+                    .as_ref()
+                    .map(|name| format!(" ({name})"))
+                    .unwrap_or_default();
                 let detail = result.detail.as_deref().unwrap_or_default();
                 let _ = writeln!(md, "- `{}`{name}: {detail}", result.subject);
             }
@@ -498,9 +527,11 @@ fn scp_enabled(inventory: &Inventory) -> Verdict {
         return Unknown("the organization root could not be read".to_string());
     }
     pass_if(
-        roots
-            .iter()
-            .all(|root| root.policy_types.iter().any(|kind| kind == "SERVICE_CONTROL_POLICY")),
+        roots.iter().all(|root| {
+            root.policy_types
+                .iter()
+                .any(|kind| kind == "SERVICE_CONTROL_POLICY")
+        }),
         "the policy type SERVICE_CONTROL_POLICY is not enabled on the root",
     )
 }
@@ -510,7 +541,10 @@ fn scp_attached(inventory: &Inventory) -> Verdict {
         return Unknown("service control policies were not read".to_string());
     };
     decide(policies, |policies| {
-        if policies.iter().any(|policy| matches!(policy.targets, Fact::Known(targets) if targets > 0)) {
+        if policies
+            .iter()
+            .any(|policy| matches!(policy.targets, Fact::Known(targets) if targets > 0))
+        {
             return Pass;
         }
         // An unread policy might be the attached one.
@@ -528,13 +562,18 @@ fn scp_attached(inventory: &Inventory) -> Verdict {
 }
 
 fn root_access_keys(account: &AccountPosture, _: &Inventory) -> Verdict {
-    decide(&account.root, |root| pass_if(!root.access_keys, "the root user has access keys"))
+    decide(&account.root, |root| {
+        pass_if(!root.access_keys, "the root user has access keys")
+    })
 }
 
 fn root_mfa(account: &AccountPosture, _: &Inventory) -> Verdict {
     decide(&account.root, |root| {
         let no_credentials = root.password == Some(false) && !root.access_keys;
-        pass_if(root.mfa || no_credentials, "the root user has no MFA device")
+        pass_if(
+            root.mfa || no_credentials,
+            "the root user has no MFA device",
+        )
     })
 }
 
@@ -554,7 +593,10 @@ fn password_reuse(account: &AccountPosture, _: &Inventory) -> Verdict {
     decide(&account.password_policy, |policy| match policy {
         None => Fail(NO_PASSWORD_POLICY.to_string()),
         Some(policy) => match policy.reuse_prevention {
-            Some(remembered) => pass_if(remembered >= 24, format!("only the last {remembered} passwords are remembered")),
+            Some(remembered) => pass_if(
+                remembered >= 24,
+                format!("only the last {remembered} passwords are remembered"),
+            ),
             None => Fail("passwords may be reused".to_string()),
         },
     })
@@ -563,7 +605,11 @@ fn password_reuse(account: &AccountPosture, _: &Inventory) -> Verdict {
 /// `violates` says whether a user breaks the rule, or why that is unknown.
 /// One violation fails the account whatever else is unknown; a pass needs
 /// every user of the account examined and decided.
-fn every_user(account: &AccountPosture, what: &str, violates: impl Fn(&User) -> Result<bool, String>) -> Verdict {
+fn every_user(
+    account: &AccountPosture,
+    what: &str,
+    violates: impl Fn(&User) -> Result<bool, String>,
+) -> Verdict {
     decide(&account.users, |users| {
         let mut violators = Vec::new();
         let mut undecided = Vec::new();
@@ -575,7 +621,12 @@ fn every_user(account: &AccountPosture, what: &str, violates: impl Fn(&User) -> 
             }
         }
         if !violators.is_empty() {
-            let shown = violators.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+            let shown = violators
+                .iter()
+                .take(5)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
             let more = match violators.len().saturating_sub(5) {
                 0 => String::new(),
                 more => format!(" and {more} more"),
@@ -605,7 +656,9 @@ fn iam_user_mfa(account: &AccountPosture, _: &Inventory) -> Verdict {
         match (&user.console_password, &user.mfa_devices) {
             (Fact::Known(false), _) => Ok(false),
             (Fact::Known(true), Some(Fact::Known(devices))) => Ok(*devices == 0),
-            (Fact::Known(true), Some(Fact::Unknown(why))) | (Fact::Unknown(why), _) => Err(why.clone()),
+            (Fact::Known(true), Some(Fact::Unknown(why))) | (Fact::Unknown(why), _) => {
+                Err(why.clone())
+            }
             (Fact::Known(true), None) => Err("MFA devices were not read".to_string()),
         }
     })
@@ -625,8 +678,15 @@ fn access_key_age(account: &AccountPosture, inventory: &Inventory) -> Verdict {
                 Some(age) if age >= 0 => {}
                 // A key from the future means the clock the age is measured
                 // against is wrong, so no age can be trusted.
-                Some(_) => problem = Some("an access key is newer than this machine's clock".to_string()),
-                None => problem = Some(format!("the creation date `{}` is not a timestamp", key.created)),
+                Some(_) => {
+                    problem = Some("an access key is newer than this machine's clock".to_string())
+                }
+                None => {
+                    problem = Some(format!(
+                        "the creation date `{}` is not a timestamp",
+                        key.created
+                    ))
+                }
             }
         }
         problem.map_or(Ok(false), Err)
@@ -653,10 +713,17 @@ fn s3_public_access_block(account: &AccountPosture, _: &Inventory) -> Verdict {
 }
 
 /// Passes when a multi-region trail that is logging also has `property`.
-fn logging_trail(account: &AccountPosture, property: fn(&Trail) -> bool, otherwise: &str) -> Verdict {
+fn logging_trail(
+    account: &AccountPosture,
+    property: fn(&Trail) -> bool,
+    otherwise: &str,
+) -> Verdict {
     decide(&account.trails, |trails| {
         let mut unread = None;
-        for trail in trails.iter().filter(|trail| trail.multi_region && property(trail)) {
+        for trail in trails
+            .iter()
+            .filter(|trail| trail.multi_region && property(trail))
+        {
             match &trail.logging {
                 Some(Fact::Known(true)) => return Pass,
                 Some(Fact::Known(false)) => {}
@@ -665,7 +732,9 @@ fn logging_trail(account: &AccountPosture, property: fn(&Trail) -> bool, otherwi
             }
         }
         match unread {
-            Some(why) => Unknown(format!("whether a trail is logging could not be read ({why})")),
+            Some(why) => Unknown(format!(
+                "whether a trail is logging could not be read ({why})"
+            )),
             None => Fail(otherwise.to_string()),
         }
     })
@@ -704,7 +773,9 @@ fn guardduty(region: &RegionPosture, _: &Inventory) -> Verdict {
 }
 
 fn security_hub(region: &RegionPosture, _: &Inventory) -> Verdict {
-    decide(&region.security_hub, |enabled| pass_if(*enabled, "Security Hub CSPM is not enabled"))
+    decide(&region.security_hub, |enabled| {
+        pass_if(*enabled, "Security Hub CSPM is not enabled")
+    })
 }
 
 fn config_recorder(region: &RegionPosture, _: &Inventory) -> Verdict {
@@ -725,7 +796,11 @@ fn access_analyzer(region: &RegionPosture, inventory: &Inventory) -> Verdict {
     };
     let mut unread = None;
     match &region.analyzers {
-        Fact::Known(own) if own.iter().any(|analyzer| active(analyzer, &["ACCOUNT", "ORGANIZATION"])) => {
+        Fact::Known(own)
+            if own
+                .iter()
+                .any(|analyzer| active(analyzer, &["ACCOUNT", "ORGANIZATION"])) =>
+        {
             return Pass;
         }
         Fact::Known(_) => {}
@@ -742,16 +817,24 @@ fn access_analyzer(region: &RegionPosture, inventory: &Inventory) -> Verdict {
                 .find(|other| other.region == region.region)
                 .map(|other| &other.analyzers),
             Fact::Unknown(why) => {
-                unread.get_or_insert_with(|| format!("account {} could not be read: {why}", account.account));
+                unread.get_or_insert_with(|| {
+                    format!("account {} could not be read: {why}", account.account)
+                });
                 None
             }
         };
         match analyzers {
-            Some(Fact::Known(analyzers)) if analyzers.iter().any(|analyzer| active(analyzer, &["ORGANIZATION"])) => {
+            Some(Fact::Known(analyzers))
+                if analyzers
+                    .iter()
+                    .any(|analyzer| active(analyzer, &["ORGANIZATION"])) =>
+            {
                 return Pass;
             }
             Some(Fact::Unknown(why)) => {
-                unread.get_or_insert_with(|| format!("account {} could not be read: {why}", account.account));
+                unread.get_or_insert_with(|| {
+                    format!("account {} could not be read: {why}", account.account)
+                });
             }
             _ => {}
         }
@@ -789,7 +872,10 @@ fn default_security_group(region: &RegionPosture, _: &Inventory) -> Verdict {
             .filter(|group| group.inbound_rules + group.outbound_rules > 0)
             .map(|group| group.id.as_str())
             .collect();
-        pass_if(open.is_empty(), format!("rules in default security group {}", open.join(", ")))
+        pass_if(
+            open.is_empty(),
+            format!("rules in default security group {}", open.join(", ")),
+        )
     })
 }
 
@@ -799,15 +885,33 @@ fn default_security_group(region: &RegionPosture, _: &Inventory) -> Verdict {
 fn unix_seconds(timestamp: &str) -> Option<i64> {
     let number = |from: usize, to: usize| -> Option<i64> {
         let digits = timestamp.get(from..to)?;
-        digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok())?
+        digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| digits.parse().ok())?
     };
-    let separator = |at: usize, expected: &[u8]| timestamp.as_bytes().get(at).is_some_and(|byte| expected.contains(byte));
-    if !(separator(4, b"-") && separator(7, b"-") && separator(10, b"T ") && separator(13, b":") && separator(16, b":")) {
+    let separator = |at: usize, expected: &[u8]| {
+        timestamp
+            .as_bytes()
+            .get(at)
+            .is_some_and(|byte| expected.contains(byte))
+    };
+    if !(separator(4, b"-")
+        && separator(7, b"-")
+        && separator(10, b"T ")
+        && separator(13, b":")
+        && separator(16, b":"))
+    {
         return None;
     }
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
 
@@ -829,7 +933,10 @@ fn unix_seconds(timestamp: &str) -> Option<i64> {
             }
             let part = |range: std::ops::Range<usize>| -> Option<i64> {
                 let digits = zone.get(range)?;
-                digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok())?
+                digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| digits.parse().ok())?
             };
             sign * (part(0..2)? * 3600 + part(3..5)? * 60)
         }
@@ -850,7 +957,8 @@ fn unix_seconds(timestamp: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        AccessKey, DefaultSecurityGroup, PasswordPolicy, PublicAccessBlock, RootUser, ServiceControlPolicy, Users,
+        AccessKey, DefaultSecurityGroup, PasswordPolicy, PublicAccessBlock, RootUser,
+        ServiceControlPolicy, Users,
     };
     use super::*;
     use crate::commands::scan::domains::organization;
@@ -1030,7 +1138,12 @@ mod tests {
         // No organization: the two organization checks have nobody to ask.
         assert_eq!(score.checks.len(), CHECKS.len() - 2);
         for check in &score.checks {
-            assert_eq!((check.passed, check.failed, check.unknown), (1, 0, 0), "{}", check.id);
+            assert_eq!(
+                (check.passed, check.failed, check.unknown),
+                (1, 0, 0),
+                "{}",
+                check.id
+            );
         }
         assert_eq!((score.passed, score.failed, score.unknown), (18, 0, 0));
         assert_eq!(score.percent, Some(100.0));
@@ -1046,20 +1159,34 @@ mod tests {
         // 3 x 18 results: two unknown (both root checks), two failed (both password checks).
         assert_eq!((score.passed, score.failed, score.unknown), (50, 2, 2));
         assert_eq!(score.percent, Some(50.0 * 100.0 / 52.0));
-        assert_eq!(outcome(&score, "root-mfa", "100000000002"), undecided("AccessDenied"));
+        assert_eq!(
+            outcome(&score, "root-mfa", "100000000002"),
+            undecided("AccessDenied")
+        );
     }
 
     #[test]
     fn an_unread_account_is_unknown_everywhere_and_gives_no_score() {
-        let score = score(&whole(vec![AccountPosture::unread(ACCOUNT, "NoCredentials")]));
+        let score = score(&whole(vec![AccountPosture::unread(
+            ACCOUNT,
+            "NoCredentials",
+        )]));
         assert_eq!((score.passed, score.failed, score.unknown), (0, 0, 18));
         assert_eq!(score.percent, None);
         for check in &score.checks {
             assert_eq!(check.results[0].outcome, Outcome::Unknown, "{}", check.id);
-            assert_eq!(check.results[0].detail.as_deref(), Some("NoCredentials"), "{}", check.id);
+            assert_eq!(
+                check.results[0].detail.as_deref(),
+                Some("NoCredentials"),
+                "{}",
+                check.id
+            );
         }
         let md = score.markdown();
-        assert!(md.contains("No score: not one check could be decided."), "{md}");
+        assert!(
+            md.contains("No score: not one check could be decided."),
+            "{md}"
+        );
         assert!(!md.contains('%'), "{md}");
     }
 
@@ -1082,17 +1209,32 @@ mod tests {
                 })
             }
         };
-        assert_eq!(after("root-access-keys", root(true, true, Some(true))), fail("the root user has access keys"));
-        assert_eq!(after("root-access-keys", root(false, false, Some(true))), pass());
+        assert_eq!(
+            after("root-access-keys", root(true, true, Some(true))),
+            fail("the root user has access keys")
+        );
+        assert_eq!(
+            after("root-access-keys", root(false, false, Some(true))),
+            pass()
+        );
 
         assert_eq!(after("root-mfa", root(true, true, Some(true))), pass());
-        assert_eq!(after("root-mfa", root(false, false, Some(true))), fail("the root user has no MFA device"));
+        assert_eq!(
+            after("root-mfa", root(false, false, Some(true))),
+            fail("the root user has no MFA device")
+        );
         // Credentials removed: nothing left for MFA to protect.
         assert_eq!(after("root-mfa", root(false, false, Some(false))), pass());
         // No password, but access keys still work.
-        assert_eq!(after("root-mfa", root(false, true, Some(false))), fail("the root user has no MFA device"));
+        assert_eq!(
+            after("root-mfa", root(false, true, Some(false))),
+            fail("the root user has no MFA device")
+        );
         // The summary did not say whether a password exists: assume nothing.
-        assert_eq!(after("root-mfa", root(false, false, None)), fail("the root user has no MFA device"));
+        assert_eq!(
+            after("root-mfa", root(false, false, None)),
+            fail("the root user has no MFA device")
+        );
     }
 
     #[test]
@@ -1106,25 +1248,34 @@ mod tests {
             }
         };
         assert_eq!(after("password-length", policy(14, None)), pass());
-        assert_eq!(after("password-length", policy(13, Some(24))), fail("the minimum length is 13"));
+        assert_eq!(
+            after("password-length", policy(13, Some(24))),
+            fail("the minimum length is 13")
+        );
         assert_eq!(after("password-reuse", policy(8, Some(24))), pass());
         assert_eq!(
             after("password-reuse", policy(14, Some(23))),
             fail("only the last 23 passwords are remembered")
         );
-        assert_eq!(after("password-reuse", policy(14, None)), fail("passwords may be reused"));
+        assert_eq!(
+            after("password-reuse", policy(14, None)),
+            fail("passwords may be reused")
+        );
 
         let none = |account: &mut AccountPosture| account.password_policy = Fact::Known(None);
         assert_eq!(after("password-length", none), fail(NO_PASSWORD_POLICY));
         assert_eq!(after("password-reuse", none), fail(NO_PASSWORD_POLICY));
-        let denied = |account: &mut AccountPosture| account.password_policy = unknown("AccessDenied");
+        let denied =
+            |account: &mut AccountPosture| account.password_policy = unknown("AccessDenied");
         assert_eq!(after("password-length", denied), undecided("AccessDenied"));
     }
 
     #[test]
     fn s3_public_access() {
         assert_eq!(
-            after("s3-public-access-block", |account| account.s3_public_access_block = Fact::Known(None)),
+            after("s3-public-access-block", |account| account
+                .s3_public_access_block =
+                Fact::Known(None)),
             fail("no account-level public access block is configured")
         );
         assert_eq!(
@@ -1139,34 +1290,52 @@ mod tests {
             fail("off: IgnorePublicAcls, RestrictPublicBuckets")
         );
         assert_eq!(
-            after("s3-public-access-block", |account| account.s3_public_access_block = unknown("NoRegion")),
+            after("s3-public-access-block", |account| account
+                .s3_public_access_block =
+                unknown("NoRegion")),
             undecided("NoRegion")
         );
     }
 
     #[test]
     fn iam_users_and_mfa() {
-        let users = |users: Vec<User>| move |account: &mut AccountPosture| with_users(account, users);
+        let users =
+            |users: Vec<User>| move |account: &mut AccountPosture| with_users(account, users);
         let signs_in = |name: &str, devices: Fact<usize>| User {
             console_password: Fact::Known(true),
             mfa_devices: Some(devices),
             ..user(name)
         };
         assert_eq!(after("iam-user-mfa", users(vec![user("robot")])), pass());
-        assert_eq!(after("iam-user-mfa", users(vec![signs_in("ann", Fact::Known(2))])), pass());
         assert_eq!(
-            after("iam-user-mfa", users(vec![signs_in("ann", Fact::Known(1)), signs_in("bob", Fact::Known(0))])),
+            after("iam-user-mfa", users(vec![signs_in("ann", Fact::Known(2))])),
+            pass()
+        );
+        assert_eq!(
+            after(
+                "iam-user-mfa",
+                users(vec![
+                    signs_in("ann", Fact::Known(1)),
+                    signs_in("bob", Fact::Known(0))
+                ])
+            ),
             fail("console password without MFA: bob")
         );
         assert_eq!(
-            after("iam-user-mfa", users(vec![signs_in("ann", unknown("AccessDenied"))])),
+            after(
+                "iam-user-mfa",
+                users(vec![signs_in("ann", unknown("AccessDenied"))])
+            ),
             undecided("1 of 1 IAM users could not be read (AccessDenied)")
         );
         // One known violation fails the account even when another user is unreadable.
         assert_eq!(
             after(
                 "iam-user-mfa",
-                users(vec![signs_in("ann", unknown("AccessDenied")), signs_in("bob", Fact::Known(0))])
+                users(vec![
+                    signs_in("ann", unknown("AccessDenied")),
+                    signs_in("bob", Fact::Known(0))
+                ])
             ),
             fail("console password without MFA: bob")
         );
@@ -1179,12 +1348,15 @@ mod tests {
             undecided("1 of 1 IAM users could not be read (AccessDenied)")
         );
         assert_eq!(
-            after("iam-user-mfa", |account| account.users = unknown("AccessDenied")),
+            after("iam-user-mfa", |account| account.users =
+                unknown("AccessDenied")),
             undecided("AccessDenied")
         );
 
         // Seven violators: the first five are named.
-        let many: Vec<User> = (1..=7).map(|n| signs_in(&format!("u{n}"), Fact::Known(0))).collect();
+        let many: Vec<User> = (1..=7)
+            .map(|n| signs_in(&format!("u{n}"), Fact::Known(0)))
+            .collect();
         assert_eq!(
             after("iam-user-mfa", users(many)),
             fail("console password without MFA: u1, u2, u3, u4, u5 and 2 more")
@@ -1201,9 +1373,17 @@ mod tests {
                 })
             }
         };
-        let detail = format!("10 of 11 IAM users were not examined; the scan reads at most {USER_LIMIT} per account");
-        assert_eq!(after("iam-user-mfa", beyond(vec![user("robot")])), undecided(&detail));
-        assert_eq!(after("access-key-age", beyond(vec![user("robot")])), undecided(&detail));
+        let detail = format!(
+            "10 of 11 IAM users were not examined; the scan reads at most {USER_LIMIT} per account"
+        );
+        assert_eq!(
+            after("iam-user-mfa", beyond(vec![user("robot")])),
+            undecided(&detail)
+        );
+        assert_eq!(
+            after("access-key-age", beyond(vec![user("robot")])),
+            undecided(&detail)
+        );
         let stale = User {
             access_keys: Fact::Known(vec![key("2020-01-01T00:00:00+00:00", true)]),
             ..user("stale")
@@ -1229,14 +1409,50 @@ mod tests {
         };
         let old = fail("active access key older than 90 days: robot");
         // NOW is 2026-12-01T00:00:00Z; 90 days earlier is 2026-09-02T00:00:00Z.
-        assert_eq!(after("access-key-age", keys(vec![key("2026-09-02T00:00:00+00:00", true)])), pass());
-        assert_eq!(after("access-key-age", keys(vec![key("2026-09-01T23:59:59+00:00", true)])), old);
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2026-09-02T00:00:00+00:00", true)])
+            ),
+            pass()
+        );
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2026-09-01T23:59:59+00:00", true)])
+            ),
+            old
+        );
         // The same instants written with another offset.
-        assert_eq!(after("access-key-age", keys(vec![key("2026-09-02T02:00:00+02:00", true)])), pass());
-        assert_eq!(after("access-key-age", keys(vec![key("2026-09-01T18:59:59-05:00", true)])), old);
-        assert_eq!(after("access-key-age", keys(vec![key("2026-09-01T23:59:59Z", true)])), old);
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2026-09-02T02:00:00+02:00", true)])
+            ),
+            pass()
+        );
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2026-09-01T18:59:59-05:00", true)])
+            ),
+            old
+        );
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2026-09-01T23:59:59Z", true)])
+            ),
+            old
+        );
         // An inactive key is not a rotation finding, however old.
-        assert_eq!(after("access-key-age", keys(vec![key("2019-01-01T00:00:00+00:00", false)])), pass());
+        assert_eq!(
+            after(
+                "access-key-age",
+                keys(vec![key("2019-01-01T00:00:00+00:00", false)])
+            ),
+            pass()
+        );
         assert_eq!(after("access-key-age", keys(Vec::new())), pass());
 
         assert_eq!(
@@ -1251,7 +1467,10 @@ mod tests {
         assert_eq!(
             after(
                 "access-key-age",
-                keys(vec![key("last tuesday", true), key("2020-01-01T00:00:00+00:00", true)])
+                keys(vec![
+                    key("last tuesday", true),
+                    key("2020-01-01T00:00:00+00:00", true)
+                ])
             ),
             old
         );
@@ -1273,11 +1492,23 @@ mod tests {
     fn timestamps_as_the_cli_prints_them() {
         assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix_seconds("2026-12-01T00:00:00+00:00"), Some(NOW as i64));
-        assert_eq!(unix_seconds("2024-02-29T12:30:15+00:00"), Some(1_709_209_815));
-        assert_eq!(unix_seconds("2024-02-29T12:30:15.123000+00:00"), Some(1_709_209_815));
-        assert_eq!(unix_seconds("2024-02-29T12:30:15.123Z"), Some(1_709_209_815));
+        assert_eq!(
+            unix_seconds("2024-02-29T12:30:15+00:00"),
+            Some(1_709_209_815)
+        );
+        assert_eq!(
+            unix_seconds("2024-02-29T12:30:15.123000+00:00"),
+            Some(1_709_209_815)
+        );
+        assert_eq!(
+            unix_seconds("2024-02-29T12:30:15.123Z"),
+            Some(1_709_209_815)
+        );
         assert_eq!(unix_seconds("2024-02-29T12:30:15"), Some(1_709_209_815));
-        assert_eq!(unix_seconds("2024-02-29T14:30:15+02:00"), Some(1_709_209_815));
+        assert_eq!(
+            unix_seconds("2024-02-29T14:30:15+02:00"),
+            Some(1_709_209_815)
+        );
         assert_eq!(unix_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
         for odd in [
             "",
@@ -1298,10 +1529,16 @@ mod tests {
 
     #[test]
     fn cloudtrail() {
-        let trails =
-            |trails: Vec<Trail>| move |account: &mut AccountPosture| account.trails = Fact::Known(trails.clone());
-        let checks = ["cloudtrail-logging", "cloudtrail-validation", "cloudtrail-encryption"];
-        let outcomes = |change: &dyn Fn(&mut AccountPosture)| checks.map(|check| after(check, change).0);
+        let trails = |trails: Vec<Trail>| {
+            move |account: &mut AccountPosture| account.trails = Fact::Known(trails.clone())
+        };
+        let checks = [
+            "cloudtrail-logging",
+            "cloudtrail-validation",
+            "cloudtrail-encryption",
+        ];
+        let outcomes =
+            |change: &dyn Fn(&mut AccountPosture)| checks.map(|check| after(check, change).0);
         use Outcome::{Fail, Pass, Unknown};
 
         assert_eq!(outcomes(&trails(vec![tidy_trail()])), [Pass, Pass, Pass]);
@@ -1335,15 +1572,24 @@ mod tests {
             fail("no logging multi-region trail is encrypted with a KMS key")
         );
         // The strict trail is stopped, the logging one is plain.
-        assert_eq!(outcomes(&trails(vec![stopped, plain.clone()])), [Pass, Fail, Fail]);
+        assert_eq!(
+            outcomes(&trails(vec![stopped, plain.clone()])),
+            [Pass, Fail, Fail]
+        );
 
         let unread = Trail {
             logging: Some(unknown("AccessDeniedException")),
             ..tidy_trail()
         };
-        assert_eq!(outcomes(&trails(vec![unread.clone()])), [Unknown, Unknown, Unknown]);
+        assert_eq!(
+            outcomes(&trails(vec![unread.clone()])),
+            [Unknown, Unknown, Unknown]
+        );
         // A plain trail is known to log; whether the strict one does is not.
-        assert_eq!(outcomes(&trails(vec![unread, plain])), [Pass, Unknown, Unknown]);
+        assert_eq!(
+            outcomes(&trails(vec![unread, plain])),
+            [Pass, Unknown, Unknown]
+        );
         assert_eq!(
             outcomes(&|account| account.trails = unknown("AccessDeniedException")),
             [Unknown, Unknown, Unknown]
@@ -1355,7 +1601,8 @@ mod tests {
         for (check, change, expected) in [
             (
                 "guardduty",
-                (|region| region.guardduty_detectors = Fact::Known(Vec::new())) as fn(&mut RegionPosture),
+                (|region| region.guardduty_detectors = Fact::Known(Vec::new()))
+                    as fn(&mut RegionPosture),
                 "no GuardDuty detector in eu-west-1",
             ),
             (
@@ -1419,18 +1666,23 @@ mod tests {
                 "rules in default security group sg-out in eu-west-1",
             ),
         ] {
-            assert_eq!(after(check, |account| change(region(account, 1))), fail(expected), "{check}");
+            assert_eq!(
+                after(check, |account| change(region(account, 1))),
+                fail(expected),
+                "{check}"
+            );
         }
 
         // A locked-down default group passes; so does a second, enabled detector.
         assert_eq!(
             after("default-security-group", |account| {
-                region(account, 0).default_security_groups = Fact::Known(vec![DefaultSecurityGroup {
-                    id: "sg-shut".to_string(),
-                    vpc: "vpc-1".to_string(),
-                    inbound_rules: 0,
-                    outbound_rules: 0,
-                }])
+                region(account, 0).default_security_groups =
+                    Fact::Known(vec![DefaultSecurityGroup {
+                        id: "sg-shut".to_string(),
+                        vpc: "vpc-1".to_string(),
+                        inbound_rules: 0,
+                        outbound_rules: 0,
+                    }])
             }),
             pass()
         );
@@ -1477,7 +1729,8 @@ mod tests {
         );
         // Regions that could not be listed: every regional check is unknown.
         assert_eq!(
-            after("default-vpc", |account| account.regions = unknown("NoRegion")),
+            after("default-vpc", |account| account.regions =
+                unknown("NoRegion")),
             undecided("NoRegion")
         );
     }
@@ -1503,8 +1756,14 @@ mod tests {
         let nothing = || Fact::Known(Vec::new());
         let missing = fail("no external access analyzer in us-east-1, eu-west-1");
 
-        assert_eq!(score_with(Fact::Known(vec![analyzer("ACCOUNT", "ACTIVE")]), None), pass());
-        assert_eq!(score_with(Fact::Known(vec![analyzer("ORGANIZATION", "ACTIVE")]), None), pass());
+        assert_eq!(
+            score_with(Fact::Known(vec![analyzer("ACCOUNT", "ACTIVE")]), None),
+            pass()
+        );
+        assert_eq!(
+            score_with(Fact::Known(vec![analyzer("ORGANIZATION", "ACTIVE")]), None),
+            pass()
+        );
         assert_eq!(score_with(nothing(), None), missing);
         // Unused-access analyzers and analyzers that are not active do not count.
         assert_eq!(
@@ -1524,9 +1783,15 @@ mod tests {
         assert_eq!(score_with(nothing(), Some(tidy("100000000002"))), missing);
         // The organization's analyzer, held by another account, covers this one.
         let mut audit = tidy("100000000002");
-        analyzers(&mut audit, Fact::Known(vec![analyzer("ORGANIZATION", "ACTIVE")]));
+        analyzers(
+            &mut audit,
+            Fact::Known(vec![analyzer("ORGANIZATION", "ACTIVE")]),
+        );
         assert_eq!(score_with(nothing(), Some(audit.clone())), pass());
-        assert_eq!(score_with(unknown("AccessDeniedException"), Some(audit.clone())), pass());
+        assert_eq!(
+            score_with(unknown("AccessDeniedException"), Some(audit.clone())),
+            pass()
+        );
         // ...but only in the regions where it exists.
         region(&mut audit, 1).analyzers = nothing();
         assert_eq!(
@@ -1536,8 +1801,13 @@ mod tests {
 
         // An account that could not be read might hold the organization's analyzer.
         assert_eq!(
-            score_with(nothing(), Some(AccountPosture::unread("100000000002", "NoCredentials"))),
-            undecided("account 100000000002 could not be read: NoCredentials in us-east-1, eu-west-1")
+            score_with(
+                nothing(),
+                Some(AccountPosture::unread("100000000002", "NoCredentials"))
+            ),
+            undecided(
+                "account 100000000002 could not be read: NoCredentials in us-east-1, eu-west-1"
+            )
         );
         let mut hidden = tidy("100000000002");
         analyzers(&mut hidden, unknown("AccessDeniedException"));
@@ -1584,7 +1854,10 @@ mod tests {
     #[test]
     fn service_control_policies_enabled() {
         let enabled = |inventory: &Inventory| outcome(&score(inventory), "scp-enabled", "o-test");
-        assert_eq!(enabled(&organization(&["SERVICE_CONTROL_POLICY", "TAG_POLICY"])), pass());
+        assert_eq!(
+            enabled(&organization(&["SERVICE_CONTROL_POLICY", "TAG_POLICY"])),
+            pass()
+        );
         assert_eq!(
             enabled(&organization(&["TAG_POLICY"])),
             fail("the policy type SERVICE_CONTROL_POLICY is not enabled on the root")
@@ -1592,7 +1865,10 @@ mod tests {
         // The root could not be listed: the organization inventory has none.
         let mut unread = organization(&[]);
         unread.organization.roots.clear();
-        assert_eq!(enabled(&unread), undecided("the organization root could not be read"));
+        assert_eq!(
+            enabled(&unread),
+            undecided("the organization root could not be read")
+        );
     }
 
     #[test]
@@ -1607,11 +1883,17 @@ mod tests {
             fail("there is no customer-written service control policy")
         );
         assert_eq!(
-            attached(Some(Fact::Known(vec![policy("p-1", Fact::Known(0)), policy("p-2", Fact::Known(0))]))),
+            attached(Some(Fact::Known(vec![
+                policy("p-1", Fact::Known(0)),
+                policy("p-2", Fact::Known(0))
+            ]))),
             fail("none of the 2 customer-written service control policies is attached to anything")
         );
         assert_eq!(
-            attached(Some(Fact::Known(vec![policy("p-1", Fact::Known(0)), policy("p-2", Fact::Known(3))]))),
+            attached(Some(Fact::Known(vec![
+                policy("p-1", Fact::Known(0)),
+                policy("p-2", Fact::Known(3))
+            ]))),
             pass()
         );
         // The unread policy might be the attached one...
@@ -1630,8 +1912,14 @@ mod tests {
             ]))),
             pass()
         );
-        assert_eq!(attached(Some(unknown("AccessDeniedException"))), undecided("AccessDeniedException"));
-        assert_eq!(attached(None), undecided("service control policies were not read"));
+        assert_eq!(
+            attached(Some(unknown("AccessDeniedException"))),
+            undecided("AccessDeniedException")
+        );
+        assert_eq!(
+            attached(None),
+            undecided("service control policies were not read")
+        );
     }
 
     #[test]
@@ -1650,13 +1938,32 @@ mod tests {
         assert_eq!((score.passed, score.failed, score.unknown), (16, 3, 1));
         let md = score.markdown();
 
-        assert!(md.starts_with("## Security score\n\n**84.2%**: 16 of 19 results passed, 3 failed.\n"), "{md}");
+        assert!(
+            md.starts_with("## Security score\n\n**84.2%**: 16 of 19 results passed, 3 failed.\n"),
+            "{md}"
+        );
         assert!(md.contains("1 more could not be decided"), "{md}");
         assert!(md.contains("from 42 read-only AWS calls"), "{md}");
-        assert!(md.contains("| Check | CIS | Security Hub | Pass | Fail | Unknown |"), "{md}");
-        assert!(md.contains("| Root user has no access keys | 1.4 | IAM.4 | 0 | 1 | 0 |"), "{md}");
-        assert!(md.contains("| Security Hub CSPM is enabled in every scanned region | 4.16 |  | 0 | 0 | 1 |"), "{md}");
-        assert!(md.contains("| GuardDuty is enabled in every scanned region |  | GuardDuty.1 | 1 | 0 | 0 |"), "{md}");
+        assert!(
+            md.contains("| Check | CIS | Security Hub | Pass | Fail | Unknown |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| Root user has no access keys | 1.4 | IAM.4 | 0 | 1 | 0 |"),
+            "{md}"
+        );
+        assert!(
+            md.contains(
+                "| Security Hub CSPM is enabled in every scanned region | 4.16 |  | 0 | 0 | 1 |"
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains(
+                "| GuardDuty is enabled in every scanned region |  | GuardDuty.1 | 1 | 0 | 0 |"
+            ),
+            "{md}"
+        );
         assert!(
             md.contains("### Failed\n\n**A customer-written service control policy is attached somewhere** (`scp-attached`)\n\n- `o-test`: there is no customer-written service control policy\n"),
             "{md}"
@@ -1681,7 +1988,10 @@ mod tests {
     #[test]
     fn a_clean_score_has_no_failed_or_undecided_lists() {
         let md = score(&whole(vec![tidy(ACCOUNT)])).markdown();
-        assert!(md.contains("**100.0%**: 18 of 18 results passed, 0 failed."), "{md}");
+        assert!(
+            md.contains("**100.0%**: 18 of 18 results passed, 0 failed."),
+            "{md}"
+        );
         assert!(!md.contains("### Failed"), "{md}");
         assert!(!md.contains("### Could not be decided"), "{md}");
         assert!(!md.contains("could not be decided because"), "{md}");
@@ -1701,8 +2011,14 @@ mod tests {
         let enabled = &value["checks"][0];
         assert_eq!(enabled["id"], "scp-enabled");
         assert_eq!(enabled["cis"], serde_json::Value::Null);
-        assert!(enabled["hops"].as_str().unwrap().contains("100-organization.yaml.gotmpl"));
-        assert_eq!(enabled["results"], serde_json::json!([{ "subject": "o-test", "outcome": "pass" }]));
+        assert!(enabled["hops"]
+            .as_str()
+            .unwrap()
+            .contains("100-organization.yaml.gotmpl"));
+        assert_eq!(
+            enabled["results"],
+            serde_json::json!([{ "subject": "o-test", "outcome": "pass" }])
+        );
         let root = &value["checks"][2];
         assert_eq!(
             root,

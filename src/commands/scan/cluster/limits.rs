@@ -45,7 +45,10 @@ fn composer(xr: &str, path: &str) -> String {
     match name {
         "identityCenter" | "ipam" | "ramShares" => format!("`{xr}` (`spec.{name}`)"),
         // One XR for each: `networks[tools].vpc` is of `networks[tools]`.
-        "networks" => format!("`{xr}` (`spec.{}`)", section.split_inclusive(']').next().unwrap_or(section)),
+        "networks" => format!(
+            "`{xr}` (`spec.{}`)",
+            section.split_inclusive(']').next().unwrap_or(section)
+        ),
         _ => format!("`{xr}` (its organization, units and accounts)"),
     }
 }
@@ -100,7 +103,11 @@ mod tests {
         let mut ledger = Ledger::default();
         for (xr, path, count) in adopted {
             for index in 0..*count {
-                ledger.adopted(Resource::new("made-up", &format!("{xr}-{path}-{index}")), xr, path);
+                ledger.adopted(
+                    Resource::new("made-up", &format!("{xr}-{path}-{index}")),
+                    xr,
+                    path,
+                );
             }
         }
         ledger
@@ -109,8 +116,17 @@ mod tests {
     #[test]
     fn an_xr_of_ordinary_size_gets_no_note() {
         // 472 resources are just under half the limit; the demo's largest XR has 49.
-        assert_eq!(notes(&ledger(&[("Foundation/acme", "spec.identityCenter.assignments", 472), ("Network/edge", "spec.subnets[a]", 30)])), Vec::<String>::new());
-        assert_eq!(notes(&crate::commands::scan::verify::testing::demo().ledger), Vec::<String>::new());
+        assert_eq!(
+            notes(&ledger(&[
+                ("Foundation/acme", "spec.identityCenter.assignments", 472),
+                ("Network/edge", "spec.subnets[a]", 30)
+            ])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            notes(&crate::commands::scan::verify::testing::demo().ledger),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -118,8 +134,16 @@ mod tests {
         // 300 in each of two networks and 300 units are three XRs, none large;
         // the 500 of the Identity Center are one.
         let notes = notes(&ledger(&[
-            ("Foundation/acme", "spec.networks[tools].vpc.externalName", 300),
-            ("Foundation/acme", "spec.networks[edge].subnets[a].externalName", 300),
+            (
+                "Foundation/acme",
+                "spec.networks[tools].vpc.externalName",
+                300,
+            ),
+            (
+                "Foundation/acme",
+                "spec.networks[edge].subnets[a].externalName",
+                300,
+            ),
             ("Foundation/acme", "spec.organizationalUnits", 200),
             ("Foundation/acme", "spec.accounts", 100),
             ("Foundation/acme", "spec.identityCenter.groups", 100),
@@ -128,22 +152,47 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].starts_with("`Foundation/acme` (`spec.identityCenter`) imports 500 resources that one XR composes. By estimate (about 4.4 kB for each resource"), "{}", notes[0]);
         assert!(notes[0].contains("about 2.1 MB for it, and a function accepts 4 MB unless told otherwise: the XR may stop reconciling once its resources are observed."), "{}", notes[0]);
-        assert!(notes[0].contains("`--max-recv-message-size`") && !notes[0].contains("not enough"), "{}", notes[0]);
+        assert!(
+            notes[0].contains("`--max-recv-message-size`") && !notes[0].contains("not enough"),
+            "{}",
+            notes[0]
+        );
     }
 
     #[test]
     fn the_note_says_when_the_stock_limit_is_passed_and_when_no_setting_helps() {
         // What was measured: 833 composed resources fit a request, 1,033 did not.
-        let over = notes(&ledger(&[("Foundation/acme", "spec.identityCenter.assignments", 1_033), ("Network/big", "spec.subnets[a]", 833)]));
+        let over = notes(&ledger(&[
+            ("Foundation/acme", "spec.identityCenter.assignments", 1_033),
+            ("Network/big", "spec.subnets[a]", 833),
+        ]));
         assert_eq!(over.len(), 2);
-        assert!(over[0].contains("about 4.4 MB for it") && over[0].contains("the XR would not reconcile"), "{}", over[0]);
+        assert!(
+            over[0].contains("about 4.4 MB for it")
+                && over[0].contains("the XR would not reconcile"),
+            "{}",
+            over[0]
+        );
         assert!(!over[0].contains("not enough"), "{}", over[0]);
-        assert!(over[1].starts_with("`Network/big` imports 833 resources") && over[1].contains("may stop reconciling"), "{}", over[1]);
+        assert!(
+            over[1].starts_with("`Network/big` imports 833 resources")
+                && over[1].contains("may stop reconciling"),
+            "{}",
+            over[1]
+        );
 
         // And 3,283 fit an answer where 3,533 did not.
-        let fits = notes(&ledger(&[("Foundation/acme", "spec.identityCenter.assignments", 3_283)]));
+        let fits = notes(&ledger(&[(
+            "Foundation/acme",
+            "spec.identityCenter.assignments",
+            3_283,
+        )]));
         assert!(!fits[0].contains("not enough"), "{}", fits[0]);
-        let beyond = notes(&ledger(&[("Foundation/acme", "spec.identityCenter.assignments", 3_533)]));
+        let beyond = notes(&ledger(&[(
+            "Foundation/acme",
+            "spec.identityCenter.assignments",
+            3_533,
+        )]));
         assert!(
             beyond[0].ends_with("That is not enough here: a function's answer holds about 1.25 kB for each resource, about 4.2 MB for this XR, and Crossplane itself accepts 4 MiB, with no setting for it in 2.5. About 3300 resources is the most one XR can compose."),
             "{}",

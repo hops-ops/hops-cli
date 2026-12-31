@@ -68,7 +68,10 @@ pub fn order(manifests: &[(String, Value)]) -> Vec<&(String, Value)> {
 }
 
 pub fn apply(cluster: &dyn Cluster, scan: &ScanOutput) -> ApplyReport {
-    let mut report = ApplyReport { context: cluster.context().to_string(), files: Vec::new() };
+    let mut report = ApplyReport {
+        context: cluster.context().to_string(),
+        files: Vec::new(),
+    };
     let mut namespaces: Vec<&str> = Vec::new();
     for (file, manifest) in order(&scan.manifests) {
         let kind = manifest["kind"].as_str().unwrap_or("?");
@@ -79,12 +82,16 @@ pub fn apply(cluster: &dyn Cluster, scan: &ScanOutput) -> ApplyReport {
             bytes: serde_json::to_vec(manifest).map_or(0, |body| body.len()),
             refused: None,
         };
-        let namespace = manifest["metadata"]["namespace"].as_str().unwrap_or("default");
+        let namespace = manifest["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or("default");
         if namespace != "default" && !namespaces.contains(&namespace) {
             namespaces.push(namespace);
             let created = cluster.apply(&json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": namespace } }));
             if let Err(error) = created {
-                applied.refused = Some(format!("its namespace {namespace} could not be created: {error}"));
+                applied.refused = Some(format!(
+                    "its namespace {namespace} could not be created: {error}"
+                ));
             }
         }
         if applied.refused.is_none() {
@@ -116,7 +123,11 @@ impl ApplyReport {
             let _ = writeln!(md, "\n### Refused\n");
             for file in self.refused() {
                 let reason = file.refused.as_deref().unwrap_or_default();
-                let _ = writeln!(md, "- `{}` ({}, {} bytes): {reason}", file.file, file.xr, file.bytes);
+                let _ = writeln!(
+                    md,
+                    "- `{}` ({}, {} bytes): {reason}",
+                    file.file, file.xr, file.bytes
+                );
             }
         }
         let _ = writeln!(
@@ -153,7 +164,11 @@ mod tests {
     }
 
     fn scan(manifests: Vec<(String, Value)>) -> ScanOutput {
-        ScanOutput { manifests, inventory: Inventory::default(), report: Value::Null }
+        ScanOutput {
+            manifests,
+            inventory: Inventory::default(),
+            report: Value::Null,
+        }
     }
 
     #[test]
@@ -166,11 +181,23 @@ mod tests {
         ]);
         let cluster = MemoryCluster::default();
         let report = apply(&cluster, &scan);
-        let applied: Vec<String> = cluster.applied.lock().unwrap().iter().map(|object| object["kind"].as_str().unwrap().to_string()).collect();
-        assert_eq!(applied, ["Foundation", "Network", "EKSCluster", "EKSNodeGroup"]);
+        let applied: Vec<String> = cluster
+            .applied
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|object| object["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            applied,
+            ["Foundation", "Network", "EKSCluster", "EKSNodeGroup"]
+        );
         assert_eq!(report.files[0].file, "foundations/acme.yaml");
         assert_eq!(report.refused().count(), 0);
-        assert_eq!(report.files[0].bytes, serde_json::to_vec(&scan.manifests[2].1).unwrap().len());
+        assert_eq!(
+            report.files[0].bytes,
+            serde_json::to_vec(&scan.manifests[2].1).unwrap().len()
+        );
     }
 
     #[test]
@@ -181,17 +208,33 @@ mod tests {
             manifest("Network", "shared", None),
         ]);
         let mut cluster = MemoryCluster::default();
-        cluster.refuses.insert("Network/edge".to_string(), "The Network \"edge\" is invalid: spec.region: Required value".to_string());
+        cluster.refuses.insert(
+            "Network/edge".to_string(),
+            "The Network \"edge\" is invalid: spec.region: Required value".to_string(),
+        );
         let report = apply(&cluster, &scan);
         assert_eq!(cluster.applied.lock().unwrap().len(), 2);
         let refused: Vec<&Applied> = report.refused().collect();
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].file, "networks/edge.yaml");
         let markdown = report.markdown();
-        assert!(markdown.contains("2 of 3 generated manifests were accepted, 1 refused."), "{markdown}");
-        assert!(markdown.contains("- `networks/edge.yaml` (Network/edge, "), "{markdown}");
-        assert!(markdown.contains("bytes): The Network \"edge\" is invalid: spec.region: Required value"), "{markdown}");
-        assert!(markdown.contains("| `networks/shared.yaml` | `Network/shared` |"), "{markdown}");
+        assert!(
+            markdown.contains("2 of 3 generated manifests were accepted, 1 refused."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- `networks/edge.yaml` (Network/edge, "),
+            "{markdown}"
+        );
+        assert!(
+            markdown
+                .contains("bytes): The Network \"edge\" is invalid: spec.region: Required value"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| `networks/shared.yaml` | `Network/shared` |"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -208,14 +251,33 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|object| format!("{}/{}", object["kind"].as_str().unwrap(), object["metadata"]["name"].as_str().unwrap()))
+            .map(|object| {
+                format!(
+                    "{}/{}",
+                    object["kind"].as_str().unwrap(),
+                    object["metadata"]["name"].as_str().unwrap()
+                )
+            })
             .collect();
-        assert_eq!(applied, ["Foundation/acme", "Namespace/platform", "Network/edge", "Network/shared"]);
+        assert_eq!(
+            applied,
+            [
+                "Foundation/acme",
+                "Namespace/platform",
+                "Network/edge",
+                "Network/shared"
+            ]
+        );
 
         // A namespace that cannot be created is the reason its manifest is refused.
         let mut cluster = MemoryCluster::default();
-        cluster.refuses.insert("Namespace/platform".to_string(), "forbidden".to_string());
+        cluster
+            .refuses
+            .insert("Namespace/platform".to_string(), "forbidden".to_string());
         let report = apply(&cluster, &scan);
-        assert_eq!(report.files[1].refused.as_deref(), Some("its namespace platform could not be created: forbidden"));
+        assert_eq!(
+            report.files[1].refused.as_deref(),
+            Some("its namespace platform could not be created: forbidden")
+        );
     }
 }

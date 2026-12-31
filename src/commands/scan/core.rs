@@ -156,7 +156,8 @@ impl<'a> Ctx<'a> {
     /// calling thread, in order. Set before any work is started.
     pub fn concurrency(self, concurrency: usize) -> Self {
         *self.shared.free_reads.lock().unwrap() = concurrency.max(1);
-        *self.shared.spare_threads.lock().unwrap() = concurrency.saturating_sub(1) * THREADS_PER_READ;
+        *self.shared.spare_threads.lock().unwrap() =
+            concurrency.saturating_sub(1) * THREADS_PER_READ;
         self
     }
 
@@ -195,8 +196,15 @@ impl<'a> Ctx<'a> {
     /// so the unread list does not depend on which item finished first. `f`
     /// must not depend on another item having run: all that the items share
     /// is what `f` can borrow, which the compiler limits to `Sync` data.
-    pub fn for_each_parallel<I: Send, T: Send>(&self, items: Vec<I>, f: impl Fn(&Ctx<'a>, I) -> T + Sync) -> Vec<T> {
-        self.for_each_placed(items.into_iter().map(|item| (self.fork(), item)).collect(), f)
+    pub fn for_each_parallel<I: Send, T: Send>(
+        &self,
+        items: Vec<I>,
+        f: impl Fn(&Ctx<'a>, I) -> T + Sync,
+    ) -> Vec<T> {
+        self.for_each_placed(
+            items.into_iter().map(|item| (self.fork(), item)).collect(),
+            f,
+        )
     }
 
     /// [`Ctx::for_each_parallel`] for items that each come with the context
@@ -216,14 +224,23 @@ impl<'a> Ctx<'a> {
         // A panic in `f` on any thread comes out of `scope` as a panic.
         thread::scope(|scope| batch.work(scope));
         let results = batch.results.into_inner().unwrap();
-        results.into_iter().map(|result| result.expect("every item ran")).collect()
+        results
+            .into_iter()
+            .map(|result| result.expect("every item ran"))
+            .collect()
     }
 
     /// Runs `f(context, account, region)` for every region of every account,
     /// side by side, and returns the results in account then region order.
-    pub fn for_each_region<T: Send>(&self, accounts: Vec<String>, f: impl Fn(&Ctx<'a>, &str, &str) -> T + Sync) -> Vec<T> {
+    pub fn for_each_region<T: Send>(
+        &self,
+        accounts: Vec<String>,
+        f: impl Fn(&Ctx<'a>, &str, &str) -> T + Sync,
+    ) -> Vec<T> {
         let by_account = self.for_each_parallel(accounts, |ctx, account| {
-            ctx.for_each_parallel(ctx.regions(&account), |ctx, region| f(ctx, &account, &region))
+            ctx.for_each_parallel(ctx.regions(&account), |ctx, region| {
+                f(ctx, &account, &region)
+            })
         });
         by_account.into_iter().flatten().collect()
     }
@@ -312,7 +329,11 @@ impl<'a> Ctx<'a> {
         let mut listed = BTreeSet::new();
         notes
             .iter()
-            .filter(|note| note.regions_of.as_ref().is_none_or(|account| listed.insert(account)))
+            .filter(|note| {
+                note.regions_of
+                    .as_ref()
+                    .is_none_or(|account| listed.insert(account))
+            })
             .map(|note| note.unread.clone())
             .collect()
     }
@@ -455,7 +476,11 @@ impl Ledger {
             ));
             return;
         }
-        self.entries.push(Entry { resource, disposition, note: None });
+        self.entries.push(Entry {
+            resource,
+            disposition,
+            note: None,
+        });
     }
 
     pub fn adopted(&mut self, resource: Resource, xr: &str, path: &str) {
@@ -480,11 +505,21 @@ impl Ledger {
     }
 
     pub fn misfit(&mut self, resource: Resource, reason: impl Into<String>) {
-        self.record(resource, Disposition::Misfit { reason: reason.into() });
+        self.record(
+            resource,
+            Disposition::Misfit {
+                reason: reason.into(),
+            },
+        );
     }
 
     pub fn out_of_scope(&mut self, resource: Resource, reason: impl Into<String>) {
-        self.record(resource, Disposition::OutOfScope { reason: reason.into() });
+        self.record(
+            resource,
+            Disposition::OutOfScope {
+                reason: reason.into(),
+            },
+        );
     }
 
     /// (adopted, misfit, out of scope)
@@ -544,7 +579,10 @@ impl Names {
         let base = dns_label(preferred).unwrap_or_else(|| format!("{fallback_prefix}-{tail}"));
         let mut name = base.clone();
         if self.taken.contains(&name) {
-            name = format!("{}-{tail}", base.chars().take(63 - 1 - tail.len()).collect::<String>());
+            name = format!(
+                "{}-{tail}",
+                base.chars().take(63 - 1 - tail.len()).collect::<String>()
+            );
         }
         let mut counter = 2;
         while self.taken.contains(&name) {

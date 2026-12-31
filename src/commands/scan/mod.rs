@@ -188,7 +188,14 @@ pub(crate) struct ScanOptions<'a> {
 const DEFAULT_CONCURRENCY: u8 = 8;
 const MAX_CONCURRENCY: i64 = 64;
 
-const DOMAIN_NAMES: &[&str] = &["identity_center", "ipam", "network", "eks", "ecr", "security"];
+const DOMAIN_NAMES: &[&str] = &[
+    "identity_center",
+    "ipam",
+    "network",
+    "eks",
+    "ecr",
+    "security",
+];
 
 /// Whether `--only` (empty when it was not given) asks for the part called `name`.
 fn wanted(only: &[String], name: &str) -> bool {
@@ -196,8 +203,14 @@ fn wanted(only: &[String], name: &str) -> bool {
 }
 
 fn refuse_unknown_parts(only: &[String]) -> Result<(), String> {
-    match only.iter().find(|name| !DOMAIN_NAMES.contains(&name.as_str())) {
-        Some(unknown) => Err(format!("--only {unknown}: choose from {}", DOMAIN_NAMES.join(", "))),
+    match only
+        .iter()
+        .find(|name| !DOMAIN_NAMES.contains(&name.as_str()))
+    {
+        Some(unknown) => Err(format!(
+            "--only {unknown}: choose from {}",
+            DOMAIN_NAMES.join(", ")
+        )),
         None => Ok(()),
     }
 }
@@ -205,7 +218,11 @@ fn refuse_unknown_parts(only: &[String]) -> Result<(), String> {
 /// Fails when `dir`, given with `flag`, is there and holds anything.
 fn refuse_used(dir: &Path, flag: &str) -> Result<(), Box<dyn Error>> {
     if dir.exists() && fs::read_dir(dir)?.next().is_some() {
-        return Err(format!("{} already exists and is not empty; pass a new {flag} directory", dir.display()).into());
+        return Err(format!(
+            "{} already exists and is not empty; pass a new {flag} directory",
+            dir.display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -216,28 +233,59 @@ fn refuse_used(dir: &Path, flag: &str) -> Result<(), Box<dyn Error>> {
 /// `--region` or `--only` is refused. Another name is not: no read depends
 /// on what the files are called.
 fn flags(args: &ScanArgs, recorded: Option<&ScanFlags>) -> Result<ScanFlags, String> {
-    let list = |flag: &str, given: &[String], recorded: Option<&Vec<String>>| -> Result<Vec<String>, String> {
-        let Some(recorded) = recorded else { return Ok(given.to_vec()) };
+    let list = |flag: &str,
+                given: &[String],
+                recorded: Option<&Vec<String>>|
+     -> Result<Vec<String>, String> {
+        let Some(recorded) = recorded else {
+            return Ok(given.to_vec());
+        };
         let set = |values: &[String]| values.iter().cloned().collect::<BTreeSet<_>>();
         if given.is_empty() || set(given) == set(recorded) {
             return Ok(recorded.clone());
         }
-        let spelled = |values: &[String]| values.iter().map(|value| format!("{flag} {value}")).collect::<Vec<_>>().join(" ");
-        let made = if recorded.is_empty() { format!("without {flag}") } else { format!("with {}", spelled(recorded)) };
+        let spelled = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| format!("{flag} {value}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let made = if recorded.is_empty() {
+            format!("without {flag}")
+        } else {
+            format!("with {}", spelled(recorded))
+        };
         Err(format!(
             "{flag} differs: the recording was made {made}, and this replay has {}; leave {flag} out to replay what was recorded",
             spelled(given)
         ))
     };
     let name = |given: &Option<String>, recorded: Option<&String>, default: &str| -> String {
-        given.as_ref().or(recorded).map_or(default, String::as_str).to_string()
+        given
+            .as_ref()
+            .or(recorded)
+            .map_or(default, String::as_str)
+            .to_string()
     };
     Ok(ScanFlags {
-        regions: list("--region", &args.regions, recorded.map(|flags| &flags.regions))?,
+        regions: list(
+            "--region",
+            &args.regions,
+            recorded.map(|flags| &flags.regions),
+        )?,
         only: list("--only", &args.only, recorded.map(|flags| &flags.only))?,
         name: name(&args.name, recorded.map(|flags| &flags.name), "foundation"),
-        namespace: name(&args.namespace, recorded.map(|flags| &flags.namespace), "default"),
-        provider_config: name(&args.provider_config, recorded.map(|flags| &flags.provider_config), "default"),
+        namespace: name(
+            &args.namespace,
+            recorded.map(|flags| &flags.namespace),
+            "default",
+        ),
+        provider_config: name(
+            &args.provider_config,
+            recorded.map(|flags| &flags.provider_config),
+            "default",
+        ),
     })
 }
 
@@ -251,7 +299,12 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         refuse_used(record, "--record")?;
         // The recording would be in the way when the output is written.
         if std::path::absolute(record)?.starts_with(std::path::absolute(&args.output)?) {
-            return Err(format!("--record {} is inside --output {}; pass a directory outside it", record.display(), args.output.display()).into());
+            return Err(format!(
+                "--record {} is inside --output {}; pass a directory outside it",
+                record.display(),
+                args.output.display()
+            )
+            .into());
         }
     }
 
@@ -272,18 +325,25 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         true if args.packages_dir.is_none() && args.packages.is_empty() => {
             return Err("--plan needs the Hops packages to render with: pass --packages-dir <dir> (one checkout per package), --package <dir> (repeatable), or both".into());
         }
-        true => Some(verify::Checker::new(args.packages_dir.as_deref(), &args.packages)?),
+        true => Some(verify::Checker::new(
+            args.packages_dir.as_deref(),
+            &args.packages,
+        )?),
         false => None,
     };
     // The packages a --package took the place of: what the files need that
     // those lack is how a newer version is told to be needed.
     let replaced = match &args.packages_dir {
-        Some(dir) if checker.is_some() && !args.packages.is_empty() => Some(verify::packages::Packages::discover(dir)?),
+        Some(dir) if checker.is_some() && !args.packages.is_empty() => {
+            Some(verify::packages::Packages::discover(dir)?)
+        }
         _ => None,
     };
 
     let recorded = match &args.replay {
-        Some(root) if !root.is_dir() => return Err(format!("--replay {} is not a directory", root.display()).into()),
+        Some(root) if !root.is_dir() => {
+            return Err(format!("--replay {} is not a directory", root.display()).into())
+        }
         Some(root) => {
             let recorded = aws::recorded_flags(root)?;
             if recorded.is_none() {
@@ -310,7 +370,10 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
     let mut result = if args.demo {
         // The made-up organization only has answers for these regions.
         let options = ScanOptions {
-            regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            regions: synth::DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect(),
             ..options
         };
         scan_with(&synth::acme(), &options, concurrency)?
@@ -322,7 +385,9 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
             let (account, profile) = pair
                 .split_once('=')
                 .filter(|(account, profile)| !account.is_empty() && !profile.is_empty())
-                .ok_or_else(|| format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`"))?;
+                .ok_or_else(|| {
+                    format!("--account-profile wants ACCOUNT_ID=PROFILE, got `{pair}`")
+                })?;
             account_profiles.insert(account.to_string(), profile.to_string());
         }
         if let Some(root) = &args.record {
@@ -337,15 +402,27 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         });
         scan_with(&live, &options, concurrency).map_err(|error| match &args.record {
             // The same command, given again, is refused for it.
-            Some(root) => format!("{error}. {} holds this failed attempt: delete it before you scan into it again", root.display()).into(),
+            Some(root) => format!(
+                "{error}. {} holds this failed attempt: delete it before you scan into it again",
+                root.display()
+            )
+            .into(),
             None => error,
         })?
     };
 
     if let Some(checker) = &checker {
-        log::info!("Rendering {} generated manifests to check their plan", result.manifests.len());
+        log::info!(
+            "Rendering {} generated manifests to check their plan",
+            result.manifests.len()
+        );
         let plan = checker.check(&result);
-        result.requirements = Some(requirements::of(checker.packages(), replaced.as_ref(), &result.manifests, &plan.composed_xrs));
+        result.requirements = Some(requirements::of(
+            checker.packages(),
+            replaced.as_ref(),
+            &result.manifests,
+            &plan.composed_xrs,
+        ));
         result.plan = Some(plan);
     }
     result.pricing = pricing;
@@ -381,13 +458,20 @@ pub fn run(args: &ScanArgs) -> Result<(), Box<dyn Error>> {
         );
     }
     log::info!("Wrote {}", args.output.display());
-    log::info!("Read {}/report/report.md first; {}/README.md is for whoever commits the files", args.output.display(), args.output.display());
+    log::info!(
+        "Read {}/report/report.md first; {}/README.md is for whoever commits the files",
+        args.output.display(),
+        args.output.display()
+    );
     Ok(())
 }
 
 /// A scan as `hops scan` runs it when not told how many reads to keep in flight.
 #[cfg(test)]
-pub(crate) fn scan(aws: &dyn AwsReader, options: &ScanOptions) -> Result<ScanResult, Box<dyn Error>> {
+pub(crate) fn scan(
+    aws: &dyn AwsReader,
+    options: &ScanOptions,
+) -> Result<ScanResult, Box<dyn Error>> {
     scan_with(aws, options, usize::from(DEFAULT_CONCURRENCY))
 }
 
@@ -418,8 +502,14 @@ pub(crate) fn scan_with(
     // From a member account AWS says which organization it is in and no more.
     // The scan would find nothing, not even what is in that account, and the
     // refused reads alone would not say why.
-    if organization.present && organization.accounts.is_empty() && caller.account != organization.management_account_id {
-        let refused = ctx.unread().into_iter().find(|unread| unread.call.starts_with("organizations list-"));
+    if organization.present
+        && organization.accounts.is_empty()
+        && caller.account != organization.management_account_id
+    {
+        let refused = ctx
+            .unread()
+            .into_iter()
+            .find(|unread| unread.call.starts_with("organizations list-"));
         return Err(format!(
             "account {} is a member account of organization {}, and could not list the organization's accounts{}. Nothing was scanned. Run the scan with credentials for the management account, {}, or for a member account that is a delegated administrator of the organization",
             caller.account,
@@ -505,9 +595,15 @@ pub(crate) fn scan_with(
     }
     manifests.extend(out.manifests);
 
-    let mut notes: Vec<String> = domains::organization::member_role_note(&inventory.organization).into_iter().collect();
-    notes.extend(domains::organization::own_role_note(&inventory.organization));
-    notes.extend(domains::organization::access_role_note(&inventory.organization));
+    let mut notes: Vec<String> = domains::organization::member_role_note(&inventory.organization)
+        .into_iter()
+        .collect();
+    notes.extend(domains::organization::own_role_note(
+        &inventory.organization,
+    ));
+    notes.extend(domains::organization::access_role_note(
+        &inventory.organization,
+    ));
     notes.extend(cluster::limits::notes(&out.ledger));
     Ok(ScanResult {
         inventory,
@@ -529,12 +625,23 @@ pub(crate) fn scan_with(
 /// quotes it did not need do no harm.
 fn misread_by_kubectl(text: &str) -> bool {
     let word = ["y", "n", "yes", "no", "on", "off"].contains(&text.to_ascii_lowercase().as_str());
-    let number = text.trim_start_matches(['+', '-', '.', '_']).starts_with(|ch: char| ch.is_ascii_digit())
-        && text.chars().all(|ch| ch.is_ascii_hexdigit() || "oOxX_.+-".contains(ch));
+    let number = text
+        .trim_start_matches(['+', '-', '.', '_'])
+        .starts_with(|ch: char| ch.is_ascii_digit())
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() || "oOxX_.+-".contains(ch));
     // Another base, by its prefix alone: an id in hex can hold `0b` anywhere.
     let unsigned = text.trim_start_matches(['+', '-']);
-    let binary = ["0b", "0B"].iter().filter_map(|prefix| unsigned.strip_prefix(prefix)).any(|rest| rest.chars().all(|ch| "01+-".contains(ch)));
-    word || (number && (text.contains('_') || binary || unsigned.starts_with("0O") || unsigned.starts_with("0X")))
+    let binary = ["0b", "0B"]
+        .iter()
+        .filter_map(|prefix| unsigned.strip_prefix(prefix))
+        .any(|rest| rest.chars().all(|ch| "01+-".contains(ch)));
+    word || (number
+        && (text.contains('_')
+            || binary
+            || unsigned.starts_with("0O")
+            || unsigned.starts_with("0X")))
 }
 
 /// `document` as YAML that kubectl reads as `document`. serde_yaml cannot be
@@ -542,11 +649,20 @@ fn misread_by_kubectl(text: &str) -> bool {
 /// makes it do so (`@` begins no plain text), and the mark is taken out again.
 fn yaml(document: &Value) -> Result<String, serde_yaml::Error> {
     fn marked(value: &Value, mark: &str) -> Value {
-        let text = |text: &String| if misread_by_kubectl(text) { format!("{mark}{text}") } else { text.clone() };
+        let text = |text: &String| {
+            if misread_by_kubectl(text) {
+                format!("{mark}{text}")
+            } else {
+                text.clone()
+            }
+        };
         match value {
             Value::String(value) => Value::String(text(value)),
             Value::Array(items) => items.iter().map(|item| marked(item, mark)).collect(),
-            Value::Object(fields) => fields.iter().map(|(key, value)| (text(key), marked(value, mark))).collect(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| (text(key), marked(value, mark)))
+                .collect(),
             other => other.clone(),
         }
     }
@@ -572,7 +688,10 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
     let report_dir = root.join("report");
     fs::create_dir_all(&report_dir)?;
     if result.pricing.is_none() {
-        fs::write(report_dir.join(report::PRICING_TEMPLATE), pricing::template())?;
+        fs::write(
+            report_dir.join(report::PRICING_TEMPLATE),
+            pricing::template(),
+        )?;
     }
     fs::write(report_dir.join("report.md"), report::markdown(result))?;
     fs::write(
@@ -580,7 +699,8 @@ fn write_output(root: &Path, result: &ScanResult) -> Result<(), Box<dyn Error>> 
         serde_json::to_string_pretty(&report::json(result))? + "\n",
     )?;
     if let Some(plan) = &result.plan {
-        let note = report::left_out_note(result).map_or(String::new(), |note| format!("{note}\n\n"));
+        let note =
+            report::left_out_note(result).map_or(String::new(), |note| format!("{note}\n\n"));
         fs::write(report_dir.join("plan.md"), note + &plan.markdown())?;
     }
     if let Some(terraform) = &result.terraform {

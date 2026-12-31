@@ -65,7 +65,11 @@ fn name_tag(name: &str) -> Value {
 }
 
 fn route(destination_key: &str, destination: &str, target_key: &str, target: &str) -> Value {
-    let origin = if target == "local" { "CreateRouteTable" } else { "CreateRoute" };
+    let origin = if target == "local" {
+        "CreateRouteTable"
+    } else {
+        "CreateRoute"
+    };
     json!({ destination_key: destination, target_key: target, "Origin": origin, "State": "active" })
 }
 
@@ -155,7 +159,14 @@ impl Site {
         id.to_string()
     }
 
-    pub fn add_route(&mut self, table: &str, destination_key: &str, destination: &str, target_key: &str, target: &str) {
+    pub fn add_route(
+        &mut self,
+        table: &str,
+        destination_key: &str,
+        destination: &str,
+        target_key: &str,
+        target: &str,
+    ) {
         item(&mut self.route_tables, "RouteTableId", table)["Routes"]
             .as_array_mut()
             .unwrap()
@@ -163,7 +174,16 @@ impl Site {
     }
 
     /// A subnet, associated with `table` unless that is empty.
-    pub fn subnet(&mut self, vpc: &str, id: &str, name: &str, zone: &str, cidr: &str, public: bool, table: &str) {
+    pub fn subnet(
+        &mut self,
+        vpc: &str,
+        id: &str,
+        name: &str,
+        zone: &str,
+        cidr: &str,
+        public: bool,
+        table: &str,
+    ) {
         self.subnets.push(json!({
             "SubnetId": id,
             "VpcId": vpc,
@@ -193,7 +213,9 @@ impl Site {
 
     /// Puts the keys of `answer` over what the answer says of a subnet.
     pub fn set_subnet(&mut self, id: &str, answer: Value) {
-        let subnet = item(&mut self.subnets, "SubnetId", id).as_object_mut().unwrap();
+        let subnet = item(&mut self.subnets, "SubnetId", id)
+            .as_object_mut()
+            .unwrap();
         subnet.extend(answer.as_object().unwrap().clone());
     }
 
@@ -261,17 +283,23 @@ impl Site {
             "NetworkBorderGroup": self.region,
             "Tags": name_tag(name),
         });
-        address.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        address
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         self.addresses.push(address);
     }
 
     /// One more IPv4 range on a VPC.
     pub fn second_range(&mut self, vpc: &str, association: &str, cidr: &str) {
-        item(&mut self.vpcs, "VpcId", vpc)["CidrBlockAssociationSet"].as_array_mut().unwrap().push(json!({
-            "AssociationId": association,
-            "CidrBlock": cidr,
-            "CidrBlockState": { "State": "associated" },
-        }));
+        item(&mut self.vpcs, "VpcId", vpc)["CidrBlockAssociationSet"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "AssociationId": association,
+                "CidrBlock": cidr,
+                "CidrBlockState": { "State": "associated" },
+            }));
     }
 
     /// A VPC endpoint for an AWS service of the region (`s3`), attached to
@@ -289,7 +317,10 @@ impl Site {
             "Groups": [],
             "Tags": [],
         });
-        endpoint.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        endpoint
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
         self.endpoints.push(endpoint);
     }
 
@@ -297,10 +328,18 @@ impl Site {
     /// and a private /20, one public route table, a private one per zone, an
     /// internet gateway, and NAT as asked. Ids are made from `tag`
     /// (`subnet-<tag>puba`, `rtb-<tag>pria`, `nat-<tag>a`, ...).
-    pub fn layout(&mut self, tag: &str, name: &str, cidr: &str, zones: &[&str], nat: NatGateways) -> String {
+    pub fn layout(
+        &mut self,
+        tag: &str,
+        name: &str,
+        cidr: &str,
+        zones: &[&str],
+        nat: NatGateways,
+    ) -> String {
         let vpc = self.vpc(tag, name, cidr);
         let octets: Vec<&str> = cidr.split('.').collect();
-        let range = |third: usize, length: u8| format!("{}.{}.{third}.0/{length}", octets[0], octets[1]);
+        let range =
+            |third: usize, length: u8| format!("{}.{}.{third}.0/{length}", octets[0], octets[1]);
 
         let igw = format!("igw-{tag}");
         self.internet_gateways.push(json!({
@@ -309,15 +348,39 @@ impl Site {
             "Attachments": [{ "State": "available", "VpcId": vpc }],
             "Tags": name_tag(name),
         }));
-        let public_table = self.route_table(&vpc, &format!("rtb-{tag}pub"), &format!("{name}-public"), cidr);
-        self.add_route(&public_table, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+        let public_table = self.route_table(
+            &vpc,
+            &format!("rtb-{tag}pub"),
+            &format!("{name}-public"),
+            cidr,
+        );
+        self.add_route(
+            &public_table,
+            "DestinationCidrBlock",
+            "0.0.0.0/0",
+            "GatewayId",
+            &igw,
+        );
 
         let mut gateways = Vec::new();
         for (index, zone) in zones.iter().enumerate() {
             let public = format!("subnet-{tag}pub{zone}");
-            self.subnet(&vpc, &public, &format!("{name}-public-{zone}"), zone, &range(index, 24), true, &public_table);
+            self.subnet(
+                &vpc,
+                &public,
+                &format!("{name}-public-{zone}"),
+                zone,
+                &range(index, 24),
+                true,
+                &public_table,
+            );
             if nat == NatGateways::PerZone || (nat == NatGateways::Single && index == 0) {
-                gateways.push(self.nat_gateway(&vpc, &format!("{tag}{zone}"), &format!("{name}-nat-{zone}"), &public));
+                gateways.push(self.nat_gateway(
+                    &vpc,
+                    &format!("{tag}{zone}"),
+                    &format!("{name}-nat-{zone}"),
+                    &public,
+                ));
             }
         }
         for (index, zone) in zones.iter().enumerate() {
@@ -328,7 +391,13 @@ impl Site {
                 cidr,
             );
             if let Some(gateway) = gateways.get(index).or(gateways.first()) {
-                self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+                self.add_route(
+                    &table,
+                    "DestinationCidrBlock",
+                    "0.0.0.0/0",
+                    "NatGatewayId",
+                    gateway,
+                );
             }
             self.subnet(
                 &vpc,
@@ -349,7 +418,14 @@ impl Site {
     /// private route table per zone that has a private subnet, and with `nat`
     /// one NAT gateway in the first public subnet that every private route
     /// table uses. Ids and names are made as in [`Site::layout`].
-    pub fn listed(&mut self, tag: &str, name: &str, cidr: &str, subnets: &[(bool, &str, &str)], nat: bool) -> String {
+    pub fn listed(
+        &mut self,
+        tag: &str,
+        name: &str,
+        cidr: &str,
+        subnets: &[(bool, &str, &str)],
+        nat: bool,
+    ) -> String {
         let vpc = self.vpc(tag, name, cidr);
         let mut gateway = None;
         if subnets.iter().any(|(public, ..)| *public) {
@@ -360,13 +436,37 @@ impl Site {
                 "Attachments": [{ "State": "available", "VpcId": vpc }],
                 "Tags": name_tag(name),
             }));
-            let table = self.route_table(&vpc, &format!("rtb-{tag}pub"), &format!("{name}-public"), cidr);
-            self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+            let table = self.route_table(
+                &vpc,
+                &format!("rtb-{tag}pub"),
+                &format!("{name}-public"),
+                cidr,
+            );
+            self.add_route(
+                &table,
+                "DestinationCidrBlock",
+                "0.0.0.0/0",
+                "GatewayId",
+                &igw,
+            );
             for (_, zone, range) in subnets.iter().filter(|(public, ..)| *public) {
                 let subnet = format!("subnet-{tag}pub{zone}");
-                self.subnet(&vpc, &subnet, &format!("{name}-public-{zone}"), zone, range, true, &table);
+                self.subnet(
+                    &vpc,
+                    &subnet,
+                    &format!("{name}-public-{zone}"),
+                    zone,
+                    range,
+                    true,
+                    &table,
+                );
                 if nat && gateway.is_none() {
-                    gateway = Some(self.nat_gateway(&vpc, &format!("{tag}{zone}"), &format!("{name}-nat-{zone}"), &subnet));
+                    gateway = Some(self.nat_gateway(
+                        &vpc,
+                        &format!("{tag}{zone}"),
+                        &format!("{name}-nat-{zone}"),
+                        &subnet,
+                    ));
                 }
             }
         }
@@ -378,10 +478,24 @@ impl Site {
                 cidr,
             );
             if let Some(gateway) = &gateway {
-                self.add_route(&table, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", gateway);
+                self.add_route(
+                    &table,
+                    "DestinationCidrBlock",
+                    "0.0.0.0/0",
+                    "NatGatewayId",
+                    gateway,
+                );
             }
             let subnet = format!("subnet-{tag}pri{zone}");
-            self.subnet(&vpc, &subnet, &format!("{name}-private-{zone}"), zone, range, false, &table);
+            self.subnet(
+                &vpc,
+                &subnet,
+                &format!("{name}-private-{zone}"),
+                zone,
+                range,
+                false,
+                &table,
+            );
         }
         vpc
     }
@@ -395,7 +509,9 @@ impl Site {
     pub fn listed_ipv6(&mut self, tag: &str, prefix: &str, subnets: &[(&str, u8, bool)]) {
         for (subnet, number, assign) in subnets {
             // As EC2 writes a range: no leading zeros, zero groups left out.
-            let range: Ipv6Addr = format!("{prefix}{number:02x}::").parse().expect("prefix is 14 hex digits");
+            let range: Ipv6Addr = format!("{prefix}{number:02x}::")
+                .parse()
+                .expect("prefix is 14 hex digits");
             let subnet_id = format!("subnet-{tag}{subnet}");
             let subnet = item(&mut self.subnets, "SubnetId", &subnet_id);
             subnet["AssignIpv6AddressOnCreation"] = json!(assign);
@@ -432,9 +548,21 @@ impl Site {
         }
         for table in tables {
             if table == format!("rtb-{tag}pub") {
-                self.add_route(&table, "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{tag}"));
+                self.add_route(
+                    &table,
+                    "DestinationIpv6CidrBlock",
+                    "::/0",
+                    "GatewayId",
+                    &format!("igw-{tag}"),
+                );
             } else if table.starts_with(&private) {
-                self.add_route(&table, "DestinationIpv6CidrBlock", "::/0", "EgressOnlyInternetGatewayId", &eigw);
+                self.add_route(
+                    &table,
+                    "DestinationIpv6CidrBlock",
+                    "::/0",
+                    "EgressOnlyInternetGatewayId",
+                    &eigw,
+                );
             }
         }
     }
@@ -470,7 +598,13 @@ impl Site {
             "Attachments": [{ "State": "attached", "VpcId": vpc }],
             "Tags": [],
         }));
-        self.add_route(&format!("rtb-{tag}pub"), "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{tag}"));
+        self.add_route(
+            &format!("rtb-{tag}pub"),
+            "DestinationIpv6CidrBlock",
+            "::/0",
+            "GatewayId",
+            &format!("igw-{tag}"),
+        );
         for (index, zone) in zones.iter().enumerate() {
             self.add_route(
                 &format!("rtb-{tag}pri{zone}"),
@@ -482,10 +616,16 @@ impl Site {
             // With a private range only the private subnets get a /64, counted from 0.
             let numbered = match range {
                 Ipv6Range::PrivatePool => vec![("pri", index)],
-                Ipv6Range::Amazon | Ipv6Range::PublicPool => vec![("pub", index), ("pri", index + zones.len())],
+                Ipv6Range::Amazon | Ipv6Range::PublicPool => {
+                    vec![("pub", index), ("pri", index + zones.len())]
+                }
             };
             for (tier, number) in numbered {
-                let subnet = item(&mut self.subnets, "SubnetId", &format!("subnet-{tag}{tier}{zone}"));
+                let subnet = item(
+                    &mut self.subnets,
+                    "SubnetId",
+                    &format!("subnet-{tag}{tier}{zone}"),
+                );
                 subnet["AssignIpv6AddressOnCreation"] = json!(true);
                 subnet["Ipv6CidrBlockAssociationSet"] = json!([{
                     "AssociationId": format!("subnet-cidr-assoc-{tag}{tier}{zone}"),
@@ -510,10 +650,24 @@ impl Site {
             "Attachments": [{ "State": "available", "VpcId": id }],
             "Tags": [],
         }));
-        self.add_route(&format!("rtb-{tag}main"), "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &igw);
+        self.add_route(
+            &format!("rtb-{tag}main"),
+            "DestinationCidrBlock",
+            "0.0.0.0/0",
+            "GatewayId",
+            &igw,
+        );
         for (index, zone) in ["a", "b", "c"].iter().enumerate() {
             let subnet = format!("subnet-{tag}{zone}");
-            self.subnet(&id, &subnet, "", zone, &format!("172.31.{}.0/20", index * 16), true, "");
+            self.subnet(
+                &id,
+                &subnet,
+                "",
+                zone,
+                &format!("172.31.{}.0/20", index * 16),
+                true,
+                "",
+            );
             let subnet = item(&mut self.subnets, "SubnetId", &subnet);
             subnet["DefaultForAz"] = json!(true);
             subnet["Tags"] = json!([]);
@@ -533,15 +687,23 @@ impl Site {
             &mut self.addresses,
         ];
         for item in lists.into_iter().flatten() {
-            item["Tags"].as_array_mut().unwrap().push(json!({ "Key": key, "Value": value }));
+            item["Tags"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "Key": key, "Value": value }));
         }
     }
 
     /// What `owner` shows a participant account of a VPC it shares: the VPC
     /// and the named subnets, still carrying the owner's `OwnerId`.
     pub fn share_from(&mut self, owner: &Site, vpc: &str, subnets: &[&str]) {
-        self.vpcs
-            .extend(owner.vpcs.iter().filter(|item| item["VpcId"] == vpc).cloned());
+        self.vpcs.extend(
+            owner
+                .vpcs
+                .iter()
+                .filter(|item| item["VpcId"] == vpc)
+                .cloned(),
+        );
         self.subnets.extend(
             owner
                 .subnets
@@ -552,7 +714,9 @@ impl Site {
     }
 
     fn call(&self, operation: &str) -> AwsCall {
-        AwsCall::new("ec2", operation).account(&self.account).region(&self.region)
+        AwsCall::new("ec2", operation)
+            .account(&self.account)
+            .region(&self.region)
     }
 
     /// Adds the site's answers to `aws`.
@@ -561,7 +725,11 @@ impl Site {
             ("describe-vpcs", "Vpcs", &self.vpcs),
             ("describe-subnets", "Subnets", &self.subnets),
             ("describe-route-tables", "RouteTables", &self.route_tables),
-            ("describe-internet-gateways", "InternetGateways", &self.internet_gateways),
+            (
+                "describe-internet-gateways",
+                "InternetGateways",
+                &self.internet_gateways,
+            ),
             (
                 "describe-egress-only-internet-gateways",
                 "EgressOnlyInternetGateways",
@@ -628,7 +796,9 @@ const BILLING: &str = "0a440004";
 /// with this for each of its pools.
 pub fn demo_allocations(pool: &str) -> Vec<Value> {
     let allocation = |cidr: &str, kind: &str, id: &str| {
-        let digest = cidr.bytes().fold(0u128, |digest, byte| digest.wrapping_mul(31).wrapping_add(byte.into()));
+        let digest = cidr.bytes().fold(0u128, |digest, byte| {
+            digest.wrapping_mul(31).wrapping_add(byte.into())
+        });
         let mut allocation = json!({
             "Cidr": cidr,
             "IpamPoolAllocationId": format!("ipam-pool-alloc-{digest:032x}"),
@@ -658,14 +828,21 @@ pub fn demo_allocations(pool: &str) -> Vec<Value> {
             vpc("10.6.0.0/16", BILLING),
         ],
         // euw1
-        "ipam-pool-0a1b2c3d4e5f6a7bc" => vec![with(vpc("10.41.0.0/16", "0e440001"), "ResourceRegion", "eu-west-1")],
+        "ipam-pool-0a1b2c3d4e5f6a7bc" => vec![with(
+            vpc("10.41.0.0/16", "0e440001"),
+            "ResourceRegion",
+            "eu-west-1",
+        )],
         // ula-use1
         "ipam-pool-0a1b2c3d4e5f6a7bf" => vec![
             vpc("fd7a:c3e0:1210:1200::/56", PLATFORM),
             staging(vpc("fd7a:c3e0:1210:1300::/56", CHECKOUT)),
         ],
         // public-v6
-        "ipam-pool-0a1b2c3d4e5f6a7b4" => vec![vpc("2600:1f28:3d:c100::/56", EDGE), vpc("2600:1f28:3d:c200::/56", BILLING)],
+        "ipam-pool-0a1b2c3d4e5f6a7b4" => vec![
+            vpc("2600:1f28:3d:c100::/56", EDGE),
+            vpc("2600:1f28:3d:c200::/56", BILLING),
+        ],
         // The planning pools of the two VPCs, IPv4 and IPv6.
         "ipam-pool-0a1b2c3d4e5f6a7b6" => vec![
             staging(subnet("10.5.0.0/20", "0a880001pria")),
@@ -723,14 +900,21 @@ pub fn demo(aws: &mut MemoryAws) {
             sites.insert((*account, region), Site::new(account, region));
         }
     }
-    let mut at = |account: &'static str, region: &'static str| sites.remove(&(account, region)).unwrap();
+    let mut at =
+        |account: &'static str, region: &'static str| sites.remove(&(account, region)).unwrap();
     let mut done = Vec::new();
 
     // Management account: a tidy VPC a CloudFormation stack made, so every
     // piece carries tags only AWS can write; next to the default VPC nobody
     // removed.
     let mut site = at("111111111111", "us-east-1");
-    site.layout("0a110001", "tools", "10.1.0.0/16", ZONES, NatGateways::Single);
+    site.layout(
+        "0a110001",
+        "tools",
+        "10.1.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
     site.tag_everything("aws:cloudformation:stack-name", "tools-network");
     site.default_vpc("0a1d0001");
     done.push(site);
@@ -739,10 +923,20 @@ pub fn demo(aws: &mut MemoryAws) {
     // with `vpc.forProvider.enableDnsHostnames: false`, and its public
     // subnets give no public IPs, which each says for itself.
     let mut site = at("222222222222", "us-east-1");
-    let vpc = site.layout("0a220001", "log-archive", "10.2.0.0/16", ZONES, NatGateways::None);
+    let vpc = site.layout(
+        "0a220001",
+        "log-archive",
+        "10.2.0.0/16",
+        ZONES,
+        NatGateways::None,
+    );
     site.dns.insert(vpc, (true, false));
     for zone in ZONES {
-        item(&mut site.subnets, "SubnetId", &format!("subnet-0a220001pub{zone}"))["MapPublicIpOnLaunch"] = json!(false);
+        item(
+            &mut site.subnets,
+            "SubnetId",
+            &format!("subnet-0a220001pub{zone}"),
+        )["MapPublicIpOnLaunch"] = json!(false);
     }
     done.push(site);
 
@@ -760,7 +954,15 @@ pub fn demo(aws: &mut MemoryAws) {
     for (index, zone) in ["a", "b"].iter().enumerate() {
         let table = site.route_table(&vpc, &format!("rtb-0e330001pri{zone}"), "", "10.3.0.0/16");
         let cidr = format!("10.3.{}.0/20", 16 * (index + 1));
-        site.subnet(&vpc, &format!("subnet-0e330001pri{zone}"), "audit", zone, &cidr, false, &table);
+        site.subnet(
+            &vpc,
+            &format!("subnet-0e330001pri{zone}"),
+            "audit",
+            zone,
+            &cidr,
+            false,
+            &table,
+        );
     }
     site.flow_logs.push(json!({
         "FlowLogId": "fl-0e330001",
@@ -780,7 +982,13 @@ pub fn demo(aws: &mut MemoryAws) {
     // pool, whose allocations must carry the tag `ipam=acme`, and a private
     // IPv6 range. It is tagged first, while it is alone on the site.
     let mut network = at("444444444444", "us-east-1");
-    network.layout(PLATFORM, "platform", "10.4.0.0/16", ZONES, NatGateways::Single);
+    network.layout(
+        PLATFORM,
+        "platform",
+        "10.4.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
     network.ipv6(PLATFORM, "fd7a:c3e0:1210:12", ZONES, Ipv6Range::PrivatePool);
     network.tag_everything("ipam", "acme");
     // A provider managed the VPC once and left its own tags on it.
@@ -806,9 +1014,15 @@ pub fn demo(aws: &mut MemoryAws) {
             ]),
         )
     };
-    for (id, tags) in [table("pub", "platform-public", "public"), table("pria", "platform-private-rt-a", "private")] {
+    for (id, tags) in [
+        table("pub", "platform-public", "public"),
+        table("pria", "platform-private-rt-a", "private"),
+    ] {
         let table = item(&mut network.route_tables, "RouteTableId", &id);
-        table["Tags"].as_array_mut().unwrap().extend(tags.as_array().unwrap().clone());
+        table["Tags"]
+            .as_array_mut()
+            .unwrap()
+            .extend(tags.as_array().unwrap().clone());
     }
     for (id, name, tier) in [
         ("dead1", "platform-private-rt-a", "private"),
@@ -818,10 +1032,28 @@ pub fn demo(aws: &mut MemoryAws) {
         let (id, tags) = table(id, name, tier);
         network.route_table(&format!("vpc-{PLATFORM}"), &id, "", "10.4.0.0/16");
         if tier == "public" {
-            network.add_route(&id, "DestinationCidrBlock", "0.0.0.0/0", "GatewayId", &format!("igw-{PLATFORM}"));
-            network.add_route(&id, "DestinationIpv6CidrBlock", "::/0", "GatewayId", &format!("igw-{PLATFORM}"));
+            network.add_route(
+                &id,
+                "DestinationCidrBlock",
+                "0.0.0.0/0",
+                "GatewayId",
+                &format!("igw-{PLATFORM}"),
+            );
+            network.add_route(
+                &id,
+                "DestinationIpv6CidrBlock",
+                "::/0",
+                "GatewayId",
+                &format!("igw-{PLATFORM}"),
+            );
         } else {
-            network.add_route(&id, "DestinationIpv6CidrBlock", "::/0", "EgressOnlyInternetGatewayId", &format!("eigw-{PLATFORM}"));
+            network.add_route(
+                &id,
+                "DestinationIpv6CidrBlock",
+                "::/0",
+                "EgressOnlyInternetGatewayId",
+                &format!("eigw-{PLATFORM}"),
+            );
         }
         item(&mut network.route_tables, "RouteTableId", &id)["Tags"] = tags;
     }
@@ -830,13 +1062,22 @@ pub fn demo(aws: &mut MemoryAws) {
     network.ipv6(EDGE, "2600:1f28:3d:c1", &["a", "b"], Ipv6Range::PublicPool);
     // Its private subnets reach what has IPv4 only through DNS64.
     for zone in ["a", "b"] {
-        network.set_subnet(&format!("subnet-{EDGE}pri{zone}"), json!({ "EnableDns64": true }));
+        network.set_subnet(
+            &format!("subnet-{EDGE}pri{zone}"),
+            json!({ "EnableDns64": true }),
+        );
     }
 
     // "billing" and "checkout" (below) hand their ranges to planning pools,
     // and every subnet takes its own from those. They have private subnets
     // only, at ranges the layout would not compute.
-    network.listed(BILLING, "billing", "10.6.0.0/16", &[(false, "a", "10.6.0.0/24")], false);
+    network.listed(
+        BILLING,
+        "billing",
+        "10.6.0.0/16",
+        &[(false, "a", "10.6.0.0/24")],
+        false,
+    );
     network.listed_ipv6(BILLING, "2600:1f28:3d:c2", &[("pria", 0, true)]);
     from_ipam(&mut network, BILLING, "amazon", "public");
 
@@ -856,12 +1097,24 @@ pub fn demo(aws: &mut MemoryAws) {
         "Tags": [],
     }));
     for zone in ZONES {
-        network.add_route(&format!("rtb-0a440001pri{zone}"), "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-0a440001");
+        network.add_route(
+            &format!("rtb-0a440001pri{zone}"),
+            "DestinationCidrBlock",
+            "10.0.0.0/8",
+            "TransitGatewayId",
+            "tgw-0a440001",
+        );
     }
     // The European one sends its flow log to a delivery stream of the Log
     // Archive account, which takes a role in each account, every minute.
     let mut site = at("444444444444", "eu-west-1");
-    let core_eu = site.layout("0e440001", "core", "10.41.0.0/16", &["a", "b"], NatGateways::Single);
+    let core_eu = site.layout(
+        "0e440001",
+        "core",
+        "10.41.0.0/16",
+        &["a", "b"],
+        NatGateways::Single,
+    );
     site.flow_logs.push(json!({
         "FlowLogId": "fl-0e440001",
         "ResourceId": core_eu,
@@ -880,7 +1133,13 @@ pub fn demo(aws: &mut MemoryAws) {
     // ranges are not the ones the layout computes. Rejected traffic is logged
     // to a bucket.
     let mut site = at("555555555555", "us-east-1");
-    let shared = site.layout("0a550001", "shared", "10.50.0.0/16", ZONES, NatGateways::Single);
+    let shared = site.layout(
+        "0a550001",
+        "shared",
+        "10.50.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
     site.flow_logs.push(json!({
         "FlowLogId": "fl-0a550001",
         "ResourceId": shared,
@@ -893,17 +1152,29 @@ pub fn demo(aws: &mut MemoryAws) {
         "Tags": name_tag("shared-rejected"),
     }));
     for (index, zone) in ZONES.iter().enumerate() {
-        item(&mut site.subnets, "SubnetId", &format!("subnet-0a550001pub{zone}"))["CidrBlock"] =
-            json!(format!("10.50.{}.0/24", 101 + index));
-        item(&mut site.subnets, "SubnetId", &format!("subnet-0a550001pri{zone}"))["CidrBlock"] =
-            json!(format!("10.50.{}.0/24", 1 + index));
+        item(
+            &mut site.subnets,
+            "SubnetId",
+            &format!("subnet-0a550001pub{zone}"),
+        )["CidrBlock"] = json!(format!("10.50.{}.0/24", 101 + index));
+        item(
+            &mut site.subnets,
+            "SubnetId",
+            &format!("subnet-0a550001pri{zone}"),
+        )["CidrBlock"] = json!(format!("10.50.{}.0/24", 1 + index));
     }
     done.push(site);
 
     // Storefront Prod: tidy, NAT per zone, every piece tagged alike. It also
     // sees the Network account's private subnets, shared through RAM.
     let mut site = at("666666666666", "us-east-1");
-    site.layout("0a660001", "storefront-prod", "10.10.0.0/16", ZONES, NatGateways::PerZone);
+    site.layout(
+        "0a660001",
+        "storefront-prod",
+        "10.10.0.0/16",
+        ZONES,
+        NatGateways::PerZone,
+    );
     site.tag_everything("env", "prod");
     site.tag_everything("team", "storefront");
     // Next to the elastic IPs of the NAT gateways: a bastion host's, and one
@@ -911,7 +1182,15 @@ pub fn demo(aws: &mut MemoryAws) {
     site.address("eipalloc-0a660001ssh", "bastion", json!({ "AssociationId": "eipassoc-0a660001ssh", "InstanceId": "i-0a660001ssh", "NetworkInterfaceId": "eni-0a660001ssh" }));
     site.address("eipalloc-0a660001alb", "", json!({ "AssociationId": "eipassoc-0a660001alb", "NetworkInterfaceId": "eni-0a660001alb", "ServiceManaged": "alb" }));
     site.default_vpc("0a6d0001");
-    site.share_from(&network, &core, &["subnet-0a440001pria", "subnet-0a440001prib", "subnet-0a440001pric"]);
+    site.share_from(
+        &network,
+        &core,
+        &[
+            "subnet-0a440001pria",
+            "subnet-0a440001prib",
+            "subnet-0a440001pric",
+        ],
+    );
     done.push(site);
     done.push(network);
 
@@ -923,9 +1202,16 @@ pub fn demo(aws: &mut MemoryAws) {
     // stream.
     // One public subnet does not assign addresses from its IPv6 range.
     let mut site = at("777777777777", "us-east-1");
-    let vpc = site.layout("0a770001", "data-prod", "10.20.0.0/16", ZONES, NatGateways::Single);
+    let vpc = site.layout(
+        "0a770001",
+        "data-prod",
+        "10.20.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
     site.dual_stack("0a770001", "2600:1f18:abcd:ef", ZONES);
-    item(&mut site.subnets, "SubnetId", "subnet-0a770001puba")["AssignIpv6AddressOnCreation"] = json!(false);
+    item(&mut site.subnets, "SubnetId", "subnet-0a770001puba")["AssignIpv6AddressOnCreation"] =
+        json!(false);
     site.endpoints.push(json!({
         "VpcEndpointId": "vpce-0a770001s3",
         "VpcEndpointType": "Gateway",
@@ -937,7 +1223,13 @@ pub fn demo(aws: &mut MemoryAws) {
         "Tags": [],
     }));
     for zone in ZONES {
-        site.add_route(&format!("rtb-0a770001pri{zone}"), "DestinationPrefixListId", "pl-63a5400a", "GatewayId", "vpce-0a770001s3");
+        site.add_route(
+            &format!("rtb-0a770001pri{zone}"),
+            "DestinationPrefixListId",
+            "pl-63a5400a",
+            "GatewayId",
+            "vpce-0a770001s3",
+        );
     }
     site.endpoint(
         &vpc,
@@ -993,10 +1285,18 @@ pub fn demo(aws: &mut MemoryAws) {
         "0e770001",
         "analytics",
         "10.21.0.0/16",
-        &[(true, "a", "10.21.0.0/24"), (false, "a", "10.21.16.0/20"), (false, "b", "10.21.32.0/20")],
+        &[
+            (true, "a", "10.21.0.0/24"),
+            (false, "a", "10.21.16.0/20"),
+            (false, "b", "10.21.32.0/20"),
+        ],
         true,
     );
-    site.listed_ipv6("0e770001", "2a05:d018:abc:de", &[("puba", 0, false), ("pria", 1, false), ("prib", 2, true)]);
+    site.listed_ipv6(
+        "0e770001",
+        "2a05:d018:abc:de",
+        &[("puba", 0, false), ("pria", 1, false), ("prib", 2, true)],
+    );
     site.set_subnet(
         "subnet-0e770001prib",
         json!({ "PrivateDnsNameOptionsOnLaunch": {
@@ -1008,17 +1308,39 @@ pub fn demo(aws: &mut MemoryAws) {
     // Storefront Staging: two zones, a name that is not Kubernetes-safe, its
     // one NAT gateway in the second zone, and a route table nobody uses.
     let mut site = at("888888888888", "eu-west-1");
-    let vpc = site.layout("0e880001", "Storefront Staging (EU)", "10.30.0.0/16", &["a", "b"], NatGateways::None);
+    let vpc = site.layout(
+        "0e880001",
+        "Storefront Staging (EU)",
+        "10.30.0.0/16",
+        &["a", "b"],
+        NatGateways::None,
+    );
     let gateway = site.nat_gateway(&vpc, "0e880001b", "staging-nat", "subnet-0e880001pubb");
     for zone in ["a", "b"] {
-        site.add_route(&format!("rtb-0e880001pri{zone}"), "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", &gateway);
+        site.add_route(
+            &format!("rtb-0e880001pri{zone}"),
+            "DestinationCidrBlock",
+            "0.0.0.0/0",
+            "NatGatewayId",
+            &gateway,
+        );
     }
     site.route_table(&vpc, "rtb-0e880001old", "old-experiment", "10.30.0.0/16");
     done.push(site);
 
     let mut site = at("888888888888", "us-east-1");
-    site.listed(CHECKOUT, "checkout", "10.5.0.0/16", &[(false, "a", "10.5.0.0/20"), (false, "b", "10.5.16.0/20")], false);
-    site.listed_ipv6(CHECKOUT, "fd7a:c3e0:1210:13", &[("pria", 0, true), ("prib", 1, true)]);
+    site.listed(
+        CHECKOUT,
+        "checkout",
+        "10.5.0.0/16",
+        &[(false, "a", "10.5.0.0/20"), (false, "b", "10.5.16.0/20")],
+        false,
+    );
+    site.listed_ipv6(
+        CHECKOUT,
+        "fd7a:c3e0:1210:13",
+        &[("pria", 0, true), ("prib", 1, true)],
+    );
     from_ipam(&mut site, CHECKOUT, "none", "private");
     done.push(site);
 
@@ -1027,8 +1349,22 @@ pub fn demo(aws: &mut MemoryAws) {
     // that leads to a peered VPC and nowhere else: only a subnets list can say
     // these.
     let mut site = at("999999999999", "us-east-1");
-    let vpc = site.layout("0a990001", "dev", "10.90.0.0/16", ZONES, NatGateways::Single);
-    site.subnet(&vpc, "subnet-0a990001dmz", "dev-dmz", "a", "10.90.200.0/24", true, "rtb-0a990001pub");
+    let vpc = site.layout(
+        "0a990001",
+        "dev",
+        "10.90.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
+    site.subnet(
+        &vpc,
+        "subnet-0a990001dmz",
+        "dev-dmz",
+        "a",
+        "10.90.200.0/24",
+        true,
+        "rtb-0a990001pub",
+    );
     // Attached to the Network account's transit gateway, in that subnet and
     // in the private ones of the other two zones.
     site.attachments.push(json!({
@@ -1043,12 +1379,38 @@ pub fn demo(aws: &mut MemoryAws) {
     }));
     done.push(site);
     let mut site = at("999999999999", "eu-west-1");
-    site.layout("0e990001", "dev-eu", "10.91.0.0/16", &["a", "b"], NatGateways::Single);
+    site.layout(
+        "0e990001",
+        "dev-eu",
+        "10.91.0.0/16",
+        &["a", "b"],
+        NatGateways::Single,
+    );
     site.associate("subnet-0e990001prib", "rtb-0e990001pria");
-    site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e990001prib");
-    site.route_table("vpc-0e990001", "rtb-0e990001db", "dev-eu-db", "10.91.0.0/16");
-    site.add_route("rtb-0e990001db", "DestinationCidrBlock", "10.90.0.0/16", "VpcPeeringConnectionId", "pcx-0e990001");
-    site.subnet("vpc-0e990001", "subnet-0e990001prix", "dev-eu-db", "a", "10.91.200.0/24", false, "rtb-0e990001db");
+    site.route_tables
+        .retain(|table| table["RouteTableId"] != "rtb-0e990001prib");
+    site.route_table(
+        "vpc-0e990001",
+        "rtb-0e990001db",
+        "dev-eu-db",
+        "10.91.0.0/16",
+    );
+    site.add_route(
+        "rtb-0e990001db",
+        "DestinationCidrBlock",
+        "10.90.0.0/16",
+        "VpcPeeringConnectionId",
+        "pcx-0e990001",
+    );
+    site.subnet(
+        "vpc-0e990001",
+        "subnet-0e990001prix",
+        "dev-eu-db",
+        "a",
+        "10.91.200.0/24",
+        false,
+        "rtb-0e990001db",
+    );
     // That one is on an Outpost rack, and gives out the Outpost's own
     // addresses; another is on an Outpost server.
     let outpost = "arn:aws:outposts:eu-west-1:999999999999:outpost/op-0e99000";
@@ -1060,7 +1422,10 @@ pub fn demo(aws: &mut MemoryAws) {
             "MapCustomerOwnedIpOnLaunch": true,
         }),
     );
-    site.set_subnet("subnet-0e990001prib", json!({ "OutpostArn": format!("{outpost}2"), "EnableLniAtDeviceIndex": 1 }));
+    site.set_subnet(
+        "subnet-0e990001prib",
+        json!({ "OutpostArn": format!("{outpost}2"), "EnableLniAtDeviceIndex": 1 }),
+    );
     done.push(site);
 
     // Sandbox: a default VPC, and in Europe two with subnets that have no IPv4
@@ -1074,7 +1439,13 @@ pub fn demo(aws: &mut MemoryAws) {
     site.default_vpc("0a1c0001");
     done.push(site);
     let mut site = at("121212121212", "eu-west-1");
-    site.listed("0e1c0001", "v6-only", "10.92.0.0/16", &[(false, "a", "10.92.0.0/24")], false);
+    site.listed(
+        "0e1c0001",
+        "v6-only",
+        "10.92.0.0/16",
+        &[(false, "a", "10.92.0.0/24")],
+        false,
+    );
     site.listed_ipv6("0e1c0001", "2a05:d018:abc:fe", &[("pria", 0, true)]);
     let ipv6_only = |dns64: bool| {
         json!({
@@ -1085,10 +1456,26 @@ pub fn demo(aws: &mut MemoryAws) {
         })
     };
     site.set_subnet("subnet-0e1c0001pria", ipv6_only(true));
-    let vpc = site.listed("0e1c0002", "v6-mixed", "10.93.0.0/16", &[(true, "a", "10.93.0.0/24"), (false, "a", "10.93.16.0/20")], true);
+    let vpc = site.listed(
+        "0e1c0002",
+        "v6-mixed",
+        "10.93.0.0/16",
+        &[(true, "a", "10.93.0.0/24"), (false, "a", "10.93.16.0/20")],
+        true,
+    );
     let isolated = "rtb-0e1c0002db";
-    site.route_table(&vpc, "rtb-0e1c0002pub6", "v6-mixed-public-6", "10.93.0.0/16");
-    site.route_table(&vpc, "rtb-0e1c0002prib", "v6-mixed-private-rt-b", "10.93.0.0/16");
+    site.route_table(
+        &vpc,
+        "rtb-0e1c0002pub6",
+        "v6-mixed-public-6",
+        "10.93.0.0/16",
+    );
+    site.route_table(
+        &vpc,
+        "rtb-0e1c0002prib",
+        "v6-mixed-private-rt-b",
+        "10.93.0.0/16",
+    );
     site.route_table(&vpc, isolated, "v6-mixed-db", "10.93.0.0/16");
     for (end, zone, public, table) in [
         ("pubb", "b", true, "rtb-0e1c0002pub6"),
@@ -1097,17 +1484,50 @@ pub fn demo(aws: &mut MemoryAws) {
         ("prix", "a", false, "rtb-0e1c0002pria"),
     ] {
         let id = format!("subnet-0e1c0002{end}");
-        site.subnet(&vpc, &id, &format!("v6-mixed-{end}"), zone, "", public, table);
+        site.subnet(
+            &vpc,
+            &id,
+            &format!("v6-mixed-{end}"),
+            zone,
+            "",
+            public,
+            table,
+        );
         site.set_subnet(&id, ipv6_only(end == "prib"));
     }
     site.listed_ipv6(
         "0e1c0002",
         "2a05:d018:abc:fd",
-        &[("puba", 0, true), ("pria", 1, true), ("pubb", 2, true), ("prib", 3, true), ("pric", 4, false), ("prix", 5, true)],
+        &[
+            ("puba", 0, true),
+            ("pria", 1, true),
+            ("pubb", 2, true),
+            ("prib", 3, true),
+            ("pric", 4, false),
+            ("prix", 5, true),
+        ],
     );
-    site.add_route("rtb-0e1c0002pub6", "DestinationIpv6CidrBlock", "::/0", "GatewayId", "igw-0e1c0002");
-    site.add_route("rtb-0e1c0002prib", "DestinationIpv6CidrBlock", "64:ff9b::/96", "NatGatewayId", "nat-0e1c0002a");
-    site.add_route(isolated, "DestinationCidrBlock", "0.0.0.0/0", "NatGatewayId", "nat-0e1c0002a");
+    site.add_route(
+        "rtb-0e1c0002pub6",
+        "DestinationIpv6CidrBlock",
+        "::/0",
+        "GatewayId",
+        "igw-0e1c0002",
+    );
+    site.add_route(
+        "rtb-0e1c0002prib",
+        "DestinationIpv6CidrBlock",
+        "64:ff9b::/96",
+        "NatGatewayId",
+        "nat-0e1c0002a",
+    );
+    site.add_route(
+        isolated,
+        "DestinationCidrBlock",
+        "0.0.0.0/0",
+        "NatGatewayId",
+        "nat-0e1c0002a",
+    );
     site.attachments.push(json!({
         "TransitGatewayAttachmentId": "tgw-attach-0e1c0002",
         "TransitGatewayId": "tgw-0e440001",
@@ -1125,12 +1545,25 @@ pub fn demo(aws: &mut MemoryAws) {
     // that they have to be listed: with a transit gateway attachment and an
     // endpoint in them.
     let mut site = at("131313131313", "us-east-1");
-    site.layout("0a130001", "legacy-app", "10.130.0.0/16", ZONES, NatGateways::Single);
+    site.layout(
+        "0a130001",
+        "legacy-app",
+        "10.130.0.0/16",
+        ZONES,
+        NatGateways::Single,
+    );
     done.push(site);
     let mut site = at("131313131313", "eu-west-1");
-    let vpc = site.layout("0e130001", "legacy-app-eu", "10.131.0.0/16", &["a", "b"], NatGateways::Single);
+    let vpc = site.layout(
+        "0e130001",
+        "legacy-app-eu",
+        "10.131.0.0/16",
+        &["a", "b"],
+        NatGateways::Single,
+    );
     site.associate("subnet-0e130001prib", "rtb-0e130001pria");
-    site.route_tables.retain(|table| table["RouteTableId"] != "rtb-0e130001prib");
+    site.route_tables
+        .retain(|table| table["RouteTableId"] != "rtb-0e130001prib");
     site.attachments.push(json!({
         "TransitGatewayAttachmentId": "tgw-attach-0e130001",
         "TransitGatewayId": "tgw-0e440001",
@@ -1158,7 +1591,13 @@ pub fn demo(aws: &mut MemoryAws) {
     // has no Foundation account to live under.
     let mut site = at("151515151515", "us-east-1");
     site.vpc("0a150001", "partner-lab", "10.150.0.0/16");
-    site.add_route("rtb-0a150001main", "DestinationCidrBlock", "10.0.0.0/8", "TransitGatewayId", "tgw-0a440001");
+    site.add_route(
+        "rtb-0a150001main",
+        "DestinationCidrBlock",
+        "10.0.0.0/8",
+        "TransitGatewayId",
+        "tgw-0a440001",
+    );
     done.push(site);
 
     // Every account and region left has no VPC at all.

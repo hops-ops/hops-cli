@@ -99,7 +99,11 @@ impl Version {
     }
 
     fn sentence(&self) -> String {
-        let modified = if self.modified { ", with uncommitted changes" } else { "" };
+        let modified = if self.modified {
+            ", with uncommitted changes"
+        } else {
+            ""
+        };
         match (&self.tag, &self.commit) {
             (Some(tag), _) => format!("`{tag}`{modified}"),
             (None, Some(commit)) => format!("commit `{commit}`, at no tag{modified}"),
@@ -118,7 +122,10 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .args(args)
         .output()
         .ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// What git says of the package at `root`. Everything unset when `root` is
@@ -134,10 +141,22 @@ pub fn version(root: &Path) -> Version {
         return Version::default();
     }
     Version {
-        tag: git(root, &["describe", "--tags", "--exact-match", "HEAD"]).filter(|tag| !tag.is_empty()),
+        tag: git(root, &["describe", "--tags", "--exact-match", "HEAD"])
+            .filter(|tag| !tag.is_empty()),
         commit: git(root, &["rev-parse", "--short", "HEAD"]).filter(|commit| !commit.is_empty()),
         // What the package is made of; a status that cannot be read counts as modified.
-        modified: git(root, &["status", "--porcelain", "--", "apis", "functions", "upbound.yaml"]).is_none_or(|status| !status.is_empty()),
+        modified: git(
+            root,
+            &[
+                "status",
+                "--porcelain",
+                "--",
+                "apis",
+                "functions",
+                "upbound.yaml",
+            ],
+        )
+        .is_none_or(|status| !status.is_empty()),
     }
 }
 
@@ -173,20 +192,31 @@ fn is_the_providers(object: &str) -> bool {
 /// The names of the objects on the way to the field at `path`.
 fn objects(path: &str) -> impl Iterator<Item = &str> {
     let within = path.rsplit_once('.').map_or("", |(within, _)| within);
-    within.split('.').skip(1).map(|name| name.trim_end_matches("[]"))
+    within
+        .split('.')
+        .skip(1)
+        .map(|name| name.trim_end_matches("[]"))
 }
 
 fn walk<'x>(value: &'x Value, schema: &Value, path: &str, found: &mut LookedUp<'x>) {
     match value {
         Value::Object(fields) => {
-            let keeps_unknown = schema["x-kubernetes-preserve-unknown-fields"] == true || schema["additionalProperties"] == true;
-            let names_some = schema["properties"].as_object().is_some_and(|properties| !properties.is_empty());
+            let keeps_unknown = schema["x-kubernetes-preserve-unknown-fields"] == true
+                || schema["additionalProperties"] == true;
+            let names_some = schema["properties"]
+                .as_object()
+                .is_some_and(|properties| !properties.is_empty());
             for (key, field) in fields {
                 let at = format!("{path}.{key}");
                 if let Some(defined) = schema["properties"].get(key) {
                     walk(field, defined, &at, found);
                 } else if schema["additionalProperties"].is_object() {
-                    walk(field, &schema["additionalProperties"], &format!("{path}.*"), found);
+                    walk(
+                        field,
+                        &schema["additionalProperties"],
+                        &format!("{path}.*"),
+                        found,
+                    );
                 } else if !keeps_unknown {
                     found.undefined.insert((at, None));
                 } else if names_some && !objects(&at).any(is_the_providers) {
@@ -205,7 +235,9 @@ fn walk<'x>(value: &'x Value, schema: &Value, path: &str, found: &mut LookedUp<'
         scalar => {
             if let Some(allowed) = schema["enum"].as_array() {
                 if !allowed.contains(scalar) {
-                    found.undefined.insert((path.to_string(), Some(scalar.to_string())));
+                    found
+                        .undefined
+                        .insert((path.to_string(), Some(scalar.to_string())));
                 }
             }
         }
@@ -225,7 +257,9 @@ fn look_up<'x>(xr: &'x Value, xrd: &Value) -> Result<LookedUp<'x>, String> {
         .ok_or_else(|| format!("its XRD has no version `{wanted}`"))?;
     let schema = &version["schema"]["openAPIV3Schema"]["properties"]["spec"];
     if !schema.is_object() {
-        return Err(format!("its XRD has no schema for `spec` in version `{wanted}`"));
+        return Err(format!(
+            "its XRD has no schema for `spec` in version `{wanted}`"
+        ));
     }
     let mut found = LookedUp::default();
     walk(&xr["spec"], schema, "spec", &mut found);
@@ -235,13 +269,18 @@ fn look_up<'x>(xr: &'x Value, xrd: &Value) -> Result<LookedUp<'x>, String> {
 /// Whether the templates use `name`, as a word of its own outside a comment.
 fn uses(templates: &str, name: &str) -> bool {
     let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-    templates.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| line.split(|ch| !word(ch)).any(|used| used == name))
+    templates
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| line.split(|ch| !word(ch)).any(|used| used == name))
 }
 
 /// Whether `value` holds a field `key` that is `field`, at any depth.
 fn states(value: &Value, key: &str, field: &Value) -> bool {
     match value {
-        Value::Object(fields) => fields.get(key) == Some(field) || fields.values().any(|value| states(value, key, field)),
+        Value::Object(fields) => {
+            fields.get(key) == Some(field) || fields.values().any(|value| states(value, key, field))
+        }
         Value::Array(items) => items.iter().any(|item| states(item, key, field)),
         _ => false,
     }
@@ -250,10 +289,19 @@ fn states(value: &Value, key: &str, field: &Value) -> bool {
 /// Whether an XR that `xr` composes states `field` under the same name.
 fn handed_on(xr: &Value, key: &str, field: &Value, composed: &[(String, Value)]) -> bool {
     let made_by_it = |child: &Value| {
-        let owners = child["metadata"]["ownerReferences"].as_array().into_iter().flatten();
-        owners.into_iter().any(|owner| owner["controller"] == true && owner["kind"] == xr["kind"] && owner["name"] == xr["metadata"]["name"])
+        let owners = child["metadata"]["ownerReferences"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        owners.into_iter().any(|owner| {
+            owner["controller"] == true
+                && owner["kind"] == xr["kind"]
+                && owner["name"] == xr["metadata"]["name"]
+        })
     };
-    composed.iter().any(|(_, child)| made_by_it(child) && states(&child["spec"], key, field))
+    composed
+        .iter()
+        .any(|(_, child)| made_by_it(child) && states(&child["spec"], key, field))
 }
 
 /// Whether a line of the templates writes out the whole of something called
@@ -266,9 +314,17 @@ fn writes_whole(templates: &str, object: &str) -> bool {
             let action = line[at + 2..].split("}}").next().unwrap_or_default();
             let words = || action.trim_matches(['-', ' ']).split_whitespace();
             let dumps = |word: &str| word == "toYaml" || word == "toJson";
-            let Some(what) = words().find(|word| !dumps(word)).filter(|_| words().any(dumps)) else { return false };
+            let Some(what) = words()
+                .find(|word| !dumps(word))
+                .filter(|_| words().any(dumps))
+            else {
+                return false;
+            };
             let what = match what {
-                "." => line[..at].trim().trim_start_matches("- ").trim_end_matches(':'),
+                "." => line[..at]
+                    .trim()
+                    .trim_start_matches("- ")
+                    .trim_end_matches(':'),
                 what => what,
             }
             .to_lowercase();
@@ -330,7 +386,11 @@ pub struct Requirements {
 /// written from here may be committed, and a path may hold a person's name.
 fn without_paths(mut error: String, packages: &[&Package]) -> String {
     for package in packages {
-        let name = package.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = package
+            .root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         error = error.replace(&package.root.display().to_string(), &format!("<{name}>"));
     }
     error
@@ -350,10 +410,20 @@ impl Findings {
     /// Adds what `package` says to `xr`, which came from `file`. `composed`
     /// was rendered with `package` itself, or (`rendered` is false) with the
     /// one that took its place.
-    fn add(&mut self, file: &str, xr: &Value, package: &Package, rendered: bool, composed: &[(String, Value)]) -> Result<(), String> {
+    fn add(
+        &mut self,
+        file: &str,
+        xr: &Value,
+        package: &Package,
+        rendered: bool,
+        composed: &[(String, Value)],
+    ) -> Result<(), String> {
         let found = look_up(xr, &read_yaml(&package.xrd)?)?;
         let state = |stated: &mut Stated, path: String, value: Option<String>| {
-            stated.entry((package.kind.clone(), path, value)).or_default().insert(file.to_string());
+            stated
+                .entry((package.kind.clone(), path, value))
+                .or_default()
+                .insert(file.to_string());
         };
         for (path, value) in found.undefined {
             state(&mut self.undefined, path, value);
@@ -364,7 +434,8 @@ impl Findings {
         let text = templates(&package.root.join("functions"))?;
         for (path, field) in found.unnamed {
             let key = path.rsplit('.').next().unwrap_or_default();
-            let passed = handed_on(xr, key, field, composed) && (rendered || objects(&path).any(|object| writes_whole(&text, object)));
+            let passed = handed_on(xr, key, field, composed)
+                && (rendered || objects(&path).any(|object| writes_whole(&text, object)));
             if !passed && !uses(&text, key) {
                 state(&mut self.unnamed, path, None);
             }
@@ -376,14 +447,26 @@ impl Findings {
 fn listed(stated: Stated) -> Vec<Undefined> {
     stated
         .into_iter()
-        .map(|((kind, path, value), files)| Undefined { kind, path, value, files })
+        .map(|((kind, path, value), files)| Undefined {
+            kind,
+            path,
+            value,
+            files,
+        })
         .collect()
 }
 
 fn functions_of(project: &Value, into: &mut BTreeMap<String, BTreeSet<String>>) {
-    for dependency in project["spec"]["dependsOn"].as_array().into_iter().flatten().filter(|dependency| dependency["kind"] == "Function") {
+    for dependency in project["spec"]["dependsOn"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|dependency| dependency["kind"] == "Function")
+    {
         if let Some(package) = dependency["package"].as_str() {
-            into.entry(package.to_string()).or_default().extend(dependency["version"].as_str().map(str::to_string));
+            into.entry(package.to_string())
+                .or_default()
+                .extend(dependency["version"].as_str().map(str::to_string));
         }
     }
 }
@@ -391,9 +474,17 @@ fn functions_of(project: &Value, into: &mut BTreeMap<String, BTreeSet<String>>) 
 /// `packages` is what the plan rendered with; `packages_dir` the packages
 /// under `--packages-dir` alone, when that was given; `composed` the XRs
 /// the generated ones compose, each with the generated file it came from.
-pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Manifest], composed: &[(String, Value)]) -> Requirements {
+pub fn of(
+    packages: &Packages,
+    packages_dir: Option<&Packages>,
+    manifests: &[Manifest],
+    composed: &[(String, Value)],
+) -> Requirements {
     let mut requirements = Requirements::default();
-    let roots: Vec<(String, Value)> = manifests.iter().map(|manifest| (manifest.path.clone(), manifest.document.clone())).collect();
+    let roots: Vec<(String, Value)> = manifests
+        .iter()
+        .map(|manifest| (manifest.path.clone(), manifest.document.clone()))
+        .collect();
     // With the composed XRs too, which rendering found: a template may write
     // the kind of one as an expression, and its text then names no package.
     let known: Vec<(String, Value)> = roots.iter().chain(composed).cloned().collect();
@@ -415,9 +506,15 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
                 Value::Null
             });
             functions_of(&project, &mut functions);
-            let directory = package.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let directory = package
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let need = PackageNeed {
-                name: project["metadata"]["name"].as_str().map_or(directory, str::to_string),
+                name: project["metadata"]["name"]
+                    .as_str()
+                    .map_or(directory, str::to_string),
                 repository: project["spec"]["repository"].as_str().map(str::to_string),
                 version: version(&package.root),
                 ..PackageNeed::default()
@@ -428,12 +525,22 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
     }
 
     for (file, xr) in roots.iter().chain(composed) {
-        let Ok(Some(package)) = packages.find(xr) else { continue };
-        let Some((need, findings, in_packages_dir)) = by_root.get_mut(package.root.as_path()) else { continue };
+        let Ok(Some(package)) = packages.find(xr) else {
+            continue;
+        };
+        let Some((need, findings, in_packages_dir)) = by_root.get_mut(package.root.as_path())
+        else {
+            continue;
+        };
         need.xrs_checked += 1;
         let mut check = |against: &Package, into: &mut Findings| {
-            if let Err(error) = into.add(file, xr, against, against.root == package.root, composed) {
-                let problem = format!("{}: {}", package.kind, without_paths(error, &[package, against]));
+            if let Err(error) = into.add(file, xr, against, against.root == package.root, composed)
+            {
+                let problem = format!(
+                    "{}: {}",
+                    package.kind,
+                    without_paths(error, &[package, against])
+                );
                 if !requirements.problems.contains(&problem) {
                     requirements.problems.push(problem);
                 }
@@ -444,7 +551,10 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
         if let Some(Ok(Some(replaced))) = packages_dir.map(|packages_dir| packages_dir.find(xr)) {
             if replaced.root != package.root {
                 need.replaces_packages_dir = true;
-                check(replaced, in_packages_dir.get_or_insert_with(Findings::default));
+                check(
+                    replaced,
+                    in_packages_dir.get_or_insert_with(Findings::default),
+                );
             }
         }
     }
@@ -479,7 +589,11 @@ pub fn of(packages: &Packages, packages_dir: Option<&Packages>, manifests: &[Man
     }
     requirements.functions = functions
         .into_iter()
-        .map(|(package, constraints)| Dependency { package, constraints: constraints.into_iter().collect(), checked_with: None })
+        .map(|(package, constraints)| Dependency {
+            package,
+            constraints: constraints.into_iter().collect(),
+            checked_with: None,
+        })
         .collect();
     requirements
 }
@@ -526,12 +640,18 @@ fn kinds_used(manifests: &[Manifest]) -> BTreeMap<String, usize> {
 /// network states its endpoints in the generated file, be it one of the
 /// Foundation's or a Network of its own, so these are all there is to look at.
 fn provider_note(manifests: &[Manifest]) -> Option<String> {
-    let has_endpoints = |network: &Value| network["vpcEndpoints"].as_array().is_some_and(|endpoints| !endpoints.is_empty());
+    let has_endpoints = |network: &Value| {
+        network["vpcEndpoints"]
+            .as_array()
+            .is_some_and(|endpoints| !endpoints.is_empty())
+    };
     let files = manifests
         .iter()
         .filter(|manifest| match manifest.document["kind"].as_str() {
             Some("Network") => has_endpoints(&manifest.document["spec"]),
-            Some("Foundation") => manifest.document["spec"]["networks"].as_array().is_some_and(|networks| networks.iter().any(has_endpoints)),
+            Some("Foundation") => manifest.document["spec"]["networks"]
+                .as_array()
+                .is_some_and(|networks| networks.iter().any(has_endpoints)),
             _ => false,
         })
         .count();
@@ -589,12 +709,28 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
         );
     }
 
-    let unfit: Vec<&PackageNeed> = requirements.packages.iter().filter(|package| !package.undefined.is_empty()).collect();
-    let unreleased: Vec<&PackageNeed> = requirements.packages.iter().filter(|package| !package.version.released()).collect();
+    let unfit: Vec<&PackageNeed> = requirements
+        .packages
+        .iter()
+        .filter(|package| !package.undefined.is_empty())
+        .collect();
+    let unreleased: Vec<&PackageNeed> = requirements
+        .packages
+        .iter()
+        .filter(|package| !package.version.released())
+        .collect();
     let newer: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements
         .packages
         .iter()
-        .filter_map(|package| Some((package, package.undefined_in_packages_dir.as_ref().filter(|fields| !fields.is_empty())?)))
+        .filter_map(|package| {
+            Some((
+                package,
+                package
+                    .undefined_in_packages_dir
+                    .as_ref()
+                    .filter(|fields| !fields.is_empty())?,
+            ))
+        })
         .collect();
     let _ = writeln!(md);
     match unfit.len() {
@@ -616,7 +752,12 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
             }
         }
     }
-    let unnamed: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements.packages.iter().filter(|package| !package.unnamed.is_empty()).map(|package| (package, &package.unnamed)).collect();
+    let unnamed: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements
+        .packages
+        .iter()
+        .filter(|package| !package.unnamed.is_empty())
+        .map(|package| (package, &package.unnamed))
+        .collect();
     if !unnamed.is_empty() {
         let _ = writeln!(
             md,
@@ -625,7 +766,13 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
             if unnamed.len() == 1 { "keeps" } else { "keep" }
         );
         for (package, fields) in unnamed {
-            let _ = writeln!(md, "- `{}` ({}): {}", package.name, package.version.sentence(), some(fields));
+            let _ = writeln!(
+                md,
+                "- `{}` ({}): {}",
+                package.name,
+                package.version.sentence(),
+                some(fields)
+            );
         }
     }
     if !newer.is_empty() {
@@ -635,13 +782,27 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
             count(newer.len(), "package", "packages")
         );
         for (package, fields) in newer {
-            let _ = writeln!(md, "- `{}` ({}): {}", package.name, package.version.sentence(), some(fields));
+            let _ = writeln!(
+                md,
+                "- `{}` ({}): {}",
+                package.name,
+                package.version.sentence(),
+                some(fields)
+            );
         }
     }
     let unnamed_there: Vec<(&PackageNeed, &Vec<Undefined>)> = requirements
         .packages
         .iter()
-        .filter_map(|package| Some((package, package.unnamed_in_packages_dir.as_ref().filter(|fields| !fields.is_empty())?)))
+        .filter_map(|package| {
+            Some((
+                package,
+                package
+                    .unnamed_in_packages_dir
+                    .as_ref()
+                    .filter(|fields| !fields.is_empty())?,
+            ))
+        })
         .collect();
     if !unnamed_there.is_empty() {
         let _ = writeln!(
@@ -670,9 +831,22 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
     for provider in &requirements.providers {
         let asked = match provider.constraints.is_empty() {
             true => String::new(),
-            false => format!(" (the packages ask for {})", provider.constraints.iter().map(|constraint| format!("`{constraint}`")).collect::<Vec<_>>().join(", ")),
+            false => format!(
+                " (the packages ask for {})",
+                provider
+                    .constraints
+                    .iter()
+                    .map(|constraint| format!("`{constraint}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         };
-        let checked = provider.checked_with.as_deref().map_or("no version known to the checks".to_string(), |version| format!("`{version}`"));
+        let checked = provider
+            .checked_with
+            .as_deref()
+            .map_or("no version known to the checks".to_string(), |version| {
+                format!("`{version}`")
+            });
         let _ = writeln!(md, "- `{}`: {checked}{asked}", provider.package);
     }
     if let Some(note) = provider_note(manifests) {
@@ -680,8 +854,22 @@ pub fn markdown(requirements: Option<&Requirements>, manifests: &[Manifest]) -> 
     }
     let _ = writeln!(md, "\nFunctions the packages depend on (each package also brings the function that holds its own templates):\n");
     for function in &requirements.functions {
-        let asked = function.constraints.iter().map(|constraint| format!("`{constraint}`")).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(md, "- `{}`{}", function.package, if asked.is_empty() { String::new() } else { format!(": the packages ask for {asked}") });
+        let asked = function
+            .constraints
+            .iter()
+            .map(|constraint| format!("`{constraint}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            md,
+            "- `{}`{}",
+            function.package,
+            if asked.is_empty() {
+                String::new()
+            } else {
+                format!(": the packages ask for {asked}")
+            }
+        );
     }
     if requirements.functions.is_empty() {
         let _ = writeln!(md, "- none named by a package");
@@ -748,7 +936,10 @@ mod tests {
         let path = package.join("apis").join(&plural).join("definition.yaml");
         let mut xrd = fs::read_to_string(&path).unwrap();
         xrd.push_str(SCHEMA.trim_start_matches('\n'));
-        xrd = xrd.replace("              region:\n", &format!("{extra}              region:\n"));
+        xrd = xrd.replace(
+            "              region:\n",
+            &format!("{extra}              region:\n"),
+        );
         fs::write(&path, xrd).unwrap();
         fs::write(
             package.join("upbound.yaml"),
@@ -765,7 +956,10 @@ mod tests {
     }
 
     fn manifest(path: &str, document: Value) -> Manifest {
-        Manifest { path: path.to_string(), document }
+        Manifest {
+            path: path.to_string(),
+            document,
+        }
     }
 
     #[test]
@@ -774,28 +968,61 @@ mod tests {
         let foundation = package(&dir, "foundation", "Foundation", "");
         package(&dir, "network", "Network", "");
         let packages = Packages::discover(&dir).unwrap();
-        let manifests = [manifest("foundation/a.yaml", xr("Foundation", json!({ "region": "us-east-1" })))];
-        let composed = [("foundation/a.yaml".to_string(), xr("Network", json!({ "egress": true })))];
+        let manifests = [manifest(
+            "foundation/a.yaml",
+            xr("Foundation", json!({ "region": "us-east-1" })),
+        )];
+        let composed = [(
+            "foundation/a.yaml".to_string(),
+            xr("Network", json!({ "egress": true })),
+        )];
         let needs = |template: &str| {
-            fs::write(foundation.join("functions/render/100-main.yaml.gotmpl"), template).unwrap();
+            fs::write(
+                foundation.join("functions/render/100-main.yaml.gotmpl"),
+                template,
+            )
+            .unwrap();
             let requirements = of(&packages, None, &manifests, &composed);
             assert_eq!(requirements.problems, Vec::<String>::new());
-            let names: Vec<String> = requirements.packages.iter().map(|package| package.name.clone()).collect();
-            let undefined: Vec<String> = requirements.packages.iter().flat_map(|package| &package.undefined).map(|field| field.path.clone()).collect();
-            let providers: Vec<String> = requirements.providers.iter().map(|provider| provider.package.rsplit('/').next().unwrap().to_string()).collect();
+            let names: Vec<String> = requirements
+                .packages
+                .iter()
+                .map(|package| package.name.clone())
+                .collect();
+            let undefined: Vec<String> = requirements
+                .packages
+                .iter()
+                .flat_map(|package| &package.undefined)
+                .map(|field| field.path.clone())
+                .collect();
+            let providers: Vec<String> = requirements
+                .providers
+                .iter()
+                .map(|provider| provider.package.rsplit('/').next().unwrap().to_string())
+                .collect();
             (names, undefined, providers)
         };
         let expected = (
             vec!["aws-foundation".to_string(), "aws-network".to_string()],
             vec!["spec.egress".to_string()],
-            vec!["provider-aws-ec2".to_string(), "provider-family-aws".to_string()],
+            vec![
+                "provider-aws-ec2".to_string(),
+                "provider-family-aws".to_string(),
+            ],
         );
-        assert_eq!(needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Network\n"), expected);
-        assert_eq!(needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n"), expected);
+        assert_eq!(
+            needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: Network\n"),
+            expected
+        );
+        assert_eq!(
+            needs("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n"),
+            expected
+        );
 
         // A provider is needed because a package's `upbound.yaml` says so,
         // whatever its templates write of the provider's kinds.
-        let (_, _, providers) = needs("---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n");
+        let (_, _, providers) =
+            needs("---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: {{ $association.kind }}\n");
         assert_eq!(providers, expected.2);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -805,43 +1032,69 @@ mod tests {
         let dir = temp_dir();
         let root = package(&dir, "network", "Network", "");
         let xrd = read_yaml(&root.join("apis/networks/definition.yaml")).unwrap();
-        let fits = xr("Network", json!({
-            "region": "us-east-1",
-            "strategy": "SingleAz",
-            // Anything goes where unknown fields are kept.
-            "vpc": { "cidr": "10.0.0.0/16", "forProvider": { "tags": { "a": "b" }, "anything": [1] } },
-            "subnets": [{ "name": "a" }],
-            // A map's keys are data.
-            "tags": { "Name": "x", "env": "prod" },
-            "nat": { "a": { "id": "nat-1" } },
-            // Items without a schema are not judged.
-            "loose": [{ "whatever": 1 }],
-        }));
+        let fits = xr(
+            "Network",
+            json!({
+                "region": "us-east-1",
+                "strategy": "SingleAz",
+                // Anything goes where unknown fields are kept.
+                "vpc": { "cidr": "10.0.0.0/16", "forProvider": { "tags": { "a": "b" }, "anything": [1] } },
+                "subnets": [{ "name": "a" }],
+                // A map's keys are data.
+                "tags": { "Name": "x", "env": "prod" },
+                "nat": { "a": { "id": "nat-1" } },
+                // Items without a schema are not judged.
+                "loose": [{ "whatever": 1 }],
+            }),
+        );
         assert_eq!(look_up(&fits, &xrd).unwrap().undefined, BTreeSet::new());
 
-        let misfits = xr("Network", json!({
-            "strategy": "PerRegion",
-            "routeTables": { "forProvider": {} },
-            "vpc": { "externalName": "vpc-1" },
-            "subnets": [{ "name": "a", "ipv6": {} }, { "name": "b", "ipv6": {} }],
-            "nat": { "a": { "eip": "x" }, "b": { "eip": "y" } },
-        }));
-        let found: Vec<(String, Option<String>)> = look_up(&misfits, &xrd).unwrap().undefined.into_iter().collect();
-        assert_eq!(found, [
-            ("spec.nat.*.eip".to_string(), None),
-            ("spec.routeTables".to_string(), None),
-            ("spec.strategy".to_string(), Some("\"PerRegion\"".to_string())),
-            // Once, however many items state it.
-            ("spec.subnets[].ipv6".to_string(), None),
-            ("spec.vpc.externalName".to_string(), None),
-        ]);
+        let misfits = xr(
+            "Network",
+            json!({
+                "strategy": "PerRegion",
+                "routeTables": { "forProvider": {} },
+                "vpc": { "externalName": "vpc-1" },
+                "subnets": [{ "name": "a", "ipv6": {} }, { "name": "b", "ipv6": {} }],
+                "nat": { "a": { "eip": "x" }, "b": { "eip": "y" } },
+            }),
+        );
+        let found: Vec<(String, Option<String>)> = look_up(&misfits, &xrd)
+            .unwrap()
+            .undefined
+            .into_iter()
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("spec.nat.*.eip".to_string(), None),
+                ("spec.routeTables".to_string(), None),
+                (
+                    "spec.strategy".to_string(),
+                    Some("\"PerRegion\"".to_string())
+                ),
+                // Once, however many items state it.
+                ("spec.subnets[].ipv6".to_string(), None),
+                ("spec.vpc.externalName".to_string(), None),
+            ]
+        );
 
         // A version the XRD does not have, and an XRD without a schema.
         let mut other = fits.clone();
         other["apiVersion"] = json!("aws.hops.ops.com.ai/v2");
-        assert_eq!(look_up(&other, &xrd).err().unwrap(), "its XRD has no version `v2`");
-        let bare = read_yaml(&write_package(&dir.join("bare"), "bare", "Network", "").join("apis/networks/definition.yaml")).unwrap();
-        assert_eq!(look_up(&fits, &bare).err().unwrap(), "its XRD has no version `v1alpha1`");
+        assert_eq!(
+            look_up(&other, &xrd).err().unwrap(),
+            "its XRD has no version `v2`"
+        );
+        let bare = read_yaml(
+            &write_package(&dir.join("bare"), "bare", "Network", "")
+                .join("apis/networks/definition.yaml"),
+        )
+        .unwrap();
+        assert_eq!(
+            look_up(&fits, &bare).err().unwrap(),
+            "its XRD has no version `v1alpha1`"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -892,7 +1145,11 @@ mod tests {
     }
 
     fn write_template(package: &Path, template: &str) {
-        fs::write(package.join("functions/render/100-main.yaml.gotmpl"), template).unwrap();
+        fs::write(
+            package.join("functions/render/100-main.yaml.gotmpl"),
+            template,
+        )
+        .unwrap();
     }
 
     fn paths(fields: &[Undefined]) -> Vec<&str> {
@@ -904,7 +1161,10 @@ mod tests {
         let dir = temp_dir();
         let ipam = package(&dir, "ipam", "IPAM", &pools(true));
         let packages = Packages::discover(&dir).unwrap();
-        let manifests = [manifest("ipams/a.yaml", xr("IPAM", json!({ "region": "us-east-1", "pools": [pool()] })))];
+        let manifests = [manifest(
+            "ipams/a.yaml",
+            xr("IPAM", json!({ "region": "us-east-1", "pools": [pool()] })),
+        )];
 
         // An older version: a comment is no use of a field. What is in
         // `forProvider`, a map or an object without properties is not its to know.
@@ -913,13 +1173,28 @@ mod tests {
         assert_eq!(requirements.problems, Vec::<String>::new());
         let old = &requirements.packages[0];
         assert_eq!(old.undefined, []);
-        assert_eq!(paths(&old.unnamed), ["spec.pools[].additionalCidrs", "spec.pools[].provisionCidr"]);
-        assert_eq!(old.unnamed[0].files, BTreeSet::from(["ipams/a.yaml".to_string()]));
+        assert_eq!(
+            paths(&old.unnamed),
+            ["spec.pools[].additionalCidrs", "spec.pools[].provisionCidr"]
+        );
+        assert_eq!(
+            old.unnamed[0].files,
+            BTreeSet::from(["ipams/a.yaml".to_string()])
+        );
         assert_eq!(old.unnamed_in_packages_dir, None);
         let json = serde_json::to_value(&requirements).unwrap();
-        assert_eq!((&json["packages"][0]["undefined"], &json["packages"][0]["unnamed"][1]["path"]), (&json!([]), &json!("spec.pools[].provisionCidr")));
+        assert_eq!(
+            (
+                &json["packages"][0]["undefined"],
+                &json["packages"][0]["unnamed"][1]["path"]
+            ),
+            (&json!([]), &json!("spec.pools[].provisionCidr"))
+        );
         let md = markdown(Some(&requirements), &manifests);
-        assert!(md.contains("**1 package as checked keeps fields that nothing in it names.**"), "{md}");
+        assert!(
+            md.contains("**1 package as checked keeps fields that nothing in it names.**"),
+            "{md}"
+        );
         assert!(md.contains("- `aws-ipam` (not stated by its directory): `spec.pools[].additionalCidrs`, `spec.pools[].provisionCidr`\n"), "{md}");
         // It is not said to drop or refuse them.
         assert!(!md.contains("not define every field"), "{md}");
@@ -937,13 +1212,22 @@ mod tests {
         let dir = temp_dir();
         let have = dir.join("have");
         let released = package(&have, "foundation", "Foundation", &pools(false));
-        write_template(&package(&have, "ipam", "IPAM", &pools(true)), "cidr: {{ $pool.cidr }}\n");
+        write_template(
+            &package(&have, "ipam", "IPAM", &pools(true)),
+            "cidr: {{ $pool.cidr }}\n",
+        );
         let newer = dir.join("newer");
-        write_template(&package(&newer, "foundation", "Foundation", &pools(false)), "{{- with $pools }}\npools: {{ toJson . }}\n{{- end }}\n");
+        write_template(
+            &package(&newer, "foundation", "Foundation", &pools(false)),
+            "{{- with $pools }}\npools: {{ toJson . }}\n{{- end }}\n",
+        );
         let packages_dir = Packages::discover(&have).unwrap();
         let packages = Packages::discover_with(Some(&have), &[newer]).unwrap();
 
-        let manifests = [manifest("foundation/f.yaml", xr("Foundation", json!({ "pools": [pool()] })))];
+        let manifests = [manifest(
+            "foundation/f.yaml",
+            xr("Foundation", json!({ "pools": [pool()] })),
+        )];
         let child = |owner: &str, pool: Value| {
             let mut ipam = xr("IPAM", json!({ "pools": [pool] }));
             ipam["metadata"] = json!({ "name": "x-ipam", "ownerReferences": [{ "kind": "Foundation", "name": owner, "controller": true }] });
@@ -952,36 +1236,82 @@ mod tests {
         let unnamed = |composed: &[(String, Value)]| -> Vec<(String, Vec<String>)> {
             let requirements = of(&packages, Some(&packages_dir), &manifests, composed);
             assert_eq!(requirements.problems, Vec::<String>::new());
-            requirements.packages.iter().map(|package| (package.name.clone(), paths(&package.unnamed).iter().map(|path| path.replace("spec.pools[].", "")).collect())).collect()
+            requirements
+                .packages
+                .iter()
+                .map(|package| {
+                    (
+                        package.name.clone(),
+                        paths(&package.unnamed)
+                            .iter()
+                            .map(|path| path.replace("spec.pools[].", ""))
+                            .collect(),
+                    )
+                })
+                .collect()
         };
         let found = |foundation: &[&str], ipam: &[&str]| {
-            let owned = |fields: &[&str]| fields.iter().map(|field| field.to_string()).collect::<Vec<_>>();
-            vec![("aws-foundation".to_string(), owned(foundation)), ("aws-ipam".to_string(), owned(ipam))]
+            let owned = |fields: &[&str]| {
+                fields
+                    .iter()
+                    .map(|field| field.to_string())
+                    .collect::<Vec<_>>()
+            };
+            vec![
+                ("aws-foundation".to_string(), owned(foundation)),
+                ("aws-ipam".to_string(), owned(ipam)),
+            ]
         };
         // The Foundation knows a pool's name and hands on the rest: what the
         // IPAM does not know is said of the IPAM, and nothing of the Foundation.
-        assert_eq!(unnamed(&child("x", pool())), found(&[], &["additionalCidrs", "provisionCidr"]));
+        assert_eq!(
+            unnamed(&child("x", pool())),
+            found(&[], &["additionalCidrs", "provisionCidr"])
+        );
         // One that arrives as something else, or not at all, is not handed on.
         let mut changed = pool();
         changed["provisionCidr"] = json!(true);
         changed.as_object_mut().unwrap().remove("allocations");
-        assert_eq!(unnamed(&child("x", changed)), found(&["allocations", "provisionCidr"], &["additionalCidrs", "provisionCidr"]));
+        assert_eq!(
+            unnamed(&child("x", changed)),
+            found(
+                &["allocations", "provisionCidr"],
+                &["additionalCidrs", "provisionCidr"]
+            )
+        );
         // Nor is one that only another Foundation's IPAM has.
         assert_eq!(unnamed(&child("y", pool()))[0].1.len(), 6);
 
         // Of the copy that was not rendered only its templates tell.
         let there = |template: &str| -> Vec<String> {
             write_template(&released, template);
-            let requirements = of(&packages, Some(&packages_dir), &manifests, &child("x", pool()));
+            let requirements = of(
+                &packages,
+                Some(&packages_dir),
+                &manifests,
+                &child("x", pool()),
+            );
             let foundation = &requirements.packages[0];
             assert!(foundation.replaces_packages_dir && foundation.unnamed.is_empty());
             let md = markdown(Some(&requirements), &manifests);
             let fields = foundation.unnamed_in_packages_dir.as_ref().unwrap();
-            assert_eq!(md.contains("**1 package under `--packages-dir` keeps fields that nothing in it names.**"), !fields.is_empty(), "{md}");
-            paths(fields).iter().map(|path| path.replace("spec.pools[].", "")).collect()
+            assert_eq!(
+                md.contains(
+                    "**1 package under `--packages-dir` keeps fields that nothing in it names.**"
+                ),
+                !fields.is_empty(),
+                "{md}"
+            );
+            paths(fields)
+                .iter()
+                .map(|path| path.replace("spec.pools[].", ""))
+                .collect()
         };
         // It writes a pool whole, and so hands on what it does not know.
-        assert_eq!(there("pools:\n  {{- toYaml $pools | nindent 2 }}\n"), Vec::<String>::new());
+        assert_eq!(
+            there("pools:\n  {{- toYaml $pools | nindent 2 }}\n"),
+            Vec::<String>::new()
+        );
         // It writes a pool field by field, and leaves out what it does not know.
         let by_field = "{{- range $pools }}\n- cidr: {{ .cidr | toJson }}\n  forProvider: {{ toJson .forProvider }}\n  tags: {{ toJson .tags }}\n  allocations: {{ toJson .allocations }}\n{{- end }}\n";
         assert_eq!(there(by_field), ["additionalCidrs", "provisionCidr"]);
@@ -997,8 +1327,16 @@ mod tests {
             ("  - users: {{ toJson . }}", "users", true),
             ("  region: {{ $ic.region | toJson }}", "region", true),
             // A field of it, something named like it, and its name alone.
-            ("  managementPolicies: {{ toJson $ipam.managementPolicies }}", "ipam", false),
-            ("  vpcEndpoints: {{ toJson $network.vpcEndpoints }}", "vpc", false),
+            (
+                "  managementPolicies: {{ toJson $ipam.managementPolicies }}",
+                "ipam",
+                false,
+            ),
+            (
+                "  vpcEndpoints: {{ toJson $network.vpcEndpoints }}",
+                "vpc",
+                false,
+            ),
             ("  users: {{ $users }}", "users", false),
             ("users toJson", "users", false),
         ] {
@@ -1011,15 +1349,29 @@ mod tests {
     #[test]
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn the_packages_name_every_field_of_the_demo() {
-        use crate::commands::scan::verify::testing::{demo, package_overrides, packages_dir, plan_of};
+        use crate::commands::scan::verify::testing::{
+            demo, package_overrides, packages_dir, plan_of,
+        };
         let result = demo();
-        let plan = plan_of(&result, &["Foundation", "IPAM", "Network", "ECRRegistryCache"]);
-        let packages = Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
+        let plan = plan_of(
+            &result,
+            &["Foundation", "IPAM", "Network", "ECRRegistryCache"],
+        );
+        let packages =
+            Packages::discover_with(Some(&packages_dir()), &package_overrides()).unwrap();
         let requirements = of(&packages, None, &result.manifests, &plan.composed_xrs);
         assert_eq!(requirements.problems, Vec::<String>::new());
-        assert!(requirements.packages.iter().any(|package| package.name == "aws-ipam" && package.xrs_checked == 2));
+        assert!(requirements
+            .packages
+            .iter()
+            .any(|package| package.name == "aws-ipam" && package.xrs_checked == 2));
         for package in &requirements.packages {
-            assert_eq!((paths(&package.undefined), paths(&package.unnamed)), (vec![], vec![]), "{}", package.name);
+            assert_eq!(
+                (paths(&package.undefined), paths(&package.unnamed)),
+                (vec![], vec![]),
+                "{}",
+                package.name
+            );
         }
     }
 
@@ -1034,25 +1386,78 @@ mod tests {
         package(&newer, "network", "Network", "              routeTables:\n                type: object\n                x-kubernetes-preserve-unknown-fields: true\n");
 
         let manifests = [
-            manifest("networks/a.yaml", xr("Network", json!({ "region": "us-east-1", "routeTables": { "externalNames": {} } }))),
-            manifest("networks/b.yaml", xr("Network", json!({ "region": "us-east-1", "routeTables": {}, "strategy": "SingleAz" }))),
-            manifest("clusters/c.yaml", xr("Cluster", json!({ "region": "us-east-1", "version": "1.31" }))),
+            manifest(
+                "networks/a.yaml",
+                xr(
+                    "Network",
+                    json!({ "region": "us-east-1", "routeTables": { "externalNames": {} } }),
+                ),
+            ),
+            manifest(
+                "networks/b.yaml",
+                xr(
+                    "Network",
+                    json!({ "region": "us-east-1", "routeTables": {}, "strategy": "SingleAz" }),
+                ),
+            ),
+            manifest(
+                "clusters/c.yaml",
+                xr(
+                    "Cluster",
+                    json!({ "region": "us-east-1", "version": "1.31" }),
+                ),
+            ),
         ];
         let packages_dir = Packages::discover(&have).unwrap();
         // A composed XR counts for the file that composes it.
-        let composed = [("clusters/c.yaml".to_string(), xr("Network", json!({ "egress": true })))];
+        let composed = [(
+            "clusters/c.yaml".to_string(),
+            xr("Network", json!({ "egress": true })),
+        )];
 
         // With only what the control plane has: both kinds fall short.
         let requirements = of(&packages_dir, Some(&packages_dir), &manifests, &composed);
         assert_eq!(requirements.problems, Vec::<String>::new());
-        let names: Vec<&str> = requirements.packages.iter().map(|package| package.name.as_str()).collect();
+        let names: Vec<&str> = requirements
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
         assert_eq!(names, ["aws-cluster", "aws-network"]);
         let network = &requirements.packages[1];
-        assert_eq!((network.repository.as_deref(), network.kinds.clone(), network.xrs_checked), (Some("ghcr.io/hops-ops/aws-network"), vec!["Network".to_string()], 3));
+        assert_eq!(
+            (
+                network.repository.as_deref(),
+                network.kinds.clone(),
+                network.xrs_checked
+            ),
+            (
+                Some("ghcr.io/hops-ops/aws-network"),
+                vec!["Network".to_string()],
+                3
+            )
+        );
         assert!(!network.replaces_packages_dir && network.undefined_in_packages_dir.is_none());
-        let fields: Vec<(&str, Vec<&str>)> =
-            network.undefined.iter().map(|field| (field.path.as_str(), field.files.iter().map(String::as_str).collect())).collect();
-        assert_eq!(fields, [("spec.egress", vec!["clusters/c.yaml"]), ("spec.routeTables", vec!["networks/a.yaml", "networks/b.yaml"])]);
+        let fields: Vec<(&str, Vec<&str>)> = network
+            .undefined
+            .iter()
+            .map(|field| {
+                (
+                    field.path.as_str(),
+                    field.files.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("spec.egress", vec!["clusters/c.yaml"]),
+                (
+                    "spec.routeTables",
+                    vec!["networks/a.yaml", "networks/b.yaml"]
+                )
+            ]
+        );
         assert_eq!(requirements.packages[0].undefined[0].path, "spec.version");
         // A temporary directory is no checkout: it says nothing of its version.
         assert_eq!(network.version, Version::default());
@@ -1064,8 +1469,21 @@ mod tests {
         let requirements = of(&packages, Some(&packages_dir), &manifests, &composed);
         let network = &requirements.packages[1];
         assert!(network.replaces_packages_dir);
-        assert_eq!(network.undefined.iter().map(|field| field.path.as_str()).collect::<Vec<_>>(), ["spec.egress"]);
-        let old: Vec<&str> = network.undefined_in_packages_dir.as_ref().unwrap().iter().map(|field| field.path.as_str()).collect();
+        assert_eq!(
+            network
+                .undefined
+                .iter()
+                .map(|field| field.path.as_str())
+                .collect::<Vec<_>>(),
+            ["spec.egress"]
+        );
+        let old: Vec<&str> = network
+            .undefined_in_packages_dir
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|field| field.path.as_str())
+            .collect();
         assert_eq!(old, ["spec.egress", "spec.routeTables"]);
         assert!(!requirements.packages[0].replaces_packages_dir);
 
@@ -1073,21 +1491,44 @@ mod tests {
         let providers: Vec<(&str, Option<&str>, Vec<&str>)> = requirements
             .providers
             .iter()
-            .map(|provider| (provider.package.as_str(), provider.checked_with.as_deref(), provider.constraints.iter().map(String::as_str).collect()))
+            .map(|provider| {
+                (
+                    provider.package.as_str(),
+                    provider.checked_with.as_deref(),
+                    provider.constraints.iter().map(String::as_str).collect(),
+                )
+            })
             .collect();
-        assert_eq!(providers, [
-            ("xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2", Some(install::AWS_PROVIDER_VERSION), vec![">=v2"]),
-            ("xpkg.crossplane.io/crossplane-contrib/provider-family-aws", Some(install::AWS_PROVIDER_VERSION), vec![]),
-        ]);
-        assert_eq!(requirements.functions, [Dependency {
-            package: "xpkg.crossplane.io/crossplane-contrib/function-auto-ready".to_string(),
-            constraints: vec![">=v0.6.2".to_string()],
-            checked_with: None,
-        }]);
+        assert_eq!(
+            providers,
+            [
+                (
+                    "xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2",
+                    Some(install::AWS_PROVIDER_VERSION),
+                    vec![">=v2"]
+                ),
+                (
+                    "xpkg.crossplane.io/crossplane-contrib/provider-family-aws",
+                    Some(install::AWS_PROVIDER_VERSION),
+                    vec![]
+                ),
+            ]
+        );
+        assert_eq!(
+            requirements.functions,
+            [Dependency {
+                package: "xpkg.crossplane.io/crossplane-contrib/function-auto-ready".to_string(),
+                constraints: vec![">=v0.6.2".to_string()],
+                checked_with: None,
+            }]
+        );
 
         let md = markdown(Some(&requirements), &manifests);
         assert!(md.contains("| `ghcr.io/hops-ops/aws-network` | Network | not stated by its directory | 3 | 1 |"), "{md}");
-        assert!(md.contains("**2 packages as checked do not define every field the files set.**"), "{md}");
+        assert!(
+            md.contains("**2 packages as checked do not define every field the files set.**"),
+            "{md}"
+        );
         assert!(md.contains("- `aws-network`: `spec.egress`\n"), "{md}");
         assert!(md.contains("**For 1 package the files need a newer version than the one under `--packages-dir`.**"), "{md}");
         assert!(md.contains("- `aws-network` (not stated by its directory): `spec.egress`, `spec.routeTables`\n"), "{md}");
@@ -1096,14 +1537,21 @@ mod tests {
         assert!(md.contains("- `xpkg.crossplane.io/crossplane-contrib/function-auto-ready`: the packages ask for `>=v0.6.2`"), "{md}");
         // No local path reaches a file that gets committed.
         assert!(!md.contains(&dir.display().to_string()), "{md}");
-        assert!(!serde_json::to_string(&requirements).unwrap().contains(&dir.display().to_string()));
+        assert!(!serde_json::to_string(&requirements)
+            .unwrap()
+            .contains(&dir.display().to_string()));
 
         // A kind no package defines is a problem, not a silence.
         let lost = [manifest("x.yaml", xr("Unknown", json!({})))];
         let requirements = of(&packages, None, &lost, &[]);
         assert_eq!(requirements.problems.len(), 1);
-        assert!(requirements.problems[0].contains("no package defines"), "{:?}", requirements.problems);
-        assert!(markdown(Some(&requirements), &lost).starts_with("- Could not be worked out: no package defines"));
+        assert!(
+            requirements.problems[0].contains("no package defines"),
+            "{:?}",
+            requirements.problems
+        );
+        assert!(markdown(Some(&requirements), &lost)
+            .starts_with("- Could not be worked out: no package defines"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1115,9 +1563,15 @@ mod tests {
             manifest("foundation/f.yaml", xr("Foundation", json!({}))),
         ];
         let md = markdown(None, &manifests);
-        assert!(md.starts_with("Not verified. This scan ran without `--plan`"), "{md}");
+        assert!(
+            md.starts_with("Not verified. This scan ran without `--plan`"),
+            "{md}"
+        );
         assert!(md.contains("- Foundation (aws.hops.ops.com.ai/v1alpha1): 1 file\n- Network (aws.hops.ops.com.ai/v1alpha1): 2 files\n"), "{md}");
-        assert!(md.contains("scan again with `--plan --packages-dir <DIR>`"), "{md}");
+        assert!(
+            md.contains("scan again with `--plan --packages-dir <DIR>`"),
+            "{md}"
+        );
         // No version of anything is named.
         assert!(!md.contains("v2.11.0") && !md.contains("provider-"), "{md}");
     }
@@ -1125,28 +1579,61 @@ mod tests {
     #[test]
     fn vpc_endpoints_ask_for_a_provider_that_leaves_their_associations_alone() {
         let dir = temp_dir();
-        package(&dir, "network", "Network", "              vpcEndpoints:\n                type: array\n");
-        package(&dir, "foundation", "Foundation", "              networks:\n                type: array\n");
+        package(
+            &dir,
+            "network",
+            "Network",
+            "              vpcEndpoints:\n                type: array\n",
+        );
+        package(
+            &dir,
+            "foundation",
+            "Foundation",
+            "              networks:\n                type: array\n",
+        );
         let packages = Packages::discover(&dir).unwrap();
-        let network = |path: &str, endpoints: Value| manifest(path, xr("Network", json!({ "vpcEndpoints": endpoints })));
-        let without = [network("networks/a.yaml", json!([])), manifest("networks/b.yaml", xr("Network", json!({})))];
-        let one = [network("networks/a.yaml", json!([{ "name": "s3" }])), manifest("networks/b.yaml", xr("Network", json!({})))];
+        let network = |path: &str, endpoints: Value| {
+            manifest(path, xr("Network", json!({ "vpcEndpoints": endpoints })))
+        };
+        let without = [
+            network("networks/a.yaml", json!([])),
+            manifest("networks/b.yaml", xr("Network", json!({}))),
+        ];
+        let one = [
+            network("networks/a.yaml", json!([{ "name": "s3" }])),
+            manifest("networks/b.yaml", xr("Network", json!({}))),
+        ];
         // One of the Foundation's networks, however many of them have some.
         let foundation = manifest(
             "foundation/f.yaml",
-            xr("Foundation", json!({ "networks": [{ "name": "a" }, { "vpcEndpoints": [{ "name": "s3" }] }, { "vpcEndpoints": [{ "name": "s3" }] }] })),
+            xr(
+                "Foundation",
+                json!({ "networks": [{ "name": "a" }, { "vpcEndpoints": [{ "name": "s3" }] }, { "vpcEndpoints": [{ "name": "s3" }] }] }),
+            ),
         );
-        let two = [network("networks/a.yaml", json!([{ "name": "s3" }])), foundation.clone()];
+        let two = [
+            network("networks/a.yaml", json!([{ "name": "s3" }])),
+            foundation.clone(),
+        ];
         for verified in [false, true] {
             let said = |manifests: &[Manifest]| {
                 let requirements = verified.then(|| of(&packages, None, manifests, &[]));
                 markdown(requirements.as_ref(), manifests)
             };
             assert!(!said(&without).contains("v2.7.0"));
-            let wanted = "`provider-aws-ec2` has to be **v2.7.0 or later**: 1 file imports VPC endpoints";
+            let wanted =
+                "`provider-aws-ec2` has to be **v2.7.0 or later**: 1 file imports VPC endpoints";
             assert!(said(&one).contains(wanted), "{}", said(&one));
-            assert!(said(&[foundation.clone()]).contains(wanted), "{}", said(&[foundation.clone()]));
-            assert!(said(&two).contains("2 files import VPC endpoints"), "{}", said(&two));
+            assert!(
+                said(&[foundation.clone()]).contains(wanted),
+                "{}",
+                said(&[foundation.clone()])
+            );
+            assert!(
+                said(&two).contains("2 files import VPC endpoints"),
+                "{}",
+                said(&two)
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1199,9 +1686,19 @@ mod tests {
             ],
             "routeTables": { "externalNames": { "private-a": "rtb-1" }, "additionalKeys": ["private-1"], "routes": {}, "defaultRoutes": {} },
         });
-        let manifests = [manifest("foundation/f.yaml", xr("Foundation", json!({ "networks": [{ "name": "other" }, network] })))];
+        let manifests = [manifest(
+            "foundation/f.yaml",
+            xr(
+                "Foundation",
+                json!({ "networks": [{ "name": "other" }, network] }),
+            ),
+        )];
         let requirements = of(&packages, None, &manifests, &[]);
-        let fields: Vec<&str> = requirements.packages[0].undefined.iter().map(|field| field.path.as_str()).collect();
+        let fields: Vec<&str> = requirements.packages[0]
+            .undefined
+            .iter()
+            .map(|field| field.path.as_str())
+            .collect();
         assert_eq!(
             fields,
             [
@@ -1221,11 +1718,24 @@ mod tests {
         let status = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ])
             .args(args)
             .output()
             .expect("git runs");
-        assert!(status.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&status.stderr));
+        assert!(
+            status.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
     }
 
     #[test]
@@ -1239,13 +1749,19 @@ mod tests {
         run_git(&root, &["add", "."]);
         run_git(&root, &["commit", "-q", "-m", "one"]);
         let untagged = version(&root);
-        assert!(untagged.tag.is_none() && !untagged.modified && !untagged.released(), "{untagged:?}");
+        assert!(
+            untagged.tag.is_none() && !untagged.modified && !untagged.released(),
+            "{untagged:?}"
+        );
         let commit = untagged.commit.clone().expect("a commit");
         assert_eq!(untagged.sentence(), format!("commit `{commit}`, at no tag"));
 
         run_git(&root, &["tag", "v1.2.3"]);
         let tagged = version(&root);
-        assert_eq!((tagged.tag.as_deref(), tagged.released()), (Some("v1.2.3"), true));
+        assert_eq!(
+            (tagged.tag.as_deref(), tagged.released()),
+            (Some("v1.2.3"), true)
+        );
         assert_eq!(tagged.sentence(), "`v1.2.3`");
 
         // A template nobody committed is not that release.

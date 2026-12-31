@@ -51,7 +51,9 @@ pub fn parse(text: &str) -> Option<Value> {
     if text.is_empty() {
         text = "{}";
     }
-    serde_json::from_str::<Value>(text).ok().filter(Value::is_object)
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
 }
 
 /// True when the provider would see no difference between the two.
@@ -70,8 +72,14 @@ pub fn unmatched(rendered: &Value, live: &Value) -> Option<(Value, Value)> {
     for key in ["Version", "Id"] {
         // Lines 129-134. A value that is not text is not one the library reads.
         if text(rendered, key).is_none() || text(rendered, key) != text(live, key) {
-            only.0.insert(key.to_string(), rendered.get(key).cloned().unwrap_or(Value::Null));
-            only.1.insert(key.to_string(), live.get(key).cloned().unwrap_or(Value::Null));
+            only.0.insert(
+                key.to_string(),
+                rendered.get(key).cloned().unwrap_or(Value::Null),
+            );
+            only.1.insert(
+                key.to_string(),
+                live.get(key).cloned().unwrap_or(Value::Null),
+            );
         }
     }
     let (ours, theirs) = (statements(rendered), statements(live));
@@ -133,14 +141,21 @@ fn same_statement(ours: &Value, theirs: &Value) -> bool {
     };
     let same_principal = |key: &str| match (present(ours.get(key)), present(theirs.get(key))) {
         (None, None) => true,
-        (Some(ours @ Value::Object(_)), Some(theirs @ Value::Object(_))) => same_principals(ours, theirs),
+        (Some(ours @ Value::Object(_)), Some(theirs @ Value::Object(_))) => {
+            same_principals(ours, theirs)
+        }
         (Some(ours), Some(theirs)) => ours == theirs || same_name(ours, theirs),
         _ => false,
     };
     same_text("Sid", false)
         && same_text("Effect", true)
-        && ["Action", "NotAction", "Resource", "NotResource"].into_iter().all(same_list)
-        && same_conditions(present(ours.get("Condition")), present(theirs.get("Condition")))
+        && ["Action", "NotAction", "Resource", "NotResource"]
+            .into_iter()
+            .all(same_list)
+        && same_conditions(
+            present(ours.get("Condition")),
+            present(theirs.get("Condition")),
+        )
         && same_principal("Principal")
         && same_principal("NotPrincipal")
 }
@@ -158,7 +173,9 @@ fn strings(value: Option<&Value>) -> Option<Vec<String>> {
         // `strconv.FormatFloat(v, 'f', -1, 64)`: no exponent, no trailing zeros.
         Value::Number(number) => Some(match number.as_i64() {
             Some(integer) => integer.to_string(),
-            None => number.as_f64().map_or_else(|| number.to_string(), |float| float.to_string()),
+            None => number
+                .as_f64()
+                .map_or_else(|| number.to_string(), |float| float.to_string()),
         }),
         _ => None,
     };
@@ -192,12 +209,17 @@ fn same_conditions(ours: Option<&Value>, theirs: Option<&Value>) -> bool {
         _ => return false,
     };
     let within = |ours: &Map<String, Value>, theirs: &Map<String, Value>| {
-        ours.iter().all(|(operator, keys)| match (keys, theirs.get(operator)) {
-            (Value::Object(keys), Some(Value::Object(other))) => keys
-                .iter()
-                .all(|(key, values)| other.get(key).is_some_and(|theirs| same_set(Some(values), Some(theirs)))),
-            _ => false,
-        })
+        ours.iter()
+            .all(|(operator, keys)| match (keys, theirs.get(operator)) {
+                (Value::Object(keys), Some(Value::Object(other))) => {
+                    keys.iter().all(|(key, values)| {
+                        other
+                            .get(key)
+                            .is_some_and(|theirs| same_set(Some(values), Some(theirs)))
+                    })
+                }
+                _ => false,
+            })
     };
     ours.len() == theirs.len() && within(ours, theirs) && within(theirs, ours)
 }
@@ -205,7 +227,9 @@ fn same_conditions(ours: Option<&Value>, theirs: Option<&Value>) -> bool {
 /// Lines 304-337: two principal names.
 fn same_name(ours: &Value, theirs: &Value) -> bool {
     match (ours.as_str(), theirs.as_str()) {
-        (Some(ours), Some(theirs)) => ours == theirs || is_root_of(ours, theirs) || is_root_of(theirs, ours),
+        (Some(ours), Some(theirs)) => {
+            ours == theirs || is_root_of(ours, theirs) || is_root_of(theirs, ours)
+        }
         _ => false,
     }
 }
@@ -214,7 +238,12 @@ fn same_name(ours: &Value, theirs: &Value) -> bool {
 fn is_root_of(arn: &str, account: &str) -> bool {
     let is_account = account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit());
     let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    is_account && parts.len() == 6 && parts[0] == "arn" && parts[2] == "iam" && parts[4] == account && parts[5] == "root"
+    is_account
+        && parts.len() == 6
+        && parts[0] == "arn"
+        && parts[2] == "iam"
+        && parts[4] == account
+        && parts[5] == "root"
 }
 
 /// Lines 255-302: principals by type (`AWS`, `Service`, ...). A type with
@@ -235,12 +264,16 @@ fn same_principals(ours: &Value, theirs: &Value) -> bool {
         ours.len() == theirs.len()
             && ours.iter().all(|name| {
                 let name = Value::String(name.clone());
-                theirs.iter().any(|other| same_name(&name, &Value::String(other.clone())))
+                theirs
+                    .iter()
+                    .any(|other| same_name(&name, &Value::String(other.clone())))
             })
     };
     let within = |ours: &[(String, Vec<String>)], theirs: &[(String, Vec<String>)]| {
         ours.iter().all(|(kind, names)| {
-            theirs.iter().any(|(other, others)| kind == other && covers(names, others))
+            theirs
+                .iter()
+                .any(|(other, others)| kind == other && covers(names, others))
         })
     };
     within(&ours, &theirs) && within(&theirs, &ours)
@@ -300,10 +333,20 @@ mod tests {
     #[test]
     fn statements_match_in_any_order_but_each_needs_its_own() {
         let allow = |action: &str| json!({ "Effect": "Allow", "Action": action, "Resource": "*" });
-        let document = |statements: Vec<Value>| json!({ "Version": "2012-10-17", "Statement": statements });
-        assert!(same(document(vec![allow("a:One"), allow("b:Two")]), document(vec![allow("b:Two"), allow("a:One")])));
-        assert!(!same(document(vec![allow("a:One"), allow("b:Two")]), document(vec![allow("a:One")])));
-        assert!(!same(document(vec![allow("a:One"), allow("a:One")]), document(vec![allow("a:One")])));
+        let document =
+            |statements: Vec<Value>| json!({ "Version": "2012-10-17", "Statement": statements });
+        assert!(same(
+            document(vec![allow("a:One"), allow("b:Two")]),
+            document(vec![allow("b:Two"), allow("a:One")])
+        ));
+        assert!(!same(
+            document(vec![allow("a:One"), allow("b:Two")]),
+            document(vec![allow("a:One")])
+        ));
+        assert!(!same(
+            document(vec![allow("a:One"), allow("a:One")]),
+            document(vec![allow("a:One")])
+        ));
 
         let (rendered, live) = unmatched(
             &document(vec![allow("a:One"), allow("b:Two")]),
@@ -328,31 +371,58 @@ mod tests {
             with("/Statement/0/Effect", json!("Deny")),
             // The case of an action is not folded.
             with("/Statement/0/Action", json!("s3:getobject")),
-            with("/Statement/0/Action", json!(["s3:GetObject", "s3:PutObject"])),
+            with(
+                "/Statement/0/Action",
+                json!(["s3:GetObject", "s3:PutObject"]),
+            ),
             with("/Statement/0/Resource", json!("arn:aws:s3:::logs")),
         ] {
             assert!(!same(base.clone(), changed.clone()), "{changed}");
         }
         let mut conditional = base.clone();
         conditional["Statement"][0]["Condition"] = json!({});
-        assert!(!same(base.clone(), conditional), "a missing Condition is not an empty one");
+        assert!(
+            !same(base.clone(), conditional),
+            "a missing Condition is not an empty one"
+        );
         let mut identified = base.clone();
         identified["Id"] = json!("policy-1");
         let (rendered, live) = unmatched(&base, &identified).unwrap();
-        assert_eq!((rendered, live), (json!({ "Id": null }), json!({ "Id": "policy-1" })));
+        assert_eq!(
+            (rendered, live),
+            (json!({ "Id": null }), json!({ "Id": "policy-1" }))
+        );
 
         let principal = |principal: Value| {
             let mut changed = base.clone();
             changed["Statement"][0]["Principal"] = principal;
             changed
         };
-        assert!(!same(principal(json!("*")), principal(json!({ "AWS": "*" }))));
-        assert!(!same(principal(json!({ "AWS": "111111111111" })), principal(json!({ "AWS": "arn:aws:iam::222222222222:root" }))));
-        assert!(!same(principal(json!({ "AWS": "111111111111" })), principal(json!({ "AWS": "arn:aws:iam::111111111111:user/root" }))));
-        assert!(!same(principal(json!({ "AWS": "111111111111" })), base.clone()));
+        assert!(!same(
+            principal(json!("*")),
+            principal(json!({ "AWS": "*" }))
+        ));
+        assert!(!same(
+            principal(json!({ "AWS": "111111111111" })),
+            principal(json!({ "AWS": "arn:aws:iam::222222222222:root" }))
+        ));
+        assert!(!same(
+            principal(json!({ "AWS": "111111111111" })),
+            principal(json!({ "AWS": "arn:aws:iam::111111111111:user/root" }))
+        ));
+        assert!(!same(
+            principal(json!({ "AWS": "111111111111" })),
+            base.clone()
+        ));
         // The library cannot tell these two apart; this check does.
-        assert!(!same(principal(json!("arn:aws:iam::111111111111:role/a")), principal(json!("arn:aws:iam::111111111111:role/b"))));
-        assert!(same(principal(json!("111111111111")), principal(json!("arn:aws:iam::111111111111:root"))));
+        assert!(!same(
+            principal(json!("arn:aws:iam::111111111111:role/a")),
+            principal(json!("arn:aws:iam::111111111111:role/b"))
+        ));
+        assert!(same(
+            principal(json!("111111111111")),
+            principal(json!("arn:aws:iam::111111111111:root"))
+        ));
         // Keys the library does not read are not compared.
         let mut extra = base.clone();
         extra["Statement"][0]["Note"] = json!("ignored");

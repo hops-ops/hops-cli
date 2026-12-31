@@ -30,7 +30,10 @@ fn left_out(result: &ScanResult) -> Vec<&'static str> {
     // The organization is first there and always read; the others are in the
     // order of `DOMAIN_NAMES`.
     let parts = domains::coverage().into_iter().skip(1).zip(DOMAIN_NAMES);
-    parts.filter(|(_, name)| !wanted(&result.only, name)).map(|((what, _), _)| what).collect()
+    parts
+        .filter(|(_, name)| !wanted(&result.only, name))
+        .map(|((what, _), _)| what)
+        .collect()
 }
 
 /// For a scan of some parts only: which were left out, and that every
@@ -47,12 +50,20 @@ pub fn left_out_note(result: &ScanResult) -> Option<String> {
 
 /// What follows a percentage of a scan of some parts only.
 pub fn of_the_parts(result: &ScanResult) -> &'static str {
-    if left_out(result).is_empty() { "" } else { " of the parts scanned" }
+    if left_out(result).is_empty() {
+        ""
+    } else {
+        " of the parts scanned"
+    }
 }
 
 /// The plan check's figures in one sentence, for where no note is next to it.
 pub fn plan_sentence(result: &ScanResult, plan: &PlanReport) -> String {
-    let partial = if left_out(result).is_empty() { "" } else { " That is of the parts scanned: `--only` left out others." };
+    let partial = if left_out(result).is_empty() {
+        ""
+    } else {
+        " That is of the parts scanned: `--only` left out others."
+    };
     format!("{}{partial}", plan.headline.sentence())
 }
 
@@ -95,7 +106,10 @@ pub fn markdown(result: &ScanResult) -> String {
     if result.inventory.organization.present {
         let _ = writeln!(md, "Organization `{}`.", result.inventory.organization.id);
     } else {
-        let _ = writeln!(md, "No AWS organization was readable with these credentials.");
+        let _ = writeln!(
+            md,
+            "No AWS organization was readable with these credentials."
+        );
     }
 
     let _ = writeln!(md, "\n## Result\n");
@@ -145,7 +159,11 @@ pub fn markdown(result: &ScanResult) -> String {
     }
     match &result.terraform {
         Some(terraform) => {
-            let _ = writeln!(md, "- Terraform state: {} read", tfstate::files(terraform.files.len()));
+            let _ = writeln!(
+                md,
+                "- Terraform state: {} read",
+                tfstate::files(terraform.files.len())
+            );
         }
         None => {
             let _ = writeln!(md, "- Terraform state: none read, no state file was given (`--terraform-state <FILE>`)");
@@ -167,9 +185,18 @@ pub fn markdown(result: &ScanResult) -> String {
     );
 
     if !wanted(&result.only, "security") {
-        let _ = writeln!(md, "\n## Security score\n\nNo score: `--only` left the security posture out.");
+        let _ = writeln!(
+            md,
+            "\n## Security score\n\nNo score: `--only` left the security posture out."
+        );
     } else if domains::security::SCANNED {
-        let _ = writeln!(md, "\n{}", domains::security::score(&result.inventory).markdown().trim_end());
+        let _ = writeln!(
+            md,
+            "\n{}",
+            domains::security::score(&result.inventory)
+                .markdown()
+                .trim_end()
+        );
     }
 
     if let Some(terraform) = &result.terraform {
@@ -184,8 +211,12 @@ pub fn markdown(result: &ScanResult) -> String {
         }
     }
 
-    let noted: Vec<(&Entry, &String)> =
-        result.ledger.entries.iter().filter_map(|entry| Some((entry, entry.note.as_ref()?))).collect();
+    let noted: Vec<(&Entry, &String)> = result
+        .ledger
+        .entries
+        .iter()
+        .filter_map(|entry| Some((entry, entry.note.as_ref()?)))
+        .collect();
     if !noted.is_empty() {
         let _ = writeln!(md, "\n## Adopted, and worth a look\n");
         let _ = writeln!(md, "Written as imports like the rest. Before you let Hops manage them, decide whether you still want them.\n");
@@ -231,7 +262,11 @@ pub fn markdown(result: &ScanResult) -> String {
             "These reads got no answer, so whatever they would have shown is missing from everything above.\n"
         );
         for unread in &result.unread {
-            let _ = writeln!(md, "- `{}`: {} {}", unread.call, unread.code, unread.message);
+            let _ = writeln!(
+                md,
+                "- `{}`: {} {}",
+                unread.call, unread.code, unread.message
+            );
         }
     }
 
@@ -248,7 +283,11 @@ pub fn markdown(result: &ScanResult) -> String {
     }
 
     let _ = writeln!(md, "\n## What the files need installed\n");
-    let _ = writeln!(md, "{}", requirements::markdown(result.requirements.as_ref(), &result.manifests).trim_end());
+    let _ = writeln!(
+        md,
+        "{}",
+        requirements::markdown(result.requirements.as_ref(), &result.manifests).trim_end()
+    );
 
     let counted = pricing::Counted {
         adopted,
@@ -257,10 +296,20 @@ pub fn markdown(result: &ScanResult) -> String {
         out_of_scope,
         unread: result.unread.len(),
     };
-    let _ = writeln!(md, "\n{}", pricing::price(&result.ledger, result.pricing.as_ref()).markdown(&counted, PRICING_TEMPLATE).trim_end());
+    let _ = writeln!(
+        md,
+        "\n{}",
+        pricing::price(&result.ledger, result.pricing.as_ref())
+            .markdown(&counted, PRICING_TEMPLATE)
+            .trim_end()
+    );
     // That section ends with a list of what a price does not cover.
     if !left_out.is_empty() {
-        let _ = writeln!(md, "- Whatever is in the parts `--only` left out: {}.", left_out.join("; "));
+        let _ = writeln!(
+            md,
+            "- Whatever is in the parts `--only` left out: {}.",
+            left_out.join("; ")
+        );
     }
     md
 }

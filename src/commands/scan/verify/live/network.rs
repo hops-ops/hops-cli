@@ -207,7 +207,13 @@ pub(super) const KINDS: &[Kind] = &[
         ],
         live: subnet,
     },
-    Kind { group: GROUP, kind: "InternetGateway", ledger: "ec2:internet-gateway", sets: &[], live: internet_gateway },
+    Kind {
+        group: GROUP,
+        kind: "InternetGateway",
+        ledger: "ec2:internet-gateway",
+        sets: &[],
+        live: internet_gateway,
+    },
     Kind {
         group: GROUP,
         kind: "EgressOnlyInternetGateway",
@@ -236,7 +242,13 @@ pub(super) const KINDS: &[Kind] = &[
         ],
         live: nat_gateway,
     },
-    Kind { group: GROUP, kind: "RouteTable", ledger: "ec2:route-table", sets: &[], live: route_table },
+    Kind {
+        group: GROUP,
+        kind: "RouteTable",
+        ledger: "ec2:route-table",
+        sets: &[],
+        live: route_table,
+    },
     Kind {
         group: GROUP,
         kind: "RouteTableAssociation",
@@ -337,14 +349,20 @@ pub(super) const KINDS: &[Kind] = &[
         kind: "VPCEndpointRouteTableAssociation",
         ledger: "ec2:vpc-endpoint",
         sets: &[],
-        live: |inventory, name, rendered| attached(inventory, name, rendered, "routeTableId", |of| &of.route_table_ids),
+        live: |inventory, name, rendered| {
+            attached(inventory, name, rendered, "routeTableId", |of| {
+                &of.route_table_ids
+            })
+        },
     },
     Kind {
         group: GROUP,
         kind: "VPCEndpointSubnetAssociation",
         ledger: "ec2:vpc-endpoint",
         sets: &[],
-        live: |inventory, name, rendered| attached(inventory, name, rendered, "subnetId", |of| &of.subnet_ids),
+        live: |inventory, name, rendered| {
+            attached(inventory, name, rendered, "subnetId", |of| &of.subnet_ids)
+        },
     },
     Kind {
         group: GROUP,
@@ -355,17 +373,30 @@ pub(super) const KINDS: &[Kind] = &[
         // none (`:119-141`; Terraform's own import does, `:232`, which the
         // provider does not run). So left out, it is planned from nothing to
         // `false` and the update is refused.
-        sets: &["write-only:replaceDefaultAssociation", "unstated:replaceDefaultAssociation"],
+        sets: &[
+            "write-only:replaceDefaultAssociation",
+            "unstated:replaceDefaultAssociation",
+        ],
         live: |inventory, name, rendered| {
-            let live = attached(inventory, name, rendered, "securityGroupId", |of| &of.security_group_ids)?;
-            Some(Live { unread: &["replaceDefaultAssociation"], ..live })
+            let live = attached(inventory, name, rendered, "securityGroupId", |of| {
+                &of.security_group_ids
+            })?;
+            Some(Live {
+                unread: &["replaceDefaultAssociation"],
+                ..live
+            })
         },
     },
 ];
 
 /// The scans a managed resource may live in: those of the region it states.
-fn scans<'i>(inventory: &'i Inventory, rendered: &'i Value) -> impl Iterator<Item = &'i RegionScan> {
-    let region = rendered["spec"]["forProvider"]["region"].as_str().filter(|region| !region.is_empty());
+fn scans<'i>(
+    inventory: &'i Inventory,
+    rendered: &'i Value,
+) -> impl Iterator<Item = &'i RegionScan> {
+    let region = rendered["spec"]["forProvider"]["region"]
+        .as_str()
+        .filter(|region| !region.is_empty());
     inventory
         .network
         .regions
@@ -420,7 +451,11 @@ fn vpc(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
         |scan| scan.vpcs.iter().find(|vpc| vpc.id == external_name),
         |vpc| &vpc.owner_id,
     )?;
-    let pool = |cidr: &str| inventory.network.pool_of(&inventory.ipam, scan, "vpc", &vpc.id, cidr);
+    let pool = |cidr: &str| {
+        inventory
+            .network
+            .pool_of(&inventory.ipam, scan, "vpc", &vpc.id, cidr)
+    };
     let mut fields = observed(scan, &vpc.id);
     set(&mut fields, "ownerId", vpc.owner_id.as_str());
     set(&mut fields, "cidrBlock", vpc.cidr.as_str());
@@ -449,7 +484,8 @@ fn vpc(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
                     set(&mut fields, "ipv6NetmaskLength", length);
                 }
                 // An address pool that is not IPAM's is named by EC2 itself.
-                let named = (!block.pool.is_empty() && block.pool != "IPAM Managed").then(|| block.pool.clone());
+                let named = (!block.pool.is_empty() && block.pool != "IPAM Managed")
+                    .then(|| block.pool.clone());
                 if let Some(pool) = pool(&block.cidr).or(named) {
                     set(&mut fields, "ipv6IpamPoolId", pool);
                 }
@@ -459,7 +495,11 @@ fn vpc(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
     Some(Live {
         resource: scan.resource("ec2:vpc", &vpc.id, Some(&vpc.tags)),
         at_provider: Value::Object(fields),
-        unread: if vpc.dns_support.is_some() { &[] } else { &["enableDnsSupport"] },
+        unread: if vpc.dns_support.is_some() {
+            &[]
+        } else {
+            &["enableDnsSupport"]
+        },
     })
 }
 
@@ -467,10 +507,18 @@ fn subnet(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     let (scan, subnet) = find(
         inventory,
         rendered,
-        |scan| scan.subnets.iter().find(|subnet| subnet.id == external_name),
+        |scan| {
+            scan.subnets
+                .iter()
+                .find(|subnet| subnet.id == external_name)
+        },
         |subnet| &subnet.owner_id,
     )?;
-    let pool = |cidr: &str| inventory.network.pool_of(&inventory.ipam, scan, "subnet", &subnet.id, cidr);
+    let pool = |cidr: &str| {
+        inventory
+            .network
+            .pool_of(&inventory.ipam, scan, "subnet", &subnet.id, cidr)
+    };
     let mut fields = observed(scan, &subnet.id);
     set(&mut fields, "ownerId", subnet.owner_id.as_str());
     set(&mut fields, "vpcId", subnet.vpc_id.as_str());
@@ -478,7 +526,11 @@ fn subnet(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     set(&mut fields, "availabilityZoneId", subnet.zone_id.as_str());
     set(&mut fields, "cidrBlock", subnet.cidr.as_str());
     set(&mut fields, "mapPublicIpOnLaunch", subnet.map_public_ip);
-    set(&mut fields, "assignIpv6AddressOnCreation", subnet.assign_ipv6);
+    set(
+        &mut fields,
+        "assignIpv6AddressOnCreation",
+        subnet.assign_ipv6,
+    );
     set(&mut fields, "tags", tags(&subnet.tags));
     fields.extend(subnet.settings.clone());
     if let Some(length) = netmask(&subnet.cidr) {
@@ -515,7 +567,11 @@ fn internet_gateway(inventory: &Inventory, external_name: &str, rendered: &Value
     let (scan, gateway) = find(
         inventory,
         rendered,
-        |scan| scan.internet_gateways.iter().find(|gateway| gateway.id == external_name),
+        |scan| {
+            scan.internet_gateways
+                .iter()
+                .find(|gateway| gateway.id == external_name)
+        },
         |gateway| &gateway.owner_id,
     )?;
     let mut fields = observed(scan, &gateway.id);
@@ -531,11 +587,19 @@ fn internet_gateway(inventory: &Inventory, external_name: &str, rendered: &Value
     })
 }
 
-fn egress_only_gateway(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn egress_only_gateway(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     let (scan, gateway) = find(
         inventory,
         rendered,
-        |scan| scan.egress_only_gateways.iter().find(|gateway| gateway.id == external_name),
+        |scan| {
+            scan.egress_only_gateways
+                .iter()
+                .find(|gateway| gateway.id == external_name)
+        },
         |_| "",
     )?;
     let mut fields = observed(scan, &gateway.id);
@@ -544,7 +608,11 @@ fn egress_only_gateway(inventory: &Inventory, external_name: &str, rendered: &Va
         set(&mut fields, "vpcId", vpc.as_str());
     }
     Some(Live {
-        resource: scan.resource("ec2:egress-only-internet-gateway", &gateway.id, Some(&gateway.tags)),
+        resource: scan.resource(
+            "ec2:egress-only-internet-gateway",
+            &gateway.id,
+            Some(&gateway.tags),
+        ),
         at_provider: Value::Object(fields),
         unread: &[],
     })
@@ -571,15 +639,27 @@ fn elastic_ip(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
     if let Some(address) = address {
         set(&mut fields, "domain", address.domain.as_str());
         if !address.customer_owned_pool.is_empty() {
-            set(&mut fields, "customerOwnedIpv4Pool", address.customer_owned_pool.as_str());
+            set(
+                &mut fields,
+                "customerOwnedIpv4Pool",
+                address.customer_owned_pool.as_str(),
+            );
         }
         set(&mut fields, "tags", tags(&address.tags));
     }
     Some(Live {
-        resource: scan.resource("ec2:elastic-ip", allocation, address.map(|address| &address.tags)),
+        resource: scan.resource(
+            "ec2:elastic-ip",
+            allocation,
+            address.map(|address| &address.tags),
+        ),
         at_provider: Value::Object(fields),
         // An address the read did not list has nothing to state.
-        unread: if address.is_some() { &[] } else { &["customerOwnedIpv4Pool", "domain", "tags"] },
+        unread: if address.is_some() {
+            &[]
+        } else {
+            &["customerOwnedIpv4Pool", "domain", "tags"]
+        },
     })
 }
 
@@ -587,11 +667,19 @@ fn nat_gateway(inventory: &Inventory, external_name: &str, rendered: &Value) -> 
     let (scan, gateway) = find(
         inventory,
         rendered,
-        |scan| scan.nat_gateways.iter().find(|gateway| gateway.id == external_name),
+        |scan| {
+            scan.nat_gateways
+                .iter()
+                .find(|gateway| gateway.id == external_name)
+        },
         |_| "",
     )?;
     let mut fields = observed(scan, &gateway.id);
-    set(&mut fields, "connectivityType", gateway.connectivity.as_str());
+    set(
+        &mut fields,
+        "connectivityType",
+        gateway.connectivity.as_str(),
+    );
     set(&mut fields, "vpcId", gateway.vpc_id.as_str());
     set(&mut fields, "subnetId", gateway.subnet_id.as_str());
     set(&mut fields, "tags", tags(&gateway.tags));
@@ -602,7 +690,11 @@ fn nat_gateway(inventory: &Inventory, external_name: &str, rendered: &Value) -> 
         resource: scan.resource("ec2:nat-gateway", &gateway.id, Some(&gateway.tags)),
         at_provider: Value::Object(fields),
         // The provider reads it for a regional gateway only.
-        unread: if gateway.regional { &["availabilityZoneAddress"] } else { &[] },
+        unread: if gateway.regional {
+            &["availabilityZoneAddress"]
+        } else {
+            &[]
+        },
     })
 }
 
@@ -610,7 +702,11 @@ fn route_table(inventory: &Inventory, external_name: &str, rendered: &Value) -> 
     let (scan, table) = find(
         inventory,
         rendered,
-        |scan| scan.route_tables.iter().find(|table| table.id == external_name),
+        |scan| {
+            scan.route_tables
+                .iter()
+                .find(|table| table.id == external_name)
+        },
         |table| &table.owner_id,
     )?;
     let mut fields = observed(scan, &table.id);
@@ -624,13 +720,20 @@ fn route_table(inventory: &Inventory, external_name: &str, rendered: &Value) -> 
     })
 }
 
-fn route_table_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn route_table_association(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     let (scan, (table, association)) = find(
         inventory,
         rendered,
         |scan| {
             scan.route_tables.iter().find_map(|table| {
-                let association = table.associations.iter().find(|association| association.id == external_name)?;
+                let association = table
+                    .associations
+                    .iter()
+                    .find(|association| association.id == external_name)?;
                 Some((table, association))
             })
         },
@@ -684,7 +787,11 @@ fn crc32(bytes: &[u8]) -> u32 {
     for byte in bytes {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -706,8 +813,14 @@ fn route(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
         inventory,
         rendered,
         |scan| {
-            let table = scan.route_tables.iter().find(|table| table.id == table_id)?;
-            let route = table.routes.iter().find(|route| route.destination == destination)?;
+            let table = scan
+                .route_tables
+                .iter()
+                .find(|table| table.id == table_id)?;
+            let route = table
+                .routes
+                .iter()
+                .find(|route| route.destination == destination)?;
             Some((table, route))
         },
         |(table, _)| &table.owner_id,
@@ -726,22 +839,36 @@ fn route(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
         set(&mut fields, field, route.target.as_str());
     }
     let resource = match annotation(rendered) {
-        Some(_) => scan.resource("ec2:route", &format!("{}/{}", table.id, route.destination), None),
+        Some(_) => scan.resource(
+            "ec2:route",
+            &format!("{}/{}", table.id, route.destination),
+            None,
+        ),
         None => scan.resource("ec2:route-table", &table.id, Some(&table.tags)),
     };
-    Some(Live { resource, at_provider: Value::Object(fields), unread: &[] })
+    Some(Live {
+        resource,
+        at_provider: Value::Object(fields),
+        unread: &[],
+    })
 }
 
 /// The live resource that a managed resource which imports nothing would add a
 /// line to: a route's table, an association's VPC endpoint. What the files say
 /// of that resource is then not what is live.
-pub fn part_of(inventory: &Inventory, group: &str, kind: &str, external_name: &str, rendered: &Value) -> Option<Resource> {
+pub fn part_of(
+    inventory: &Inventory,
+    group: &str,
+    kind: &str,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Resource> {
     let (owner, look): (_, fn(&Inventory, &str, &Value) -> Option<Live>) = match kind {
         _ if group != GROUP => return None,
         "Route" => (external_name.split_once('_')?.0, route_table),
-        "VPCEndpointRouteTableAssociation" | "VPCEndpointSubnetAssociation" | "VPCEndpointSecurityGroupAssociation" => {
-            (external_name.split_once('/')?.0, endpoint)
-        }
+        "VPCEndpointRouteTableAssociation"
+        | "VPCEndpointSubnetAssociation"
+        | "VPCEndpointSecurityGroupAssociation" => (external_name.split_once('/')?.0, endpoint),
         _ => return None,
     };
     look(inventory, owner, rendered).map(|live| live.resource)
@@ -755,7 +882,10 @@ fn cidr_association(inventory: &Inventory, external_name: &str, rendered: &Value
         rendered,
         |scan| {
             scan.vpcs.iter().find_map(|vpc| {
-                let association = vpc.secondary_cidrs.iter().find(|association| association.id == external_name)?;
+                let association = vpc
+                    .secondary_cidrs
+                    .iter()
+                    .find(|association| association.id == external_name)?;
                 Some((vpc, association))
             })
         },
@@ -771,7 +901,11 @@ fn cidr_association(inventory: &Inventory, external_name: &str, rendered: &Value
     })
 }
 
-fn find_endpoint<'i>(inventory: &'i Inventory, id: &str, rendered: &'i Value) -> Option<(&'i RegionScan, &'i Endpoint)> {
+fn find_endpoint<'i>(
+    inventory: &'i Inventory,
+    id: &str,
+    rendered: &'i Value,
+) -> Option<(&'i RegionScan, &'i Endpoint)> {
     find(
         inventory,
         rendered,
@@ -789,12 +923,23 @@ fn endpoint(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     set(&mut fields, "vpcEndpointType", endpoint.kind.as_str());
     set(&mut fields, "state", endpoint.state.as_str());
     set(&mut fields, "requesterManaged", endpoint.requester_managed);
-    set(&mut fields, "routeTableIds", json!(endpoint.route_table_ids));
+    set(
+        &mut fields,
+        "routeTableIds",
+        json!(endpoint.route_table_ids),
+    );
     set(&mut fields, "subnetIds", json!(endpoint.subnet_ids));
-    set(&mut fields, "securityGroupIds", json!(endpoint.security_group_ids));
+    set(
+        &mut fields,
+        "securityGroupIds",
+        json!(endpoint.security_group_ids),
+    );
     set(&mut fields, "tags", tags(&endpoint.tags));
     for (field, arn) in [
-        ("resourceConfigurationArn", &endpoint.resource_configuration_arn),
+        (
+            "resourceConfigurationArn",
+            &endpoint.resource_configuration_arn,
+        ),
         ("serviceNetworkArn", &endpoint.service_network_arn),
     ] {
         if !arn.is_empty() {
@@ -831,7 +976,11 @@ fn attached(
     })
 }
 
-fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn transit_gateway_attachment(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     let (scan, attachment) = find(
         inventory,
         rendered,
@@ -843,7 +992,11 @@ fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, render
         |attachment| &attachment.vpc_owner_id,
     )?;
     let mut fields = observed(scan, &attachment.id);
-    set(&mut fields, "transitGatewayId", attachment.transit_gateway_id.as_str());
+    set(
+        &mut fields,
+        "transitGatewayId",
+        attachment.transit_gateway_id.as_str(),
+    );
     set(&mut fields, "vpcId", attachment.vpc_id.as_str());
     set(&mut fields, "vpcOwnerId", attachment.vpc_owner_id.as_str());
     set(&mut fields, "tags", tags(&attachment.tags));
@@ -852,11 +1005,20 @@ fn transit_gateway_attachment(inventory: &Inventory, external_name: &str, render
         set(&mut fields, "subnetIds", json!(attachment.subnet_ids));
     }
     Some(Live {
-        resource: scan.resource("ec2:transit-gateway-vpc-attachment", &attachment.id, Some(&attachment.tags)),
+        resource: scan.resource(
+            "ec2:transit-gateway-vpc-attachment",
+            &attachment.id,
+            Some(&attachment.tags),
+        ),
         at_provider: Value::Object(fields),
         // EC2 says all of these of every attachment, and one is in at least
         // one subnet: none means none was read.
-        unread: &["applianceModeSupport", "dnsSupport", "ipv6Support", "subnetIds"],
+        unread: &[
+            "applianceModeSupport",
+            "dnsSupport",
+            "ipv6Support",
+            "subnetIds",
+        ],
     })
 }
 
@@ -864,16 +1026,26 @@ fn flow_log(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opt
     let (scan, flow_log) = find(
         inventory,
         rendered,
-        |scan| scan.flow_logs.iter().find(|flow_log| flow_log.id == external_name),
+        |scan| {
+            scan.flow_logs
+                .iter()
+                .find(|flow_log| flow_log.id == external_name)
+        },
         |_| "",
     )?;
     let mut fields = observed(scan, &flow_log.id);
     set(&mut fields, "tags", tags(&flow_log.tags));
-    let recorded = match flow_log.resource_id.split_once('-').map(|(prefix, _)| prefix) {
+    let recorded = match flow_log
+        .resource_id
+        .split_once('-')
+        .map(|(prefix, _)| prefix)
+    {
         Some("vpc") => Some("vpcId"),
         Some("subnet") => Some("subnetId"),
         Some("eni") => Some("eniId"),
-        Some("tgw") if flow_log.resource_id.starts_with("tgw-attach-") => Some("transitGatewayAttachmentId"),
+        Some("tgw") if flow_log.resource_id.starts_with("tgw-attach-") => {
+            Some("transitGatewayAttachmentId")
+        }
         Some("tgw") => Some("transitGatewayId"),
         Some("nat") => Some("regionalNatGatewayId"),
         _ => None,
@@ -921,7 +1093,9 @@ mod tests {
     }
 
     fn at(account: &str, region: &str, kind: &str, id: &str) -> Resource {
-        Resource::new(kind, id).in_account(account).in_region(region)
+        Resource::new(kind, id)
+            .in_account(account)
+            .in_region(region)
     }
 
     /// The ledger's entry has the `Name` tag too; the check ignores it.
@@ -934,8 +1108,12 @@ mod tests {
     #[test]
     fn a_vpc_states_what_the_templates_set() {
         let result = demo();
-        let live = vpc(&result.inventory, "vpc-0e770001", &in_region("eu-west-1")).expect("the analytics VPC");
-        assert!(same(&live, &at("777777777777", "eu-west-1", "ec2:vpc", "vpc-0e770001")));
+        let live = vpc(&result.inventory, "vpc-0e770001", &in_region("eu-west-1"))
+            .expect("the analytics VPC");
+        assert!(same(
+            &live,
+            &at("777777777777", "eu-west-1", "ec2:vpc", "vpc-0e770001")
+        ));
         assert_eq!(live.resource.name.as_deref(), Some("analytics"));
         assert_eq!(
             live.at_provider,
@@ -960,7 +1138,8 @@ mod tests {
     #[test]
     fn a_range_from_ipam_names_the_pool_that_lists_it() {
         let result = demo();
-        let live = vpc(&result.inventory, "vpc-0a440002", &in_region("us-east-1")).expect("the platform VPC");
+        let live = vpc(&result.inventory, "vpc-0a440002", &in_region("us-east-1"))
+            .expect("the platform VPC");
         let observed = &live.at_provider;
         assert_eq!(observed["cidrBlock"], "10.4.0.0/16");
         assert_eq!(observed["ipv4IpamPoolId"], "ipam-pool-0a1b2c3d4e5f6a7bb");
@@ -987,16 +1166,31 @@ mod tests {
             .network
             .regions
             .iter()
-            .filter(|scan| scan.subnets.iter().any(|subnet| subnet.id == "subnet-0a440001pria"))
+            .filter(|scan| {
+                scan.subnets
+                    .iter()
+                    .any(|subnet| subnet.id == "subnet-0a440001pria")
+            })
             .map(|scan| scan.account.as_str())
             .collect();
         assert_eq!(listed, ["444444444444", "666666666666"]);
         for region in [in_region("us-east-1"), Value::Null] {
             let live = subnet(&result.inventory, "subnet-0a440001pria", &region).unwrap();
-            assert!(same(&live, &at("444444444444", "us-east-1", "ec2:subnet", "subnet-0a440001pria")));
+            assert!(same(
+                &live,
+                &at(
+                    "444444444444",
+                    "us-east-1",
+                    "ec2:subnet",
+                    "subnet-0a440001pria"
+                )
+            ));
             // The owner's copy of the VPC is the one whose DNS settings were read.
             let live = vpc(&result.inventory, "vpc-0a440001", &region).unwrap();
-            assert!(same(&live, &at("444444444444", "us-east-1", "ec2:vpc", "vpc-0a440001")));
+            assert!(same(
+                &live,
+                &at("444444444444", "us-east-1", "ec2:vpc", "vpc-0a440001")
+            ));
             assert_eq!(live.at_provider["enableDnsSupport"], true);
         }
     }
@@ -1016,7 +1210,12 @@ mod tests {
     #[test]
     fn a_subnet_states_what_the_templates_set() {
         let result = demo();
-        let live = subnet(&result.inventory, "subnet-0a440002pria", &in_region("us-east-1")).unwrap();
+        let live = subnet(
+            &result.inventory,
+            "subnet-0a440002pria",
+            &in_region("us-east-1"),
+        )
+        .unwrap();
         assert_eq!(
             live.at_provider,
             json!({
@@ -1040,12 +1239,33 @@ mod tests {
                 "tags": { "Name": "platform-private-a", "ipam": "acme" },
             })
         );
-        let on_the_outpost = subnet(&result.inventory, "subnet-0e990001prix", &in_region("eu-west-1")).unwrap().at_provider;
-        assert_eq!(on_the_outpost["outpostArn"], "arn:aws:outposts:eu-west-1:999999999999:outpost/op-0e990001");
-        assert_eq!(on_the_outpost["customerOwnedIpv4Pool"], "ipv4pool-coip-0e990001");
+        let on_the_outpost = subnet(
+            &result.inventory,
+            "subnet-0e990001prix",
+            &in_region("eu-west-1"),
+        )
+        .unwrap()
+        .at_provider;
+        assert_eq!(
+            on_the_outpost["outpostArn"],
+            "arn:aws:outposts:eu-west-1:999999999999:outpost/op-0e990001"
+        );
+        assert_eq!(
+            on_the_outpost["customerOwnedIpv4Pool"],
+            "ipv4pool-coip-0e990001"
+        );
         assert_eq!(on_the_outpost["mapCustomerOwnedIpOnLaunch"], true);
-        let native = subnet(&result.inventory, "subnet-0e1c0001pria", &in_region("eu-west-1")).unwrap().at_provider;
-        assert_eq!((&native["ipv6Native"], &native["enableDns64"]), (&json!(true), &json!(true)));
+        let native = subnet(
+            &result.inventory,
+            "subnet-0e1c0001pria",
+            &in_region("eu-west-1"),
+        )
+        .unwrap()
+        .at_provider;
+        assert_eq!(
+            (&native["ipv6Native"], &native["enableDns64"]),
+            (&json!(true), &json!(true))
+        );
     }
 
     /// An answer from before EC2, or the `aws` that asked, had a setting: it is
@@ -1055,16 +1275,33 @@ mod tests {
     fn a_setting_the_answer_did_not_have_is_unread_where_ec2_always_says_it() {
         let mut result = demo();
         for scan in &mut result.inventory.network.regions {
-            scan.subnets.iter_mut().for_each(|subnet| subnet.settings.clear());
-            scan.transit_gateway_attachments.iter_mut().for_each(|attachment| attachment.settings.clear());
+            scan.subnets
+                .iter_mut()
+                .for_each(|subnet| subnet.settings.clear());
+            scan.transit_gateway_attachments
+                .iter_mut()
+                .for_each(|attachment| attachment.settings.clear());
             for flow_log in &mut scan.flow_logs {
                 flow_log.settings.clear();
                 flow_log.aggregation_interval = None;
             }
         }
         for (kind, id, wanted) in [
-            ("Subnet", "subnet-0a440001pria", vec!["enableDns64", "enableResourceNameDnsARecordOnLaunch", "enableResourceNameDnsAaaaRecordOnLaunch", "ipv6Native"]),
-            ("TransitGatewayVPCAttachment", "tgw-attach-0a440001", vec!["applianceModeSupport", "dnsSupport", "ipv6Support"]),
+            (
+                "Subnet",
+                "subnet-0a440001pria",
+                vec![
+                    "enableDns64",
+                    "enableResourceNameDnsARecordOnLaunch",
+                    "enableResourceNameDnsAaaaRecordOnLaunch",
+                    "ipv6Native",
+                ],
+            ),
+            (
+                "TransitGatewayVPCAttachment",
+                "tgw-attach-0a440001",
+                vec!["applianceModeSupport", "dnsSupport", "ipv6Support"],
+            ),
             ("FlowLog", "fl-0a770001", vec!["maxAggregationInterval"]),
         ] {
             let known = kind_of(GROUP, kind).unwrap();
@@ -1075,7 +1312,10 @@ mod tests {
                 .into_iter()
                 .map(|difference| (difference.path, difference.why))
                 .collect();
-            let wanted: Vec<_> = wanted.into_iter().map(|field| (format!("spec.forProvider.{field}"), Why::NotRead)).collect();
+            let wanted: Vec<_> = wanted
+                .into_iter()
+                .map(|field| (format!("spec.forProvider.{field}"), Why::NotRead))
+                .collect();
             assert_eq!(found, wanted, "{kind}");
         }
     }
@@ -1090,17 +1330,29 @@ mod tests {
         assert_eq!(igw.at_provider["vpcId"], "vpc-0a440002");
         let eigw = egress_only_gateway(inventory, "eigw-0a440002", &region).unwrap();
         assert_eq!(eigw.at_provider["vpcId"], "vpc-0a440002");
-        assert!(same(&eigw, &at("444444444444", "us-east-1", "ec2:egress-only-internet-gateway", "eigw-0a440002")));
+        assert!(same(
+            &eigw,
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:egress-only-internet-gateway",
+                "eigw-0a440002"
+            )
+        ));
 
         let nat = nat_gateway(inventory, "nat-0a440002a", &region).unwrap();
         assert_eq!(nat.at_provider["connectivityType"], "public");
         assert_eq!(nat.at_provider["subnetId"], "subnet-0a440002puba");
         assert_eq!(nat.at_provider["allocationId"], "eipalloc-0a440002a");
-        assert_eq!(nat.at_provider["tags"], json!({ "Name": "platform-nat-a", "ipam": "acme" }));
+        assert_eq!(
+            nat.at_provider["tags"],
+            json!({ "Name": "platform-nat-a", "ipam": "acme" })
+        );
 
         let table = route_table(inventory, "rtb-0a440002pria", &region).unwrap();
         assert_eq!(table.at_provider["vpcId"], "vpc-0a440002");
-        let association = route_table_association(inventory, "rtbassoc-0a440002pria", &region).unwrap();
+        let association =
+            route_table_association(inventory, "rtbassoc-0a440002pria", &region).unwrap();
         assert_eq!(
             association.at_provider,
             json!({
@@ -1112,7 +1364,12 @@ mod tests {
         );
         assert!(same(
             &association,
-            &at("444444444444", "us-east-1", "ec2:route-table-association", "rtbassoc-0a440002pria")
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:route-table-association",
+                "rtbassoc-0a440002pria"
+            )
         ));
     }
 
@@ -1121,7 +1378,15 @@ mod tests {
         let mut result = demo();
         let region = in_region("us-east-1");
         let live = elastic_ip(&result.inventory, "eipalloc-0a440002a", &region).unwrap();
-        assert!(same(&live, &at("444444444444", "us-east-1", "ec2:elastic-ip", "eipalloc-0a440002a")));
+        assert!(same(
+            &live,
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:elastic-ip",
+                "eipalloc-0a440002a"
+            )
+        ));
         assert_eq!(live.at_provider["id"], "eipalloc-0a440002a");
         assert_eq!(live.at_provider["domain"], "vpc");
         assert!(live.at_provider["tags"].is_object());
@@ -1154,7 +1419,12 @@ mod tests {
         let result = demo();
         let inventory = &result.inventory;
         let region = in_region("us-east-1");
-        let table = at("444444444444", "us-east-1", "ec2:route-table", "rtb-0a440002pria");
+        let table = at(
+            "444444444444",
+            "us-east-1",
+            "ec2:route-table",
+            "rtb-0a440002pria",
+        );
 
         let ipv4 = route(inventory, "rtb-0a440002pria_0.0.0.0/0", &region).unwrap();
         assert!(same(&ipv4, &table));
@@ -1180,9 +1450,18 @@ mod tests {
 
         // One the network states has a name, and a ledger entry of its own.
         let mut named = region.clone();
-        named["metadata"]["annotations"]["crossplane.io/external-name"] = json!("rtb-0a440001prib_10.0.0.0/8");
+        named["metadata"]["annotations"]["crossplane.io/external-name"] =
+            json!("rtb-0a440001prib_10.0.0.0/8");
         let stated = route(inventory, "rtb-0a440001prib_10.0.0.0/8", &named).unwrap();
-        assert!(same(&stated, &at("444444444444", "us-east-1", "ec2:route", "rtb-0a440001prib/10.0.0.0/8")));
+        assert!(same(
+            &stated,
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:route",
+                "rtb-0a440001prib/10.0.0.0/8"
+            )
+        ));
         assert_eq!(stated.at_provider["transitGatewayId"], "tgw-0a440001");
         assert_eq!(kind_of(GROUP, "Route").unwrap().ledger, "ec2:route");
     }
@@ -1193,7 +1472,15 @@ mod tests {
         let region = in_region("us-east-1");
         let id = "vpc-cidr-assoc-0a440001second";
         let live = cidr_association(&result.inventory, id, &region).unwrap();
-        assert!(same(&live, &at("444444444444", "us-east-1", "ec2:vpc-cidr-block-association", id)));
+        assert!(same(
+            &live,
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:vpc-cidr-block-association",
+                id
+            )
+        ));
         assert_eq!(
             live.at_provider,
             json!({ "id": id, "region": "us-east-1", "vpcId": "vpc-0a440001", "cidrBlock": "100.64.0.0/16" })
@@ -1210,17 +1497,29 @@ mod tests {
         let live = endpoint(&result.inventory, "vpce-0a770001s3", &region).unwrap();
         assert!(same(&live, &ledger("vpce-0a770001s3")));
         assert_eq!(live.at_provider["vpcEndpointType"], "Gateway");
-        assert_eq!(live.at_provider["serviceName"], "com.amazonaws.us-east-1.s3");
+        assert_eq!(
+            live.at_provider["serviceName"],
+            "com.amazonaws.us-east-1.s3"
+        );
         assert_eq!(live.at_provider["tags"], json!({}));
         // Not in the answer, so not stated as off.
         assert!(live.at_provider.get("privateDnsEnabled").is_none());
 
         let ecr = endpoint(&result.inventory, "vpce-0a770001ecr", &region).unwrap();
         assert_eq!(ecr.at_provider["privateDnsEnabled"], true);
-        assert_eq!(ecr.at_provider["subnetIds"], json!(["subnet-0a770001pria", "subnet-0a770001prib"]));
+        assert_eq!(
+            ecr.at_provider["subnetIds"],
+            json!(["subnet-0a770001pria", "subnet-0a770001prib"])
+        );
 
-        let association = |kind: &str, name: &str| (kind_of(GROUP, kind).unwrap().live)(&result.inventory, name, &region);
-        let table = association("VPCEndpointRouteTableAssociation", "vpce-0a770001s3/rtb-0a770001prib").unwrap();
+        let association = |kind: &str, name: &str| {
+            (kind_of(GROUP, kind).unwrap().live)(&result.inventory, name, &region)
+        };
+        let table = association(
+            "VPCEndpointRouteTableAssociation",
+            "vpce-0a770001s3/rtb-0a770001prib",
+        )
+        .unwrap();
         assert!(same(&table, &ledger("vpce-0a770001s3")));
         assert_eq!(
             table.at_provider,
@@ -1228,17 +1527,43 @@ mod tests {
         );
         // One that is not there would be a line of the endpoint, or of the table.
         let part = |kind: &str, name: &str| part_of(&result.inventory, GROUP, kind, name, &region);
-        assert_eq!(part("VPCEndpointSubnetAssociation", "vpce-0a770001s3/subnet-0a99").unwrap().id, "vpce-0a770001s3");
-        assert_eq!(part("Route", "rtb-0a770001pria_10.99.0.0/16").unwrap().kind, "ec2:route-table");
+        assert_eq!(
+            part(
+                "VPCEndpointSubnetAssociation",
+                "vpce-0a770001s3/subnet-0a99"
+            )
+            .unwrap()
+            .id,
+            "vpce-0a770001s3"
+        );
+        assert_eq!(
+            part("Route", "rtb-0a770001pria_10.99.0.0/16").unwrap().kind,
+            "ec2:route-table"
+        );
         assert!(part("Route", "rtb-none_10.99.0.0/16").is_none());
         assert!(part("Subnet", "subnet-0a99").is_none());
         // A table it is not on, an endpoint nobody has, half a name.
-        for name in ["vpce-0a770001s3/rtb-0a770001pub", "vpce-none/rtb-0a770001prib", "vpce-0a770001s3"] {
-            assert!(association("VPCEndpointRouteTableAssociation", name).is_none(), "{name}");
+        for name in [
+            "vpce-0a770001s3/rtb-0a770001pub",
+            "vpce-none/rtb-0a770001prib",
+            "vpce-0a770001s3",
+        ] {
+            assert!(
+                association("VPCEndpointRouteTableAssociation", name).is_none(),
+                "{name}"
+            );
         }
-        let subnet = association("VPCEndpointSubnetAssociation", "vpce-0a770001ecr/subnet-0a770001pria").unwrap();
+        let subnet = association(
+            "VPCEndpointSubnetAssociation",
+            "vpce-0a770001ecr/subnet-0a770001pria",
+        )
+        .unwrap();
         assert_eq!(subnet.at_provider["subnetId"], "subnet-0a770001pria");
-        let group = association("VPCEndpointSecurityGroupAssociation", "vpce-0a770001ecr/sg-0a770001ecr").unwrap();
+        let group = association(
+            "VPCEndpointSecurityGroupAssociation",
+            "vpce-0a770001ecr/sg-0a770001ecr",
+        )
+        .unwrap();
         assert_eq!(group.at_provider["securityGroupId"], "sg-0a770001ecr");
         assert!(same(&group, &ledger("vpce-0a770001ecr")));
     }
@@ -1247,10 +1572,16 @@ mod tests {
     fn an_attachment_states_the_subnets_it_is_in() {
         let mut result = demo();
         let region = in_region("us-east-1");
-        let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
+        let live =
+            transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
         assert!(same(
             &live,
-            &at("444444444444", "us-east-1", "ec2:transit-gateway-vpc-attachment", "tgw-attach-0a440001")
+            &at(
+                "444444444444",
+                "us-east-1",
+                "ec2:transit-gateway-vpc-attachment",
+                "tgw-attach-0a440001"
+            )
         ));
         assert_eq!(
             live.at_provider,
@@ -1274,7 +1605,8 @@ mod tests {
                 attachment.subnet_ids.clear();
             }
         }
-        let live = transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
+        let live =
+            transit_gateway_attachment(&result.inventory, "tgw-attach-0a440001", &region).unwrap();
         assert!(live.at_provider.get("subnetIds").is_none());
         assert!(live.unread.contains(&"subnetIds"));
     }
@@ -1285,7 +1617,10 @@ mod tests {
         let inventory = &result.inventory;
         // To a bucket: no role, and the ARN as AWS gives it.
         let to_s3 = flow_log(inventory, "fl-0e330001", &in_region("eu-west-1")).unwrap();
-        assert!(same(&to_s3, &at("333333333333", "eu-west-1", "ec2:flow-log", "fl-0e330001")));
+        assert!(same(
+            &to_s3,
+            &at("333333333333", "eu-west-1", "ec2:flow-log", "fl-0e330001")
+        ));
         assert_eq!(
             to_s3.at_provider,
             json!({
@@ -1310,15 +1645,27 @@ mod tests {
             .flat_map(|scan| &scan.flow_logs)
             .find(|flow_log| flow_log.id == "fl-0a770001")
             .unwrap();
-        assert_eq!((listed.destination.as_str(), listed.log_group.as_str()), ("", "/vpc/data-prod"));
+        assert_eq!(
+            (listed.destination.as_str(), listed.log_group.as_str()),
+            ("", "/vpc/data-prod")
+        );
         let to_logs = flow_log(inventory, "fl-0a770001", &in_region("us-east-1")).unwrap();
-        assert_eq!(to_logs.at_provider["logDestinationType"], "cloud-watch-logs");
+        assert_eq!(
+            to_logs.at_provider["logDestinationType"],
+            "cloud-watch-logs"
+        );
         assert_eq!(
             to_logs.at_provider["logDestination"],
             "arn:aws:logs:us-east-1:777777777777:log-group:/vpc/data-prod"
         );
-        assert_eq!(to_logs.at_provider["iamRoleArn"], "arn:aws:iam::777777777777:role/flow-logs");
-        assert_eq!(to_logs.at_provider["tags"], json!({ "Name": "data-prod-flow-logs" }));
+        assert_eq!(
+            to_logs.at_provider["iamRoleArn"],
+            "arn:aws:iam::777777777777:role/flow-logs"
+        );
+        assert_eq!(
+            to_logs.at_provider["tags"],
+            json!({ "Name": "data-prod-flow-logs" })
+        );
         assert_eq!(
             to_logs.at_provider["tagFieldSpecification"],
             json!([{ "resourceType": "instance", "tagKeys": ["team", "service"] }])
@@ -1348,12 +1695,24 @@ mod tests {
     /// The ids Terraform is known to give the two default routes.
     #[test]
     fn route_ids_are_the_providers() {
-        assert_eq!(route_id("rtb-4e616f6d69", "0.0.0.0/0"), "r-rtb-4e616f6d691080289494");
-        assert_eq!(route_id("rtb-4e616f6d69", "::/0"), "r-rtb-4e616f6d692750132062");
+        assert_eq!(
+            route_id("rtb-4e616f6d69", "0.0.0.0/0"),
+            "r-rtb-4e616f6d691080289494"
+        );
+        assert_eq!(
+            route_id("rtb-4e616f6d69", "::/0"),
+            "r-rtb-4e616f6d692750132062"
+        );
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(target_field("arn:aws:networkmanager::1:core-network/core-network-1"), Some("coreNetworkArn"));
-        assert_eq!(target_field("arn:aws:odb:us-east-1:1:odb-network/odbnet-1"), Some("odbNetworkArn"));
+        assert_eq!(
+            target_field("arn:aws:networkmanager::1:core-network/core-network-1"),
+            Some("coreNetworkArn")
+        );
+        assert_eq!(
+            target_field("arn:aws:odb:us-east-1:1:odb-network/odbnet-1"),
+            Some("odbNetworkArn")
+        );
         assert_eq!(target_field("pl-1"), None);
         assert_eq!(target_field(""), None);
     }
@@ -1369,7 +1728,10 @@ mod tests {
                 continue;
             }
             // The kind of the resource itself comes before those of its parts.
-            let Some(known) = KINDS.iter().find(|known| known.ledger == entry.resource.kind) else {
+            let Some(known) = KINDS
+                .iter()
+                .find(|known| known.ledger == entry.resource.kind)
+            else {
                 continue;
             };
             let mut region = in_region(entry.resource.region.as_deref().unwrap());
@@ -1385,7 +1747,10 @@ mod tests {
             if known.kind != "Route" {
                 assert_eq!(live.at_provider["id"], entry.resource.id.as_str());
             }
-            assert_eq!(live.at_provider["region"], entry.resource.region.as_deref().unwrap());
+            assert_eq!(
+                live.at_provider["region"],
+                entry.resource.region.as_deref().unwrap()
+            );
             found += 1;
         }
         assert!(found > 200, "{found}");
@@ -1413,13 +1778,25 @@ mod tests {
             // `Usage` and the like: not AWS, listed and not judged.
             .filter(|resource| resource.status != Status::OutsideAws)
             .collect();
-        assert!(resources.iter().any(|resource| resource.owner == "Network/analytics"));
-        assert!(resources.iter().any(|resource| resource.owner.starts_with("Foundation/")));
+        assert!(resources
+            .iter()
+            .any(|resource| resource.owner == "Network/analytics"));
+        assert!(resources
+            .iter()
+            .any(|resource| resource.owner.starts_with("Foundation/")));
         let mut inexact = Vec::new();
         for resource in &resources {
             let label = format!("{} > {}/{}", resource.owner, resource.kind, resource.name);
-            assert!(kind_of(GROUP, &resource.kind).is_some(), "{label} is not registered");
-            assert!(resource.live.is_some(), "{label}: {:?} {}", resource.status, resource.detail);
+            assert!(
+                kind_of(GROUP, &resource.kind).is_some(),
+                "{label} is not registered"
+            );
+            assert!(
+                resource.live.is_some(),
+                "{label}: {:?} {}",
+                resource.status,
+                resource.detail
+            );
             if resource.status != Status::AdoptedExact {
                 let differences: Vec<String> = resource
                     .differences
@@ -1431,7 +1808,10 @@ mod tests {
                         )
                     })
                     .collect();
-                inexact.push(format!("{label}: {:?} {} {differences:?}", resource.status, resource.detail));
+                inexact.push(format!(
+                    "{label}: {:?} {} {differences:?}",
+                    resource.status, resource.detail
+                ));
             }
         }
         assert_eq!(inexact, Vec::<String>::new());
@@ -1453,7 +1833,10 @@ mod tests {
             "VPCEndpointSubnetAssociation",
             "VPCEndpointSecurityGroupAssociation",
         ] {
-            assert!(resources.iter().any(|resource| resource.kind == kind), "no {kind} rendered");
+            assert!(
+                resources.iter().any(|resource| resource.kind == kind),
+                "no {kind} rendered"
+            );
         }
         // Every adopted piece of a network is imported by something rendered,
         // and nothing rendered imports what the scan did not adopt.
@@ -1469,7 +1852,12 @@ mod tests {
             .imported_but_not_adopted
             .iter()
             .filter(|stranger| ours(&stranger.live.kind))
-            .map(|stranger| format!("{} imports {} {}", stranger.managed_resource, stranger.live.kind, stranger.live.id))
+            .map(|stranger| {
+                format!(
+                    "{} imports {} {}",
+                    stranger.managed_resource, stranger.live.kind, stranger.live.id
+                )
+            })
             .collect();
         assert_eq!(strangers, Vec::<String>::new());
     }
@@ -1484,92 +1872,235 @@ mod tests {
                 .manifests
                 .iter_mut()
                 .find_map(|manifest| match manifest.document["kind"].as_str()? {
-                    "Network" if manifest.document["metadata"]["name"] == name => Some(&mut manifest.document["spec"]),
-                    "Foundation" => manifest.document["spec"]["networks"].as_array_mut()?.iter_mut().find(|network| network["name"] == name),
+                    "Network" if manifest.document["metadata"]["name"] == name => {
+                        Some(&mut manifest.document["spec"])
+                    }
+                    "Foundation" => manifest.document["spec"]["networks"]
+                        .as_array_mut()?
+                        .iter_mut()
+                        .find(|network| network["name"] == name),
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("no network {name}"));
-            let field = network.pointer_mut(path).unwrap_or_else(|| panic!("{name} states no {path}"));
+            let field = network
+                .pointer_mut(path)
+                .unwrap_or_else(|| panic!("{name} states no {path}"));
             assert_ne!(*field, value, "{name}{path} is no mistake");
             *field = value;
         };
-        wrong("core", "/routeTables/routes/private-a/0/target", json!("tgw-0a99"));
+        wrong(
+            "core",
+            "/routeTables/routes/private-a/0/target",
+            json!("tgw-0a99"),
+        );
         // The name of one route, the destination of another.
-        wrong("core", "/routeTables/routes/private-b/0/destination", json!("10.0.0.0/9"));
+        wrong(
+            "core",
+            "/routeTables/routes/private-b/0/destination",
+            json!("10.0.0.0/9"),
+        );
         // A route that is not there.
-        wrong("core", "/routeTables/routes/private-c/0/externalName", json!("rtb-0a440001pric_10.99.0.0/16"));
+        wrong(
+            "core",
+            "/routeTables/routes/private-c/0/externalName",
+            json!("rtb-0a440001pric_10.99.0.0/16"),
+        );
         wrong("core", "/vpc/secondaryCidrs/0/cidr", json!("100.65.0.0/16"));
-        wrong("data-prod", "/additionalFlowLogs/0/config/trafficType", json!("ALL"));
-        wrong("data-prod", "/vpcEndpoints/0/privateDnsEnabled", json!(false));
+        wrong(
+            "data-prod",
+            "/additionalFlowLogs/0/config/trafficType",
+            json!("ALL"),
+        );
+        wrong(
+            "data-prod",
+            "/vpcEndpoints/0/privateDnsEnabled",
+            json!(false),
+        );
         // A subnet, a security group and a route table the endpoints are not attached to.
         wrong("data-prod", "/vpcEndpoints/0/subnets/1", json!("private-c"));
-        wrong("data-prod", "/vpcEndpoints/0/securityGroupIds/0", json!("sg-0a99"));
-        wrong("data-prod", "/vpcEndpoints/1/routeTables/2", json!("public"));
+        wrong(
+            "data-prod",
+            "/vpcEndpoints/0/securityGroupIds/0",
+            json!("sg-0a99"),
+        );
+        wrong(
+            "data-prod",
+            "/vpcEndpoints/1/routeTables/2",
+            json!("public"),
+        );
         // A subnet on another route table than it says, and a table that has
         // no default route after all.
         wrong("dev-eu", "/subnets/3/routeTable", json!("a-2"));
-        wrong("dev-eu", "/routeTables/defaultRoutes/private-a-2", json!(true));
+        wrong(
+            "dev-eu",
+            "/routeTables/defaultRoutes/private-a-2",
+            json!(true),
+        );
         // Of IPv6-only subnets: another /64, a setting it does not have, one
         // not said to be IPv6-only, which the package passes over without a
         // word; of their tables, NAT64 to another gateway and a `::/0` that is
         // not there.
-        wrong("v6-mixed", "/subnets/1/ipv6/amazonProvidedCidr", json!("2a05:d018:abc:fd09::/64"));
-        wrong("v6-mixed", "/subnets/3/forProvider/enableDns64", json!(false));
+        wrong(
+            "v6-mixed",
+            "/subnets/1/ipv6/amazonProvidedCidr",
+            json!("2a05:d018:abc:fd09::/64"),
+        );
+        wrong(
+            "v6-mixed",
+            "/subnets/3/forProvider/enableDns64",
+            json!(false),
+        );
         wrong("v6-only", "/subnets/0/ipv6/native", json!(false));
-        wrong("v6-mixed", "/routeTables/routes/private-b/0/target", json!("nat-0a99"));
-        wrong("v6-mixed", "/routeTables/defaultRoutes/private-c", json!(true));
+        wrong(
+            "v6-mixed",
+            "/routeTables/routes/private-b/0/target",
+            json!("nat-0a99"),
+        );
+        wrong(
+            "v6-mixed",
+            "/routeTables/defaultRoutes/private-c",
+            json!(true),
+        );
         // Of the tables no subnet uses: a route to another gateway, a table
         // that is not there, tags it does not have, and one named but not
         // listed, which the package passes over without a word.
-        wrong("platform", "/routeTables/routes/private-0a440002dead1/0/target", json!("eigw-0a99"));
-        wrong("platform", "/routeTables/externalNames/private-0a440002dead2", json!("rtb-0a99"));
-        wrong("platform", "/routeTables/forProvider/public-0a440002dead3/tags", json!({ "Name": "platform" }));
-        wrong("storefront-staging-eu", "/routeTables/additionalKeys", json!([]));
+        wrong(
+            "platform",
+            "/routeTables/routes/private-0a440002dead1/0/target",
+            json!("eigw-0a99"),
+        );
+        wrong(
+            "platform",
+            "/routeTables/externalNames/private-0a440002dead2",
+            json!("rtb-0a99"),
+        );
+        wrong(
+            "platform",
+            "/routeTables/forProvider/public-0a440002dead3/tags",
+            json!({ "Name": "platform" }),
+        );
+        wrong(
+            "storefront-staging-eu",
+            "/routeTables/additionalKeys",
+            json!([]),
+        );
 
         let report = plan_of(&result, &["Foundation", "Network"]);
         let mut found: Vec<_> = under(&report, "Network")
             .into_iter()
-            .filter(|resource| !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws))
+            .filter(|resource| {
+                !matches!(resource.status, Status::AdoptedExact | Status::OutsideAws)
+            })
             .map(|resource| {
-                let paths: Vec<&str> =
-                    resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider.")).collect();
-                (resource.external_name.as_deref().unwrap_or("unknown"), resource.status, paths)
+                let paths: Vec<&str> = resource
+                    .differences
+                    .iter()
+                    .map(|difference| difference.path.trim_start_matches("spec.forProvider."))
+                    .collect();
+                (
+                    resource.external_name.as_deref().unwrap_or("unknown"),
+                    resource.status,
+                    paths,
+                )
             })
             .collect();
         found.sort_by_key(|(id, _, _)| *id);
         assert_eq!(
             found,
             [
-                ("fl-0a770001stream", Status::AdoptedWithDifferences, vec!["trafficType"]),
-                ("rtb-0a440001pria_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["transitGatewayId"]),
-                ("rtb-0a440001prib_10.0.0.0/8", Status::AdoptedWithDifferences, vec!["destinationCidrBlock"]),
+                (
+                    "fl-0a770001stream",
+                    Status::AdoptedWithDifferences,
+                    vec!["trafficType"]
+                ),
+                (
+                    "rtb-0a440001pria_10.0.0.0/8",
+                    Status::AdoptedWithDifferences,
+                    vec!["transitGatewayId"]
+                ),
+                (
+                    "rtb-0a440001prib_10.0.0.0/8",
+                    Status::AdoptedWithDifferences,
+                    vec!["destinationCidrBlock"]
+                ),
                 ("rtb-0a440001pric_10.99.0.0/16", Status::WouldCreate, vec![]),
-                ("rtb-0a440002dead1_::/0", Status::AdoptedWithDifferences, vec!["egressOnlyGatewayId"]),
-                ("rtb-0a440002dead2_::/0", Status::AdoptedWithDifferences, vec!["routeTableId"]),
+                (
+                    "rtb-0a440002dead1_::/0",
+                    Status::AdoptedWithDifferences,
+                    vec!["egressOnlyGatewayId"]
+                ),
+                (
+                    "rtb-0a440002dead2_::/0",
+                    Status::AdoptedWithDifferences,
+                    vec!["routeTableId"]
+                ),
                 (
                     "rtb-0a440002dead3",
                     Status::AdoptedWithDifferences,
-                    vec!["tags.Name", "tags[hops.ops.com.ai/network]", "tags[hops.ops.com.ai/tier]"]
+                    vec![
+                        "tags.Name",
+                        "tags[hops.ops.com.ai/network]",
+                        "tags[hops.ops.com.ai/tier]"
+                    ]
                 ),
                 ("rtb-0a99", Status::WouldCreate, vec![]),
                 ("rtb-0e1c0002db_::/0", Status::WouldCreate, vec![]),
-                ("rtb-0e1c0002prib_64:ff9b::/96", Status::AdoptedWithDifferences, vec!["natGatewayId"]),
+                (
+                    "rtb-0e1c0002prib_64:ff9b::/96",
+                    Status::AdoptedWithDifferences,
+                    vec!["natGatewayId"]
+                ),
                 ("rtb-0e990001db_0.0.0.0/0", Status::WouldCreate, vec![]),
                 // Of the subnet that is not rendered.
-                ("rtbassoc-0e1c0001pria", Status::AdoptedWithDifferences, vec!["subnetIdRef"]),
-                ("rtbassoc-0e990001prib", Status::AdoptedWithDifferences, vec!["routeTableId"]),
-                ("subnet-0e1c0002prib", Status::AdoptedWithDifferences, vec!["enableDns64"]),
-                ("subnet-0e1c0002pubb", Status::AdoptedWithDifferences, vec!["ipv6CidrBlock"]),
-                ("vpc-cidr-assoc-0a440001second", Status::AdoptedWithDifferences, vec!["cidrBlock"]),
-                ("vpce-0a770001ecr", Status::AdoptedWithDifferences, vec!["privateDnsEnabled"]),
+                (
+                    "rtbassoc-0e1c0001pria",
+                    Status::AdoptedWithDifferences,
+                    vec!["subnetIdRef"]
+                ),
+                (
+                    "rtbassoc-0e990001prib",
+                    Status::AdoptedWithDifferences,
+                    vec!["routeTableId"]
+                ),
+                (
+                    "subnet-0e1c0002prib",
+                    Status::AdoptedWithDifferences,
+                    vec!["enableDns64"]
+                ),
+                (
+                    "subnet-0e1c0002pubb",
+                    Status::AdoptedWithDifferences,
+                    vec!["ipv6CidrBlock"]
+                ),
+                (
+                    "vpc-cidr-assoc-0a440001second",
+                    Status::AdoptedWithDifferences,
+                    vec!["cidrBlock"]
+                ),
+                (
+                    "vpce-0a770001ecr",
+                    Status::AdoptedWithDifferences,
+                    vec!["privateDnsEnabled"]
+                ),
                 ("vpce-0a770001ecr/sg-0a99", Status::WouldCreate, vec![]),
-                ("vpce-0a770001ecr/subnet-0a770001pric", Status::WouldCreate, vec![]),
-                ("vpce-0a770001s3/rtb-0a770001pub", Status::WouldCreate, vec![]),
+                (
+                    "vpce-0a770001ecr/subnet-0a770001pric",
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "vpce-0a770001s3/rtb-0a770001pub",
+                    Status::WouldCreate,
+                    vec![]
+                ),
             ]
         );
         // And what they stand for, or would add a line to, is not proven.
         let proven = |id: &str| {
-            let mut parts = under(&report, "Network").into_iter().filter(|part| part.stands_for().is_some_and(|live| live.id == id)).peekable();
+            let mut parts = under(&report, "Network")
+                .into_iter()
+                .filter(|part| part.stands_for().is_some_and(|live| live.id == id))
+                .peekable();
             parts.peek().is_some() && parts.all(|part| part.status == Status::AdoptedExact)
         };
         for id in [
@@ -1596,9 +2127,17 @@ mod tests {
         ] {
             assert!(!proven(id), "{id}");
         }
-        assert!(proven("rtb-0a440001prib") && proven("fl-0a770001") && proven("rtb-0e990001db/10.90.0.0/16"));
+        assert!(
+            proven("rtb-0a440001prib")
+                && proven("fl-0a770001")
+                && proven("rtb-0e990001db/10.90.0.0/16")
+        );
         assert!(proven("rtb-0a440002dead1") && proven("rtb-0a440002dead3/::/0"));
-        assert!(proven("subnet-0e1c0002pric") && proven("rtb-0e1c0002prib") && proven("rtb-0e1c0002db/0.0.0.0/0"));
+        assert!(
+            proven("subnet-0e1c0002pric")
+                && proven("rtb-0e1c0002prib")
+                && proven("rtb-0e1c0002db/0.0.0.0/0")
+        );
     }
 
     // The same, with one thing wrong in each of two of the Foundation's
@@ -1608,26 +2147,53 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_a_network_is_a_difference() {
         let mut result = demo();
-        let foundation = result.manifests.iter_mut().find(|manifest| manifest.document["kind"] == "Foundation").unwrap();
-        let networks = foundation.document["spec"]["networks"].as_array_mut().unwrap();
+        let foundation = result
+            .manifests
+            .iter_mut()
+            .find(|manifest| manifest.document["kind"] == "Foundation")
+            .unwrap();
+        let networks = foundation.document["spec"]["networks"]
+            .as_array_mut()
+            .unwrap();
         let mut network = |name: &str, path: &str, value: Value| {
-            let network = networks.iter_mut().find(|network| network["name"] == name).unwrap();
-            let field = network.pointer_mut(path).unwrap_or_else(|| panic!("{name} states no {path}"));
+            let network = networks
+                .iter_mut()
+                .find(|network| network["name"] == name)
+                .unwrap();
+            let field = network
+                .pointer_mut(path)
+                .unwrap_or_else(|| panic!("{name} states no {path}"));
             assert_ne!(*field, value, "{name}{path} is no mistake");
             *field = value;
         };
         // A flow log to a delivery stream, every ten minutes instead of every one.
-        network("core-440001", "/flowLogs/forProvider/maxAggregationInterval", json!(600));
+        network(
+            "core-440001",
+            "/flowLogs/forProvider/maxAggregationInterval",
+            json!(600),
+        );
         // An IPv6 range from the private pool instead of the public one.
-        network("edge", "/ipam/ipv6Gua/poolId", json!("ipam-pool-0a1b2c3d4e5f6a7bf"));
+        network(
+            "edge",
+            "/ipam/ipv6Gua/poolId",
+            json!("ipam-pool-0a1b2c3d4e5f6a7bf"),
+        );
 
         let report = plan_of(&result, &["Foundation"]);
         let mut wrong: Vec<_> = under(&report, "Network")
             .into_iter()
             .filter(|resource| resource.status != Status::OutsideAws)
             .map(|resource| {
-                let paths: Vec<&str> = resource.differences.iter().map(|difference| difference.path.as_str()).collect();
-                (resource.external_name.as_deref().unwrap_or_default(), resource.status, paths)
+                let paths: Vec<&str> = resource
+                    .differences
+                    .iter()
+                    .map(|difference| difference.path.as_str())
+                    .collect();
+                (
+                    resource.external_name.as_deref().unwrap_or_default(),
+                    resource.status,
+                    paths,
+                )
             })
             .filter(|(_, status, _)| *status != Status::AdoptedExact)
             .collect();
@@ -1635,8 +2201,16 @@ mod tests {
         assert_eq!(
             wrong,
             [
-                ("fl-0e440001", Status::AdoptedWithDifferences, vec!["spec.forProvider.maxAggregationInterval"]),
-                ("vpc-0a440003", Status::AdoptedWithDifferences, vec!["spec.forProvider.ipv6IpamPoolId"]),
+                (
+                    "fl-0e440001",
+                    Status::AdoptedWithDifferences,
+                    vec!["spec.forProvider.maxAggregationInterval"]
+                ),
+                (
+                    "vpc-0a440003",
+                    Status::AdoptedWithDifferences,
+                    vec!["spec.forProvider.ipv6IpamPoolId"]
+                ),
             ]
         );
     }

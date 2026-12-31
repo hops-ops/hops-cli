@@ -173,9 +173,10 @@
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
-    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource, key_resource, nodegroup_resource,
-    policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource, Cluster,
-    FargateProfile, Key, NodeGroup, PodIdentityAssociation, Queue, Role, Rule,
+    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource,
+    key_resource, nodegroup_resource, policy_resource, profile_resource, provider_resource,
+    queue_resource, role_resource, rule_resource, Cluster, FargateProfile, Key, NodeGroup,
+    PodIdentityAssociation, Queue, Role, Rule,
 };
 use crate::commands::scan::domains::Inventory;
 use serde_json::{json, Value};
@@ -354,7 +355,12 @@ pub(super) const KINDS: &[Kind] = &[
         // `internal/service/eks/pod_identity_association.go:75-132`. `policy`
         // is compared by meaning (`:111`, `IAMPolicy.StringSemanticEquals`,
         // `internal/framework/types/iam_policy.go:121`).
-        sets: &["policy:policy", "unstated:disableSessionTags", "unstated:policy", "unstated:targetRoleArn"],
+        sets: &[
+            "policy:policy",
+            "unstated:disableSessionTags",
+            "unstated:policy",
+            "unstated:targetRoleArn",
+        ],
         live: pod_identity_association,
     },
     Kind {
@@ -363,7 +369,13 @@ pub(super) const KINDS: &[Kind] = &[
         ledger: "eks:fargate-profile",
         // `internal/service/eks/fargate_profile.go:40-105`, the read at `:160`.
         // Any other change than of the tags replaces the profile.
-        sets: &["selector", "selector.labels", "subnetIds", "unstated:selector.labels", "unstated:subnetIds"],
+        sets: &[
+            "selector",
+            "selector.labels",
+            "subnetIds",
+            "unstated:selector.labels",
+            "unstated:subnetIds",
+        ],
         live: fargate_profile,
     },
     Kind {
@@ -477,7 +489,14 @@ const QUEUE_UNREAD: &[&str] = &[
     "sqsManagedSseEnabled",
     "visibilityTimeoutSeconds",
 ];
-const RULE_UNREAD: &[&str] = &["tags", "description", "eventPattern", "roleArn", "scheduleExpression", "state"];
+const RULE_UNREAD: &[&str] = &[
+    "tags",
+    "description",
+    "eventPattern",
+    "roleArn",
+    "scheduleExpression",
+    "state",
+];
 
 fn parameter<'r>(rendered: &'r Value, name: &str) -> Option<&'r str> {
     rendered["spec"]["forProvider"][name].as_str()
@@ -570,15 +589,26 @@ fn policy(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
             "policy": policy.document.as_ref().map(Value::to_string),
             "tags": policy.tags,
         })),
-        unread: if policy.document.is_some() { &[] } else { &["policy"] },
+        unread: if policy.document.is_some() {
+            &[]
+        } else {
+            &["policy"]
+        },
     })
 }
 
-fn role_policy_attachment(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn role_policy_attachment(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     // A role name has no `/`; a policy ARN has at least one.
     let (name, policy_arn) = external_name.split_once('/')?;
     let role = find_role(inventory, rendered, name)?;
-    role.attached_policies.as_ref()?.iter().find(|arn| *arn == policy_arn)?;
+    role.attached_policies
+        .as_ref()?
+        .iter()
+        .find(|arn| *arn == policy_arn)?;
     Some(Live {
         resource: role_resource(role),
         at_provider: json!({ "id": external_name, "role": role.name, "policyArn": policy_arn }),
@@ -588,7 +618,11 @@ fn role_policy_attachment(inventory: &Inventory, external_name: &str, rendered: 
 
 fn oidc_provider(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
     // The ARN names the account.
-    let provider = inventory.eks.oidc_providers.iter().find(|provider| provider.arn == external_name)?;
+    let provider = inventory
+        .eks
+        .oidc_providers
+        .iter()
+        .find(|provider| provider.arn == external_name)?;
     Some(Live {
         resource: provider_resource(provider),
         at_provider: json!({
@@ -604,7 +638,11 @@ fn oidc_provider(inventory: &Inventory, external_name: &str, _: &Value) -> Optio
 }
 
 /// The key in the rendered region and reachable account that `holds` accepts.
-fn find_key<'i>(inventory: &'i Inventory, rendered: &Value, holds: impl Fn(&Key) -> bool) -> Option<&'i Key> {
+fn find_key<'i>(
+    inventory: &'i Inventory,
+    rendered: &Value,
+    holds: impl Fn(&Key) -> bool,
+) -> Option<&'i Key> {
     let region = parameter(rendered, "region");
     let found = inventory
         .eks
@@ -646,11 +684,23 @@ fn key(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<L
 }
 
 fn alias(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let name = format!("alias/{}", external_name.strip_prefix("alias/").unwrap_or(external_name));
-    let has = |key: &Key| key.aliases.as_ref().is_some_and(|aliases| aliases.contains(&name));
+    let name = format!(
+        "alias/{}",
+        external_name
+            .strip_prefix("alias/")
+            .unwrap_or(external_name)
+    );
+    let has = |key: &Key| {
+        key.aliases
+            .as_ref()
+            .is_some_and(|aliases| aliases.contains(&name))
+    };
     let key = find_key(inventory, rendered, has)?;
     // An alias ARN is its key's with `alias/<name>` for `key/<id>`.
-    let arn = key.arn.rsplit_once(":key/").map(|(prefix, _)| format!("{prefix}:{name}"));
+    let arn = key
+        .arn
+        .rsplit_once(":key/")
+        .map(|(prefix, _)| format!("{prefix}:{name}"));
     Some(Live {
         resource: key_resource(key),
         at_provider: known(json!({
@@ -670,7 +720,9 @@ fn find_cluster<'i>(inventory: &'i Inventory, rendered: &Value, name: &str) -> O
         .eks
         .clusters
         .iter()
-        .filter(|cluster| cluster.name == name && region.is_none_or(|region| cluster.region == region))
+        .filter(|cluster| {
+            cluster.name == name && region.is_none_or(|region| cluster.region == region)
+        })
         .map(|cluster| (cluster.account.as_str(), cluster))
         .collect();
     reached(inventory, rendered, found)
@@ -722,7 +774,10 @@ fn cluster(inventory: &Inventory, external_name: &str, rendered: &Value) -> Opti
             "tags": cluster.tags,
         })),
         // No answer of EKS has either: see the module documentation.
-        unread: &["accessConfig.bootstrapClusterCreatorAdminPermissions", "bootstrapSelfManagedAddons"],
+        unread: &[
+            "accessConfig.bootstrapClusterCreatorAdminPermissions",
+            "bootstrapSelfManagedAddons",
+        ],
     })
 }
 
@@ -730,7 +785,10 @@ fn addon(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
     // A cluster name has no `:`.
     let (cluster_name, addon_name) = external_name.split_once(':')?;
     let cluster = find_cluster(inventory, rendered, cluster_name)?;
-    let addon = cluster.addons.iter().find(|addon| addon.name == addon_name)?;
+    let addon = cluster
+        .addons
+        .iter()
+        .find(|addon| addon.name == addon_name)?;
     let associations: Option<Vec<Value>> = cluster.addon_pod_identities(addon).map(|associations| {
         associations
             .iter()
@@ -738,7 +796,11 @@ fn addon(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
             .collect()
     });
     // `None`: the scan did not read one the add-on names.
-    let unread: &[&str] = if associations.is_some() { &[] } else { &["podIdentityAssociation"] };
+    let unread: &[&str] = if associations.is_some() {
+        &[]
+    } else {
+        &["podIdentityAssociation"]
+    };
     Some(Live {
         resource: addon_resource(cluster, addon),
         at_provider: known(json!({
@@ -765,7 +827,10 @@ fn ingress_rule(inventory: &Inventory, external_name: &str, rendered: &Value) ->
         .iter()
         .filter(|cluster| region.is_none_or(|region| cluster.region == region))
         .filter_map(|cluster| {
-            let rule = cluster.ingress_rules.iter().find(|rule| rule.id == external_name)?;
+            let rule = cluster
+                .ingress_rules
+                .iter()
+                .find(|rule| rule.id == external_name)?;
             Some((cluster.account.as_str(), (cluster, rule)))
         })
         .collect();
@@ -781,7 +846,11 @@ fn ingress_rule(inventory: &Inventory, external_name: &str, rendered: &Value) ->
     for (field, value) in rule.settings.as_object().into_iter().flatten() {
         observed[field] = value.clone();
     }
-    Some(Live { resource: ingress_resource(cluster, rule), at_provider: observed, unread: &[] })
+    Some(Live {
+        resource: ingress_resource(cluster, rule),
+        at_provider: observed,
+        unread: &[],
+    })
 }
 
 fn access_entry(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
@@ -808,7 +877,11 @@ fn access_entry(inventory: &Inventory, external_name: &str, rendered: &Value) ->
     })
 }
 
-fn access_policy_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn access_policy_association(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     // Neither a cluster name nor an ARN has a `#`.
     let mut parts = external_name.split('#');
     let (cluster_name, principal_arn, policy_arn) = (parts.next()?, parts.next()?, parts.next()?);
@@ -821,7 +894,11 @@ fn access_policy_association(inventory: &Inventory, external_name: &str, rendere
         .iter()
         .find(|entry| entry.principal_arn == principal_arn)?;
     // `None`: the entry's policies could not be read.
-    let policy = entry.policies.as_ref()?.iter().find(|policy| policy.policy_arn == policy_arn)?;
+    let policy = entry
+        .policies
+        .as_ref()?
+        .iter()
+        .find(|policy| policy.policy_arn == policy_arn)?;
     Some(Live {
         resource: entry_resource(cluster, entry),
         at_provider: json!({
@@ -837,7 +914,10 @@ fn access_policy_association(inventory: &Inventory, external_name: &str, rendere
 }
 
 fn node_group(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let (region, cluster_name) = (parameter(rendered, "region"), parameter(rendered, "clusterName"));
+    let (region, cluster_name) = (
+        parameter(rendered, "region"),
+        parameter(rendered, "clusterName"),
+    );
     let found: Vec<(&str, (&Cluster, &NodeGroup))> = inventory
         .eks
         .clusters
@@ -845,7 +925,10 @@ fn node_group(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
         .filter(|cluster| region.is_none_or(|region| cluster.region == region))
         .filter(|cluster| cluster_name.is_none_or(|name| cluster.name == name))
         .flat_map(|cluster| {
-            let named = cluster.nodegroups.iter().filter(|group| group.name == external_name);
+            let named = cluster
+                .nodegroups
+                .iter()
+                .filter(|group| group.name == external_name);
             named.map(move |group| (cluster.account.as_str(), (cluster, group)))
         })
         .collect();
@@ -895,7 +978,11 @@ fn node_group(inventory: &Inventory, external_name: &str, rendered: &Value) -> O
     })
 }
 
-fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+fn pod_identity_association(
+    inventory: &Inventory,
+    external_name: &str,
+    rendered: &Value,
+) -> Option<Live> {
     let region = parameter(rendered, "region");
     let found: Vec<(&str, (&Cluster, &PodIdentityAssociation))> = inventory
         .eks
@@ -903,7 +990,10 @@ fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered
         .iter()
         .filter(|cluster| region.is_none_or(|region| cluster.region == region))
         .flat_map(|cluster| {
-            let identified = cluster.pod_identities.iter().filter(|association| association.id == external_name);
+            let identified = cluster
+                .pod_identities
+                .iter()
+                .filter(|association| association.id == external_name);
             identified.map(move |association| (cluster.account.as_str(), (cluster, association)))
         })
         .collect();
@@ -929,7 +1019,10 @@ fn pod_identity_association(inventory: &Inventory, external_name: &str, rendered
 }
 
 fn fargate_profile(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
-    let (region, cluster_name) = (parameter(rendered, "region"), parameter(rendered, "clusterName"));
+    let (region, cluster_name) = (
+        parameter(rendered, "region"),
+        parameter(rendered, "clusterName"),
+    );
     let found: Vec<(&str, (&Cluster, &FargateProfile))> = inventory
         .eks
         .clusters
@@ -937,14 +1030,18 @@ fn fargate_profile(inventory: &Inventory, external_name: &str, rendered: &Value)
         .filter(|cluster| region.is_none_or(|region| cluster.region == region))
         .filter(|cluster| cluster_name.is_none_or(|name| cluster.name == name))
         .flat_map(|cluster| {
-            let named = cluster.fargate_profiles.iter().filter(|profile| profile.name == external_name);
+            let named = cluster
+                .fargate_profiles
+                .iter()
+                .filter(|profile| profile.name == external_name);
             named.map(move |profile| (cluster.account.as_str(), (cluster, profile)))
         })
         .collect();
     let (cluster, profile) = reached(inventory, rendered, found)?;
     let selectors = profile.selectors.iter();
-    let selectors: Vec<Value> =
-        selectors.map(|selector| json!({ "namespace": selector.namespace, "labels": selector.labels })).collect();
+    let selectors: Vec<Value> = selectors
+        .map(|selector| json!({ "namespace": selector.namespace, "labels": selector.labels }))
+        .collect();
     Some(Live {
         resource: profile_resource(cluster, profile),
         at_provider: json!({
@@ -964,8 +1061,16 @@ fn fargate_profile(inventory: &Inventory, external_name: &str, rendered: &Value)
 
 fn service_linked_role(inventory: &Inventory, external_name: &str, _: &Value) -> Option<Live> {
     // The ARN names the account.
-    let role = inventory.eks.roles.iter().find(|role| role.arn == external_name)?;
-    let (service, name) = role.arn.split_once(":role/aws-service-role/")?.1.split_once('/')?;
+    let role = inventory
+        .eks
+        .roles
+        .iter()
+        .find(|role| role.arn == external_name)?;
+    let (service, name) = role
+        .arn
+        .split_once(":role/aws-service-role/")?
+        .1
+        .split_once('/')?;
     Some(Live {
         resource: role_resource(role),
         at_provider: known(json!({
@@ -985,7 +1090,9 @@ fn service_linked_role(inventory: &Inventory, external_name: &str, _: &Value) ->
 fn find_queue<'i>(inventory: &'i Inventory, rendered: &Value, url: &str) -> Option<&'i Queue> {
     let region = parameter(rendered, "region");
     let queue = inventory.eks.queues.iter().find(|queue| queue.url == url)?;
-    let found = region.is_none_or(|region| queue.region == region).then_some((queue.account.as_str(), queue));
+    let found = region
+        .is_none_or(|region| queue.region == region)
+        .then_some((queue.account.as_str(), queue));
     reached(inventory, rendered, found.into_iter().collect())
 }
 
@@ -1032,8 +1139,13 @@ fn find_rule<'i>(inventory: &'i Inventory, rendered: &Value, name: &str) -> Opti
     }
     let region = parameter(rendered, "region");
     let rules = inventory.eks.rules.iter();
-    let named = rules.filter(|rule| rule.name == name && region.is_none_or(|region| rule.region == region));
-    reached(inventory, rendered, named.map(|rule| (rule.account.as_str(), rule)).collect())
+    let named =
+        rules.filter(|rule| rule.name == name && region.is_none_or(|region| rule.region == region));
+    reached(
+        inventory,
+        rendered,
+        named.map(|rule| (rule.account.as_str(), rule)).collect(),
+    )
 }
 
 fn rule(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
@@ -1067,7 +1179,11 @@ fn target(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     // Neither a rule's name nor a target's id has a `/`.
     let (name, id) = external_name.strip_prefix("default/")?.split_once('/')?;
     let rule = find_rule(inventory, rendered, name)?;
-    let target = rule.targets.as_ref()?.iter().find(|target| target.id == id)?;
+    let target = rule
+        .targets
+        .as_ref()?
+        .iter()
+        .find(|target| target.id == id)?;
     let mut observed = json!({
         "id": format!("{name}-{id}"),
         "region": rule.region,
@@ -1079,7 +1195,11 @@ fn target(inventory: &Inventory, external_name: &str, rendered: &Value) -> Optio
     for (field, value) in target.settings.as_object().into_iter().flatten() {
         observed[field] = value.clone();
     }
-    Some(Live { resource: rule_resource(rule), at_provider: observed, unread: &[] })
+    Some(Live {
+        resource: rule_resource(rule),
+        at_provider: observed,
+        unread: &[],
+    })
 }
 
 #[cfg(test)]
@@ -1122,18 +1242,25 @@ mod tests {
     /// resource, and why.
     fn differing(kind_name: &str, live: &Live, for_provider: Value) -> Vec<(String, Why)> {
         let found = differences(&for_provider, live, kind(kind_name).sets).into_iter();
-        found.filter(|difference| !is_left_out(difference)).map(|difference| (difference.path, difference.why)).collect()
+        found
+            .filter(|difference| !is_left_out(difference))
+            .map(|difference| (difference.path, difference.why))
+            .collect()
     }
 
     /// The fields `for_provider` leaves out that the provider would change,
     /// or that the scan does not know it would not.
     fn left_out(kind_name: &str, live: &Live, for_provider: Value) -> Vec<(String, Why)> {
         let found = differences(&for_provider, live, kind(kind_name).sets).into_iter();
-        found.filter(is_left_out).map(|difference| (difference.path, difference.why)).collect()
+        found
+            .filter(is_left_out)
+            .map(|difference| (difference.path, difference.why))
+            .collect()
     }
 
     fn is_left_out(difference: &Difference) -> bool {
-        difference.why == Why::Unstated || (difference.why == Why::NotRead && difference.rendered.is_null())
+        difference.why == Why::Unstated
+            || (difference.why == Why::NotRead && difference.rendered.is_null())
     }
 
     fn at(path: &str, why: Why) -> (String, Why) {
@@ -1165,30 +1292,51 @@ mod tests {
         for cluster in &inventory.eks.clusters {
             let Some(config) = provider_config(inventory, &cluster.account) else {
                 // Not in the Foundation: no provider config reaches it.
-                assert!(super::cluster(inventory, &cluster.name, &rendered(&cluster.region, "default")).is_none());
+                assert!(super::cluster(
+                    inventory,
+                    &cluster.name,
+                    &rendered(&cluster.region, "default")
+                )
+                .is_none());
                 continue;
             };
             let here = rendered(&cluster.region, &config);
             let name = &cluster.name;
-            find(super::cluster(inventory, name, &here), format!("cluster {name}"));
+            find(
+                super::cluster(inventory, name, &here),
+                format!("cluster {name}"),
+            );
             for addon in &cluster.addons {
                 let id = format!("{name}:{}", addon.name);
                 find(super::addon(inventory, &id, &here), format!("add-on {id}"));
             }
             for entry in &cluster.access_entries {
                 let id = format!("{name}:{}", entry.principal_arn);
-                find(access_entry(inventory, &id, &here), format!("access entry {id}"));
+                find(
+                    access_entry(inventory, &id, &here),
+                    format!("access entry {id}"),
+                );
                 for policy in entry.policies.iter().flatten() {
                     let id = format!("{name}#{}#{}", entry.principal_arn, policy.policy_arn);
-                    find(access_policy_association(inventory, &id, &here), format!("access policy {id}"));
+                    find(
+                        access_policy_association(inventory, &id, &here),
+                        format!("access policy {id}"),
+                    );
                 }
             }
             for rule in &cluster.ingress_rules {
-                find(ingress_rule(inventory, &rule.id, &here), format!("ingress rule {}", rule.id));
+                find(
+                    ingress_rule(inventory, &rule.id, &here),
+                    format!("ingress rule {}", rule.id),
+                );
             }
             for group in &cluster.nodegroups {
-                let of_cluster = rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
-                find(node_group(inventory, &group.name, &of_cluster), format!("node group {name}/{}", group.name));
+                let of_cluster =
+                    rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
+                find(
+                    node_group(inventory, &group.name, &of_cluster),
+                    format!("node group {name}/{}", group.name),
+                );
             }
             for association in &cluster.pod_identities {
                 find(
@@ -1197,64 +1345,127 @@ mod tests {
                 );
             }
             for profile in &cluster.fargate_profiles {
-                let of_cluster = rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
-                find(fargate_profile(inventory, &profile.name, &of_cluster), format!("profile {name}/{}", profile.name));
+                let of_cluster =
+                    rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
+                find(
+                    fargate_profile(inventory, &profile.name, &of_cluster),
+                    format!("profile {name}/{}", profile.name),
+                );
             }
         }
         for queue in &inventory.eks.queues {
-            let Some(config) = provider_config(inventory, &queue.account) else { continue };
+            let Some(config) = provider_config(inventory, &queue.account) else {
+                continue;
+            };
             let here = rendered(&queue.region, &config);
-            find(super::queue(inventory, &queue.url, &here), format!("queue {}", queue.name));
-            find(queue_policy(inventory, &queue.url, &here), format!("the policy of {}", queue.name));
+            find(
+                super::queue(inventory, &queue.url, &here),
+                format!("queue {}", queue.name),
+            );
+            find(
+                queue_policy(inventory, &queue.url, &here),
+                format!("the policy of {}", queue.name),
+            );
         }
         for rule in &inventory.eks.rules {
-            let Some(config) = provider_config(inventory, &rule.account) else { continue };
+            let Some(config) = provider_config(inventory, &rule.account) else {
+                continue;
+            };
             let here = rendered(&rule.region, &config);
-            find(super::rule(inventory, &rule.name, &here), format!("rule {}", rule.name));
+            find(
+                super::rule(inventory, &rule.name, &here),
+                format!("rule {}", rule.name),
+            );
             for target in rule.targets.iter().flatten() {
                 let id = format!("default/{}/{}", rule.name, target.id);
                 find(super::target(inventory, &id, &here), format!("target {id}"));
             }
         }
-        for role in inventory.eks.roles.iter().filter(|role| role.arn.contains(":role/aws-service-role/")) {
-            find(service_linked_role(inventory, &role.arn, &Value::Null), format!("service-linked role {}", role.name));
+        for role in inventory
+            .eks
+            .roles
+            .iter()
+            .filter(|role| role.arn.contains(":role/aws-service-role/"))
+        {
+            find(
+                service_linked_role(inventory, &role.arn, &Value::Null),
+                format!("service-linked role {}", role.name),
+            );
         }
         for policy in &inventory.eks.policies {
-            let Some(config) = provider_config(inventory, &policy.account) else { continue };
+            let Some(config) = provider_config(inventory, &policy.account) else {
+                continue;
+            };
             // The provider reads the ARN it builds from the path the resource sets.
             let here = rendered_with("", &config, json!({ "path": policy.path }));
-            find(super::policy(inventory, &policy.name, &here), format!("policy {}", policy.name));
+            find(
+                super::policy(inventory, &policy.name, &here),
+                format!("policy {}", policy.name),
+            );
         }
         for role in &inventory.eks.roles {
-            let Some(config) = provider_config(inventory, &role.account) else { continue };
+            let Some(config) = provider_config(inventory, &role.account) else {
+                continue;
+            };
             let here = rendered("", &config);
-            find(super::role(inventory, &role.name, &here), format!("role {}", role.name));
+            find(
+                super::role(inventory, &role.name, &here),
+                format!("role {}", role.name),
+            );
             for policy in role.attached_policies.iter().flatten() {
                 let id = format!("{}/{policy}", role.name);
-                find(role_policy_attachment(inventory, &id, &here), format!("attachment {id}"));
+                find(
+                    role_policy_attachment(inventory, &id, &here),
+                    format!("attachment {id}"),
+                );
             }
         }
         for provider in &inventory.eks.oidc_providers {
-            find(oidc_provider(inventory, &provider.arn, &Value::Null), format!("provider {}", provider.arn));
+            find(
+                oidc_provider(inventory, &provider.arn, &Value::Null),
+                format!("provider {}", provider.arn),
+            );
         }
         for key in &inventory.eks.keys {
-            let Some(config) = provider_config(inventory, &key.account) else { continue };
+            let Some(config) = provider_config(inventory, &key.account) else {
+                continue;
+            };
             let here = rendered(&key.region, &config);
-            find(super::key(inventory, &key.id, &here), format!("key {}", key.id));
+            find(
+                super::key(inventory, &key.id, &here),
+                format!("key {}", key.id),
+            );
             for alias in key.aliases.iter().flatten() {
-                find(super::alias(inventory, alias, &here), format!("alias {alias}"));
+                find(
+                    super::alias(inventory, alias, &here),
+                    format!("alias {alias}"),
+                );
             }
         }
 
-        let ledger: Vec<&Resource> = result.ledger.entries.iter().map(|entry| &entry.resource).collect();
+        let ledger: Vec<&Resource> = result
+            .ledger
+            .entries
+            .iter()
+            .map(|entry| &entry.resource)
+            .collect();
         for resource in &found {
-            assert!(ledger.contains(&resource), "{resource:?} is not what the ledger holds");
+            assert!(
+                ledger.contains(&resource),
+                "{resource:?} is not what the ledger holds"
+            );
         }
         let kinds: BTreeSet<&str> = KINDS.iter().map(|kind| kind.ledger).collect();
         let mut adopted = 0;
         for entry in &result.ledger.entries {
-            if kinds.contains(entry.resource.kind.as_str()) && matches!(entry.disposition, Disposition::Adopted { .. }) {
-                assert!(found.contains(&entry.resource), "adopted and out of reach: {:?}", entry.resource);
+            if kinds.contains(entry.resource.kind.as_str())
+                && matches!(entry.disposition, Disposition::Adopted { .. })
+            {
+                assert!(
+                    found.contains(&entry.resource),
+                    "adopted and out of reach: {:?}",
+                    entry.resource
+                );
                 adopted += 1;
             }
         }
@@ -1268,26 +1479,49 @@ mod tests {
         let ireland = rendered("eu-west-1", "data-prod");
 
         let data = cluster(inventory, "data", &ireland).expect("the data cluster");
-        assert_eq!(data.resource.id, "arn:aws:eks:eu-west-1:777777777777:cluster/data");
         assert_eq!(
-            (data.resource.account.as_deref(), data.resource.region.as_deref()),
+            data.resource.id,
+            "arn:aws:eks:eu-west-1:777777777777:cluster/data"
+        );
+        assert_eq!(
+            (
+                data.resource.account.as_deref(),
+                data.resource.region.as_deref()
+            ),
             (Some(DATA), Some("eu-west-1"))
         );
         let observed = &data.at_provider;
         assert_eq!(observed["id"], "data");
         assert_eq!(observed["status"], "ACTIVE");
         assert_eq!(observed["version"], "1.32");
-        assert_eq!(observed["roleArn"], "arn:aws:iam::777777777777:role/data-controlplane");
+        assert_eq!(
+            observed["roleArn"],
+            "arn:aws:iam::777777777777:role/data-controlplane"
+        );
         // What the compositions wait for before they render the rest.
-        assert!(observed["endpoint"].as_str().unwrap().starts_with("https://"));
-        let issuer = observed["identity"][0]["oidc"][0]["issuer"].as_str().unwrap();
+        assert!(observed["endpoint"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        let issuer = observed["identity"][0]["oidc"][0]["issuer"]
+            .as_str()
+            .unwrap();
         assert!(issuer.starts_with("https://oidc.eks.eu-west-1.amazonaws.com/id/"));
-        assert!(observed["vpcConfig"]["clusterSecurityGroupId"].as_str().unwrap().starts_with("sg-"));
+        assert!(observed["vpcConfig"]["clusterSecurityGroupId"]
+            .as_str()
+            .unwrap()
+            .starts_with("sg-"));
         // Whether the creator was made admin is never reported by EKS.
-        assert_eq!(observed["accessConfig"], json!({ "authenticationMode": "API" }));
+        assert_eq!(
+            observed["accessConfig"],
+            json!({ "authenticationMode": "API" })
+        );
         assert_eq!(observed["vpcConfig"]["endpointPublicAccess"], false);
         assert_eq!(observed["vpcConfig"]["endpointPrivateAccess"], true);
-        assert_eq!(observed["vpcConfig"]["subnetIds"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            observed["vpcConfig"]["subnetIds"].as_array().unwrap().len(),
+            3
+        );
         assert_eq!(
             observed["encryptionConfig"],
             json!({
@@ -1298,7 +1532,10 @@ mod tests {
         assert_eq!(observed["kubernetesNetworkConfig"]["ipFamily"], "ipv4");
         // A block the answer has and is off is reported off; one it does not
         // have is not reported, as the provider reports none.
-        assert_eq!(observed["kubernetesNetworkConfig"]["elasticLoadBalancing"], json!({ "enabled": false }));
+        assert_eq!(
+            observed["kubernetesNetworkConfig"]["elasticLoadBalancing"],
+            json!({ "enabled": false })
+        );
         assert!(observed.get("computeConfig").is_none() && observed.get("storageConfig").is_none());
         let off = json!({ "computeConfig": { "enabled": false }, "kubernetesNetworkConfig": { "elasticLoadBalancing": { "enabled": false } } });
         assert_eq!(
@@ -1310,7 +1547,12 @@ mod tests {
         // No API returns it, so there is nothing to report.
         assert!(observed.get("bootstrapSelfManagedAddons").is_none());
 
-        let storefront = cluster(inventory, "storefront", &rendered("us-east-1", "storefront-prod")).expect("the Auto Mode cluster");
+        let storefront = cluster(
+            inventory,
+            "storefront",
+            &rendered("us-east-1", "storefront-prod"),
+        )
+        .expect("the Auto Mode cluster");
         assert_eq!(
             storefront.at_provider["computeConfig"],
             json!({
@@ -1319,13 +1561,24 @@ mod tests {
                 "nodeRoleArn": "arn:aws:iam::666666666666:role/storefront-node",
             })
         );
-        assert_eq!(storefront.at_provider["storageConfig"], json!({ "blockStorage": { "enabled": true } }));
-        assert_eq!(storefront.at_provider["kubernetesNetworkConfig"]["elasticLoadBalancing"], json!({ "enabled": true }));
+        assert_eq!(
+            storefront.at_provider["storageConfig"],
+            json!({ "blockStorage": { "enabled": true } })
+        );
+        assert_eq!(
+            storefront.at_provider["kubernetesNetworkConfig"]["elasticLoadBalancing"],
+            json!({ "enabled": true })
+        );
 
         // By name, in the region it renders and the account its provider config reaches.
         assert!(cluster(inventory, "data", &rendered("us-east-1", "data-prod")).is_none());
         assert!(cluster(inventory, "data", &rendered("eu-west-1", "dev")).is_none());
-        assert!(cluster(inventory, "arn:aws:eks:eu-west-1:777777777777:cluster/data", &ireland).is_none());
+        assert!(cluster(
+            inventory,
+            "arn:aws:eks:eu-west-1:777777777777:cluster/data",
+            &ireland
+        )
+        .is_none());
 
         let cni = addon(inventory, "data:vpc-cni", &ireland).expect("an add-on");
         assert_eq!(cni.resource.kind, "eks:addon");
@@ -1351,8 +1604,12 @@ mod tests {
                 },
             })
         );
-        let ebs = addon(inventory, "data:aws-ebs-csi-driver", &ireland).expect("the add-on with a role");
-        assert_eq!(ebs.at_provider["serviceAccountRoleArn"], "arn:aws:iam::777777777777:role/data-ebs-csi");
+        let ebs =
+            addon(inventory, "data:aws-ebs-csi-driver", &ireland).expect("the add-on with a role");
+        assert_eq!(
+            ebs.at_provider["serviceAccountRoleArn"],
+            "arn:aws:iam::777777777777:role/data-ebs-csi"
+        );
         assert_eq!(ebs.at_provider["podIdentityAssociation"], json!([]));
         assert!(cni.unread.is_empty() && ebs.unread.is_empty());
         // By the add-on's own name, not the package's name for it.
@@ -1364,18 +1621,34 @@ mod tests {
         let entry = access_entry(inventory, node, &ireland).expect("the node access entry");
         assert_eq!(entry.resource.kind, "eks:access-entry");
         assert_eq!(entry.at_provider["id"], node);
-        assert_eq!(entry.at_provider["principalArn"], "arn:aws:iam::777777777777:role/data-node");
+        assert_eq!(
+            entry.at_provider["principalArn"],
+            "arn:aws:iam::777777777777:role/data-node"
+        );
         assert_eq!(entry.at_provider["type"], "EC2_LINUX");
         assert_eq!(entry.at_provider["kubernetesGroups"], json!([]));
         assert_eq!(entry.at_provider["tags"], json!({}));
-        assert!(access_entry(inventory, "data:arn:aws:iam::777777777777:role/nobody", &ireland).is_none());
+        assert!(access_entry(
+            inventory,
+            "data:arn:aws:iam::777777777777:role/nobody",
+            &ireland
+        )
+        .is_none());
 
         let virginia = rendered("us-east-1", "storefront-prod");
         let developer = "arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Developer_0a9b8c7d6e5f4a3b";
-        let edit = format!("storefront#{developer}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy");
-        let policy = access_policy_association(inventory, &edit, &virginia).expect("an associated access policy");
+        let edit = format!(
+            "storefront#{developer}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy"
+        );
+        let policy = access_policy_association(inventory, &edit, &virginia)
+            .expect("an associated access policy");
         // An association is accounted for by its access entry.
-        assert_eq!(policy.resource, access_entry(inventory, &format!("storefront:{developer}"), &virginia).unwrap().resource);
+        assert_eq!(
+            policy.resource,
+            access_entry(inventory, &format!("storefront:{developer}"), &virginia)
+                .unwrap()
+                .resource
+        );
         assert_eq!(
             policy.at_provider,
             json!({
@@ -1387,12 +1660,20 @@ mod tests {
                 "accessScope": { "type": "namespace", "namespaces": ["storefront", "checkout"] },
             })
         );
-        let view = format!("storefront#{developer}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy");
+        let view = format!(
+            "storefront#{developer}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy"
+        );
         assert!(access_policy_association(inventory, &view, &virginia).is_none());
         assert!(access_policy_association(inventory, &format!("{edit}#more"), &virginia).is_none());
-        assert!(access_policy_association(inventory, &format!("storefront:{developer}"), &virginia).is_none());
+        assert!(access_policy_association(
+            inventory,
+            &format!("storefront:{developer}"),
+            &virginia
+        )
+        .is_none());
 
-        let checkout = pod_identity_association(inventory, "a-0storefront1checkout", &virginia).expect("the association");
+        let checkout = pod_identity_association(inventory, "a-0storefront1checkout", &virginia)
+            .expect("the association");
         assert_eq!(checkout.resource.kind, "eks:pod-identity-association");
         assert_eq!(
             checkout.at_provider,
@@ -1418,22 +1699,35 @@ mod tests {
     #[test]
     fn a_node_group_is_found_by_its_name_in_the_cluster_it_renders() {
         let mut result = demo();
-        let of = |cluster: &str| rendered_with("eu-west-1", "data-prod", json!({ "clusterName": cluster }));
+        let of = |cluster: &str| {
+            rendered_with("eu-west-1", "data-prod", json!({ "clusterName": cluster }))
+        };
 
-        let workers = node_group(&result.inventory, "workers", &of("data")).expect("the node group");
+        let workers =
+            node_group(&result.inventory, "workers", &of("data")).expect("the node group");
         assert_eq!(workers.resource.kind, "eks:nodegroup");
         assert_eq!(workers.resource.name.as_deref(), Some("data/workers"));
         let observed = &workers.at_provider;
         assert_eq!(observed["id"], "data:workers");
-        assert_eq!(observed["scalingConfig"], json!({ "minSize": 2, "desiredSize": 3, "maxSize": 6 }));
-        assert_eq!(observed["nodeRoleArn"], "arn:aws:iam::777777777777:role/data-node");
+        assert_eq!(
+            observed["scalingConfig"],
+            json!({ "minSize": 2, "desiredSize": 3, "maxSize": 6 })
+        );
+        assert_eq!(
+            observed["nodeRoleArn"],
+            "arn:aws:iam::777777777777:role/data-node"
+        );
         assert_eq!(observed["labels"], json!({ "workload": "general" }));
-        assert_eq!(observed["updateConfig"], json!({ "maxUnavailable": 1, "updateStrategy": "DEFAULT" }));
+        assert_eq!(
+            observed["updateConfig"],
+            json!({ "maxUnavailable": 1, "updateStrategy": "DEFAULT" })
+        );
         assert!(workers.unread.is_empty());
         assert_eq!(observed["diskSize"], 20);
         // Nothing the node group does not have.
         assert!(observed.get("launchTemplate").is_none() && observed.get("remoteAccess").is_none());
-        let batch = node_group(&result.inventory, "Spot_Batch", &of("data")).expect("the console's node group");
+        let batch = node_group(&result.inventory, "Spot_Batch", &of("data"))
+            .expect("the console's node group");
         assert_eq!(
             batch.at_provider["taint"],
             json!([{ "key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE" }])
@@ -1442,20 +1736,43 @@ mod tests {
         assert!(node_group(&result.inventory, "data:workers", &of("data")).is_none());
         assert!(node_group(&result.inventory, "workers", &of("storefront")).is_none());
 
-        let gpu = node_group(&result.inventory, "gpu", &rendered_with("eu-west-1", "dev", json!({ "clusterName": "dev" })));
+        let gpu = node_group(
+            &result.inventory,
+            "gpu",
+            &rendered_with("eu-west-1", "dev", json!({ "clusterName": "dev" })),
+        );
         assert_eq!(
-            gpu.expect("a node group with a launch template").at_provider["launchTemplate"],
+            gpu.expect("a node group with a launch template")
+                .at_provider["launchTemplate"],
             json!({ "id": "lt-0d3v9pu0000000001", "name": "dev-gpu", "version": "4" })
         );
 
         // A second cluster of the account and region with a node group of the same name.
-        let mut twin = result.inventory.eks.clusters.iter().find(|cluster| cluster.name == "data").unwrap().clone();
+        let mut twin = result
+            .inventory
+            .eks
+            .clusters
+            .iter()
+            .find(|cluster| cluster.name == "data")
+            .unwrap()
+            .clone();
         twin.name = "data-2".to_string();
-        twin.nodegroups[0].arn = "arn:aws:eks:eu-west-1:777777777777:nodegroup/data-2/workers/1".to_string();
+        twin.nodegroups[0].arn =
+            "arn:aws:eks:eu-west-1:777777777777:nodegroup/data-2/workers/1".to_string();
         result.inventory.eks.clusters.push(twin);
         let inventory = &result.inventory;
-        assert_eq!(node_group(inventory, "workers", &of("data")).unwrap().at_provider["id"], "data:workers");
-        assert_eq!(node_group(inventory, "workers", &of("data-2")).unwrap().at_provider["id"], "data-2:workers");
+        assert_eq!(
+            node_group(inventory, "workers", &of("data"))
+                .unwrap()
+                .at_provider["id"],
+            "data:workers"
+        );
+        assert_eq!(
+            node_group(inventory, "workers", &of("data-2"))
+                .unwrap()
+                .at_provider["id"],
+            "data-2:workers"
+        );
         // Without a cluster the name says nothing.
         assert!(node_group(inventory, "workers", &rendered("eu-west-1", "data-prod")).is_none());
     }
@@ -1467,19 +1784,37 @@ mod tests {
         let storefront = rendered("us-east-1", "storefront-prod");
         let data = rendered("eu-west-1", "data-prod");
 
-        let checkout = role(inventory, "storefront-checkout", &storefront).expect("the pod identity role");
-        assert_eq!(checkout.resource.id, "arn:aws:iam::666666666666:role/storefront-checkout");
+        let checkout =
+            role(inventory, "storefront-checkout", &storefront).expect("the pod identity role");
+        assert_eq!(
+            checkout.resource.id,
+            "arn:aws:iam::666666666666:role/storefront-checkout"
+        );
         assert_eq!(checkout.resource.account.as_deref(), Some(STOREFRONT));
         let observed = &checkout.at_provider;
         assert_eq!(observed["id"], "storefront-checkout");
-        assert_eq!(observed["arn"], "arn:aws:iam::666666666666:role/storefront-checkout");
-        assert_eq!(observed["managedPolicyArns"], json!(["arn:aws:iam::aws:policy/AmazonSQSFullAccess"]));
+        assert_eq!(
+            observed["arn"],
+            "arn:aws:iam::666666666666:role/storefront-checkout"
+        );
+        assert_eq!(
+            observed["managedPolicyArns"],
+            json!(["arn:aws:iam::aws:policy/AmazonSQSFullAccess"])
+        );
         // Policy documents as the provider reports them: JSON text.
-        let trust: Value = serde_json::from_str(observed["assumeRolePolicy"].as_str().unwrap()).unwrap();
-        assert_eq!(trust["Statement"][0]["Principal"]["Service"], "pods.eks.amazonaws.com");
+        let trust: Value =
+            serde_json::from_str(observed["assumeRolePolicy"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            trust["Statement"][0]["Principal"]["Service"],
+            "pods.eks.amazonaws.com"
+        );
         assert_eq!(observed["inlinePolicy"][0]["name"], "orders-table");
-        let inline: Value = serde_json::from_str(observed["inlinePolicy"][0]["policy"].as_str().unwrap()).unwrap();
-        assert_eq!(inline["Statement"][0]["Resource"], "arn:aws:dynamodb:us-east-1:666666666666:table/orders");
+        let inline: Value =
+            serde_json::from_str(observed["inlinePolicy"][0]["policy"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inline["Statement"][0]["Resource"],
+            "arn:aws:dynamodb:us-east-1:666666666666:table/orders"
+        );
         assert_eq!(observed["tags"]["hops.ops.com.ai/podidentity"], "checkout");
         assert!(observed.get("permissionsBoundary").is_none());
         assert!(observed.get("description").is_none());
@@ -1490,7 +1825,12 @@ mod tests {
         assert_eq!(node.at_provider["inlinePolicy"], json!([]));
         assert!(node.unread.is_empty());
         // By name, not ARN, in the account the provider config reaches.
-        assert!(role(inventory, "arn:aws:iam::666666666666:role/storefront-checkout", &storefront).is_none());
+        assert!(role(
+            inventory,
+            "arn:aws:iam::666666666666:role/storefront-checkout",
+            &storefront
+        )
+        .is_none());
         assert!(role(inventory, "storefront-checkout", &data).is_none());
 
         let ssm = "data-node/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore";
@@ -1504,13 +1844,23 @@ mod tests {
         // The policy the role's IRSA renders: found by name, known by its ARN.
         let csi = policy(inventory, "data-ebs-csi", &data).expect("a customer managed policy");
         assert_eq!(csi.resource.kind, "iam:policy");
-        assert_eq!(csi.resource.id, "arn:aws:iam::777777777777:policy/data-ebs-csi");
+        assert_eq!(
+            csi.resource.id,
+            "arn:aws:iam::777777777777:policy/data-ebs-csi"
+        );
         assert_eq!(csi.at_provider["id"], csi.resource.id);
         assert_eq!(csi.at_provider["arn"], csi.resource.id);
         assert_eq!(csi.at_provider["path"], "/");
-        assert_eq!(csi.at_provider["tags"]["hops.ops.com.ai/irsa"], "data-ebs-csi");
-        let document: Value = serde_json::from_str(csi.at_provider["policy"].as_str().unwrap()).unwrap();
-        assert_eq!(document["Statement"][0]["Action"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            csi.at_provider["tags"]["hops.ops.com.ai/irsa"],
+            "data-ebs-csi"
+        );
+        let document: Value =
+            serde_json::from_str(csi.at_provider["policy"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            document["Statement"][0]["Action"].as_array().unwrap().len(),
+            15
+        );
         assert!(csi.at_provider.get("description").is_none());
         assert!(policy(inventory, &csi.resource.id, &data).is_none());
         assert!(policy(inventory, "data-ebs-csi", &storefront).is_none());
@@ -1521,21 +1871,45 @@ mod tests {
         // A policy under a path is found only by a resource that sets it.
         let dev = |parameters: Value| rendered_with("eu-west-1", "dev", parameters);
         assert!(policy(inventory, "dev-ebs-kms", &dev(json!({}))).is_none());
-        let kms = policy(inventory, "dev-ebs-kms", &dev(json!({ "path": "/platform/" }))).expect("a policy under a path");
-        assert_eq!(kms.at_provider["arn"], "arn:aws:iam::999999999999:policy/platform/dev-ebs-kms");
+        let kms = policy(
+            inventory,
+            "dev-ebs-kms",
+            &dev(json!({ "path": "/platform/" })),
+        )
+        .expect("a policy under a path");
+        assert_eq!(
+            kms.at_provider["arn"],
+            "arn:aws:iam::999999999999:policy/platform/dev-ebs-kms"
+        );
         assert_eq!(kms.at_provider["path"], "/platform/");
         // A role is found by name whatever its path, and reports the path.
-        let under_path = role(inventory, "dev-eks-cluster", &dev(json!({}))).expect("a role under a path");
-        assert_eq!(under_path.at_provider["arn"], "arn:aws:iam::999999999999:role/platform/dev-eks-cluster");
+        let under_path =
+            role(inventory, "dev-eks-cluster", &dev(json!({}))).expect("a role under a path");
+        assert_eq!(
+            under_path.at_provider["arn"],
+            "arn:aws:iam::999999999999:role/platform/dev-eks-cluster"
+        );
         assert_eq!(under_path.at_provider["path"], "/platform/");
         assert_eq!(node.at_provider["path"], "/");
         let stated = json!({ "path": "/platform/", "tags": {} });
-        assert_eq!(differing("Role", &under_path, stated), Vec::<(String, Why)>::new());
-        assert_eq!(differing("Role", &under_path, json!({ "path": "/" })), [at("path", Why::Differs)]);
+        assert_eq!(
+            differing("Role", &under_path, stated),
+            Vec::<(String, Why)>::new()
+        );
+        assert_eq!(
+            differing("Role", &under_path, json!({ "path": "/" })),
+            [at("path", Why::Differs)]
+        );
         // CloudFormation's tag on a role eksctl made is not a spec's to state.
         let eksctl = role(inventory, "dev-eks-nodes", &dev(json!({}))).expect("a role eksctl made");
-        assert_eq!(eksctl.at_provider["tags"]["aws:cloudformation:stack-name"], "eksctl-dev-nodegroup-gpu");
-        assert_eq!(differing("Role", &eksctl, json!({ "tags": {} })), Vec::<(String, Why)>::new());
+        assert_eq!(
+            eksctl.at_provider["tags"]["aws:cloudformation:stack-name"],
+            "eksctl-dev-nodegroup-gpu"
+        );
+        assert_eq!(
+            differing("Role", &eksctl, json!({ "tags": {} })),
+            Vec::<(String, Why)>::new()
+        );
 
         let absent = "data-controlplane/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore";
         assert!(role_policy_attachment(inventory, absent, &data).is_none());
@@ -1543,11 +1917,17 @@ mod tests {
 
         let id = "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f";
         let secrets = key(inventory, id, &data).expect("the key");
-        assert_eq!(secrets.resource.id, format!("arn:aws:kms:eu-west-1:777777777777:key/{id}"));
+        assert_eq!(
+            secrets.resource.id,
+            format!("arn:aws:kms:eu-west-1:777777777777:key/{id}")
+        );
         assert_eq!(secrets.at_provider["id"], id);
         assert_eq!(secrets.at_provider["keyId"], id);
         assert_eq!(secrets.at_provider["arn"], secrets.resource.id);
-        assert_eq!(secrets.at_provider["description"], "Encryption key for EKS secrets in cluster data");
+        assert_eq!(
+            secrets.at_provider["description"],
+            "Encryption key for EKS secrets in cluster data"
+        );
         assert_eq!(secrets.at_provider["tags"]["Name"], "data-secrets");
         // No API returns the deletion window of a key that is not being deleted.
         assert!(secrets.at_provider.get("deletionWindowInDays").is_none());
@@ -1564,21 +1944,41 @@ mod tests {
         }
         let named = alias(inventory, "data-secrets", &data).unwrap();
         assert_eq!(named.at_provider["id"], "alias/data-secrets");
-        assert_eq!(named.at_provider["arn"], "arn:aws:kms:eu-west-1:777777777777:alias/data-secrets");
+        assert_eq!(
+            named.at_provider["arn"],
+            "arn:aws:kms:eu-west-1:777777777777:alias/data-secrets"
+        );
         assert!(alias(inventory, "storefront-secrets", &data).is_none());
 
-        let arn = &inventory.eks.oidc_providers.iter().find(|provider| provider.account == DATA).unwrap().arn;
+        let arn = &inventory
+            .eks
+            .oidc_providers
+            .iter()
+            .find(|provider| provider.account == DATA)
+            .unwrap()
+            .arn;
         let provider = oidc_provider(inventory, arn, &data).expect("the OIDC provider");
         assert_eq!(provider.resource.kind, "iam:oidc-provider");
         assert_eq!(provider.at_provider["id"], *arn);
         // The cluster names its issuer with the scheme; IAM returns the
         // provider's URL without, and so does the provider.
-        let issuer = cluster(inventory, "data", &data).unwrap().at_provider["identity"][0]["oidc"][0]["issuer"].clone();
+        let issuer = cluster(inventory, "data", &data).unwrap().at_provider["identity"][0]["oidc"]
+            [0]["issuer"]
+            .clone();
         let issuer = issuer.as_str().unwrap();
         assert!(issuer.starts_with("https://oidc.eks.eu-west-1.amazonaws.com/id/"));
-        assert_eq!(provider.at_provider["url"], issuer.trim_start_matches("https://"));
-        assert_eq!(provider.at_provider["clientIdList"], json!(["sts.amazonaws.com"]));
-        assert_eq!(provider.at_provider["thumbprintList"], json!(["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"]));
+        assert_eq!(
+            provider.at_provider["url"],
+            issuer.trim_start_matches("https://")
+        );
+        assert_eq!(
+            provider.at_provider["clientIdList"],
+            json!(["sts.amazonaws.com"])
+        );
+        assert_eq!(
+            provider.at_provider["thumbprintList"],
+            json!(["9e99a48a9960b14926bb7f3b02e22da2b0ab7280"])
+        );
         assert!(oidc_provider(inventory, issuer, &data).is_none());
     }
 
@@ -1586,7 +1986,8 @@ mod tests {
     fn a_fargate_profile_and_what_karpenter_has_are_synthesized_from_the_inventory() {
         let result = demo();
         let inventory = &result.inventory;
-        let dev = |cluster: &str| rendered_with("eu-west-1", "dev", json!({ "clusterName": cluster }));
+        let dev =
+            |cluster: &str| rendered_with("eu-west-1", "dev", json!({ "clusterName": cluster }));
         let batch = fargate_profile(inventory, "fp_batch", &dev("dev")).expect("the profile");
         assert_eq!(batch.resource.kind, "eks:fargate-profile");
         assert_eq!(batch.resource.name.as_deref(), Some("dev/fp_batch"));
@@ -1607,12 +2008,19 @@ mod tests {
         // By name in its cluster, region and account; the ledger's id and the
         // provider's are not what it is imported by.
         for name in ["fp-batch", "dev:fp_batch", batch.resource.id.as_str()] {
-            assert!(fargate_profile(inventory, name, &dev("dev")).is_none(), "{name}");
+            assert!(
+                fargate_profile(inventory, name, &dev("dev")).is_none(),
+                "{name}"
+            );
         }
         assert!(fargate_profile(inventory, "fp_batch", &dev("data")).is_none());
-        let elsewhere = |region: &str, config: &str| rendered_with(region, config, json!({ "clusterName": "dev" }));
+        let elsewhere = |region: &str, config: &str| {
+            rendered_with(region, config, json!({ "clusterName": "dev" }))
+        };
         assert!(fargate_profile(inventory, "fp_batch", &elsewhere("us-east-1", "dev")).is_none());
-        assert!(fargate_profile(inventory, "fp_batch", &elsewhere("eu-west-1", "data-prod")).is_none());
+        assert!(
+            fargate_profile(inventory, "fp_batch", &elsewhere("eu-west-1", "data-prod")).is_none()
+        );
 
         let shared = rendered("us-east-1", "shared-services");
         let url = "https://sqs.us-east-1.amazonaws.com/555555555555/tools";
@@ -1640,15 +2048,27 @@ mod tests {
         let of_queue = queue_policy(inventory, url, &shared).expect("its policy");
         assert_eq!(of_queue.resource, live.resource);
         assert_eq!(of_queue.at_provider["queueUrl"], url);
-        let document = |text: &Value| serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap();
-        assert_eq!(document(&of_queue.at_provider["policy"]), document(&json!(policy)));
+        let document =
+            |text: &Value| serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap();
+        assert_eq!(
+            document(&of_queue.at_provider["policy"]),
+            document(&json!(policy))
+        );
         // Not by name or ARN, and not from another account or region.
         for name in ["tools", live.resource.id.as_str()] {
-            assert!(queue(inventory, name, &shared).is_none() && queue_policy(inventory, name, &shared).is_none(), "{name}");
+            assert!(
+                queue(inventory, name, &shared).is_none()
+                    && queue_policy(inventory, name, &shared).is_none(),
+                "{name}"
+            );
         }
         for (region, config) in [("eu-west-1", "shared-services"), ("us-east-1", "dev")] {
             let there = rendered(region, config);
-            assert!(queue(inventory, url, &there).is_none() && queue_policy(inventory, url, &there).is_none(), "{region} {config}");
+            assert!(
+                queue(inventory, url, &there).is_none()
+                    && queue_policy(inventory, url, &there).is_none(),
+                "{region} {config}"
+            );
         }
 
         let name = "Karpenter-tools-RebalanceRule-3UIO";
@@ -1680,11 +2100,25 @@ mod tests {
                 "arn": "arn:aws:sqs:us-east-1:555555555555:tools",
             })
         );
-        let on_a_bus = rendered_with("us-east-1", "shared-services", json!({ "eventBusName": "orders" }));
-        let on_the_default = rendered_with("us-east-1", "shared-services", json!({ "eventBusName": "default" }));
-        assert!(rule(inventory, name, &on_a_bus).is_none() && rule(inventory, name, &on_the_default).is_some());
+        let on_a_bus = rendered_with(
+            "us-east-1",
+            "shared-services",
+            json!({ "eventBusName": "orders" }),
+        );
+        let on_the_default = rendered_with(
+            "us-east-1",
+            "shared-services",
+            json!({ "eventBusName": "default" }),
+        );
+        assert!(
+            rule(inventory, name, &on_a_bus).is_none()
+                && rule(inventory, name, &on_the_default).is_some()
+        );
         for (region, config) in [("eu-west-1", "shared-services"), ("us-east-1", "dev")] {
-            assert!(rule(inventory, name, &rendered(region, config)).is_none(), "{region} {config}");
+            assert!(
+                rule(inventory, name, &rendered(region, config)).is_none(),
+                "{region} {config}"
+            );
         }
         for id in [
             format!("orders/{name}/KarpenterInterruptionQueueTarget"),
@@ -1711,8 +2145,15 @@ mod tests {
             })
         );
         // Another role is not one, whatever it is called by.
-        for name in ["AWSServiceRoleForEC2Spot", "tools-karpenter", "arn:aws:iam::555555555555:role/tools-karpenter"] {
-            assert!(service_linked_role(inventory, name, &shared).is_none(), "{name}");
+        for name in [
+            "AWSServiceRoleForEC2Spot",
+            "tools-karpenter",
+            "arn:aws:iam::555555555555:role/tools-karpenter",
+        ] {
+            assert!(
+                service_linked_role(inventory, name, &shared).is_none(),
+                "{name}"
+            );
         }
     }
 
@@ -1725,7 +2166,13 @@ mod tests {
         let mut result = edge_cases();
         let spot = "arn:aws:iam::555555555555:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot";
         let with_suffix = format!("{spot}_blue");
-        for role in result.inventory.eks.roles.iter_mut().filter(|role| role.arn == spot) {
+        for role in result
+            .inventory
+            .eks
+            .roles
+            .iter_mut()
+            .filter(|role| role.arn == spot)
+        {
             role.arn = with_suffix.clone();
         }
         let inventory = &result.inventory;
@@ -1737,26 +2184,91 @@ mod tests {
         let the_target = || target(inventory, "default/2024/queue", &legacy);
         let the_role = || service_linked_role(inventory, &with_suffix, &legacy);
         let cases = [
-            ("FargateProfile", fargate_profile(inventory, "Audit", &edge), "subnetIds", json!(["subnet-another"])),
-            ("ServiceLinkedRole", the_role(), "customSuffix", json!("green")),
-            ("ServiceLinkedRole", the_role(), "description", json!("another")),
-            ("Queue", the_queue(), "contentBasedDeduplication", json!(false)),
+            (
+                "FargateProfile",
+                fargate_profile(inventory, "Audit", &edge),
+                "subnetIds",
+                json!(["subnet-another"]),
+            ),
+            (
+                "ServiceLinkedRole",
+                the_role(),
+                "customSuffix",
+                json!("green"),
+            ),
+            (
+                "ServiceLinkedRole",
+                the_role(),
+                "description",
+                json!("another"),
+            ),
+            (
+                "Queue",
+                the_queue(),
+                "contentBasedDeduplication",
+                json!(false),
+            ),
             ("Queue", the_queue(), "delaySeconds", json!(6)),
             ("Queue", the_queue(), "fifoQueue", json!(false)),
-            ("Queue", the_queue(), "kmsMasterKeyId", json!("alias/aws/sqs")),
+            (
+                "Queue",
+                the_queue(),
+                "kmsMasterKeyId",
+                json!("alias/aws/sqs"),
+            ),
             ("Queue", the_queue(), "maxMessageSize", json!(262144)),
-            ("Queue", the_queue(), "messageRetentionSeconds", json!(345600)),
+            (
+                "Queue",
+                the_queue(),
+                "messageRetentionSeconds",
+                json!(345600),
+            ),
             ("Queue", the_queue(), "receiveWaitTimeSeconds", json!(0)),
             ("Queue", the_queue(), "visibilityTimeoutSeconds", json!(30)),
             ("Rule", the_rule(), "description", json!("another")),
-            ("Rule", the_rule(), "eventPattern", json!("{\"source\":[\"aws.ec2\"]}")),
-            ("Rule", the_rule(), "roleArn", json!("arn:aws:iam::131313131313:role/another")),
-            ("Rule", the_rule(), "scheduleExpression", json!("rate(2 days)")),
+            (
+                "Rule",
+                the_rule(),
+                "eventPattern",
+                json!("{\"source\":[\"aws.ec2\"]}"),
+            ),
+            (
+                "Rule",
+                the_rule(),
+                "roleArn",
+                json!("arn:aws:iam::131313131313:role/another"),
+            ),
+            (
+                "Rule",
+                the_rule(),
+                "scheduleExpression",
+                json!("rate(2 days)"),
+            ),
             ("Rule", the_rule(), "tags", json!({})),
-            ("Target", the_target(), "deadLetterConfig", json!({ "arn": "arn:aws:sqs:eu-west-1:131313131313:another" })),
-            ("Target", the_target(), "inputTransformer", json!({ "inputPaths": { "id": "$.id" }, "inputTemplate": "{\"instance\": <id>}" })),
-            ("Target", the_target(), "retryPolicy", json!({ "maximumEventAgeInSeconds": 3600, "maximumRetryAttempts": 3 })),
-            ("Target", the_target(), "sqsTarget", json!({ "messageGroupId": "another" })),
+            (
+                "Target",
+                the_target(),
+                "deadLetterConfig",
+                json!({ "arn": "arn:aws:sqs:eu-west-1:131313131313:another" }),
+            ),
+            (
+                "Target",
+                the_target(),
+                "inputTransformer",
+                json!({ "inputPaths": { "id": "$.id" }, "inputTemplate": "{\"instance\": <id>}" }),
+            ),
+            (
+                "Target",
+                the_target(),
+                "retryPolicy",
+                json!({ "maximumEventAgeInSeconds": 3600, "maximumRetryAttempts": 3 }),
+            ),
+            (
+                "Target",
+                the_target(),
+                "sqsTarget",
+                json!({ "messageGroupId": "another" }),
+            ),
         ];
         for (kind_name, live, field, wrong) in cases {
             let live = live.unwrap_or_else(|| panic!("{kind_name} with {field}"));
@@ -1764,12 +2276,18 @@ mod tests {
             let about = |for_provider: Value| -> Vec<Why> {
                 let path = format!("spec.forProvider.{field}");
                 let found = differences(&for_provider, &live, kind(kind_name).sets).into_iter();
-                found.filter(|difference| difference.path.starts_with(&path)).map(|difference| difference.why).collect()
+                found
+                    .filter(|difference| difference.path.starts_with(&path))
+                    .map(|difference| difference.why)
+                    .collect()
             };
             assert_eq!(about(json!({})), [Why::Unstated], "{case}");
             let right = live.at_provider[field].clone();
             assert_eq!(about(json!({ field: right })), [], "{case}");
-            assert!(!about(json!({ field: wrong })).is_empty(), "{case} stated as {wrong}");
+            assert!(
+                !about(json!({ field: wrong })).is_empty(),
+                "{case} stated as {wrong}"
+            );
         }
 
         // Of the three inputs a target can have one, and the one above has
@@ -1777,7 +2295,10 @@ mod tests {
         for field in ["input", "inputPath", "roleArn"] {
             let mut live = the_target().unwrap();
             live.at_provider[field] = json!("$.detail");
-            assert!(left_out("Target", &live, json!({})).contains(&at(field, Why::Unstated)), "{field}");
+            assert!(
+                left_out("Target", &live, json!({})).contains(&at(field, Why::Unstated)),
+                "{field}"
+            );
         }
 
         // Part of a block that is stated.
@@ -1789,13 +2310,28 @@ mod tests {
             ("sqsTarget", "messageGroupId"),
         ] {
             let mut stated = live.at_provider[block].clone();
-            assert!(stated.as_object_mut().unwrap().remove(field).is_some(), "{block}.{field}");
+            assert!(
+                stated.as_object_mut().unwrap().remove(field).is_some(),
+                "{block}.{field}"
+            );
             let path = format!("{block}.{field}");
-            assert!(left_out("Target", &live, json!({ block: stated })).contains(&at(&path, Why::Unstated)), "{path}");
+            assert!(
+                left_out("Target", &live, json!({ block: stated }))
+                    .contains(&at(&path, Why::Unstated)),
+                "{path}"
+            );
         }
-        assert_eq!(left_out("Target", &live, json!({ "retryPolicy": { "maximumRetryAttempts": 2 } }))
-            .into_iter().filter(|(path, _)| path.contains("retryPolicy")).collect::<Vec<_>>(),
-            [at("retryPolicy.maximumEventAgeInSeconds", Why::Unstated)]);
+        assert_eq!(
+            left_out(
+                "Target",
+                &live,
+                json!({ "retryPolicy": { "maximumRetryAttempts": 2 } })
+            )
+            .into_iter()
+            .filter(|(path, _)| path.contains("retryPolicy"))
+            .collect::<Vec<_>>(),
+            [at("retryPolicy.maximumEventAgeInSeconds", Why::Unstated)]
+        );
         let mut transformer = live.at_provider["inputTransformer"].clone();
         transformer["inputPaths"] = json!({});
         assert!(!differing("Target", &live, json!({ "inputTransformer": transformer })).is_empty());
@@ -1803,7 +2339,10 @@ mod tests {
         // What AWS or the provider settles by itself is no difference left
         // out; stated, it is compared.
         let live = the_queue().unwrap();
-        let silent: Vec<String> = left_out("Queue", &live, json!({})).into_iter().map(|(path, _)| path).collect();
+        let silent: Vec<String> = left_out("Queue", &live, json!({}))
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
         for (field, wrong) in [
             ("deduplicationScope", json!("messageGroup")),
             ("fifoThroughputLimit", json!("perMessageGroupId")),
@@ -1811,26 +2350,59 @@ mod tests {
             ("redrivePolicy", json!("{}")),
             ("sqsManagedSseEnabled", json!(true)),
         ] {
-            assert!(!silent.contains(&format!("spec.forProvider.{field}")), "{field}");
-            assert_eq!(differing("Queue", &live, json!({ field: live.at_provider[field] })), [], "{field}");
-            assert_eq!(differing("Queue", &live, json!({ field: wrong })), [at(field, Why::Differs)], "{field}");
+            assert!(
+                !silent.contains(&format!("spec.forProvider.{field}")),
+                "{field}"
+            );
+            assert_eq!(
+                differing("Queue", &live, json!({ field: live.at_provider[field] })),
+                [],
+                "{field}"
+            );
+            assert_eq!(
+                differing("Queue", &live, json!({ field: wrong })),
+                [at(field, Why::Differs)],
+                "{field}"
+            );
         }
         let live = the_rule().unwrap();
         assert!(!left_out("Rule", &live, json!({})).contains(&at("state", Why::Unstated)));
         assert_eq!(differing("Rule", &live, json!({ "state": "DISABLED" })), []);
-        assert_eq!(differing("Rule", &live, json!({ "state": "ENABLED" })), [at("state", Why::Differs)]);
+        assert_eq!(
+            differing("Rule", &live, json!({ "state": "ENABLED" })),
+            [at("state", Why::Differs)]
+        );
         // The same pattern written otherwise is the same pattern.
         let pattern = "{ \"detail-type\": [\"EC2 Spot Instance Interruption Warning\"], \"source\": [\"aws.ec2\"] }";
-        assert_eq!(differing("Rule", &live, json!({ "eventPattern": pattern })), []);
+        assert_eq!(
+            differing("Rule", &live, json!({ "eventPattern": pattern })),
+            []
+        );
 
         // The defaults the provider plans are the ones of a queue, a rule and
         // a target that have nothing special.
         let result = demo();
         let shared = rendered("us-east-1", "shared-services");
-        let live = queue(&result.inventory, "https://sqs.us-east-1.amazonaws.com/555555555555/tools", &shared).unwrap();
-        assert_eq!(left_out("Queue", &live, json!({ "tags": {} })), [at("messageRetentionSeconds", Why::Unstated)]);
-        let live = rule(&result.inventory, "Karpenter-tools-RebalanceRule-3UIO", &shared).unwrap();
-        assert_eq!(left_out("Rule", &live, json!({ "tags": {} })), [at("eventPattern", Why::Unstated)]);
+        let live = queue(
+            &result.inventory,
+            "https://sqs.us-east-1.amazonaws.com/555555555555/tools",
+            &shared,
+        )
+        .unwrap();
+        assert_eq!(
+            left_out("Queue", &live, json!({ "tags": {} })),
+            [at("messageRetentionSeconds", Why::Unstated)]
+        );
+        let live = rule(
+            &result.inventory,
+            "Karpenter-tools-RebalanceRule-3UIO",
+            &shared,
+        )
+        .unwrap();
+        assert_eq!(
+            left_out("Rule", &live, json!({ "tags": {} })),
+            [at("eventPattern", Why::Unstated)]
+        );
         let id = "default/Karpenter-tools-RebalanceRule-3UIO/KarpenterInterruptionQueueTarget";
         let live = target(&result.inventory, id, &shared).unwrap();
         assert_eq!(left_out("Target", &live, json!({})), []);
@@ -1844,8 +2416,12 @@ mod tests {
         let inventory = &result.inventory;
         let edge = rendered_with("us-east-1", "data-prod", json!({ "clusterName": "edge" }));
         let live = fargate_profile(inventory, "Audit", &edge).unwrap();
-        let (sealed, trail) = (json!({ "namespace": "audit", "labels": { "seal": "true" } }), json!({ "namespace": "trail" }));
-        let selecting = |selectors: Value| differing("FargateProfile", &live, json!({ "selector": selectors }));
+        let (sealed, trail) = (
+            json!({ "namespace": "audit", "labels": { "seal": "true" } }),
+            json!({ "namespace": "trail" }),
+        );
+        let selecting =
+            |selectors: Value| differing("FargateProfile", &live, json!({ "selector": selectors }));
         assert_eq!(selecting(json!([sealed, trail])), []);
         assert_eq!(selecting(json!([trail, sealed])), []);
         for wrong in [
@@ -1857,27 +2433,67 @@ mod tests {
         ] {
             assert!(!selecting(wrong.clone()).is_empty(), "{wrong}");
         }
-        for (field, wrong) in [("podExecutionRoleArn", json!("arn:aws:iam::777777777777:role/edge-fargate")), ("clusterName", json!("data"))] {
-            assert_eq!(differing("FargateProfile", &live, json!({ field: wrong })), [at(field, Why::Differs)]);
+        for (field, wrong) in [
+            (
+                "podExecutionRoleArn",
+                json!("arn:aws:iam::777777777777:role/edge-fargate"),
+            ),
+            ("clusterName", json!("data")),
+        ] {
+            assert_eq!(
+                differing("FargateProfile", &live, json!({ field: wrong })),
+                [at(field, Why::Differs)]
+            );
         }
         // One label of two, and one subnet of two, whose order says nothing.
         let dev = rendered_with("eu-west-1", "dev", json!({ "clusterName": "dev" }));
         let live = fargate_profile(inventory, "fp_batch", &dev).unwrap();
-        let labelled = |labels: Value| differing("FargateProfile", &live, json!({ "selector": [{ "namespace": "jobs", "labels": labels }] }));
-        assert_eq!(labelled(json!({ "tier": "batch", "compute": "fargate" })), []);
+        let labelled = |labels: Value| {
+            differing(
+                "FargateProfile",
+                &live,
+                json!({ "selector": [{ "namespace": "jobs", "labels": labels }] }),
+            )
+        };
+        assert_eq!(
+            labelled(json!({ "tier": "batch", "compute": "fargate" })),
+            []
+        );
         assert!(!labelled(json!({ "tier": "batch" })).is_empty());
         let live = fargate_profile(inventory, "fp-default", &dev).unwrap();
         let mut subnets = live.at_provider["subnetIds"].as_array().unwrap().clone();
         subnets.reverse();
         assert!(subnets.len() > 1);
-        assert_eq!(differing("FargateProfile", &live, json!({ "subnetIds": subnets })), []);
-        assert_eq!(differing("FargateProfile", &live, json!({ "subnetIds": subnets[1..] })), [at("subnetIds", Why::Differs)]);
+        assert_eq!(
+            differing("FargateProfile", &live, json!({ "subnetIds": subnets })),
+            []
+        );
+        assert_eq!(
+            differing(
+                "FargateProfile",
+                &live,
+                json!({ "subnetIds": subnets[1..] })
+            ),
+            [at("subnetIds", Why::Differs)]
+        );
 
         let result = demo();
         let shared = rendered("us-east-1", "shared-services");
-        let live = queue_policy(&result.inventory, "https://sqs.us-east-1.amazonaws.com/555555555555/tools", &shared).unwrap();
-        let mut document: Value = serde_json::from_str(live.at_provider["policy"].as_str().unwrap()).unwrap();
-        let stated = |document: &Value| differing("QueuePolicy", &live, json!({ "policy": document.to_string() }));
+        let live = queue_policy(
+            &result.inventory,
+            "https://sqs.us-east-1.amazonaws.com/555555555555/tools",
+            &shared,
+        )
+        .unwrap();
+        let mut document: Value =
+            serde_json::from_str(live.at_provider["policy"].as_str().unwrap()).unwrap();
+        let stated = |document: &Value| {
+            differing(
+                "QueuePolicy",
+                &live,
+                json!({ "policy": document.to_string() }),
+            )
+        };
         document["Statement"][0]["Action"] = json!(["sqs:SendMessage"]);
         assert_eq!(stated(&document), []);
         document["Statement"].as_array_mut().unwrap().remove(1);
@@ -1891,16 +2507,31 @@ mod tests {
         // The storefront cluster, its roles and its key again in Dev and in the management account.
         for account in [DEV, "111111111111"] {
             let moved = |text: &str| text.replace(STOREFRONT, account);
-            let mut cluster = eks.clusters.iter().find(|cluster| cluster.name == "storefront").unwrap().clone();
+            let mut cluster = eks
+                .clusters
+                .iter()
+                .find(|cluster| cluster.name == "storefront")
+                .unwrap()
+                .clone();
             cluster.account = account.to_string();
             cluster.arn = moved(&cluster.arn);
             eks.clusters.push(cluster);
-            for mut role in eks.roles.clone().into_iter().filter(|role| role.account == STOREFRONT) {
+            for mut role in eks
+                .roles
+                .clone()
+                .into_iter()
+                .filter(|role| role.account == STOREFRONT)
+            {
                 role.account = account.to_string();
                 role.arn = moved(&role.arn);
                 eks.roles.push(role);
             }
-            let mut key = eks.keys.iter().find(|key| key.account == STOREFRONT).unwrap().clone();
+            let mut key = eks
+                .keys
+                .iter()
+                .find(|key| key.account == STOREFRONT)
+                .unwrap()
+                .clone();
             key.account = account.to_string();
             key.arn = moved(&key.arn);
             eks.keys.push(key);
@@ -1922,24 +2553,60 @@ mod tests {
             ("org-root", "111111111111"),
         ] {
             let here = rendered("us-east-1", config);
-            assert_eq!(account(cluster(inventory, "storefront", &here)).as_deref(), Some(expected), "{config}");
-            assert_eq!(account(role(inventory, "storefront-node", &here)).as_deref(), Some(expected), "{config}");
-            assert_eq!(account(key(inventory, key_id, &here)).as_deref(), Some(expected), "{config}");
-            assert_eq!(account(alias(inventory, "storefront-secrets", &here)).as_deref(), Some(expected), "{config}");
-            let attached = "storefront-node/arn:aws:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy";
-            assert_eq!(account(role_policy_attachment(inventory, attached, &here)).as_deref(), Some(expected));
+            assert_eq!(
+                account(cluster(inventory, "storefront", &here)).as_deref(),
+                Some(expected),
+                "{config}"
+            );
+            assert_eq!(
+                account(role(inventory, "storefront-node", &here)).as_deref(),
+                Some(expected),
+                "{config}"
+            );
+            assert_eq!(
+                account(key(inventory, key_id, &here)).as_deref(),
+                Some(expected),
+                "{config}"
+            );
+            assert_eq!(
+                account(alias(inventory, "storefront-secrets", &here)).as_deref(),
+                Some(expected),
+                "{config}"
+            );
+            let attached =
+                "storefront-node/arn:aws:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy";
+            assert_eq!(
+                account(role_policy_attachment(inventory, attached, &here)).as_deref(),
+                Some(expected)
+            );
             let association = pod_identity_association(inventory, "a-0storefront1checkout", &here);
             assert_eq!(account(association).as_deref(), Some(expected), "{config}");
         }
         // A provider config that reaches an account without the resource imports nothing.
         assert!(cluster(inventory, "storefront", &rendered("us-east-1", "data-prod")).is_none());
         // With no provider config a name three accounts have names none of them,
-        assert!(cluster(inventory, "storefront", &json!({ "spec": { "forProvider": { "region": "us-east-1" } } })).is_none());
+        assert!(cluster(
+            inventory,
+            "storefront",
+            &json!({ "spec": { "forProvider": { "region": "us-east-1" } } })
+        )
+        .is_none());
         assert!(role(inventory, "storefront-node", &Value::Null).is_none());
         // and a name one account has names that one.
-        assert_eq!(account(role(inventory, "data-node", &Value::Null)).as_deref(), Some(DATA));
+        assert_eq!(
+            account(role(inventory, "data-node", &Value::Null)).as_deref(),
+            Some(DATA)
+        );
         // Legacy App is in the Foundation, whether or not its cluster fits.
-        assert_eq!(account(cluster(inventory, "legacy", &rendered("us-east-1", "legacy-app"))).as_deref(), Some("131313131313"));
+        assert_eq!(
+            account(cluster(
+                inventory,
+                "legacy",
+                &rendered("us-east-1", "legacy-app")
+            ))
+            .as_deref(),
+            Some("131313131313")
+        );
         // Partner Lab is not: no provider config reaches its cluster.
         assert!(cluster(inventory, "lab", &rendered(&lab_region, "partner-lab")).is_none());
         assert!(cluster(inventory, "lab", &rendered(&lab_region, "default")).is_none());
@@ -1954,7 +2621,11 @@ mod tests {
             role.attached_policies = None;
             role.trust_policy = Value::Null;
         }
-        for role in eks.roles.iter_mut().filter(|role| role.name == "data-controlplane") {
+        for role in eks
+            .roles
+            .iter_mut()
+            .filter(|role| role.name == "data-controlplane")
+        {
             role.inline_policies = None;
         }
         for key in eks.keys.iter_mut().filter(|key| key.account == DATA) {
@@ -1962,10 +2633,18 @@ mod tests {
             key.tags = None;
             key.rotation = None;
         }
-        for policy in eks.policies.iter_mut().filter(|policy| policy.account == DATA) {
+        for policy in eks
+            .policies
+            .iter_mut()
+            .filter(|policy| policy.account == DATA)
+        {
             policy.document = None;
         }
-        for cluster in eks.clusters.iter_mut().filter(|cluster| cluster.name == "data") {
+        for cluster in eks
+            .clusters
+            .iter_mut()
+            .filter(|cluster| cluster.name == "data")
+        {
             cluster.endpoint_public_access = None;
             cluster.encryption.clear();
             cluster.pod_identities.clear();
@@ -1986,7 +2665,8 @@ mod tests {
         assert!(node.at_provider.get("managedPolicyArns").is_none());
         assert!(node.at_provider.get("assumeRolePolicy").is_none());
         assert_eq!(node.unread, ["managedPolicyArns"]);
-        let control_plane = role(inventory, "data-controlplane", &data).expect("the role is still there");
+        let control_plane =
+            role(inventory, "data-controlplane", &data).expect("the role is still there");
         assert!(control_plane.at_provider.get("inlinePolicy").is_none());
         assert_eq!(control_plane.unread, ["inlinePolicy"]);
         let attached = "data-node/arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy";
@@ -1996,28 +2676,41 @@ mod tests {
         assert!(csi.at_provider.get("policy").is_none());
         assert_eq!(csi.unread, ["policy"]);
 
-        let secrets = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).expect("the key is still there");
+        let secrets = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data)
+            .expect("the key is still there");
         assert!(secrets.at_provider.get("tags").is_none());
         assert!(secrets.at_provider.get("enableKeyRotation").is_none());
         assert_eq!(secrets.unread, ["enableKeyRotation", "tags"]);
         let silent = left_out("Key", &secrets, json!({}));
-        assert_eq!(silent, [at("enableKeyRotation", Why::NotRead), at("tags", Why::NotRead)]);
+        assert_eq!(
+            silent,
+            [
+                at("enableKeyRotation", Why::NotRead),
+                at("tags", Why::NotRead)
+            ]
+        );
         assert!(alias(inventory, "data-secrets", &data).is_none());
 
         // The add-on names an association; what it is was not read.
         let cni = addon(inventory, "data:vpc-cni", &data).expect("the add-on is still there");
         assert!(cni.at_provider.get("podIdentityAssociation").is_none());
         assert_eq!(cni.unread, ["podIdentityAssociation"]);
-        let kube_proxy = addon(inventory, "data:kube-proxy", &data).expect("an add-on without associations");
+        let kube_proxy =
+            addon(inventory, "data:kube-proxy", &data).expect("an add-on without associations");
         assert!(kube_proxy.unread.is_empty());
 
         let observed = cluster(inventory, "data", &data).unwrap().at_provider;
-        assert_eq!(observed["accessConfig"], json!({ "authenticationMode": "API" }));
+        assert_eq!(
+            observed["accessConfig"],
+            json!({ "authenticationMode": "API" })
+        );
         assert!(observed["vpcConfig"].get("endpointPublicAccess").is_none());
         assert!(observed.get("encryptionConfig").is_none());
         let admin = "arn:aws:iam::777777777777:role/platform-admin";
         assert!(access_entry(inventory, &format!("data:{admin}"), &data).is_some());
-        let policy = format!("data#{admin}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy");
+        let policy = format!(
+            "data#{admin}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+        );
         assert!(access_policy_association(inventory, &policy, &data).is_none());
 
         let shared = rendered("us-east-1", "shared-services");
@@ -2026,22 +2719,44 @@ mod tests {
         assert_eq!(nothing.unread, QUEUE_UNREAD);
         let silent = left_out("Queue", &nothing, json!({}));
         assert_eq!(silent.len(), 9, "{silent:?}");
-        assert!(silent.iter().all(|(_, why)| *why == Why::NotRead), "{silent:?}");
+        assert!(
+            silent.iter().all(|(_, why)| *why == Why::NotRead),
+            "{silent:?}"
+        );
         assert!(queue_policy(inventory, url, &shared).is_none());
         let name = "Karpenter-tools-RebalanceRule-3UIO";
         let nothing = rule(inventory, name, &shared).expect("the rule is still there");
         assert_eq!(nothing.unread, RULE_UNREAD);
         let silent = left_out("Rule", &nothing, json!({}));
         assert_eq!(silent.len(), 5, "{silent:?}");
-        assert!(silent.iter().all(|(_, why)| *why == Why::NotRead), "{silent:?}");
-        assert_eq!(differing("Rule", &nothing, json!({ "state": "ENABLED" })), [at("state", Why::NotRead)]);
-        assert!(target(inventory, &format!("default/{name}/KarpenterInterruptionQueueTarget"), &shared).is_none());
+        assert!(
+            silent.iter().all(|(_, why)| *why == Why::NotRead),
+            "{silent:?}"
+        );
+        assert_eq!(
+            differing("Rule", &nothing, json!({ "state": "ENABLED" })),
+            [at("state", Why::NotRead)]
+        );
+        assert!(target(
+            inventory,
+            &format!("default/{name}/KarpenterInterruptionQueueTarget"),
+            &shared
+        )
+        .is_none());
 
         // No EKS inventory at all.
         let empty = Inventory::default();
         for known in KINDS {
-            assert!((known.live)(&empty, "data", &data).is_none(), "{}", known.kind);
-            assert!((known.live)(&empty, "", &Value::Null).is_none(), "{}", known.kind);
+            assert!(
+                (known.live)(&empty, "data", &data).is_none(),
+                "{}",
+                known.kind
+            );
+            assert!(
+                (known.live)(&empty, "", &Value::Null).is_none(),
+                "{}",
+                known.kind
+            );
         }
     }
 
@@ -2068,7 +2783,10 @@ mod tests {
 
         // eks-cluster 50-cluster, with the subnets in another order than live.
         let live = cluster(inventory, "data", &data).unwrap();
-        let mut subnets = live.at_provider["vpcConfig"]["subnetIds"].as_array().unwrap().clone();
+        let mut subnets = live.at_provider["vpcConfig"]["subnetIds"]
+            .as_array()
+            .unwrap()
+            .clone();
         subnets.reverse();
         let for_provider = json!({
             "accessConfig": { "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true },
@@ -2083,7 +2801,10 @@ mod tests {
             "version": "1.32",
             "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": false, "subnetIds": subnets },
         });
-        assert!(live.at_provider["tags"]["crossplane-name"].is_string(), "the demo cluster carries the provider's tags");
+        assert!(
+            live.at_provider["tags"]["crossplane-name"].is_string(),
+            "the demo cluster carries the provider's tags"
+        );
         assert_eq!(differing("Cluster", &live, for_provider.clone()), none);
         // What the template has no word for and this cluster has; it has no
         // `outpostConfig`, and nothing is said of that.
@@ -2093,12 +2814,22 @@ mod tests {
         };
         assert_eq!(
             sorted(left_out("Cluster", &live, for_provider)),
-            ["enabledClusterLogTypes", "remoteNetworkConfig", "vpcConfig.securityGroupIds", "zonalShiftConfig"]
-                .map(|field| at(field, Why::Unstated))
+            [
+                "enabledClusterLogTypes",
+                "remoteNetworkConfig",
+                "vpcConfig.securityGroupIds",
+                "zonalShiftConfig"
+            ]
+            .map(|field| at(field, Why::Unstated))
         );
 
         // auto-eks-cluster 50-cluster.
-        let live = cluster(inventory, "storefront", &rendered("us-east-1", "storefront-prod")).unwrap();
+        let live = cluster(
+            inventory,
+            "storefront",
+            &rendered("us-east-1", "storefront-prod"),
+        )
+        .unwrap();
         let for_provider = json!({
             "accessConfig": { "authenticationMode": "API", "bootstrapClusterCreatorAdminPermissions": true },
             "bootstrapSelfManagedAddons": false,
@@ -2116,7 +2847,13 @@ mod tests {
         assert_eq!(differing("Cluster", &live, for_provider.clone()), none);
         assert_eq!(
             sorted(left_out("Cluster", &live, for_provider)),
-            ["enabledClusterLogTypes", "encryptionConfig", "tags", "zonalShiftConfig"].map(|field| at(field, Why::Unstated))
+            [
+                "enabledClusterLogTypes",
+                "encryptionConfig",
+                "tags",
+                "zonalShiftConfig"
+            ]
+            .map(|field| at(field, Why::Unstated))
         );
 
         // eks-cluster 85-addons.
@@ -2132,7 +2869,10 @@ mod tests {
             "tags": hops_tags("data-vpc-cni"),
         });
         assert_eq!(differing("Addon", &live, for_provider.clone()), none);
-        assert_eq!(left_out("Addon", &live, for_provider), [at("podIdentityAssociation", Why::Unstated)]);
+        assert_eq!(
+            left_out("Addon", &live, for_provider),
+            [at("podIdentityAssociation", Why::Unstated)]
+        );
 
         // eks-cluster 40-kms: the key, and its alias once the reference is the key's id.
         let live = key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data).unwrap();
@@ -2145,18 +2885,23 @@ mod tests {
         assert_eq!(differing("Key", &live, for_provider.clone()), none);
         assert_eq!(left_out("Key", &live, for_provider), none);
         let live = alias(inventory, "data-secrets", &data).unwrap();
-        let for_provider = json!({ "region": "eu-west-1", "targetKeyId": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f" });
+        let for_provider =
+            json!({ "region": "eu-west-1", "targetKeyId": "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f" });
         assert_eq!(differing("Alias", &live, for_provider), none);
 
         // eks-cluster 10-iam-roles: the same document, in the template's layout.
         let live = role(inventory, "data-controlplane", &data).unwrap();
         let template = "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Principal\": {\n        \"Service\": [\"eks.amazonaws.com\"]\n      },\n      \"Action\": [\"sts:AssumeRole\", \"sts:TagSession\"]\n    }\n  ]\n}\n";
-        let for_provider = json!({ "assumeRolePolicy": template, "tags": hops_tags("data-controlplane") });
+        let for_provider =
+            json!({ "assumeRolePolicy": template, "tags": hops_tags("data-controlplane") });
         assert_eq!(differing("Role", &live, for_provider.clone()), none);
         assert_eq!(left_out("Role", &live, for_provider), none);
         // Another principal is another document.
         let other = json!({ "assumeRolePolicy": template.replace("eks.amazonaws.com", "ec2.amazonaws.com") });
-        assert_eq!(differing("Role", &live, other), [at("assumeRolePolicy", Why::Differs)]);
+        assert_eq!(
+            differing("Role", &live, other),
+            [at("assumeRolePolicy", Why::Differs)]
+        );
         // eks-cluster 30-iam-attachments, once its references are the role's name.
         let attached = "data-controlplane/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy";
         let live = role_policy_attachment(inventory, attached, &data).unwrap();
@@ -2164,7 +2909,12 @@ mod tests {
         assert_eq!(differing("RolePolicyAttachment", &live, for_provider), none);
 
         // eks-cluster 70-oidc-irsa.
-        let provider = inventory.eks.oidc_providers.iter().find(|provider| provider.account == DATA).unwrap();
+        let provider = inventory
+            .eks
+            .oidc_providers
+            .iter()
+            .find(|provider| provider.account == DATA)
+            .unwrap();
         let live = oidc_provider(inventory, &provider.arn, &data).unwrap();
         let for_provider = json!({
             "clientIdList": ["sts.amazonaws.com"],
@@ -2175,20 +2925,35 @@ mod tests {
         // The URL differs by its scheme alone, which the provider's
         // `suppressOpenIDURL` does not count: the kind declares it.
         assert_eq!(live.at_provider["url"], provider.url);
-        assert_eq!(differing("OpenIDConnectProvider", &live, for_provider.clone()), none);
         assert_eq!(
-            differences(&for_provider, &live, &["clientIdList"]).into_iter().map(|found| found.path).collect::<Vec<_>>(),
+            differing("OpenIDConnectProvider", &live, for_provider.clone()),
+            none
+        );
+        assert_eq!(
+            differences(&for_provider, &live, &["clientIdList"])
+                .into_iter()
+                .map(|found| found.path)
+                .collect::<Vec<_>>(),
             ["spec.forProvider.url"]
         );
-        let elsewhere = json!({ "url": format!("https://{}", provider.url.replace("eu-west-1", "us-east-1")) });
-        assert_eq!(differing("OpenIDConnectProvider", &live, elsewhere), [at("url", Why::Differs)]);
+        let elsewhere =
+            json!({ "url": format!("https://{}", provider.url.replace("eu-west-1", "us-east-1")) });
+        assert_eq!(
+            differing("OpenIDConnectProvider", &live, elsewhere),
+            [at("url", Why::Differs)]
+        );
 
         // eks-cluster 60-access: an entry the spec lists, and the node role's once its reference is the ARN.
         let admin = "arn:aws:iam::777777777777:role/platform-admin";
         let live = access_entry(inventory, &format!("data:{admin}"), &data).unwrap();
         let for_provider = json!({ "clusterName": "data", "principalArn": admin, "region": "eu-west-1", "type": "STANDARD" });
         assert_eq!(differing("AccessEntry", &live, for_provider), none);
-        let live = access_entry(inventory, "data:arn:aws:iam::777777777777:role/data-node", &data).unwrap();
+        let live = access_entry(
+            inventory,
+            "data:arn:aws:iam::777777777777:role/data-node",
+            &data,
+        )
+        .unwrap();
         let for_provider = json!({
             "clusterName": "data",
             "principalArn": "arn:aws:iam::777777777777:role/data-node",
@@ -2200,7 +2965,12 @@ mod tests {
         let virginia = rendered("us-east-1", "storefront-prod");
         let developer = "arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Developer_0a9b8c7d6e5f4a3b";
         let edit = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy";
-        let live = access_policy_association(inventory, &format!("storefront#{developer}#{edit}"), &virginia).unwrap();
+        let live = access_policy_association(
+            inventory,
+            &format!("storefront#{developer}#{edit}"),
+            &virginia,
+        )
+        .unwrap();
         let for_provider = |namespaces: Value| {
             json!({
                 "accessScope": { "type": "namespace", "namespaces": namespaces },
@@ -2210,9 +2980,20 @@ mod tests {
                 "region": "us-east-1",
             })
         };
-        assert_eq!(differing("AccessPolicyAssociation", &live, for_provider(json!(["checkout", "storefront"]))), none);
         assert_eq!(
-            differing("AccessPolicyAssociation", &live, for_provider(json!(["checkout"]))),
+            differing(
+                "AccessPolicyAssociation",
+                &live,
+                for_provider(json!(["checkout", "storefront"]))
+            ),
+            none
+        );
+        assert_eq!(
+            differing(
+                "AccessPolicyAssociation",
+                &live,
+                for_provider(json!(["checkout"]))
+            ),
             [at("accessScope.namespaces", Why::Differs)]
         );
 
@@ -2239,16 +3020,23 @@ mod tests {
         // A node group Hops did not create has none of those tags: the tags
         // a package would write differ, the empty map an import states does not.
         let live = node_group(inventory, "gpu", &of_dev).unwrap();
-        let stamped: Vec<String> = differing("NodeGroup", &live, json!({ "tags": for_provider["tags"] }))
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
+        let stamped: Vec<String> =
+            differing("NodeGroup", &live, json!({ "tags": for_provider["tags"] }))
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
         assert_eq!(stamped.len(), 3, "{stamped:?}");
-        assert!(stamped.iter().all(|path| path.starts_with("spec.forProvider.tags")), "{stamped:?}");
+        assert!(
+            stamped
+                .iter()
+                .all(|path| path.starts_with("spec.forProvider.tags")),
+            "{stamped:?}"
+        );
         assert_eq!(differing("NodeGroup", &live, json!({ "tags": {} })), none);
 
         // pod-identity 200-pod-identity-association, once its selector is the role's ARN.
-        let live = pod_identity_association(inventory, "a-0storefront1checkout", &virginia).unwrap();
+        let live =
+            pod_identity_association(inventory, "a-0storefront1checkout", &virginia).unwrap();
         let for_provider = json!({
             "clusterName": "storefront",
             "namespace": "storefront",
@@ -2256,7 +3044,10 @@ mod tests {
             "roleArn": "arn:aws:iam::666666666666:role/storefront-checkout",
             "serviceAccount": "checkout",
         });
-        assert_eq!(differing("PodIdentityAssociation", &live, for_provider), none);
+        assert_eq!(
+            differing("PodIdentityAssociation", &live, for_provider),
+            none
+        );
     }
 
     // Every field the EKS templates have no word for, on a live resource of
@@ -2274,7 +3065,11 @@ mod tests {
             key.custom_key_store_id = Some("cks-1234567890abcdef0".to_string());
             key.xks_key_id = Some("bb8562717f809024".to_string());
         }
-        for cluster in eks.clusters.iter_mut().filter(|cluster| cluster.name == "dev") {
+        for cluster in eks
+            .clusters
+            .iter_mut()
+            .filter(|cluster| cluster.name == "dev")
+        {
             cluster.outpost_config = Some(json!({
                 "controlPlaneInstanceType": "m5.large",
                 "controlPlanePlacement": { "groupName": "eks" },
@@ -2285,28 +3080,64 @@ mod tests {
         let data = rendered("eu-west-1", "data-prod");
         let dev = rendered("eu-west-1", "dev");
         let virginia = rendered("us-east-1", "storefront-prod");
-        let group_of = |account: &str, cluster: &str| rendered_with("eu-west-1", account, json!({ "clusterName": cluster }));
+        let group_of = |account: &str, cluster: &str| {
+            rendered_with("eu-west-1", account, json!({ "clusterName": cluster }))
+        };
         let data_cluster = || cluster(inventory, "data", &data);
         let data_key = || key(inventory, "9f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f", &data);
         let checkout = || pod_identity_association(inventory, "a-0storefront1checkout", &virginia);
         let administrator = "storefront:arn:aws:iam::666666666666:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_1f2e3d4c5b6a7980";
         let cases = [
-            ("Role", role(inventory, "dev-ebs-csi-driver", &dev), "description", json!("another")),
-            ("Role", role(inventory, "dev-ebs-csi-driver", &dev), "maxSessionDuration", json!(3600)),
             (
-                "Policy",
-                policy(inventory, "dev-ebs-kms", &rendered_with("", "dev", json!({ "path": "/platform/" }))),
+                "Role",
+                role(inventory, "dev-ebs-csi-driver", &dev),
                 "description",
                 json!("another"),
             ),
-            ("Key", key(inventory, "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", &virginia), "enableKeyRotation", json!(false)),
+            (
+                "Role",
+                role(inventory, "dev-ebs-csi-driver", &dev),
+                "maxSessionDuration",
+                json!(3600),
+            ),
+            (
+                "Policy",
+                policy(
+                    inventory,
+                    "dev-ebs-kms",
+                    &rendered_with("", "dev", json!({ "path": "/platform/" })),
+                ),
+                "description",
+                json!("another"),
+            ),
+            (
+                "Key",
+                key(inventory, "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", &virginia),
+                "enableKeyRotation",
+                json!(false),
+            ),
             ("Key", data_key(), "isEnabled", json!(true)),
-            ("Key", data_key(), "customerMasterKeySpec", json!("SYMMETRIC_DEFAULT")),
+            (
+                "Key",
+                data_key(),
+                "customerMasterKeySpec",
+                json!("SYMMETRIC_DEFAULT"),
+            ),
             ("Key", data_key(), "keyUsage", json!("ENCRYPT_DECRYPT")),
             ("Key", data_key(), "customKeyStoreId", json!("cks-another")),
             ("Key", data_key(), "xksKeyId", json!("another")),
-            ("Cluster", data_cluster(), "enabledClusterLogTypes", json!(["api", "audit"])),
-            ("Cluster", data_cluster(), "zonalShiftConfig", json!({ "enabled": true })),
+            (
+                "Cluster",
+                data_cluster(),
+                "enabledClusterLogTypes",
+                json!(["api", "audit"]),
+            ),
+            (
+                "Cluster",
+                data_cluster(),
+                "zonalShiftConfig",
+                json!({ "enabled": true }),
+            ),
             (
                 "Cluster",
                 data_cluster(),
@@ -2320,7 +3151,12 @@ mod tests {
                 "remoteNetworkConfig",
                 json!({ "remoteNodeNetworks": { "cidrs": ["192.168.41.0/24", "192.168.40.0/24"] } }),
             ),
-            ("Cluster", cluster(inventory, "dev", &dev), "outpostConfig", json!({ "controlPlaneInstanceType": "m5.xlarge" })),
+            (
+                "Cluster",
+                cluster(inventory, "dev", &dev),
+                "outpostConfig",
+                json!({ "controlPlaneInstanceType": "m5.xlarge" }),
+            ),
             (
                 "Cluster",
                 data_cluster(),
@@ -2333,24 +3169,54 @@ mod tests {
                 "serviceAccountRoleArn",
                 json!("arn:aws:iam::777777777777:role/another"),
             ),
-            ("Addon", addon(inventory, "data:vpc-cni", &data), "podIdentityAssociation", json!([])),
+            (
+                "Addon",
+                addon(inventory, "data:vpc-cni", &data),
+                "podIdentityAssociation",
+                json!([]),
+            ),
             (
                 "Addon",
                 addon(inventory, "data:vpc-cni", &data),
                 "podIdentityAssociation",
                 json!([{ "roleArn": "arn:aws:iam::777777777777:role/data-node", "serviceAccount": "aws-node" }]),
             ),
-            ("AccessEntry", access_entry(inventory, administrator, &virginia), "tags", json!({})),
+            (
+                "AccessEntry",
+                access_entry(inventory, administrator, &virginia),
+                "tags",
+                json!({}),
+            ),
             (
                 "NodeGroup",
                 node_group(inventory, "general", &group_of("dev", "dev")),
                 "warmPoolConfig",
                 json!({ "minSize": 1, "poolState": "RUNNING" }),
             ),
-            ("PodIdentityAssociation", checkout(), "disableSessionTags", json!(false)),
-            ("PodIdentityAssociation", checkout(), "policy", json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}")),
-            ("PodIdentityAssociation", checkout(), "targetRoleArn", json!("arn:aws:iam::777777777777:role/another")),
-            ("PodIdentityAssociation", checkout(), "tags", json!({ "team": "checkout" })),
+            (
+                "PodIdentityAssociation",
+                checkout(),
+                "disableSessionTags",
+                json!(false),
+            ),
+            (
+                "PodIdentityAssociation",
+                checkout(),
+                "policy",
+                json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}"),
+            ),
+            (
+                "PodIdentityAssociation",
+                checkout(),
+                "targetRoleArn",
+                json!("arn:aws:iam::777777777777:role/another"),
+            ),
+            (
+                "PodIdentityAssociation",
+                checkout(),
+                "tags",
+                json!({ "team": "checkout" }),
+            ),
         ];
         for (kind_name, live, field, wrong) in cases {
             let live = live.unwrap_or_else(|| panic!("{kind_name} with {field}"));
@@ -2358,30 +3224,57 @@ mod tests {
             let about = |for_provider: Value| -> Vec<Why> {
                 let path = format!("spec.forProvider.{field}");
                 let found = differences(&for_provider, &live, kind(kind_name).sets).into_iter();
-                found.filter(|difference| difference.path.starts_with(&path)).map(|difference| difference.why).collect()
+                found
+                    .filter(|difference| difference.path.starts_with(&path))
+                    .map(|difference| difference.why)
+                    .collect()
             };
             assert_eq!(about(json!({})), [Why::Unstated], "{case}");
             let right = live.at_provider[field].clone();
             assert_eq!(about(json!({ field: right })), [], "{case}");
-            assert!(!about(json!({ field: wrong })).is_empty(), "{case} stated as {wrong}");
+            assert!(
+                !about(json!({ field: wrong })).is_empty(),
+                "{case} stated as {wrong}"
+            );
         }
 
         // Inside a block the templates write: the block states it or loses it.
         let live = data_cluster().unwrap();
         let vpc = |groups: Value| json!({ "vpcConfig": { "endpointPrivateAccess": true, "endpointPublicAccess": false, "securityGroupIds": groups } });
-        assert_eq!(differing("Cluster", &live, vpc(json!(["sg-0da7a0000000bee00", "sg-0da7a00000000c0de"]))), []);
+        assert_eq!(
+            differing(
+                "Cluster",
+                &live,
+                vpc(json!(["sg-0da7a0000000bee00", "sg-0da7a00000000c0de"]))
+            ),
+            []
+        );
         assert_eq!(
             differing("Cluster", &live, vpc(json!(["sg-0da7a0000000bee00"]))),
             [at("vpcConfig.securityGroupIds", Why::Differs)]
         );
         let live = node_group(inventory, "workers", &group_of("data-prod", "data")).unwrap();
         let update = |update: Value| {
-            let found = differences(&json!({ "updateConfig": update }), &live, kind("NodeGroup").sets);
-            let of_update = found.into_iter().filter(|difference| difference.path.contains("updateConfig"));
-            of_update.map(|difference| (difference.path, difference.why)).collect::<Vec<_>>()
+            let found = differences(
+                &json!({ "updateConfig": update }),
+                &live,
+                kind("NodeGroup").sets,
+            );
+            let of_update = found
+                .into_iter()
+                .filter(|difference| difference.path.contains("updateConfig"));
+            of_update
+                .map(|difference| (difference.path, difference.why))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(update(json!({ "maxUnavailable": 1, "updateStrategy": "DEFAULT" })), []);
-        assert_eq!(update(json!({ "maxUnavailable": 1 })), [at("updateConfig.updateStrategy", Why::Unstated)]);
+        assert_eq!(
+            update(json!({ "maxUnavailable": 1, "updateStrategy": "DEFAULT" })),
+            []
+        );
+        assert_eq!(
+            update(json!({ "maxUnavailable": 1 })),
+            [at("updateConfig.updateStrategy", Why::Unstated)]
+        );
         assert_eq!(
             update(json!({ "maxUnavailable": 1, "updateStrategy": "MINIMAL" })),
             [at("updateConfig.updateStrategy", Why::Differs)]
@@ -2395,30 +3288,72 @@ mod tests {
         const FIELD: &str = "serviceAccountRoleArn";
         let mut result = demo();
         let clusters = &mut result.inventory.eks.clusters;
-        let data = clusters.iter_mut().find(|cluster| cluster.name == "data").unwrap();
+        let data = clusters
+            .iter_mut()
+            .find(|cluster| cluster.name == "data")
+            .unwrap();
         for addon in &mut data.addons {
-            addon.service_account_role_arn = Some(format!("arn:aws:iam::777777777777:role/{}", addon.name));
+            addon.service_account_role_arn =
+                Some(format!("arn:aws:iam::777777777777:role/{}", addon.name));
         }
         let names: Vec<String> = data.addons.iter().map(|addon| addon.name.clone()).collect();
-        for known in ["vpc-cni", "coredns", "kube-proxy", "eks-pod-identity-agent", "aws-ebs-csi-driver", "amazon-cloudwatch-observability"] {
+        for known in [
+            "vpc-cni",
+            "coredns",
+            "kube-proxy",
+            "eks-pod-identity-agent",
+            "aws-ebs-csi-driver",
+            "amazon-cloudwatch-observability",
+        ] {
             assert!(names.iter().any(|name| name == known), "{known}");
         }
         let about = |inventory: &Inventory, name: &str, stated: Value| -> Vec<(String, Why)> {
-            let live = addon(inventory, &format!("data:{name}"), &rendered("eu-west-1", "data-prod")).unwrap();
+            let live = addon(
+                inventory,
+                &format!("data:{name}"),
+                &rendered("eu-west-1", "data-prod"),
+            )
+            .unwrap();
             let found = differences(&stated, &live, kind("Addon").sets).into_iter();
-            found.map(|difference| (difference.path, difference.why)).filter(|(path, _)| path.contains(FIELD)).collect()
+            found
+                .map(|difference| (difference.path, difference.why))
+                .filter(|(path, _)| path.contains(FIELD))
+                .collect()
         };
         for name in &names {
             let role = format!("arn:aws:iam::777777777777:role/{name}");
-            assert_eq!(about(&result.inventory, name, json!({})), [at(FIELD, Why::Unstated)], "{name}");
-            assert_eq!(about(&result.inventory, name, json!({ FIELD: role })), [], "{name}");
-            assert_eq!(about(&result.inventory, name, json!({ FIELD: "another" })), [at(FIELD, Why::Differs)], "{name}");
+            assert_eq!(
+                about(&result.inventory, name, json!({})),
+                [at(FIELD, Why::Unstated)],
+                "{name}"
+            );
+            assert_eq!(
+                about(&result.inventory, name, json!({ FIELD: role })),
+                [],
+                "{name}"
+            );
+            assert_eq!(
+                about(&result.inventory, name, json!({ FIELD: "another" })),
+                [at(FIELD, Why::Differs)],
+                "{name}"
+            );
         }
-        let data = result.inventory.eks.clusters.iter_mut().find(|cluster| cluster.name == "data").unwrap();
-        data.addons.iter_mut().for_each(|addon| addon.service_account_role_arn = None);
+        let data = result
+            .inventory
+            .eks
+            .clusters
+            .iter_mut()
+            .find(|cluster| cluster.name == "data")
+            .unwrap();
+        data.addons
+            .iter_mut()
+            .for_each(|addon| addon.service_account_role_arn = None);
         for name in &names {
             assert_eq!(about(&result.inventory, name, json!({})), [], "{name}");
-            assert!(!about(&result.inventory, name, json!({ FIELD: "another" })).is_empty(), "{name}");
+            assert!(
+                !about(&result.inventory, name, json!({ FIELD: "another" })).is_empty(),
+                "{name}"
+            );
         }
     }
 
@@ -2428,19 +3363,36 @@ mod tests {
     #[test]
     fn what_a_role_says_of_its_policies_is_all_or_a_difference() {
         let result = demo();
-        let live = role(&result.inventory, "data-node", &rendered("eu-west-1", "data-prod")).unwrap();
+        let live = role(
+            &result.inventory,
+            "data-node",
+            &rendered("eu-west-1", "data-prod"),
+        )
+        .unwrap();
         let about = |stated: Value| -> Vec<(String, Why)> {
             let found = differences(&stated, &live, kind("Role").sets).into_iter();
-            found.map(|difference| (difference.path, difference.why)).filter(|(path, _)| path.contains("Polic")).collect()
+            found
+                .map(|difference| (difference.path, difference.why))
+                .filter(|(path, _)| path.contains("Polic"))
+                .collect()
         };
-        let attached = live.at_provider["managedPolicyArns"].as_array().unwrap().clone();
+        let attached = live.at_provider["managedPolicyArns"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(attached.len(), 4);
         let backwards: Vec<&Value> = attached.iter().rev().collect();
         assert_eq!(about(json!({ "managedPolicyArns": backwards })), []);
-        assert_eq!(about(json!({ "managedPolicyArns": attached[..3] })), [at("managedPolicyArns", Why::Differs)]);
+        assert_eq!(
+            about(json!({ "managedPolicyArns": attached[..3] })),
+            [at("managedPolicyArns", Why::Differs)]
+        );
         assert_eq!(about(json!({})), []);
         let inline = json!([{ "name": "bucket", "policy": "{}" }]);
-        assert_eq!(about(json!({ "inlinePolicy": inline })), [at("inlinePolicy", Why::Differs)]);
+        assert_eq!(
+            about(json!({ "inlinePolicy": inline })),
+            [at("inlinePolicy", Why::Differs)]
+        );
     }
 
     // Run with the packages the generated specs target (see `testing.rs`):
@@ -2450,29 +3402,53 @@ mod tests {
     //
     // Every managed resource the EKS packages render for a generated spec
     // imports a resource the scan adopted and plans no change.
-    const XRS: [&str; 5] = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "PodIdentity", "IRSA"];
+    const XRS: [&str; 5] = [
+        "EKSCluster",
+        "AutoEKSCluster",
+        "EKSNodeGroup",
+        "PodIdentity",
+        "IRSA",
+    ];
 
     /// The resources rendered for the manifests of `XRS`, each once: an
     /// EKSCluster has an IRSA of its own.
-    fn rendered_for(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
+    fn rendered_for(
+        report: &crate::commands::scan::verify::testing::PlanReport,
+    ) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
         XRS.iter()
-            .flat_map(|xr| under(report, xr).into_iter().filter(move |resource| resource.owner.starts_with(&format!("{xr}/"))))
+            .flat_map(|xr| {
+                under(report, xr)
+                    .into_iter()
+                    .filter(move |resource| resource.owner.starts_with(&format!("{xr}/")))
+            })
             .collect()
     }
 
     /// The resources rendered under the EKS XRs, every one exact.
-    fn all_right(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
+    fn all_right(
+        report: &crate::commands::scan::verify::testing::PlanReport,
+    ) -> Vec<&crate::commands::scan::verify::testing::ResourcePlan> {
         for xr in &report.xrs {
             assert_eq!(xr.problems, Vec::<String>::new(), "{}", xr.xr);
         }
         let resources = rendered_for(report);
         for resource in &resources {
-            println!("{}/{}: {:?} {} {:?}", resource.kind, resource.name, resource.status, resource.detail, resource.differences);
+            println!(
+                "{}/{}: {:?} {} {:?}",
+                resource.kind,
+                resource.name,
+                resource.status,
+                resource.detail,
+                resource.differences
+            );
         }
         // Parameters no API returns are listed, not compared.
         let set_only = |kind: &str| -> &[&str] {
             match kind {
-                "Cluster" => &["accessConfig.bootstrapClusterCreatorAdminPermissions", "bootstrapSelfManagedAddons"],
+                "Cluster" => &[
+                    "accessConfig.bootstrapClusterCreatorAdminPermissions",
+                    "bootstrapSelfManagedAddons",
+                ],
                 "Key" => &["deletionWindowInDays"],
                 "Addon" => &["resolveConflictsOnCreate", "resolveConflictsOnUpdate"],
                 _ => &[],
@@ -2480,11 +3456,30 @@ mod tests {
         };
         for resource in &resources {
             let name = format!("{}/{}", resource.kind, resource.name);
-            assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
+            assert_eq!(
+                resource.status,
+                Status::AdoptedExact,
+                "{name}: {} {:?}",
+                resource.detail,
+                resource.differences
+            );
             assert_eq!(resource.management_policies, ["Observe"], "{name}");
-            let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
-            let known = ["eks:", "iam:", "kms:key", "sqs:queue", "events:rule", "ec2:security-group-rule"];
-            assert!(known.iter().any(|kind| live.kind.starts_with(kind)), "{name}");
+            let live = resource
+                .live
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} imports nothing"));
+            let known = [
+                "eks:",
+                "iam:",
+                "kms:key",
+                "sqs:queue",
+                "events:rule",
+                "ec2:security-group-rule",
+            ];
+            assert!(
+                known.iter().any(|kind| live.kind.starts_with(kind)),
+                "{name}"
+            );
             let listed: Vec<&str> = resource
                 .write_only
                 .iter()
@@ -2497,14 +3492,24 @@ mod tests {
         }
         // The demo's `data` cluster carries the provider's tags with the values
         // the tagger would write for this managed resource: nothing to rewrite.
-        assert!(resources.iter().all(|resource| resource.provider_tags.is_empty()));
+        assert!(resources
+            .iter()
+            .all(|resource| resource.provider_tags.is_empty()));
 
         let mine = |kind: &str| KINDS.iter().any(|known| known.ledger == kind);
         // Nothing rendered imports a resource the scan did not adopt.
-        let unledgered: Vec<_> = report.imported_but_not_adopted.iter().filter(|import| mine(&import.live.kind)).collect();
+        let unledgered: Vec<_> = report
+            .imported_but_not_adopted
+            .iter()
+            .filter(|import| mine(&import.live.kind))
+            .collect();
         assert!(unledgered.is_empty(), "{unledgered:?}");
         // And everything the scan adopted for these XRs is imported.
-        let not_imported: Vec<_> = report.adopted_but_not_imported.iter().filter(|missing| mine(&missing.live.kind)).collect();
+        let not_imported: Vec<_> = report
+            .adopted_but_not_imported
+            .iter()
+            .filter(|missing| mine(&missing.live.kind))
+            .collect();
         assert!(not_imported.is_empty(), "{not_imported:?}");
         resources
     }
@@ -2515,7 +3520,12 @@ mod tests {
         let result = demo();
         let report = plan_of(&result, &XRS);
         let resources = all_right(&report);
-        let count = |kind: &str| resources.iter().filter(|resource| resource.kind == kind).count();
+        let count = |kind: &str| {
+            resources
+                .iter()
+                .filter(|resource| resource.kind == kind)
+                .count()
+        };
         // Seven clusters with everything they own, a pod identity, six node
         // groups, three of them with their own role, and the role and policy
         // of an add-on. Two clusters have no node role, two a key that is not
@@ -2551,7 +3561,10 @@ mod tests {
         for (kind, expected) in rendered {
             assert_eq!(count(kind), expected, "{kind}");
         }
-        assert_eq!(resources.len(), rendered.iter().map(|(_, expected)| expected).sum::<usize>());
+        assert_eq!(
+            resources.len(),
+            rendered.iter().map(|(_, expected)| expected).sum::<usize>()
+        );
     }
 
     /// The demo with the clusters of `domains::eks::demo_with_edge_cases`.
@@ -2563,7 +3576,10 @@ mod tests {
             name: "acme",
             namespace: "default",
             provider_config: "default",
-            regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            regions: synth::DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect(),
             only: vec!["eks".to_string()],
         };
         scan(&aws, &options).expect("the demo organization scans")
@@ -2609,7 +3625,12 @@ mod tests {
         }
         let report = plan_of(&result, &XRS);
         let resources = all_right(&report);
-        let under_edge = |xr: &str| resources.iter().filter(|resource| resource.owner.contains(xr)).count();
+        let under_edge = |xr: &str| {
+            resources
+                .iter()
+                .filter(|resource| resource.owner.contains(xr))
+                .count()
+        };
         // Cluster, key and alias, two roles with eight attachments, the
         // tagging policy, the node access entry and its two policies, four
         // ingress rules.
@@ -2639,13 +3660,22 @@ mod tests {
     }
 
     /// Changes the spec of the generated cluster, node group or IRSA `name`.
-    fn mistake(result: &mut crate::commands::scan::ScanResult, name: &str, wrong: impl Fn(&mut Value)) {
-        let manifests = result
-            .manifests
-            .iter_mut()
-            .filter(|manifest| matches!(manifest.document["kind"].as_str(), Some("EKSCluster" | "AutoEKSCluster" | "EKSNodeGroup" | "IRSA")));
+    fn mistake(
+        result: &mut crate::commands::scan::ScanResult,
+        name: &str,
+        wrong: impl Fn(&mut Value),
+    ) {
+        let manifests = result.manifests.iter_mut().filter(|manifest| {
+            matches!(
+                manifest.document["kind"].as_str(),
+                Some("EKSCluster" | "AutoEKSCluster" | "EKSNodeGroup" | "IRSA")
+            )
+        });
         let mut named = manifests.filter(|manifest| manifest.document["metadata"]["name"] == name);
-        let spec = &mut named.next().unwrap_or_else(|| panic!("no manifest {name}")).document["spec"];
+        let spec = &mut named
+            .next()
+            .unwrap_or_else(|| panic!("no manifest {name}"))
+            .document["spec"];
         let before = spec.clone();
         wrong(spec);
         assert_ne!(*spec, before, "{name}: no mistake");
@@ -2653,13 +3683,24 @@ mod tests {
 
     /// Every resource that is not exact: XR, kind, external name, status and
     /// the fields that differ.
-    fn not_exact(report: &crate::commands::scan::verify::testing::PlanReport) -> Vec<(&str, &str, &str, Status, Vec<&str>)> {
+    fn not_exact(
+        report: &crate::commands::scan::verify::testing::PlanReport,
+    ) -> Vec<(&str, &str, &str, Status, Vec<&str>)> {
         let mut found: Vec<(&str, &str, &str, Status, Vec<&str>)> = Vec::new();
         for resource in rendered_for(report) {
             if resource.status != Status::AdoptedExact {
-                let paths = resource.differences.iter().map(|difference| difference.path.trim_start_matches("spec.forProvider."));
+                let paths = resource
+                    .differences
+                    .iter()
+                    .map(|difference| difference.path.trim_start_matches("spec.forProvider."));
                 let name = resource.external_name.as_deref().unwrap_or("unknown");
-                found.push((resource.owner.as_str(), resource.kind.as_str(), name, resource.status, paths.collect()));
+                found.push((
+                    resource.owner.as_str(),
+                    resource.kind.as_str(),
+                    name,
+                    resource.status,
+                    paths.collect(),
+                ));
             }
         }
         found.sort_by_key(|(owner, kind, name, ..)| (*owner, *kind, *name));
@@ -2668,8 +3709,18 @@ mod tests {
 
     /// The ingress rules of a cluster's security group, EKS's own first.
     fn ingress_ids(result: &crate::commands::scan::ScanResult, cluster: &str) -> Vec<String> {
-        let cluster = result.inventory.eks.clusters.iter().find(|of| of.name == cluster).unwrap();
-        cluster.ingress_rules.iter().map(|rule| rule.id.clone()).collect()
+        let cluster = result
+            .inventory
+            .eks
+            .clusters
+            .iter()
+            .find(|of| of.name == cluster)
+            .unwrap();
+        cluster
+            .ingress_rules
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect()
     }
 
     /// What the ledger calls adopted and no rendered resource imports.
@@ -2679,7 +3730,17 @@ mod tests {
             .adopted_but_not_imported
             .iter()
             .filter(|missing| mine(&missing.live.kind))
-            .map(|missing| (missing.live.kind.as_str(), missing.live.id.split("/9cc7b1a2").next().unwrap_or_default()))
+            .map(|missing| {
+                (
+                    missing.live.kind.as_str(),
+                    missing
+                        .live
+                        .id
+                        .split("/9cc7b1a2")
+                        .next()
+                        .unwrap_or_default(),
+                )
+            })
             .collect();
         missing.sort();
         missing
@@ -2691,28 +3752,44 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_what_a_cluster_has_not_is_never_exact() {
         let mut result = edge_cases();
-        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
+        let mut spec_of =
+            |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
         // A node role, and an access entry for one, that are not there.
-        spec_of("legacy", &|spec| spec["iam"]["nodeRole"]["enabled"] = json!(true));
-        spec_of("billing", &|spec| spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true));
+        spec_of("legacy", &|spec| {
+            spec["iam"]["nodeRole"]["enabled"] = json!(true)
+        });
+        spec_of("billing", &|spec| {
+            spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true)
+        });
         // A node role that is there, said not to be.
-        spec_of("edge", &|spec| spec["iam"]["nodeRole"] = json!({ "enabled": false }));
+        spec_of("edge", &|spec| {
+            spec["iam"]["nodeRole"] = json!({ "enabled": false })
+        });
         // Of add-ons by name: another version, a role left out, one that is
         // not installed, no associations, and one not listed.
         spec_of("archive", &|spec| {
             let addons = &mut spec["addons"]["additional"];
             addons[0]["version"] = json!("v2.0.0-eksbuild.2");
-            addons[0]["forProvider"].as_object_mut().unwrap().remove("serviceAccountRoleArn");
+            addons[0]["forProvider"]
+                .as_object_mut()
+                .unwrap()
+                .remove("serviceAccountRoleArn");
             addons[1]["name"] = json!("kubecost-kubecost");
         });
         spec_of("data", &|spec| {
-            spec["addons"]["additional"][0]["forProvider"].as_object_mut().unwrap().remove("podIdentityAssociation");
+            spec["addons"]["additional"][0]["forProvider"]
+                .as_object_mut()
+                .unwrap()
+                .remove("podIdentityAssociation");
         });
         // No key where there is one; a tagging policy and a key where there
         // are none.
         spec_of("storefront", &|spec| {
             spec["kms"] = json!({ "enabled": false });
-            spec["forProvider"].as_object_mut().unwrap().remove("encryptionConfig");
+            spec["forProvider"]
+                .as_object_mut()
+                .unwrap()
+                .remove("encryptionConfig");
         });
         spec_of("shop", &|spec| {
             spec["iam"]["resourceTaggingPolicy"]["enabled"] = json!(true);
@@ -2720,17 +3797,52 @@ mod tests {
         });
 
         let report = plan_of(&result, &XRS);
-        let tagging = "AmazonEKSAutoClusterRole/arn:aws:iam::888888888888:policy/shop-resource-tagging";
-        let attached = ["AmazonEC2ContainerRegistryPullOnly", "AmazonEKSWorkerNodePolicy", "AmazonEKS_CNI_Policy"]
-            .map(|policy| format!("legacy-node/arn:aws:iam::aws:policy/{policy}"));
+        let tagging =
+            "AmazonEKSAutoClusterRole/arn:aws:iam::888888888888:policy/shop-resource-tagging";
+        let attached = [
+            "AmazonEC2ContainerRegistryPullOnly",
+            "AmazonEKSWorkerNodePolicy",
+            "AmazonEKS_CNI_Policy",
+        ]
+        .map(|policy| format!("legacy-node/arn:aws:iam::aws:policy/{policy}"));
         assert_eq!(
             not_exact(&report),
             [
-                ("AutoEKSCluster/shop", "Alias", "shop-secrets", Status::WouldCreate, vec![]),
-                ("AutoEKSCluster/shop", "Key", "unknown", Status::WouldNotFind, vec![]),
-                ("AutoEKSCluster/shop", "Policy", "shop-resource-tagging", Status::WouldCreate, vec![]),
-                ("AutoEKSCluster/shop", "RolePolicyAttachment", tagging, Status::WouldCreate, vec![]),
-                ("AutoEKSCluster/storefront", "Cluster", "storefront", Status::AdoptedWithDifferences, vec!["encryptionConfig"]),
+                (
+                    "AutoEKSCluster/shop",
+                    "Alias",
+                    "shop-secrets",
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/shop",
+                    "Key",
+                    "unknown",
+                    Status::WouldNotFind,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/shop",
+                    "Policy",
+                    "shop-resource-tagging",
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/shop",
+                    "RolePolicyAttachment",
+                    tagging,
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/storefront",
+                    "Cluster",
+                    "storefront",
+                    Status::AdoptedWithDifferences,
+                    vec!["encryptionConfig"]
+                ),
                 (
                     "EKSCluster/archive",
                     "Addon",
@@ -2738,7 +3850,13 @@ mod tests {
                     Status::AdoptedWithDifferences,
                     vec!["addonVersion", "serviceAccountRoleArn"]
                 ),
-                ("EKSCluster/archive", "Addon", "archive:kubecost-kubecost", Status::WouldCreate, vec![]),
+                (
+                    "EKSCluster/archive",
+                    "Addon",
+                    "archive:kubecost-kubecost",
+                    Status::WouldCreate,
+                    vec![]
+                ),
                 (
                     "EKSCluster/billing",
                     "AccessEntry",
@@ -2754,11 +3872,41 @@ mod tests {
                     vec!["podIdentityAssociation"]
                 ),
                 // Its principal is the ARN of a role that is not there.
-                ("EKSCluster/legacy", "AccessEntry", "unknown", Status::CouldNotCheck, vec![]),
-                ("EKSCluster/legacy", "Role", "legacy-node", Status::WouldCreate, vec![]),
-                ("EKSCluster/legacy", "RolePolicyAttachment", attached[0].as_str(), Status::WouldCreate, vec![]),
-                ("EKSCluster/legacy", "RolePolicyAttachment", attached[1].as_str(), Status::WouldCreate, vec![]),
-                ("EKSCluster/legacy", "RolePolicyAttachment", attached[2].as_str(), Status::WouldCreate, vec![]),
+                (
+                    "EKSCluster/legacy",
+                    "AccessEntry",
+                    "unknown",
+                    Status::CouldNotCheck,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/legacy",
+                    "Role",
+                    "legacy-node",
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/legacy",
+                    "RolePolicyAttachment",
+                    attached[0].as_str(),
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/legacy",
+                    "RolePolicyAttachment",
+                    attached[1].as_str(),
+                    Status::WouldCreate,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/legacy",
+                    "RolePolicyAttachment",
+                    attached[2].as_str(),
+                    Status::WouldCreate,
+                    vec![]
+                ),
             ]
         );
         // The `shop` cluster, its access entries and its ingress rules wait
@@ -2787,12 +3935,22 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_an_ingress_rule_is_never_exact() {
         let mut result = edge_cases();
-        let (shop, checkout, storefront) =
-            (ingress_ids(&result, "shop"), ingress_ids(&result, "checkout"), ingress_ids(&result, "storefront"));
+        let (shop, checkout, storefront) = (
+            ingress_ids(&result, "shop"),
+            ingress_ids(&result, "checkout"),
+            ingress_ids(&result, "storefront"),
+        );
         let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| {
-            mistake(&mut result, name, |spec| wrong(&mut spec["securityGroupRules"]["ingress"]));
+            mistake(&mut result, name, |spec| {
+                wrong(&mut spec["securityGroupRules"]["ingress"])
+            });
         };
-        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        let remove = |value: &mut Value, key: &str| {
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            )
+        };
         spec_of("shop", &|ingress| {
             // The group as if it were the account's own, a description that
             // is not said, and nothing to import.
@@ -2813,38 +3971,91 @@ mod tests {
         // The rule that EKS made, and one that is not there.
         spec_of("storefront", &|ingress| {
             ingress[0]["externalName"] = json!(storefront[0]);
-            ingress.as_array_mut().unwrap().push(json!({ "externalName": "sgr-0f", "description": "x", "ipProtocol": "tcp" }));
+            ingress
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "externalName": "sgr-0f", "description": "x", "ipProtocol": "tcp" }));
         });
 
         let report = plan_of(&result, &XRS);
-        let (auto, kind) = (|name: &str| format!("AutoEKSCluster/{name}"), "SecurityGroupIngressRule");
+        let (auto, kind) = (
+            |name: &str| format!("AutoEKSCluster/{name}"),
+            "SecurityGroupIngressRule",
+        );
         let differs = Status::AdoptedWithDifferences;
-        let hops = ["tags[hops.ops.com.ai/autoekscluster]", "tags[hops.ops.com.ai/managed]"];
+        let hops = [
+            "tags[hops.ops.com.ai/autoekscluster]",
+            "tags[hops.ops.com.ai/managed]",
+        ];
         let everything = [
-            &["cidrIpv4", "description", "fromPort", "ipProtocol", "referencedSecurityGroupId", "tags.Name", "tags.team"][..],
+            &[
+                "cidrIpv4",
+                "description",
+                "fromPort",
+                "ipProtocol",
+                "referencedSecurityGroupId",
+                "tags.Name",
+                "tags.team",
+            ][..],
             &hops,
             &["toPort"],
         ]
         .concat();
         let mut expected = vec![
-            (auto("checkout"), checkout[1].as_str(), differs, vec!["toPort"]),
-            (auto("checkout"), checkout[2].as_str(), differs, vec!["fromPort"]),
-            (auto("checkout"), checkout[3].as_str(), differs, vec!["ipProtocol"]),
-            (auto("checkout"), checkout[4].as_str(), differs, vec!["cidrIpv4", "prefixListId", "tags.owner"]),
+            (
+                auto("checkout"),
+                checkout[1].as_str(),
+                differs,
+                vec!["toPort"],
+            ),
+            (
+                auto("checkout"),
+                checkout[2].as_str(),
+                differs,
+                vec!["fromPort"],
+            ),
+            (
+                auto("checkout"),
+                checkout[3].as_str(),
+                differs,
+                vec!["ipProtocol"],
+            ),
+            (
+                auto("checkout"),
+                checkout[4].as_str(),
+                differs,
+                vec!["cidrIpv4", "prefixListId", "tags.owner"],
+            ),
             (auto("shop"), "unknown", Status::WouldNotFind, vec![]),
-            (auto("shop"), shop[1].as_str(), differs, vec!["referencedSecurityGroupId"]),
+            (
+                auto("shop"),
+                shop[1].as_str(),
+                differs,
+                vec!["referencedSecurityGroupId"],
+            ),
             (auto("shop"), shop[2].as_str(), differs, vec!["description"]),
-            (auto("storefront"), storefront[0].as_str(), differs, everything),
+            (
+                auto("storefront"),
+                storefront[0].as_str(),
+                differs,
+                everything,
+            ),
             (auto("storefront"), "sgr-0f", Status::WouldCreate, vec![]),
         ];
         expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let found = not_exact(&report);
         assert!(found.iter().all(|(_, of, ..)| *of == kind), "{found:?}");
-        let found: Vec<_> = found.into_iter().map(|(xr, _, name, status, paths)| (xr.to_string(), name, status, paths)).collect();
+        let found: Vec<_> = found
+            .into_iter()
+            .map(|(xr, _, name, status, paths)| (xr.to_string(), name, status, paths))
+            .collect();
         assert_eq!(found, expected);
         assert_eq!(
             missing(&report),
-            [("ec2:security-group-rule", storefront[1].as_str()), ("ec2:security-group-rule", shop[3].as_str())]
+            [
+                ("ec2:security-group-rule", storefront[1].as_str()),
+                ("ec2:security-group-rule", shop[3].as_str())
+            ]
         );
     }
 
@@ -2854,14 +4065,26 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_a_fargate_profile_or_of_karpenters_is_never_exact() {
         let mut result = edge_cases();
-        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
-        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        let mut spec_of =
+            |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
+        let remove = |value: &mut Value, key: &str| {
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            )
+        };
         spec_of("dev", &|spec| {
             // Another name, a selector without its labels, a role without its
             // description.
             spec["fargate"]["profileName"] = json!("default");
-            remove(&mut spec["fargate"]["additional"][0]["selectors"][0], "labels");
-            remove(&mut spec["fargate"]["podExecutionRole"]["forProvider"], "description");
+            remove(
+                &mut spec["fargate"]["additional"][0]["selectors"][0],
+                "labels",
+            );
+            remove(
+                &mut spec["fargate"]["podExecutionRole"]["forProvider"],
+                "description",
+            );
         });
         spec_of("edge", &|spec| {
             // The cluster's subnets, and the role of the first profile.
@@ -2875,27 +4098,45 @@ mod tests {
             remove(&mut karpenter["interruptionQueue"]["rules"], "rebalance");
             let rules = &mut karpenter["interruptionQueue"]["rules"];
             rules["scheduled-change"]["target"]["forProvider"]["targetId"] = json!("another");
-            rules["spot-interruption"]["forProvider"]["eventPattern"] = json!("{\"source\":[\"aws.ec2\"]}");
-            remove(&mut karpenter["spotServiceLinkedRole"]["forProvider"], "description");
+            rules["spot-interruption"]["forProvider"]["eventPattern"] =
+                json!("{\"source\":[\"aws.ec2\"]}");
+            remove(
+                &mut karpenter["spotServiceLinkedRole"]["forProvider"],
+                "description",
+            );
             remove(&mut karpenter["irsa"]["policy"]["forProvider"], "policy");
         });
         spec_of("billing", &|spec| {
             let queue = &mut spec["karpenter"]["interruptionQueue"];
             remove(&mut queue["forProvider"], "delaySeconds");
             queue["policy"] = json!({ "enabled": true });
-            remove(&mut queue["rules"]["spot-interruption"]["forProvider"], "description");
-            remove(&mut queue["rules"]["spot-interruption"]["target"]["forProvider"], "inputTransformer");
+            remove(
+                &mut queue["rules"]["spot-interruption"]["forProvider"],
+                "description",
+            );
+            remove(
+                &mut queue["rules"]["spot-interruption"]["target"]["forProvider"],
+                "inputTransformer",
+            );
         });
         // What a cluster has not.
-        spec_of("legacy", &|spec| spec["fargate"] = json!({ "enabled": true }));
-        spec_of("archive", &|spec| spec["karpenter"] = json!({ "enabled": true, "release": { "enabled": false } }));
+        spec_of("legacy", &|spec| {
+            spec["fargate"] = json!({ "enabled": true })
+        });
+        spec_of("archive", &|spec| {
+            spec["karpenter"] = json!({ "enabled": true, "release": { "enabled": false } })
+        });
 
         let report = plan_of(&result, &XRS);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
         let [archive, billing, dev, edge, legacy, tools] =
-            ["archive", "billing", "dev", "edge", "legacy", "tools"].map(|name| format!("EKSCluster/{name}"));
-        let [archive, billing, dev, edge, legacy, tools] = [&archive, &billing, &dev, &edge, &legacy, &tools].map(|xr| xr.as_str());
-        let spot = |account: &str| format!("arn:aws:iam::{account}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot");
+            ["archive", "billing", "dev", "edge", "legacy", "tools"]
+                .map(|name| format!("EKSCluster/{name}"));
+        let [archive, billing, dev, edge, legacy, tools] =
+            [&archive, &billing, &dev, &edge, &legacy, &tools].map(|xr| xr.as_str());
+        let spot = |account: &str| {
+            format!("arn:aws:iam::{account}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot")
+        };
         let (no_spot, tools_spot) = (spot("131313131313"), spot("555555555555"));
         let (fifo, queue) = (
             "https://sqs.eu-west-1.amazonaws.com/131313131313/billing-interruptions.fifo",
@@ -2905,16 +4146,46 @@ mod tests {
             not_exact(&report),
             [
                 (archive, "Queue", "unknown", Status::WouldNotFind, vec![]),
-                (archive, "ServiceLinkedRole", no_spot.as_str(), creates, vec![]),
+                (
+                    archive,
+                    "ServiceLinkedRole",
+                    no_spot.as_str(),
+                    creates,
+                    vec![]
+                ),
                 (billing, "Queue", fifo, differs, vec!["delaySeconds"]),
                 (billing, "QueuePolicy", fifo, creates, vec![]),
                 (billing, "Rule", "2024", differs, vec!["description"]),
-                (billing, "Target", "default/2024/queue", differs, vec!["inputTransformer"]),
+                (
+                    billing,
+                    "Target",
+                    "default/2024/queue",
+                    differs,
+                    vec!["inputTransformer"]
+                ),
                 (dev, "FargateProfile", "default", creates, vec![]),
                 (dev, "FargateProfile", "fp_batch", differs, vec!["selector"]),
-                (dev, "Role", "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX", differs, vec!["description"]),
-                (edge, "FargateProfile", "Audit", differs, vec!["podExecutionRoleArn"]),
-                (edge, "FargateProfile", "bootstrap", differs, vec!["subnetIds"]),
+                (
+                    dev,
+                    "Role",
+                    "eksctl-dev-fargate-FargatePodExecutionRole-9TK4H2QX",
+                    differs,
+                    vec!["description"]
+                ),
+                (
+                    edge,
+                    "FargateProfile",
+                    "Audit",
+                    differs,
+                    vec!["podExecutionRoleArn"]
+                ),
+                (
+                    edge,
+                    "FargateProfile",
+                    "bootstrap",
+                    differs,
+                    vec!["subnetIds"]
+                ),
                 (legacy, "Role", "legacy-fargate", creates, vec![]),
                 (
                     legacy,
@@ -2924,11 +4195,35 @@ mod tests {
                     vec![]
                 ),
                 (tools, "QueuePolicy", queue, differs, vec!["policy"]),
-                (tools, "Rule", "Karpenter-tools-SpotInterruptionRule-7RTY", differs, vec!["eventPattern"]),
+                (
+                    tools,
+                    "Rule",
+                    "Karpenter-tools-SpotInterruptionRule-7RTY",
+                    differs,
+                    vec!["eventPattern"]
+                ),
                 (tools, "Rule", "tools-karpenter-rebalance", creates, vec![]),
-                (tools, "ServiceLinkedRole", tools_spot.as_str(), differs, vec!["description"]),
-                (tools, "Target", "default/Karpenter-tools-ScheduledChangeRule-Q1W8/another", creates, vec![]),
-                ("EKSCluster/tools > IRSA/tools-karpenter", "Policy", "KarpenterControllerPolicy-tools", differs, vec!["policy"]),
+                (
+                    tools,
+                    "ServiceLinkedRole",
+                    tools_spot.as_str(),
+                    differs,
+                    vec!["description"]
+                ),
+                (
+                    tools,
+                    "Target",
+                    "default/Karpenter-tools-ScheduledChangeRule-Q1W8/another",
+                    creates,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/tools > IRSA/tools-karpenter",
+                    "Policy",
+                    "KarpenterControllerPolicy-tools",
+                    differs,
+                    vec!["policy"]
+                ),
             ]
         );
         assert_eq!(
@@ -2949,18 +4244,31 @@ mod tests {
     #[ignore = "needs crossplane, Docker and the Hops packages"]
     fn a_wrong_import_of_what_is_stated_instead_is_never_exact() {
         let mut result = edge_cases();
-        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
-        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        let mut spec_of =
+            |name: &str, wrong: &dyn Fn(&mut Value)| mistake(&mut result, name, wrong);
+        let remove = |value: &mut Value, key: &str| {
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            )
+        };
         let node = "eksctl-tools-nodegroup-main-NodeInstanceRole-4PZ7T9RB6C1M";
         let driver = "eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R";
         spec_of("tools", &|spec| {
             // The node role that lacks an attachment, imported by the cluster.
-            spec["iam"]["nodeRole"] = json!({ "externalName": node, "accessEntry": { "enabled": false } });
+            spec["iam"]["nodeRole"] =
+                json!({ "externalName": node, "accessEntry": { "enabled": false } });
             // The CNI plugin's role left out, and the driver's imported with
             // an IRSA, whose policy is not there.
-            remove(&mut spec["addons"]["vpcCni"]["forProvider"], "serviceAccountRoleArn");
+            remove(
+                &mut spec["addons"]["vpcCni"]["forProvider"],
+                "serviceAccountRoleArn",
+            );
             spec["addons"]["ebsCsi"]["irsa"] = json!({ "role": { "externalName": driver } });
-            remove(&mut spec["addons"]["ebsCsi"]["forProvider"], "serviceAccountRoleArn");
+            remove(
+                &mut spec["addons"]["ebsCsi"]["forProvider"],
+                "serviceAccountRoleArn",
+            );
             // The key, which has no alias.
             spec["encryptionEnabled"] = json!(true);
             spec["kms"] = json!({ "externalName": "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d" });
@@ -2974,42 +4282,72 @@ mod tests {
             remove(&mut addons[0], "configurationValues");
             addons[1]["name"] = json!("metrics");
             // Another key.
-            spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"] = json!("arn:aws:kms:eu-west-1:121212121212:key/abc");
+            spec["forProvider"]["encryptionConfig"]["provider"]["keyArn"] =
+                json!("arn:aws:kms:eu-west-1:121212121212:key/abc");
         });
         // An access entry that is not there, and an add-on not listed.
         spec_of("moved", &|spec| {
             spec["iam"]["nodeRole"]["accessEntry"]["enabled"] = json!(true);
-            spec["addons"]["additional"].as_array_mut().unwrap().remove(0);
+            spec["addons"]["additional"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
         });
         // The driver without its pod identity, and with a role it has not;
         // and a key left out.
-        spec_of("billing", &|spec| remove(&mut spec["addons"]["ebsCsi"]["forProvider"], "podIdentityAssociation"));
+        spec_of("billing", &|spec| {
+            remove(
+                &mut spec["addons"]["ebsCsi"]["forProvider"],
+                "podIdentityAssociation",
+            )
+        });
         spec_of("archive", &|spec| {
-            spec["addons"]["ebsCsi"]["forProvider"]["serviceAccountRoleArn"] = json!("arn:aws:iam::131313131313:role/another");
+            spec["addons"]["ebsCsi"]["forProvider"]["serviceAccountRoleArn"] =
+                json!("arn:aws:iam::131313131313:role/another");
             remove(&mut spec["forProvider"], "encryptionConfig");
         });
         // One policy fewer than is attached: on a node role, on the driver's
         // role and on that of a node group.
-        let forget = |role: &mut Value| drop(role["forProvider"]["managedPolicyArns"].as_array_mut().unwrap().pop());
+        let forget = |role: &mut Value| {
+            drop(
+                role["forProvider"]["managedPolicyArns"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop(),
+            )
+        };
         spec_of("dev", &|spec| {
             forget(&mut spec["iam"]["nodeRole"]);
             forget(&mut spec["addons"]["ebsCsi"]["irsa"]["role"]);
         });
         spec_of("dev-general", &|spec| forget(&mut spec["nodeRole"]));
         // The second policy of a node access entry, for the whole cluster.
-        spec_of("checkout", &|spec| spec["accessEntries"][0]["accessPolicies"][1]["accessScope"] = json!({ "type": "cluster" }));
+        spec_of("checkout", &|spec| {
+            spec["accessEntries"][0]["accessPolicies"][1]["accessScope"] =
+                json!({ "type": "cluster" })
+        });
 
         let report = plan_of(&result, &XRS);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
         let policies = || vec!["managedPolicyArns"];
         let (tools, irsa) = ("EKSCluster/tools", "EKSCluster/tools > IRSA/tools-ebs-csi");
-        let auto_nodes = |cluster: &str, role: &str| format!("{cluster}#{role}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy");
+        let auto_nodes = |cluster: &str, role: &str| {
+            format!(
+                "{cluster}#{role}#arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy"
+            )
+        };
         let lab_nodes = auto_nodes("lab", "arn:aws:iam::121212121212:role/lab-auto-nodes");
         let moved_nodes = auto_nodes("moved", "arn:aws:iam::999999999999:role/moved-nodes");
         let attached = |policy: &str| format!("{node}/arn:aws:iam::aws:policy/{policy}");
-        let (pull, cni) = (attached("AmazonEC2ContainerRegistryPullOnly"), attached("AmazonEKS_CNI_Policy"));
+        let (pull, cni) = (
+            attached("AmazonEC2ContainerRegistryPullOnly"),
+            attached("AmazonEKS_CNI_Policy"),
+        );
         let own_policy = format!("{driver}/arn:aws:iam::555555555555:policy/tools-ebs-csi");
-        let hops = ["tags[hops.ops.com.ai/ekscluster]", "tags[hops.ops.com.ai/managed]"];
+        let hops = [
+            "tags[hops.ops.com.ai/ekscluster]",
+            "tags[hops.ops.com.ai/managed]",
+        ];
         let eksctl = "tags[alpha.eksctl.io/cluster-name]";
         let checkout_view =
             "checkout#arn:aws:iam::666666666666:role/checkout-auto-nodes#arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy";
@@ -3017,35 +4355,161 @@ mod tests {
         assert_eq!(
             not_exact(&report),
             [
-                ("AutoEKSCluster/checkout", "AccessPolicyAssociation", checkout_view, differs, scope),
-                ("AutoEKSCluster/lab", "AccessPolicyAssociation", lab_nodes.as_str(), creates, vec![]),
-                ("AutoEKSCluster/lab", "Addon", "lab:amazon-cloudwatch-observability", differs, vec!["serviceAccountRoleArn"]),
-                ("AutoEKSCluster/lab", "Addon", "lab:metrics", creates, vec![]),
-                ("AutoEKSCluster/lab", "Cluster", "lab", differs, vec!["encryptionConfig.provider.keyArn"]),
-                ("AutoEKSCluster/moved", "AccessEntry", "moved:arn:aws:iam::999999999999:role/moved-nodes", creates, vec![]),
-                ("AutoEKSCluster/moved", "AccessPolicyAssociation", moved_nodes.as_str(), creates, vec![]),
-                ("EKSCluster/archive", "Addon", "archive:aws-ebs-csi-driver", differs, vec!["serviceAccountRoleArn"]),
-                ("EKSCluster/archive", "Cluster", "archive", differs, vec!["encryptionConfig"]),
-                ("EKSCluster/billing", "Addon", "billing:aws-ebs-csi-driver", differs, vec!["podIdentityAssociation"]),
-                ("EKSCluster/dev", "Role", "dev-eks-nodes", differs, policies()),
-                ("EKSCluster/dev > IRSA/dev-ebs-csi", "Role", "dev-ebs-csi-driver", differs, policies()),
-                (tools, "Addon", "tools:vpc-cni", differs, vec!["serviceAccountRoleArn"]),
+                (
+                    "AutoEKSCluster/checkout",
+                    "AccessPolicyAssociation",
+                    checkout_view,
+                    differs,
+                    scope
+                ),
+                (
+                    "AutoEKSCluster/lab",
+                    "AccessPolicyAssociation",
+                    lab_nodes.as_str(),
+                    creates,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/lab",
+                    "Addon",
+                    "lab:amazon-cloudwatch-observability",
+                    differs,
+                    vec!["serviceAccountRoleArn"]
+                ),
+                (
+                    "AutoEKSCluster/lab",
+                    "Addon",
+                    "lab:metrics",
+                    creates,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/lab",
+                    "Cluster",
+                    "lab",
+                    differs,
+                    vec!["encryptionConfig.provider.keyArn"]
+                ),
+                (
+                    "AutoEKSCluster/moved",
+                    "AccessEntry",
+                    "moved:arn:aws:iam::999999999999:role/moved-nodes",
+                    creates,
+                    vec![]
+                ),
+                (
+                    "AutoEKSCluster/moved",
+                    "AccessPolicyAssociation",
+                    moved_nodes.as_str(),
+                    creates,
+                    vec![]
+                ),
+                (
+                    "EKSCluster/archive",
+                    "Addon",
+                    "archive:aws-ebs-csi-driver",
+                    differs,
+                    vec!["serviceAccountRoleArn"]
+                ),
+                (
+                    "EKSCluster/archive",
+                    "Cluster",
+                    "archive",
+                    differs,
+                    vec!["encryptionConfig"]
+                ),
+                (
+                    "EKSCluster/billing",
+                    "Addon",
+                    "billing:aws-ebs-csi-driver",
+                    differs,
+                    vec!["podIdentityAssociation"]
+                ),
+                (
+                    "EKSCluster/dev",
+                    "Role",
+                    "dev-eks-nodes",
+                    differs,
+                    policies()
+                ),
+                (
+                    "EKSCluster/dev > IRSA/dev-ebs-csi",
+                    "Role",
+                    "dev-ebs-csi-driver",
+                    differs,
+                    policies()
+                ),
+                (
+                    tools,
+                    "Addon",
+                    "tools:vpc-cni",
+                    differs,
+                    vec!["serviceAccountRoleArn"]
+                ),
                 (tools, "Alias", "tools-secrets", creates, vec![]),
-                (tools, "Key", "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d", differs, vec!["description", "tags.Name", "tags.team", hops[0], hops[1]]),
-                (tools, "Role", node, differs, vec!["tags.Name", eksctl, hops[0], hops[1]]),
-                (tools, "RolePolicyAttachment", pull.as_str(), creates, vec![]),
+                (
+                    tools,
+                    "Key",
+                    "7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d",
+                    differs,
+                    vec!["description", "tags.Name", "tags.team", hops[0], hops[1]]
+                ),
+                (
+                    tools,
+                    "Role",
+                    node,
+                    differs,
+                    vec!["tags.Name", eksctl, hops[0], hops[1]]
+                ),
+                (
+                    tools,
+                    "RolePolicyAttachment",
+                    pull.as_str(),
+                    creates,
+                    vec![]
+                ),
                 (tools, "RolePolicyAttachment", cni.as_str(), creates, vec![]),
                 (irsa, "Policy", "tools-ebs-csi", creates, vec![]),
-                (irsa, "Role", driver, differs, vec!["tags.Name", eksctl, hops[0], "tags[hops.ops.com.ai/irsa]", hops[1]]),
-                (irsa, "RolePolicyAttachment", own_policy.as_str(), creates, vec![]),
-                ("EKSNodeGroup/dev-general", "Role", "dev-general-node", differs, policies()),
+                (
+                    irsa,
+                    "Role",
+                    driver,
+                    differs,
+                    vec![
+                        "tags.Name",
+                        eksctl,
+                        hops[0],
+                        "tags[hops.ops.com.ai/irsa]",
+                        hops[1]
+                    ]
+                ),
+                (
+                    irsa,
+                    "RolePolicyAttachment",
+                    own_policy.as_str(),
+                    creates,
+                    vec![]
+                ),
+                (
+                    "EKSNodeGroup/dev-general",
+                    "Role",
+                    "dev-general-node",
+                    differs,
+                    policies()
+                ),
             ]
         );
         assert_eq!(
             missing(&report),
             [
-                ("eks:addon", "arn:aws:eks:eu-west-1:121212121212:addon/lab/metrics-server/5ac8b1c2-demo"),
-                ("eks:addon", "arn:aws:eks:us-east-1:999999999999:addon/moved/coredns/5ac8b1c2-demo"),
+                (
+                    "eks:addon",
+                    "arn:aws:eks:eu-west-1:121212121212:addon/lab/metrics-server/5ac8b1c2-demo"
+                ),
+                (
+                    "eks:addon",
+                    "arn:aws:eks:us-east-1:999999999999:addon/moved/coredns/5ac8b1c2-demo"
+                ),
             ]
         );
     }
@@ -3058,50 +4522,113 @@ mod tests {
         // A policy looked for without its path, and one of the two policies
         // attached left out.
         mistake(&mut result, "tools-vpc-cni", |spec| {
-            assert!(spec["policy"]["forProvider"].as_object_mut().unwrap().remove("path").is_some());
-            spec["role"]["forProvider"]["managedPolicyArns"].as_array_mut().unwrap().remove(1);
+            assert!(spec["policy"]["forProvider"]
+                .as_object_mut()
+                .unwrap()
+                .remove("path")
+                .is_some());
+            spec["role"]["forProvider"]["managedPolicyArns"]
+                .as_array_mut()
+                .unwrap()
+                .remove(1);
         });
         // Another role, which is there, and a document that says less.
-        mistake(&mut result, "archive-aws-mountpoint-s3-csi-driver", |spec| {
-            spec["role"]["externalName"] = json!("archive-cluster");
-            spec["policy"]["document"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}");
-        });
+        mistake(
+            &mut result,
+            "archive-aws-mountpoint-s3-csi-driver",
+            |spec| {
+                spec["role"]["externalName"] = json!("archive-cluster");
+                spec["policy"]["document"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[]}");
+            },
+        );
         // A role that is imported alone: with a policy it has not, and with
         // one of its own, which the package would then make and attach.
         let has = |spec: &mut Value, policy: &str| {
-            spec["role"]["forProvider"]["managedPolicyArns"] = json!([format!("arn:aws:iam::aws:policy/{policy}")]);
+            spec["role"]["forProvider"]["managedPolicyArns"] =
+                json!([format!("arn:aws:iam::aws:policy/{policy}")]);
         };
-        mistake(&mut result, "lab-amazon-cloudwatch-observability", |spec| has(spec, "AWSXrayWriteOnlyAccess"));
+        mistake(&mut result, "lab-amazon-cloudwatch-observability", |spec| {
+            has(spec, "AWSXrayWriteOnlyAccess")
+        });
         // The role of a workload, for another service account.
         mistake(&mut result, "reports", |spec| {
             spec["serviceAccount"]["name"] = json!("importer");
-            assert!(spec["role"]["forProvider"].as_object_mut().unwrap().remove("assumeRolePolicy").is_some());
+            assert!(spec["role"]["forProvider"]
+                .as_object_mut()
+                .unwrap()
+                .remove("assumeRolePolicy")
+                .is_some());
         });
         mistake(&mut result, "tools-aws-ebs-csi-driver", |spec| {
             spec["policy"] = json!({ "document": "{}", "externalName": "ebs-csi" });
         });
         let report = plan_of(&result, &["IRSA"]);
         let (differs, creates) = (Status::AdoptedWithDifferences, Status::WouldCreate);
-        let (tools, archive) = ("IRSA/tools-vpc-cni", "IRSA/archive-aws-mountpoint-s3-csi-driver");
+        let (tools, archive) = (
+            "IRSA/tools-vpc-cni",
+            "IRSA/archive-aws-mountpoint-s3-csi-driver",
+        );
         let ebs = "IRSA/tools-aws-ebs-csi-driver";
         let ebs_role = "eksctl-tools-addon-aws-ebs-csi-driver-Role1-3XM8B2QV5T0R";
         let ebs_attached = format!("{ebs_role}/arn:aws:iam::555555555555:policy/ebs-csi");
         let role = "eksctl-tools-addon-vpc-cni-Role1-6WD1K4NE9U7A";
         let attached = format!("{role}/arn:aws:iam::555555555555:policy/tools-cni-metrics");
-        let trust_and_more = vec!["assumeRolePolicy", "description", "inlinePolicy", "maxSessionDuration", "permissionsBoundary"];
+        let trust_and_more = vec![
+            "assumeRolePolicy",
+            "description",
+            "inlinePolicy",
+            "maxSessionDuration",
+            "permissionsBoundary",
+        ];
         assert_eq!(
             not_exact(&report),
             [
-                (archive, "Policy", "archive-buckets", differs, vec!["policy"]),
+                (
+                    archive,
+                    "Policy",
+                    "archive-buckets",
+                    differs,
+                    vec!["policy"]
+                ),
                 (archive, "Role", "archive-cluster", differs, trust_and_more),
-                (archive, "RolePolicyAttachment", "archive-cluster/arn:aws:iam::131313131313:policy/archive-buckets", creates, vec![]),
-                ("IRSA/lab-amazon-cloudwatch-observability", "Role", "lab-cloudwatch", differs, vec!["managedPolicyArns"]),
-                ("IRSA/reports", "Role", "data-reports", differs, vec!["assumeRolePolicy"]),
+                (
+                    archive,
+                    "RolePolicyAttachment",
+                    "archive-cluster/arn:aws:iam::131313131313:policy/archive-buckets",
+                    creates,
+                    vec![]
+                ),
+                (
+                    "IRSA/lab-amazon-cloudwatch-observability",
+                    "Role",
+                    "lab-cloudwatch",
+                    differs,
+                    vec!["managedPolicyArns"]
+                ),
+                (
+                    "IRSA/reports",
+                    "Role",
+                    "data-reports",
+                    differs,
+                    vec!["assumeRolePolicy"]
+                ),
                 (ebs, "Policy", "ebs-csi", creates, vec![]),
-                (ebs, "RolePolicyAttachment", ebs_attached.as_str(), creates, vec![]),
+                (
+                    ebs,
+                    "RolePolicyAttachment",
+                    ebs_attached.as_str(),
+                    creates,
+                    vec![]
+                ),
                 (tools, "Policy", "tools-cni-metrics", creates, vec![]),
                 (tools, "Role", role, differs, vec!["managedPolicyArns"]),
-                (tools, "RolePolicyAttachment", attached.as_str(), creates, vec![]),
+                (
+                    tools,
+                    "RolePolicyAttachment",
+                    attached.as_str(),
+                    creates,
+                    vec![]
+                ),
             ]
         );
     }

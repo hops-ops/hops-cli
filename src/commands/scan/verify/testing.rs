@@ -40,7 +40,10 @@ fn demo_only(only: &[&str]) -> ScanResult {
         name: "acme",
         namespace: "default",
         provider_config: "default",
-        regions: synth::DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+        regions: synth::DEMO_REGIONS
+            .iter()
+            .map(|region| region.to_string())
+            .collect(),
         only: only.iter().map(|name| name.to_string()).collect(),
     };
     scan(&synth::acme(), &options).expect("the demo organization scans")
@@ -83,7 +86,8 @@ pub fn package_overrides() -> Vec<PathBuf> {
 /// The headline and the ledger lists still cover the whole scan, so assert
 /// on the resources, not on the totals. Needs Docker and `crossplane`.
 pub fn plan_of(result: &ScanResult, xr_kinds: &[&str]) -> PlanReport {
-    let checker = Checker::new(Some(&packages_dir()), &package_overrides()).expect("crossplane, Docker and the packages");
+    let checker = Checker::new(Some(&packages_dir()), &package_overrides())
+        .expect("crossplane, Docker and the packages");
     check_with(result, &checker.packages, &checker.renderer, &|xr| {
         xr_kinds.contains(&xr["kind"].as_str().unwrap_or_default())
     })
@@ -93,8 +97,13 @@ pub fn plan_of(result: &ScanResult, xr_kinds: &[&str]) -> PlanReport {
 /// it leaves out that the scan does not read. Those say what the scan has
 /// yet to read; they do not say that an import is wrong.
 pub fn known_differences(resource: &ResourcePlan) -> Vec<&Difference> {
-    let unread = |difference: &&Difference| difference.why == Why::NotRead && difference.rendered.is_null();
-    resource.differences.iter().filter(|difference| !unread(difference)).collect()
+    let unread =
+        |difference: &&Difference| difference.why == Why::NotRead && difference.rendered.is_null();
+    resource
+        .differences
+        .iter()
+        .filter(|difference| !unread(difference))
+        .collect()
 }
 
 /// The managed resources composed under XRs of `xr_kind`, at any depth:
@@ -106,6 +115,11 @@ pub fn under<'r>(report: &'r PlanReport, xr_kind: &str) -> Vec<&'r ResourcePlan>
         .xrs
         .iter()
         .flat_map(|xr| &xr.resources)
-        .filter(|resource| resource.owner.split(" > ").any(|owner| owner.starts_with(&prefix)))
+        .filter(|resource| {
+            resource
+                .owner
+                .split(" > ")
+                .any(|owner| owner.starts_with(&prefix))
+        })
         .collect()
 }

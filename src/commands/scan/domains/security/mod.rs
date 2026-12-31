@@ -272,10 +272,9 @@ mod tests {
                     || unread.call.starts_with("ec2 describe-security-groups");
                 let filtered = unread.call.contains("Name=is-default,Values=true")
                     || unread.call.contains("Name=group-name,Values=default");
-                OPERATIONS
-                    .iter()
-                    .any(|(service, operation)| unread.call.starts_with(&format!("{service} {operation}")))
-                    && (!shared || filtered)
+                OPERATIONS.iter().any(|(service, operation)| {
+                    unread.call.starts_with(&format!("{service} {operation}"))
+                }) && (!shared || filtered)
             })
             .collect()
     }
@@ -286,7 +285,10 @@ mod tests {
             name: "acme",
             namespace: "default",
             provider_config: "default",
-            regions: DEMO_REGIONS.iter().map(|region| region.to_string()).collect(),
+            regions: DEMO_REGIONS
+                .iter()
+                .map(|region| region.to_string())
+                .collect(),
         }
     }
 
@@ -340,9 +342,16 @@ mod tests {
         assert!(out.foundation.is_empty());
         // And nothing of this domain's services reached the scan's ledger.
         assert!(!result.ledger.entries.iter().any(|entry| {
-            ["iam:user", "cloudtrail:", "guardduty:", "securityhub:", "config:", "access-analyzer:"]
-                .iter()
-                .any(|kind| entry.resource.kind.starts_with(kind))
+            [
+                "iam:user",
+                "cloudtrail:",
+                "guardduty:",
+                "securityhub:",
+                "config:",
+                "access-analyzer:",
+            ]
+            .iter()
+            .any(|kind| entry.resource.kind.starts_with(kind))
         }));
     }
 
@@ -356,8 +365,13 @@ mod tests {
         assert_eq!((score.passed, score.failed, score.unknown), (193, 18, 7));
         assert_eq!(score.percent, Some(193.0 * 100.0 / 211.0));
 
-        let (management, staging, dev, sandbox, legacy) =
-            ("111111111111", "888888888888", "999999999999", "121212121212", "131313131313");
+        let (management, staging, dev, sandbox, legacy) = (
+            "111111111111",
+            "888888888888",
+            "999999999999",
+            "121212121212",
+            "131313131313",
+        );
         for (check, failing) in [
             ("scp-enabled", vec![]),
             ("scp-attached", vec![]),
@@ -397,22 +411,38 @@ mod tests {
             ]
             .contains(&check.id);
             let expected = if denied { vec![legacy] } else { vec![] };
-            assert_eq!(outcomes(&score, check.id, Outcome::Unknown), expected, "{}", check.id);
+            assert_eq!(
+                outcomes(&score, check.id, Outcome::Unknown),
+                expected,
+                "{}",
+                check.id
+            );
         }
         // Its own analyzers are unreadable, but the organization's analyzer
         // in the Audit account covers it.
         assert!(outcomes(&score, "access-analyzer", Outcome::Pass).contains(&legacy));
 
         let md = score.markdown();
-        assert!(md.contains("**91.5%**: 193 of 211 results passed, 18 failed."), "{md}");
-        assert!(md.contains("- `999999999999` (Dev): active access key older than 90 days: ci-deploy"), "{md}");
-        assert!(md.contains("- `999999999999` (Dev): console password without MFA: alice"), "{md}");
+        assert!(
+            md.contains("**91.5%**: 193 of 211 results passed, 18 failed."),
+            "{md}"
+        );
+        assert!(
+            md.contains("- `999999999999` (Dev): active access key older than 90 days: ci-deploy"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- `999999999999` (Dev): console password without MFA: alice"),
+            "{md}"
+        );
         assert!(
             md.contains("- `121212121212` (Sandbox): the configuration recorder is stopped in us-east-1; no configuration recorder in eu-west-1"),
             "{md}"
         );
         assert!(
-            md.contains("- `131313131313` (Legacy App): AccessDeniedException in us-east-1, eu-west-1"),
+            md.contains(
+                "- `131313131313` (Legacy App): AccessDeniedException in us-east-1, eu-west-1"
+            ),
             "{md}"
         );
     }
@@ -439,7 +469,10 @@ mod tests {
             serde_json::to_value(score(&live.inventory)).unwrap(),
             serde_json::to_value(score(&replayed.inventory)).unwrap()
         );
-        assert_eq!(score(&live.inventory).markdown(), score(&replayed.inventory).markdown());
+        assert_eq!(
+            score(&live.inventory).markdown(),
+            score(&replayed.inventory).markdown()
+        );
     }
 
     #[test]
@@ -448,13 +481,20 @@ mod tests {
         // the same answer as scoring it now.
         let result = demo_scan();
         let text = serde_json::to_string(&result.inventory).unwrap();
-        let read_back: crate::commands::scan::domains::Inventory = serde_json::from_str(&text).unwrap();
+        let read_back: crate::commands::scan::domains::Inventory =
+            serde_json::from_str(&text).unwrap();
         assert_eq!(
             serde_json::to_value(score(&result.inventory)).unwrap(),
             serde_json::to_value(score(&read_back)).unwrap()
         );
-        assert!(text.contains(r#""security_hub":{"unknown":"AccessDeniedException"}"#), "{text}");
-        assert!(text.contains(r#""password_policy":{"known":null}"#), "{text}");
+        assert!(
+            text.contains(r#""security_hub":{"unknown":"AccessDeniedException"}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""password_policy":{"known":null}"#),
+            "{text}"
+        );
     }
 
     #[test]
@@ -470,14 +510,22 @@ mod tests {
             "AWSOrganizationsNotInUseException",
             "Your account is not a member of an organization.",
         );
-        demo::tidy_account(&mut aws, "100000000001", DEMO_REGIONS, serde_json::json!([]));
+        demo::tidy_account(
+            &mut aws,
+            "100000000001",
+            DEMO_REGIONS,
+            serde_json::json!([]),
+        );
         let result = scan(&aws, &options()).unwrap();
         assert!(own_unread(&result).is_empty(), "{:?}", own_unread(&result));
         assert!(result.inventory.security.service_control_policies.is_none());
 
         let score = score(&result.inventory);
         assert_eq!(score.checks.len(), 18);
-        assert!(score.checks.iter().all(|check| !check.id.starts_with("scp-")));
+        assert!(score
+            .checks
+            .iter()
+            .all(|check| !check.id.starts_with("scp-")));
         // No trail and no analyzer of its own: 3 CloudTrail checks and the
         // analyzer check fail, the other 14 pass.
         assert_eq!((score.passed, score.failed, score.unknown), (14, 4, 0));

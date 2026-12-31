@@ -89,7 +89,9 @@
 use super::kube::{Cluster, Unread};
 use super::mutations::{record_start, AccessKey, Started};
 use super::ScanOutput;
-use crate::commands::scan::verify::packages::{group_of, is_expression, read_yaml, Package, Packages};
+use crate::commands::scan::verify::packages::{
+    group_of, is_expression, read_yaml, Package, Packages,
+};
 use crate::commands::scan::verify::render::pipeline;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,8 +105,14 @@ pub const AWS_PROVIDER_VERSION: &str = "v2.11.0";
 const AWS_FAMILY: &str = "xpkg.crossplane.io/crossplane-contrib/provider-family-aws";
 /// Providers outside the AWS family the packages depend on.
 const OTHER_PROVIDERS: &[(&str, &str)] = &[
-    ("xpkg.crossplane.io/crossplane-contrib/provider-kubernetes", "v1.5.0"),
-    ("xpkg.crossplane.io/crossplane-contrib/provider-helm", "v1.6.0"),
+    (
+        "xpkg.crossplane.io/crossplane-contrib/provider-kubernetes",
+        "v1.5.0",
+    ),
+    (
+        "xpkg.crossplane.io/crossplane-contrib/provider-helm",
+        "v1.6.0",
+    ),
 ];
 /// Runtime config of the AWS providers: `replicas` is the switch.
 pub const AWS_RUNTIME: &str = "hops-scan-check-aws";
@@ -132,7 +140,11 @@ const MRD_API_VERSION: &str = "apiextensions.crossplane.io/v1alpha1";
 const POLL: Duration = Duration::from_secs(5);
 
 fn is_aws_provider(package: &str) -> bool {
-    package == AWS_FAMILY || package.rsplit('/').next().is_some_and(|name| name.starts_with("provider-aws-"))
+    package == AWS_FAMILY
+        || package
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("provider-aws-"))
 }
 
 /// The pinned version of a provider package, or `None` for one this check
@@ -141,7 +153,10 @@ pub fn provider_version(package: &str) -> Option<&'static str> {
     if is_aws_provider(package) {
         return Some(AWS_PROVIDER_VERSION);
     }
-    OTHER_PROVIDERS.iter().find(|(known, _)| *known == package).map(|(_, version)| *version)
+    OTHER_PROVIDERS
+        .iter()
+        .find(|(known, _)| *known == package)
+        .map(|(_, version)| *version)
 }
 
 /// The provider packages a Hops package depends on, from its `upbound.yaml`.
@@ -173,7 +188,10 @@ pub struct PinnedProvider {
 pub fn providers(needed: &[&Package]) -> Result<BTreeMap<String, PinnedProvider>, String> {
     let mut providers = BTreeMap::from([(
         AWS_FAMILY.to_string(),
-        PinnedProvider { version: Some(AWS_PROVIDER_VERSION), ..PinnedProvider::default() },
+        PinnedProvider {
+            version: Some(AWS_PROVIDER_VERSION),
+            ..PinnedProvider::default()
+        },
     )]);
     for package in needed {
         let project = read_yaml(&package.root.join("upbound.yaml"))?;
@@ -182,7 +200,9 @@ pub fn providers(needed: &[&Package]) -> Result<BTreeMap<String, PinnedProvider>
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|dependency| dependency["kind"] == "Provider" && dependency["package"] == name.as_str())
+                .find(|dependency| {
+                    dependency["kind"] == "Provider" && dependency["package"] == name.as_str()
+                })
                 .and_then(|dependency| dependency["version"].as_str());
             let provider = providers.entry(name.clone()).or_default();
             provider.version = provider_version(&name);
@@ -214,20 +234,32 @@ fn is_managed(group: &str) -> bool {
 /// The packages the XRs of a scan need: the ones that define their kinds,
 /// and the ones that define the XRs those compose, to any depth. Also every
 /// kind their templates write.
-pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Result<(Vec<&'p Package>, Kinds), String> {
+pub fn needed<'p>(
+    packages: &'p Packages,
+    manifests: &[(String, Value)],
+) -> Result<(Vec<&'p Package>, Kinds), String> {
     let mut found: Vec<&Package> = Vec::new();
     let mut kinds = Kinds::default();
-    let mut queue: Vec<Value> = manifests.iter().map(|(_, manifest)| manifest.clone()).collect();
+    let mut queue: Vec<Value> = manifests
+        .iter()
+        .map(|(_, manifest)| manifest.clone())
+        .collect();
     while let Some(resource) = queue.pop() {
         let Some(package) = packages.find(&resource)? else {
             // A root nobody defines cannot be applied; a composed kind
             // nobody defines is a managed resource.
             if manifests.iter().any(|(_, manifest)| *manifest == resource) {
-                return Err(format!("no package defines {} of {}", resource["kind"], resource["apiVersion"]));
+                return Err(format!(
+                    "no package defines {} of {}",
+                    resource["kind"], resource["apiVersion"]
+                ));
             }
             continue;
         };
-        if found.iter().any(|known| known.root == package.root && known.kind == package.kind) {
+        if found
+            .iter()
+            .any(|known| known.root == package.root && known.kind == package.kind)
+        {
             continue;
         }
         found.push(package);
@@ -254,11 +286,18 @@ pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Resu
                     }
                 }
                 (None, Some(kind)) => {
-                    queue.extend(packages.groups_of(&kind).map(|group| json!({ "apiVersion": format!("{group}/"), "kind": kind })));
+                    queue.extend(
+                        packages.groups_of(&kind).map(
+                            |group| json!({ "apiVersion": format!("{group}/"), "kind": kind }),
+                        ),
+                    );
                     kinds.partly.insert((None, Some(kind)));
                 }
                 (None, None) => {
-                    kinds.unknown.push(format!("{} writes both the apiVersion and the kind as template expressions", written.at));
+                    kinds.unknown.push(format!(
+                        "{} writes both the apiVersion and the kind as template expressions",
+                        written.at
+                    ));
                 }
             }
         }
@@ -270,7 +309,10 @@ pub fn needed<'p>(packages: &'p Packages, manifests: &[(String, Value)]) -> Resu
 fn object_name(package: &str) -> String {
     // `<org>-<package>`, the name every Hops install gives a package object.
     let mut parts = package.rsplit('/');
-    let (name, org) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let (name, org) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
     format!("{org}-{name}")
 }
 
@@ -315,10 +357,16 @@ pub fn provider(package: &str, version: &str) -> Value {
 /// packages write, and those that may be one of the kinds they write in
 /// part. `definitions` is every `ManagedResourceDefinition`.
 pub fn activations(definitions: &[Value], kinds: &Kinds) -> Vec<String> {
-    let wanted: BTreeSet<(&str, &str)> = kinds.stated.iter().map(|(api_version, kind)| (group_of(api_version), kind.as_str())).collect();
+    let wanted: BTreeSet<(&str, &str)> = kinds
+        .stated
+        .iter()
+        .map(|(api_version, kind)| (group_of(api_version), kind.as_str()))
+        .collect();
     let mut names: Vec<String> = definitions
         .iter()
-        .filter(|definition| wanted.contains(&group_kind(definition)) || fits(definition, &kinds.partly))
+        .filter(|definition| {
+            wanted.contains(&group_kind(definition)) || fits(definition, &kinds.partly)
+        })
         .filter_map(|definition| definition["metadata"]["name"].as_str().map(str::to_string))
         .collect();
     names.sort();
@@ -327,7 +375,10 @@ pub fn activations(definitions: &[Value], kinds: &Kinds) -> Vec<String> {
 
 fn group_kind(definition: &Value) -> (&str, &str) {
     let spec = &definition["spec"];
-    (spec["group"].as_str().unwrap_or_default(), spec["names"]["kind"].as_str().unwrap_or_default())
+    (
+        spec["group"].as_str().unwrap_or_default(),
+        spec["names"]["kind"].as_str().unwrap_or_default(),
+    )
 }
 
 /// True when `definition` may be one of the kinds of which `partly` has a
@@ -335,11 +386,17 @@ fn group_kind(definition: &Value) -> (&str, &str) {
 fn fits(definition: &Value, partly: &BTreeSet<(Option<String>, Option<String>)>) -> bool {
     let (group, kind) = group_kind(definition);
     let is = |part: &Option<String>, value: &str| part.as_deref().is_none_or(|part| part == value);
-    is_managed(group) && partly.iter().any(|(part_group, part_kind)| is(part_group, group) && is(part_kind, kind))
+    is_managed(group)
+        && partly
+            .iter()
+            .any(|(part_group, part_kind)| is(part_group, group) && is(part_kind, kind))
 }
 
 /// The definitions that fit `partly` whose CRD is not served yet.
-fn not_established(definitions: &[Value], partly: &BTreeSet<(Option<String>, Option<String>)>) -> Vec<String> {
+fn not_established(
+    definitions: &[Value],
+    partly: &BTreeSet<(Option<String>, Option<String>)>,
+) -> Vec<String> {
     definitions
         .iter()
         .filter(|definition| fits(definition, partly) && !is_true(definition, "Established"))
@@ -350,11 +407,19 @@ fn not_established(definitions: &[Value], partly: &BTreeSet<(Option<String>, Opt
 fn is_true(object: &Value, condition: &str) -> bool {
     object["status"]["conditions"]
         .as_array()
-        .is_some_and(|conditions| conditions.iter().any(|found| found["type"] == condition && found["status"] == "True"))
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|found| found["type"] == condition && found["status"] == "True")
+        })
 }
 
 /// Polls `ready` until it says nothing is missing, or fails naming what is.
-fn wait(what: &str, timeout: Duration, mut missing: impl FnMut() -> Result<Vec<String>, String>) -> Result<(), String> {
+fn wait(
+    what: &str,
+    timeout: Duration,
+    mut missing: impl FnMut() -> Result<Vec<String>, String>,
+) -> Result<(), String> {
     let started = Instant::now();
     loop {
         let left = missing()?;
@@ -362,25 +427,42 @@ fn wait(what: &str, timeout: Duration, mut missing: impl FnMut() -> Result<Vec<S
             return Ok(());
         }
         if started.elapsed() > timeout {
-            return Err(format!("timed out after {}s waiting for {what}: {}", timeout.as_secs(), left.join(", ")));
+            return Err(format!(
+                "timed out after {}s waiting for {what}: {}",
+                timeout.as_secs(),
+                left.join(", ")
+            ));
         }
         log::info!("Waiting for {what}: {} left", left.len());
         sleep(POLL);
     }
 }
 
-fn not_true(cluster: &dyn Cluster, api_version: &str, kind: &str, names: &[String], condition: &str) -> Result<Vec<String>, String> {
+fn not_true(
+    cluster: &dyn Cluster,
+    api_version: &str,
+    kind: &str,
+    names: &[String],
+    condition: &str,
+) -> Result<Vec<String>, String> {
     let objects = cluster.list(api_version, kind, None)?;
     Ok(names
         .iter()
-        .filter(|name| !objects.iter().any(|object| object["metadata"]["name"] == name.as_str() && is_true(object, condition)))
+        .filter(|name| {
+            !objects.iter().any(|object| {
+                object["metadata"]["name"] == name.as_str() && is_true(object, condition)
+            })
+        })
         .cloned()
         .collect())
 }
 
 /// Kinds of `kinds` the API server does not serve yet. One that could not be
 /// asked about is an error: waiting longer would not name what is wrong.
-fn not_served(cluster: &dyn Cluster, kinds: &BTreeSet<(String, String)>) -> Result<Vec<String>, String> {
+fn not_served(
+    cluster: &dyn Cluster,
+    kinds: &BTreeSet<(String, String)>,
+) -> Result<Vec<String>, String> {
     let mut left = Vec::new();
     for (api_version, kind) in kinds {
         match cluster.list(api_version, kind, None) {
@@ -399,23 +481,46 @@ pub fn provider_pods(cluster: &dyn Cluster) -> Result<Vec<String>, String> {
         .iter()
         .filter(|pod| pod["metadata"]["labels"]["pkg.crossplane.io/provider"].is_string())
         .filter(|pod| matches!(pod["status"]["phase"].as_str(), Some("Running" | "Pending")))
-        .map(|pod| pod["metadata"]["name"].as_str().unwrap_or_default().to_string())
+        .map(|pod| {
+            pod["metadata"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect();
     running.sort();
     Ok(running)
 }
 
-pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) -> Result<(), String> {
+pub fn install(
+    cluster: &dyn Cluster,
+    packages: &Packages,
+    scan: &ScanOutput,
+) -> Result<(), String> {
     let (needed, mut kinds) = needed(packages, &scan.manifests)?;
     if !kinds.unknown.is_empty() {
-        return Err(format!("cannot tell what to install: {}", kinds.unknown.join("; ")));
+        return Err(format!(
+            "cannot tell what to install: {}",
+            kinds.unknown.join("; ")
+        ));
     }
-    log::info!("Installing {} packages: {}", needed.len(), needed.iter().map(|package| package.kind.as_str()).collect::<Vec<_>>().join(", "));
+    log::info!(
+        "Installing {} packages: {}",
+        needed.len(),
+        needed
+            .iter()
+            .map(|package| package.kind.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     let mut providers = BTreeMap::new();
     for (provider, pinned) in self::providers(&needed)? {
         let version = pinned.version.ok_or_else(|| {
-            format!("{} depends on provider {provider}, which this check has no pinned version for", pinned.wanted_by.join(", "))
+            format!(
+                "{} depends on provider {provider}, which this check has no pinned version for",
+                pinned.wanted_by.join(", ")
+            )
         })?;
         providers.insert(provider, version);
     }
@@ -424,7 +529,13 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
     for package in &needed {
         let (composition, needs) = pipeline(package)?;
         for function in needs {
-            functions.insert(function["metadata"]["name"].as_str().unwrap_or_default().to_string(), function);
+            functions.insert(
+                function["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                function,
+            );
         }
         compositions.push(composition);
     }
@@ -442,18 +553,29 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
         });
         cluster.apply(function)?;
     }
-    let names: Vec<String> = providers.keys().map(|package| object_name(package)).collect();
+    let names: Vec<String> = providers
+        .keys()
+        .map(|package| object_name(package))
+        .collect();
     for (package, version) in &providers {
         cluster.apply(&provider(package, version))?;
     }
     log::info!("Installed {} providers at {AWS_PROVIDER_VERSION} (AWS) with stopped controllers; waiting for their definitions", names.len());
     wait("providers to install", Duration::from_secs(900), || {
-        not_true(cluster, "pkg.crossplane.io/v1", "Provider", &names, "Installed")
+        not_true(
+            cluster,
+            "pkg.crossplane.io/v1",
+            "Provider",
+            &names,
+            "Installed",
+        )
     })?;
 
     // Only the kinds the packages write are activated: these providers
     // define several hundred, and each one activated is a CRD to serve.
-    kinds.stated.retain(|(api_version, _)| is_managed(group_of(api_version)));
+    kinds
+        .stated
+        .retain(|(api_version, _)| is_managed(group_of(api_version)));
     // A provider's definitions appear as its package is unpacked, some time
     // after it reports itself installed: the policy is written again each
     // time more of them are there, until every kind is served. A kind with
@@ -461,55 +583,84 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
     // served already; one that never appears is named when this gives up.
     let mut activated: Vec<String> = Vec::new();
     let mut written_once = false;
-    wait("managed resource kinds to be served", Duration::from_secs(900), || {
-        // For a kind stated in part, the definitions that fit are known only
-        // when all are there. Read before them: healthy now, complete then.
-        let mut left = match kinds.partly.is_empty() {
-            true => Vec::new(),
-            false => not_true(cluster, "pkg.crossplane.io/v1", "Provider", &names, "Healthy")?,
-        };
-        let definitions = cluster.list(MRD_API_VERSION, "ManagedResourceDefinition", None)?;
-        let activate = activations(&definitions, &kinds);
-        // No definition may be there yet on the first read, and the policy's
-        // schema refuses an empty list: wait for the first one.
-        if !activate.is_empty() && (activate != activated || !written_once) {
-            cluster.apply(&json!({
-                "apiVersion": MRD_API_VERSION,
-                "kind": "ManagedResourceActivationPolicy",
-                "metadata": { "name": ACTIVATION },
-                "spec": { "activate": activate },
-            }))?;
-            log::info!("Activated {} of {} managed resource definitions", activate.len(), definitions.len());
-            activated = activate;
-            written_once = true;
-        }
-        left.extend(not_established(&definitions, &kinds.partly));
-        left.extend(not_served(cluster, &kinds.stated)?);
-        Ok(left)
-    })?;
+    wait(
+        "managed resource kinds to be served",
+        Duration::from_secs(900),
+        || {
+            // For a kind stated in part, the definitions that fit are known only
+            // when all are there. Read before them: healthy now, complete then.
+            let mut left = match kinds.partly.is_empty() {
+                true => Vec::new(),
+                false => not_true(
+                    cluster,
+                    "pkg.crossplane.io/v1",
+                    "Provider",
+                    &names,
+                    "Healthy",
+                )?,
+            };
+            let definitions = cluster.list(MRD_API_VERSION, "ManagedResourceDefinition", None)?;
+            let activate = activations(&definitions, &kinds);
+            // No definition may be there yet on the first read, and the policy's
+            // schema refuses an empty list: wait for the first one.
+            if !activate.is_empty() && (activate != activated || !written_once) {
+                cluster.apply(&json!({
+                    "apiVersion": MRD_API_VERSION,
+                    "kind": "ManagedResourceActivationPolicy",
+                    "metadata": { "name": ACTIVATION },
+                    "spec": { "activate": activate },
+                }))?;
+                log::info!(
+                    "Activated {} of {} managed resource definitions",
+                    activate.len(),
+                    definitions.len()
+                );
+                activated = activate;
+                written_once = true;
+            }
+            left.extend(not_established(&definitions, &kinds.partly));
+            left.extend(not_served(cluster, &kinds.stated)?);
+            Ok(left)
+        },
+    )?;
 
     let mut xr_kinds = BTreeSet::new();
     for package in &needed {
         let definition = read_yaml(&package.xrd)?;
-        for version in definition["spec"]["versions"].as_array().into_iter().flatten() {
+        for version in definition["spec"]["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if let Some(version) = version["name"].as_str() {
                 xr_kinds.insert((format!("{}/{version}", package.group), package.kind.clone()));
             }
         }
         cluster.apply(&definition)?;
     }
-    wait("XR kinds to be served", Duration::from_secs(300), || not_served(cluster, &xr_kinds))?;
+    wait("XR kinds to be served", Duration::from_secs(300), || {
+        not_served(cluster, &xr_kinds)
+    })?;
     for composition in &compositions {
         cluster.apply(composition)?;
     }
     let function_names: Vec<String> = functions.keys().cloned().collect();
     wait("functions to be healthy", Duration::from_secs(600), || {
-        not_true(cluster, "pkg.crossplane.io/v1", "Function", &function_names, "Healthy")
+        not_true(
+            cluster,
+            "pkg.crossplane.io/v1",
+            "Function",
+            &function_names,
+            "Healthy",
+        )
     })?;
 
     let running = provider_pods(cluster)?;
     if !running.is_empty() {
-        return Err(format!("provider controllers are running, and none should be: {}", running.join(", ")));
+        return Err(format!(
+            "provider controllers are running, and none should be: {}",
+            running.join(", ")
+        ));
     }
     log::info!("No provider controller is running: nothing in this cluster can reach AWS until `hops scan check start`");
     Ok(())
@@ -518,7 +669,11 @@ pub fn install(cluster: &dyn Cluster, packages: &Packages, scan: &ScanOutput) ->
 /// One section of an AWS credentials file, by name, with only the keys a
 /// provider reads. Values are kept as written and never shown.
 pub fn credential_sections(text: &str) -> Result<BTreeMap<String, String>, String> {
-    const KEYS: [&str; 3] = ["aws_access_key_id", "aws_secret_access_key", "aws_session_token"];
+    const KEYS: [&str; 3] = [
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
+    ];
     let mut sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut current: Option<String> = None;
     for (number, line) in text.lines().enumerate() {
@@ -526,7 +681,10 @@ pub fn credential_sections(text: &str) -> Result<BTreeMap<String, String>, Strin
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
             let name = name.trim().to_string();
             sections.entry(name.clone()).or_default();
             current = Some(name);
@@ -534,21 +692,32 @@ pub fn credential_sections(text: &str) -> Result<BTreeMap<String, String>, Strin
         }
         // The line itself may be a secret: say where, not what.
         let (Some(section), Some((key, value))) = (&current, line.split_once('=')) else {
-            return Err(format!("line {} of the credentials file is neither a [section] nor key = value", number + 1));
+            return Err(format!(
+                "line {} of the credentials file is neither a [section] nor key = value",
+                number + 1
+            ));
         };
         let key = key.trim().to_lowercase();
         if KEYS.contains(&key.as_str()) {
-            sections.entry(section.clone()).or_default().push((key, value.trim().to_string()));
+            sections
+                .entry(section.clone())
+                .or_default()
+                .push((key, value.trim().to_string()));
         }
     }
     let mut found = BTreeMap::new();
     for (name, pairs) in sections {
         for required in &KEYS[..2] {
             if !pairs.iter().any(|(key, _)| key == required) {
-                return Err(format!("section [{name}] of the credentials file has no {required}"));
+                return Err(format!(
+                    "section [{name}] of the credentials file has no {required}"
+                ));
             }
         }
-        let body: String = pairs.iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
+        let body: String = pairs
+            .iter()
+            .map(|(key, value)| format!("{key} = {value}\n"))
+            .collect();
         // Every key of the Secret is a file of its own, read as `[default]`.
         found.insert(name, format!("[default]\n{body}"));
     }
@@ -595,26 +764,49 @@ pub struct Access {
 
 /// The Secret and the provider configs for a scan's XRs. `sections` is
 /// [`credential_sections`] of the credentials file.
-pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_role: Option<&str>) -> Result<Access, String> {
+pub fn access(
+    scan: &ScanOutput,
+    sections: &BTreeMap<String, String>,
+    member_role: Option<&str>,
+) -> Result<Access, String> {
     if sections.is_empty() {
         return Err("the credentials file has no section with credentials in it".to_string());
     }
     // Without it, the account the scan ran in is not read, and there is
     // nothing to assume a member's role from.
     let has_default = sections.contains_key("default");
-    let foundation = scan.manifests.iter().map(|(_, manifest)| manifest).find(|manifest| manifest["kind"] == "Foundation");
-    let partition = scan.inventory.caller.arn.split(':').nth(1).filter(|partition| !partition.is_empty()).unwrap_or("aws");
+    let foundation = scan
+        .manifests
+        .iter()
+        .map(|(_, manifest)| manifest)
+        .find(|manifest| manifest["kind"] == "Foundation");
+    let partition = scan
+        .inventory
+        .caller
+        .arn
+        .split(':')
+        .nth(1)
+        .filter(|partition| !partition.is_empty())
+        .unwrap_or("aws");
     // Account id by the name its provider config has.
     let mut members: BTreeMap<String, String> = BTreeMap::new();
-    for account in foundation.and_then(|foundation| foundation["spec"]["accounts"].as_array()).into_iter().flatten() {
-        if let (Some(name), Some(id)) = (account["name"].as_str(), account["externalName"].as_str()) {
+    for account in foundation
+        .and_then(|foundation| foundation["spec"]["accounts"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(name), Some(id)) = (account["name"].as_str(), account["externalName"].as_str())
+        {
             members.insert(name.to_string(), id.to_string());
         }
     }
     // Every provider config a generated XR names, by namespace.
     let mut wanted: BTreeSet<(String, String)> = BTreeSet::new();
     for (_, manifest) in &scan.manifests {
-        let namespace = manifest["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
+        let namespace = manifest["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string();
         if let Some(name) = manifest["spec"]["providerConfigRef"]["name"].as_str() {
             wanted.insert((namespace.clone(), name.to_string()));
         }
@@ -623,15 +815,25 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
             wanted.extend(members.keys().map(|name| (namespace.clone(), name.clone())));
         }
     }
-    let own = foundation.and_then(|foundation| foundation["spec"]["providerConfigRef"]["name"].as_str());
-    let mut result =
-        Access { objects: Vec::new(), without_default: Vec::new(), unreachable: Vec::new(), absent: Vec::new(), by_role: Vec::new(), accounts: BTreeMap::new() };
+    let own =
+        foundation.and_then(|foundation| foundation["spec"]["providerConfigRef"]["name"].as_str());
+    let mut result = Access {
+        objects: Vec::new(),
+        without_default: Vec::new(),
+        unreachable: Vec::new(),
+        absent: Vec::new(),
+        by_role: Vec::new(),
+        accounts: BTreeMap::new(),
+    };
     let mut namespaces = BTreeSet::new();
     for (namespace, name) in wanted {
         let config = match members.get(&name).filter(|_| Some(name.as_str()) != own) {
             None if has_default => {
                 // Not a member's: the account the scan ran in.
-                result.accounts.insert(scan.inventory.caller.account.clone(), "its own credentials, [default]".to_string());
+                result.accounts.insert(
+                    scan.inventory.caller.account.clone(),
+                    "its own credentials, [default]".to_string(),
+                );
                 provider_config(&name, &namespace, "default", None)
             }
             None => {
@@ -640,14 +842,23 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
                 continue;
             }
             Some(id) if sections.contains_key(id) => {
-                result.accounts.insert(id.clone(), format!("its own credentials, [{id}]"));
+                result
+                    .accounts
+                    .insert(id.clone(), format!("its own credentials, [{id}]"));
                 provider_config(&name, &namespace, id, None)
             }
             Some(id) => match member_role.filter(|_| has_default) {
                 Some(role) => {
-                    result.accounts.insert(id.clone(), format!("role `{role}`, assumed from [default]"));
+                    result
+                        .accounts
+                        .insert(id.clone(), format!("role `{role}`, assumed from [default]"));
                     result.by_role.push(format!("{name} ({id})"));
-                    provider_config(&name, &namespace, "default", Some(format!("arn:{partition}:iam::{id}:role/{role}")))
+                    provider_config(
+                        &name,
+                        &namespace,
+                        "default",
+                        Some(format!("arn:{partition}:iam::{id}:role/{role}")),
+                    )
                 }
                 None => {
                     result.unreachable.push(format!("{name} ({id})"));
@@ -661,13 +872,16 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
     }
     for namespace in namespaces {
         // First: the provider configs name it.
-        result.objects.insert(0, json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": { "name": SECRET, "namespace": namespace },
-            "type": "Opaque",
-            "stringData": sections,
-        }));
+        result.objects.insert(
+            0,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": SECRET, "namespace": namespace },
+                "type": "Opaque",
+                "stringData": sections,
+            }),
+        );
     }
     Ok(result)
 }
@@ -680,14 +894,25 @@ pub fn access(scan: &ScanOutput, sections: &BTreeMap<String, String>, member_rol
 /// has no activated managed resource definition scaled to zero itself
 /// (`RuntimeActive` is False on its revision): such a provider has nothing
 /// to run, and is not waited for.
-pub fn not_scaled(providers: &[Value], revisions: &[Value], deployments: &[Value], replicas: u64) -> Vec<String> {
+pub fn not_scaled(
+    providers: &[Value],
+    revisions: &[Value],
+    deployments: &[Value],
+    replicas: u64,
+) -> Vec<String> {
     let dormant = |provider: &str| {
         revisions
             .iter()
-            .filter(|revision| revision["metadata"]["labels"]["pkg.crossplane.io/package"] == provider)
+            .filter(|revision| {
+                revision["metadata"]["labels"]["pkg.crossplane.io/package"] == provider
+            })
             .any(|revision| {
                 let conditions = revision["status"]["conditions"].as_array();
-                conditions.is_some_and(|conditions| conditions.iter().any(|found| found["type"] == "RuntimeActive" && found["status"] == "False"))
+                conditions.is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|found| found["type"] == "RuntimeActive" && found["status"] == "False")
+                })
             })
     };
     providers
@@ -695,12 +920,20 @@ pub fn not_scaled(providers: &[Value], revisions: &[Value], deployments: &[Value
         .filter(|provider| provider["spec"]["runtimeConfigRef"]["name"] == AWS_RUNTIME)
         .filter_map(|provider| provider["metadata"]["name"].as_str())
         .filter(|name| {
-            let count = |deployment: &Value, key: &str| deployment["status"][key].as_u64().unwrap_or(0);
+            let count =
+                |deployment: &Value, key: &str| deployment["status"][key].as_u64().unwrap_or(0);
             let own: Vec<&Value> = deployments
                 .iter()
-                .filter(|deployment| deployment["spec"]["selector"]["matchLabels"]["pkg.crossplane.io/provider"] == *name)
+                .filter(|deployment| {
+                    deployment["spec"]["selector"]["matchLabels"]["pkg.crossplane.io/provider"]
+                        == *name
+                })
                 .collect();
-            let as_wanted = !own.is_empty() && own.iter().all(|deployment| count(deployment, "replicas") == replicas && count(deployment, "readyReplicas") == replicas);
+            let as_wanted = !own.is_empty()
+                && own.iter().all(|deployment| {
+                    count(deployment, "replicas") == replicas
+                        && count(deployment, "readyReplicas") == replicas
+                });
             match replicas {
                 0 => !own.is_empty() && !as_wanted,
                 _ => !as_wanted && !dormant(name),
@@ -714,14 +947,18 @@ fn set_replicas(cluster: &dyn Cluster, replicas: u64) -> Result<(), String> {
     cluster.apply(&aws_runtime(replicas))?;
     // A first start pulls an image of some 240 MB for each provider, one
     // after the other: about twenty minutes for twelve.
-    wait("the AWS provider controllers", Duration::from_secs(45 * 60), || {
-        Ok(not_scaled(
-            &cluster.list("pkg.crossplane.io/v1", "Provider", None)?,
-            &cluster.list("pkg.crossplane.io/v1", "ProviderRevision", None)?,
-            &cluster.list("apps/v1", "Deployment", Some("crossplane-system"))?,
-            replicas,
-        ))
-    })
+    wait(
+        "the AWS provider controllers",
+        Duration::from_secs(45 * 60),
+        || {
+            Ok(not_scaled(
+                &cluster.list("pkg.crossplane.io/v1", "Provider", None)?,
+                &cluster.list("pkg.crossplane.io/v1", "ProviderRevision", None)?,
+                &cluster.list("apps/v1", "Deployment", Some("crossplane-system"))?,
+                replicas,
+            ))
+        },
+    )
 }
 
 /// The access key id of each section of a credentials file, from
@@ -730,26 +967,56 @@ pub fn access_key_ids(sections: &BTreeMap<String, String>) -> Vec<AccessKey> {
     sections
         .iter()
         .filter_map(|(section, body)| {
-            let id = body.lines().find_map(|line| line.strip_prefix("aws_access_key_id = "))?;
-            Some(AccessKey { id: id.to_string(), given: format!("to `start` as [{section}]") })
+            let id = body
+                .lines()
+                .find_map(|line| line.strip_prefix("aws_access_key_id = "))?;
+            Some(AccessKey {
+                id: id.to_string(),
+                given: format!("to `start` as [{section}]"),
+            })
         })
         .collect()
 }
 
 /// The sections whose keys do not expire: they have no session token.
 fn lasting(sections: &BTreeMap<String, String>) -> Vec<&str> {
-    let token = |body: &str| body.lines().any(|line| line.strip_prefix("aws_session_token = ").is_some_and(|token| !token.is_empty()));
-    sections.iter().filter(|(_, body)| !token(body)).map(|(section, _)| section.as_str()).collect()
+    let token = |body: &str| {
+        body.lines().any(|line| {
+            line.strip_prefix("aws_session_token = ")
+                .is_some_and(|token| !token.is_empty())
+        })
+    };
+    sections
+        .iter()
+        .filter(|(_, body)| !token(body))
+        .map(|(section, _)| section.as_str())
+        .collect()
 }
 
 /// `starts` is where what the providers were given is recorded for the
 /// mutation check (never a secret); `now` is in seconds since 1970.
-pub fn start(cluster: &dyn Cluster, scan: &ScanOutput, credentials: &Path, member_role: Option<&str>, starts: &Path, now: u64) -> Result<(), String> {
+pub fn start(
+    cluster: &dyn Cluster,
+    scan: &ScanOutput,
+    credentials: &Path,
+    member_role: Option<&str>,
+    starts: &Path,
+    now: u64,
+) -> Result<(), String> {
     // The error names the file, never what is in it.
-    let text = fs::read_to_string(credentials).map_err(|error| format!("cannot read the credentials file {}: {error}", credentials.display()))?;
+    let text = fs::read_to_string(credentials).map_err(|error| {
+        format!(
+            "cannot read the credentials file {}: {error}",
+            credentials.display()
+        )
+    })?;
     let sections = credential_sections(&text)?;
     let access = access(scan, &sections, member_role)?;
-    if !access.objects.iter().any(|object| object["kind"] == "ProviderConfig") {
+    if !access
+        .objects
+        .iter()
+        .any(|object| object["kind"] == "ProviderConfig")
+    {
         return Err("the credentials file has credentials for none of the accounts the scan's XRs use; nothing to start".to_string());
     }
     // What an earlier `start` left must not outlive it: a provider config
@@ -797,17 +1064,34 @@ fn write_access(cluster: &dyn Cluster, access: &Access) -> Result<(), String> {
     for (namespace, name) in &access.absent {
         cluster.delete(AWS_CONFIG_API_VERSION, "ProviderConfig", namespace, name)?;
     }
-    for secret in access.objects.iter().filter(|object| object["kind"] == "Secret") {
-        cluster.delete("v1", "Secret", secret["metadata"]["namespace"].as_str().unwrap_or_default(), SECRET)?;
+    for secret in access
+        .objects
+        .iter()
+        .filter(|object| object["kind"] == "Secret")
+    {
+        cluster.delete(
+            "v1",
+            "Secret",
+            secret["metadata"]["namespace"].as_str().unwrap_or_default(),
+            SECRET,
+        )?;
     }
     for object in &access.objects {
         cluster.apply(object).map_err(|error| {
-            format!("could not apply {} {}: {error}", object["kind"].as_str().unwrap_or_default(), object["metadata"]["name"].as_str().unwrap_or_default())
+            format!(
+                "could not apply {} {}: {error}",
+                object["kind"].as_str().unwrap_or_default(),
+                object["metadata"]["name"].as_str().unwrap_or_default()
+            )
         })?;
     }
     log::info!(
         "Wrote the credentials Secret and {} provider configs",
-        access.objects.iter().filter(|object| object["kind"] == "ProviderConfig").count()
+        access
+            .objects
+            .iter()
+            .filter(|object| object["kind"] == "ProviderConfig")
+            .count()
     );
     Ok(())
 }
@@ -840,10 +1124,25 @@ fn run_providers(
     }
     // Before a provider runs: the mutation check must know these whatever
     // happens next.
-    let roles = member_role.filter(|_| !access.by_role.is_empty()).map(str::to_string).into_iter().collect();
-    record_start(starts, &Started { at: now, access_keys: access_key_ids(sections), accounts: access.accounts.clone(), roles })?;
+    let roles = member_role
+        .filter(|_| !access.by_role.is_empty())
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    record_start(
+        starts,
+        &Started {
+            at: now,
+            access_keys: access_key_ids(sections),
+            accounts: access.accounts.clone(),
+            roles,
+        },
+    )?;
     set_replicas(cluster, 1)?;
-    log::info!("The AWS provider controllers are running: {}", provider_pods(cluster)?.join(", "));
+    log::info!(
+        "The AWS provider controllers are running: {}",
+        provider_pods(cluster)?.join(", ")
+    );
     Ok(())
 }
 
@@ -853,11 +1152,16 @@ fn run_providers(
 /// from the cluster: no provider pod, and no Secret of that name.
 pub fn stop(cluster: &dyn Cluster) -> Result<(), String> {
     // A pod whose image was still being pulled goes only when the pull ends.
-    let stopped =
-        set_replicas(cluster, 0).and_then(|()| wait("provider pods to stop", Duration::from_secs(900), || provider_pods(cluster)));
+    let stopped = set_replicas(cluster, 0).and_then(|()| {
+        wait("provider pods to stop", Duration::from_secs(900), || {
+            provider_pods(cluster)
+        })
+    });
     let removed = remove_credentials(cluster);
     let failed: Vec<String> = [
-        stopped.err().map(|error| format!("the providers may still be running: {error}")),
+        stopped
+            .err()
+            .map(|error| format!("the providers may still be running: {error}")),
         removed.err(),
     ]
     .into_iter()
@@ -883,7 +1187,9 @@ fn remove_credentials(cluster: &dyn Cluster) -> Result<(), String> {
             for namespace in namespaces {
                 let namespace = namespace["metadata"]["name"].as_str().unwrap_or_default();
                 if let Err(error) = cluster.delete("v1", "Secret", namespace, SECRET) {
-                    failed.push(format!("could not delete it in namespace {namespace}: {error}"));
+                    failed.push(format!(
+                        "could not delete it in namespace {namespace}: {error}"
+                    ));
                 }
             }
         }
@@ -921,8 +1227,13 @@ mod tests {
     fn output() -> ScanOutput {
         let result = demo();
         ScanOutput {
-            manifests: result.manifests.iter().map(|manifest| (manifest.path.clone(), manifest.document.clone())).collect(),
-            inventory: serde_json::from_value(serde_json::to_value(&result.inventory).unwrap()).unwrap(),
+            manifests: result
+                .manifests
+                .iter()
+                .map(|manifest| (manifest.path.clone(), manifest.document.clone()))
+                .collect(),
+            inventory: serde_json::from_value(serde_json::to_value(&result.inventory).unwrap())
+                .unwrap(),
             report: Value::Null,
         }
     }
@@ -932,22 +1243,39 @@ mod tests {
     fn kinds_of(template: &str) -> (Vec<String>, Kinds) {
         let dir = temp_dir();
         write_package(&dir, "network", "Network", template);
-        write_package(&dir, "cluster", "Cluster", "---\napiVersion: eks.aws.m.upbound.io/v1beta1\nkind: Cluster\n");
+        write_package(
+            &dir,
+            "cluster",
+            "Cluster",
+            "---\napiVersion: eks.aws.m.upbound.io/v1beta1\nkind: Cluster\n",
+        );
         let packages = Packages::discover(&dir).unwrap();
         let network = json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" });
-        let (found, mut kinds) = needed(&packages, &[("networks/a.yaml".to_string(), network)]).unwrap();
-        kinds.unknown.iter_mut().for_each(|unknown| *unknown = unknown.replace(&dir.display().to_string(), ""));
+        let (found, mut kinds) =
+            needed(&packages, &[("networks/a.yaml".to_string(), network)]).unwrap();
+        kinds
+            .unknown
+            .iter_mut()
+            .for_each(|unknown| *unknown = unknown.replace(&dir.display().to_string(), ""));
         let found = found.iter().map(|package| package.kind.clone()).collect();
         fs::remove_dir_all(&dir).unwrap();
         (found, kinds)
     }
 
     fn stated(kinds: &[(&str, &str)]) -> BTreeSet<(String, String)> {
-        kinds.iter().map(|(api_version, kind)| (api_version.to_string(), kind.to_string())).collect()
+        kinds
+            .iter()
+            .map(|(api_version, kind)| (api_version.to_string(), kind.to_string()))
+            .collect()
     }
 
-    fn partly(kinds: &[(Option<&str>, Option<&str>)]) -> BTreeSet<(Option<String>, Option<String>)> {
-        kinds.iter().map(|(group, kind)| (group.map(str::to_string), kind.map(str::to_string))).collect()
+    fn partly(
+        kinds: &[(Option<&str>, Option<&str>)],
+    ) -> BTreeSet<(Option<String>, Option<String>)> {
+        kinds
+            .iter()
+            .map(|(group, kind)| (group.map(str::to_string), kind.map(str::to_string)))
+            .collect()
     }
 
     /// `(name, established)` of a definition.
@@ -964,7 +1292,11 @@ mod tests {
         vec![
             definition("vpcs.ec2.aws.m.upbound.io", "VPC", true),
             definition("vpcs.ec2.aws.upbound.io", "VPC", true),
-            definition("vpcendpointsubnetassociations.ec2.aws.m.upbound.io", "VPCEndpointSubnetAssociation", false),
+            definition(
+                "vpcendpointsubnetassociations.ec2.aws.m.upbound.io",
+                "VPCEndpointSubnetAssociation",
+                false,
+            ),
             definition("policies.iam.aws.m.upbound.io", "Policy", true),
             definition("policies.organizations.aws.m.upbound.io", "Policy", false),
         ]
@@ -975,13 +1307,26 @@ mod tests {
         let template = "---\napiVersion: ec2.aws.m.upbound.io/v1beta1\nkind: VPC\nmetadata: {}\n---\n  kind: Usage\n  apiVersion: protection.crossplane.io/v1beta1\n---\nkind: \"Policy\" # by hand\napiVersion: 'iam.aws.m.upbound.io/v1beta1'\n---\nkind: List\n";
         let (found, kinds) = kinds_of(template);
         assert_eq!(found, ["Network"]);
-        assert_eq!(kinds, Kinds {
-            stated: stated(&[("ec2.aws.m.upbound.io/v1beta1", "VPC"), ("iam.aws.m.upbound.io/v1beta1", "Policy"), ("protection.crossplane.io/v1beta1", "Usage")]),
-            ..Kinds::default()
-        });
+        assert_eq!(
+            kinds,
+            Kinds {
+                stated: stated(&[
+                    ("ec2.aws.m.upbound.io/v1beta1", "VPC"),
+                    ("iam.aws.m.upbound.io/v1beta1", "Policy"),
+                    ("protection.crossplane.io/v1beta1", "Usage")
+                ]),
+                ..Kinds::default()
+            }
+        );
         // Not the other kinds of the group, the other `Policy`, or the cluster-scoped VPC.
-        assert_eq!(activations(&definitions(), &kinds), ["policies.iam.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]);
-        assert_eq!(not_established(&definitions(), &kinds.partly), Vec::<String>::new());
+        assert_eq!(
+            activations(&definitions(), &kinds),
+            ["policies.iam.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]
+        );
+        assert_eq!(
+            not_established(&definitions(), &kinds.partly),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -993,27 +1338,58 @@ mod tests {
         );
         assert_eq!(found, ["Network"]);
         // The expression is nobody's kind: nothing waits for it by name.
-        assert_eq!(kinds, Kinds {
-            stated: stated(&[("protection.crossplane.io/v1beta1", "Usage")]),
-            partly: partly(&[(Some("ec2.aws.m.upbound.io"), None)]),
-            unknown: vec![],
-        });
-        assert_eq!(activations(&definitions(), &kinds), ["vpcendpointsubnetassociations.ec2.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]);
-        assert_eq!(not_established(&definitions(), &kinds.partly), ["vpcendpointsubnetassociations.ec2.aws.m.upbound.io"]);
+        assert_eq!(
+            kinds,
+            Kinds {
+                stated: stated(&[("protection.crossplane.io/v1beta1", "Usage")]),
+                partly: partly(&[(Some("ec2.aws.m.upbound.io"), None)]),
+                unknown: vec![],
+            }
+        );
+        assert_eq!(
+            activations(&definitions(), &kinds),
+            [
+                "vpcendpointsubnetassociations.ec2.aws.m.upbound.io",
+                "vpcs.ec2.aws.m.upbound.io"
+            ]
+        );
+        assert_eq!(
+            not_established(&definitions(), &kinds.partly),
+            ["vpcendpointsubnetassociations.ec2.aws.m.upbound.io"]
+        );
 
         // The kind stated, and the group or only the version not.
         let (_, kinds) = kinds_of("---\napiVersion: {{ $group }}/v1beta1\nkind: Policy\n---\napiVersion: ec2.aws.m.upbound.io/{{ $version }}\nkind: VPC\n");
-        assert_eq!(kinds, Kinds { partly: partly(&[(None, Some("Policy")), (Some("ec2.aws.m.upbound.io"), Some("VPC"))]), ..Kinds::default() });
+        assert_eq!(
+            kinds,
+            Kinds {
+                partly: partly(&[
+                    (None, Some("Policy")),
+                    (Some("ec2.aws.m.upbound.io"), Some("VPC"))
+                ]),
+                ..Kinds::default()
+            }
+        );
         assert_eq!(
             activations(&definitions(), &kinds),
-            ["policies.iam.aws.m.upbound.io", "policies.organizations.aws.m.upbound.io", "vpcs.ec2.aws.m.upbound.io"]
+            [
+                "policies.iam.aws.m.upbound.io",
+                "policies.organizations.aws.m.upbound.io",
+                "vpcs.ec2.aws.m.upbound.io"
+            ]
         );
-        assert_eq!(not_established(&definitions(), &kinds.partly), ["policies.organizations.aws.m.upbound.io"]);
+        assert_eq!(
+            not_established(&definitions(), &kinds.partly),
+            ["policies.organizations.aws.m.upbound.io"]
+        );
         // An XR composed so brings in its package.
         let (found, _) = kinds_of("---\napiVersion: {{ $api }}\nkind: Cluster\n");
         assert_eq!(found, ["Cluster", "Network"]);
         // A kind nothing has to be activated for.
-        assert_eq!(kinds_of("---\napiVersion: v1\nkind: {{ $kind }}\n").1, Kinds::default());
+        assert_eq!(
+            kinds_of("---\napiVersion: v1\nkind: {{ $kind }}\n").1,
+            Kinds::default()
+        );
     }
 
     #[test]
@@ -1024,7 +1400,11 @@ mod tests {
             ("", "$.observed.composite.resource"),
         ] {
             let (found, kinds) = kinds_of(&format!("{xr}---\napiVersion: {{{{ {own}.apiVersion }}}}\nkind: {{{{- {own}.kind | quote -}}}}\nstatus: {{}}\n"));
-            assert_eq!((found, kinds), (vec!["Network".to_string()], Kinds::default()), "{own}");
+            assert_eq!(
+                (found, kinds),
+                (vec!["Network".to_string()], Kinds::default()),
+                "{own}"
+            );
         }
         // Another XR of the same group: its package is known.
         let (found, _) = kinds_of("{{- $xr := getCompositeResource . }}\n---\napiVersion: {{ $xr.apiVersion }}\nkind: Cluster\n");
@@ -1034,23 +1414,44 @@ mod tests {
     #[test]
     fn a_kind_nothing_is_known_of_stops_the_install_before_it_starts() {
         let line = "/network/functions/render/100-main.yaml.gotmpl:3";
-        let (_, kinds) = kinds_of("---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n");
-        assert_eq!(kinds, Kinds { unknown: vec![format!("{line} writes both the apiVersion and the kind as template expressions")], ..Kinds::default() });
-        let (_, kinds) = kinds_of("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n");
+        let (_, kinds) =
+            kinds_of("---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n");
+        assert_eq!(
+            kinds,
+            Kinds {
+                unknown: vec![format!(
+                    "{line} writes both the apiVersion and the kind as template expressions"
+                )],
+                ..Kinds::default()
+            }
+        );
+        let (_, kinds) =
+            kinds_of("---\napiVersion: aws.hops.ops.com.ai/v1alpha1\nkind: {{ $kind }}\n");
         assert_eq!(kinds, Kinds {
             unknown: vec![format!("{line} writes a kind of aws.hops.ops.com.ai as a template expression: which package defines it is not known")],
             ..Kinds::default()
         });
 
         let dir = temp_dir();
-        write_package(&dir, "network", "Network", "---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n");
+        write_package(
+            &dir,
+            "network",
+            "Network",
+            "---\napiVersion: {{ $resource.apiVersion }}\nkind: {{ $resource.kind }}\n",
+        );
         let scan = ScanOutput {
-            manifests: vec![("networks/a.yaml".to_string(), json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" }))],
+            manifests: vec![(
+                "networks/a.yaml".to_string(),
+                json!({ "apiVersion": "aws.hops.ops.com.ai/v1alpha1", "kind": "Network" }),
+            )],
             ..output()
         };
         let cluster = MemoryCluster::default();
         let error = install(&cluster, &Packages::discover(&dir).unwrap(), &scan).unwrap_err();
-        assert!(error.starts_with("cannot tell what to install: ") && error.contains(line), "{error}");
+        assert!(
+            error.starts_with("cannot tell what to install: ") && error.contains(line),
+            "{error}"
+        );
         assert!(cluster.applied.lock().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1064,44 +1465,93 @@ mod tests {
             { "kind": "Configuration", "package": "ghcr.io/hops-ops/aws-network" },
         ] } });
         let dependencies = provider_dependencies(&project);
-        assert_eq!(dependencies, ["xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2", "xpkg.crossplane.io/crossplane-contrib/provider-kubernetes"]);
+        assert_eq!(
+            dependencies,
+            [
+                "xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2",
+                "xpkg.crossplane.io/crossplane-contrib/provider-kubernetes"
+            ]
+        );
         assert_eq!(provider_version(&dependencies[0]), Some("v2.11.0"));
         assert_eq!(provider_version(AWS_FAMILY), Some("v2.11.0"));
-        assert_eq!(provider_version("xpkg.crossplane.io/someone/provider-other"), None);
+        assert_eq!(
+            provider_version("xpkg.crossplane.io/someone/provider-other"),
+            None
+        );
 
         let ec2 = provider(&dependencies[0], "v2.11.0");
-        assert_eq!(ec2["metadata"]["name"], "crossplane-contrib-provider-aws-ec2");
-        assert_eq!(ec2["spec"]["package"], "xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2:v2.11.0");
+        assert_eq!(
+            ec2["metadata"]["name"],
+            "crossplane-contrib-provider-aws-ec2"
+        );
+        assert_eq!(
+            ec2["spec"]["package"],
+            "xpkg.crossplane.io/crossplane-contrib/provider-aws-ec2:v2.11.0"
+        );
         assert_eq!(ec2["spec"]["skipDependencyResolution"], true);
         assert_eq!(ec2["spec"]["runtimeConfigRef"]["name"], AWS_RUNTIME);
         // The Kubernetes provider is never started, whatever the AWS ones do.
-        assert_eq!(provider(&dependencies[1], "v1.5.0")["spec"]["runtimeConfigRef"]["name"], STOPPED_RUNTIME);
-        assert_eq!(aws_runtime(0)["spec"]["deploymentTemplate"]["spec"]["replicas"], 0);
-        assert_eq!(runtime(STOPPED_RUNTIME, 0, &[])["spec"]["deploymentTemplate"]["spec"]["replicas"], 0);
+        assert_eq!(
+            provider(&dependencies[1], "v1.5.0")["spec"]["runtimeConfigRef"]["name"],
+            STOPPED_RUNTIME
+        );
+        assert_eq!(
+            aws_runtime(0)["spec"]["deploymentTemplate"]["spec"]["replicas"],
+            0
+        );
+        assert_eq!(
+            runtime(STOPPED_RUNTIME, 0, &[])["spec"]["deploymentTemplate"]["spec"]["replicas"],
+            0
+        );
     }
 
     #[test]
     fn a_provider_is_waited_for_until_its_controller_is_as_wanted() {
         // Shapes as Crossplane 2.5 writes them.
         let provider = |name: &str, runtime: &str| json!({ "metadata": { "name": name }, "spec": { "runtimeConfigRef": { "name": runtime } } });
-        let revision = |provider: &str, active: &str| json!({
-            "metadata": { "name": format!("{provider}-0123456789ab"), "labels": { "pkg.crossplane.io/package": provider } },
-            "status": { "conditions": [{ "type": "RuntimeActive", "status": active }] },
-        });
-        let deployment = |provider: &str, status: Value| json!({
-            "metadata": { "name": format!("{provider}-0123456789ab") },
-            "spec": { "selector": { "matchLabels": { "pkg.crossplane.io/provider": provider } } },
-            "status": status,
-        });
-        let providers = [provider("p-ec2", AWS_RUNTIME), provider("p-iam", AWS_RUNTIME), provider("p-sqs", AWS_RUNTIME), provider("p-kubernetes", STOPPED_RUNTIME)];
-        let revisions = [revision("p-ec2", "True"), revision("p-iam", "True"), revision("p-sqs", "False"), revision("p-kubernetes", "True")];
+        let revision = |provider: &str, active: &str| {
+            json!({
+                "metadata": { "name": format!("{provider}-0123456789ab"), "labels": { "pkg.crossplane.io/package": provider } },
+                "status": { "conditions": [{ "type": "RuntimeActive", "status": active }] },
+            })
+        };
+        let deployment = |provider: &str, status: Value| {
+            json!({
+                "metadata": { "name": format!("{provider}-0123456789ab") },
+                "spec": { "selector": { "matchLabels": { "pkg.crossplane.io/provider": provider } } },
+                "status": status,
+            })
+        };
+        let providers = [
+            provider("p-ec2", AWS_RUNTIME),
+            provider("p-iam", AWS_RUNTIME),
+            provider("p-sqs", AWS_RUNTIME),
+            provider("p-kubernetes", STOPPED_RUNTIME),
+        ];
+        let revisions = [
+            revision("p-ec2", "True"),
+            revision("p-iam", "True"),
+            revision("p-sqs", "False"),
+            revision("p-kubernetes", "True"),
+        ];
         // Stopped: a deployment scaled to zero reports no replica counts.
-        let stopped = [deployment("p-ec2", json!({})), deployment("p-iam", json!({})), deployment("p-sqs", json!({})), deployment("p-kubernetes", json!({}))];
-        assert_eq!(not_scaled(&providers, &revisions, &stopped, 0), Vec::<String>::new());
+        let stopped = [
+            deployment("p-ec2", json!({})),
+            deployment("p-iam", json!({})),
+            deployment("p-sqs", json!({})),
+            deployment("p-kubernetes", json!({})),
+        ];
+        assert_eq!(
+            not_scaled(&providers, &revisions, &stopped, 0),
+            Vec::<String>::new()
+        );
         // Asked to start: the two with something to run are waited for; the
         // one with no activated kind stays at zero, and the Kubernetes
         // provider is not an AWS provider.
-        assert_eq!(not_scaled(&providers, &revisions, &stopped, 1), ["p-ec2", "p-iam"]);
+        assert_eq!(
+            not_scaled(&providers, &revisions, &stopped, 1),
+            ["p-ec2", "p-iam"]
+        );
         let starting = [
             deployment("p-ec2", json!({ "replicas": 1, "readyReplicas": 1 })),
             deployment("p-iam", json!({ "replicas": 1, "unavailableReplicas": 1 })),
@@ -1109,30 +1559,62 @@ mod tests {
         ];
         assert_eq!(not_scaled(&providers, &revisions, &starting, 1), ["p-iam"]);
         // Asked to stop: a pod that is still there is waited for.
-        assert_eq!(not_scaled(&providers, &revisions, &starting, 0), ["p-ec2", "p-iam"]);
+        assert_eq!(
+            not_scaled(&providers, &revisions, &starting, 0),
+            ["p-ec2", "p-iam"]
+        );
         // A provider with no deployment yet has not started.
-        assert_eq!(not_scaled(&providers, &revisions, &[], 1), ["p-ec2", "p-iam"]);
-        assert_eq!(not_scaled(&providers, &revisions, &[], 0), Vec::<String>::new());
+        assert_eq!(
+            not_scaled(&providers, &revisions, &[], 1),
+            ["p-ec2", "p-iam"]
+        );
+        assert_eq!(
+            not_scaled(&providers, &revisions, &[], 0),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
     fn credentials_are_split_by_section_and_keep_only_what_a_provider_reads() {
         let text = "# made by hand\n[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key=abc/def+ghi=\nregion = us-east-1\n\n[222222222222]\nAWS_ACCESS_KEY_ID = ASIAEXAMPLE\naws_secret_access_key = s3cr3t\naws_session_token = tok==\n";
         let sections = credential_sections(text).unwrap();
-        assert_eq!(sections.keys().collect::<Vec<_>>(), ["222222222222", "default"]);
-        assert_eq!(sections["default"], "[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = abc/def+ghi=\n");
+        assert_eq!(
+            sections.keys().collect::<Vec<_>>(),
+            ["222222222222", "default"]
+        );
+        assert_eq!(
+            sections["default"],
+            "[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = abc/def+ghi=\n"
+        );
         assert_eq!(sections["222222222222"], "[default]\naws_access_key_id = ASIAEXAMPLE\naws_secret_access_key = s3cr3t\naws_session_token = tok==\n");
 
         // An error says where, and never repeats the line.
-        let error = credential_sections("[default]\naws_access_key_id = AKIAEXAMPLE\nSUPERSECRETVALUE\n").unwrap_err();
-        assert_eq!(error, "line 3 of the credentials file is neither a [section] nor key = value");
-        let error = credential_sections("[default]\naws_access_key_id = AKIAEXAMPLE\n").unwrap_err();
-        assert_eq!(error, "section [default] of the credentials file has no aws_secret_access_key");
+        let error =
+            credential_sections("[default]\naws_access_key_id = AKIAEXAMPLE\nSUPERSECRETVALUE\n")
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "line 3 of the credentials file is neither a [section] nor key = value"
+        );
+        let error =
+            credential_sections("[default]\naws_access_key_id = AKIAEXAMPLE\n").unwrap_err();
+        assert_eq!(
+            error,
+            "section [default] of the credentials file has no aws_secret_access_key"
+        );
         assert!(!error.contains("AKIAEXAMPLE"));
     }
 
     fn sections(names: &[&str]) -> BTreeMap<String, String> {
-        names.iter().map(|name| (name.to_string(), "[default]\naws_access_key_id = k\naws_secret_access_key = s\n".to_string())).collect()
+        names
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    "[default]\naws_access_key_id = k\naws_secret_access_key = s\n".to_string(),
+                )
+            })
+            .collect()
     }
 
     fn config<'a>(access: &'a Access, name: &str) -> &'a Value {
@@ -1147,30 +1629,61 @@ mod tests {
     fn each_account_gets_a_provider_config_from_its_own_section_or_the_member_role() {
         let scan = output();
         // 444444444444 is the demo's Network account, 222222222222 its Log Archive.
-        let access = access(&scan, &sections(&["default", "444444444444"]), Some("HopsReadOnly")).unwrap();
+        let access = access(
+            &scan,
+            &sections(&["default", "444444444444"]),
+            Some("HopsReadOnly"),
+        )
+        .unwrap();
         assert_eq!(access.unreachable, Vec::<String>::new());
 
         let own = config(&access, "default");
-        assert_eq!(own["spec"]["credentials"], json!({ "source": "Secret", "secretRef": { "name": SECRET, "namespace": "default", "key": "default" } }));
+        assert_eq!(
+            own["spec"]["credentials"],
+            json!({ "source": "Secret", "secretRef": { "name": SECRET, "namespace": "default", "key": "default" } })
+        );
         assert_eq!(own["spec"]["assumeRoleChain"], Value::Null);
         // Its own section: the credentials as they are, no role assumed.
         let network = config(&access, "network");
-        assert_eq!(network["spec"]["credentials"]["secretRef"]["key"], "444444444444");
+        assert_eq!(
+            network["spec"]["credentials"]["secretRef"]["key"],
+            "444444444444"
+        );
         assert_eq!(network["spec"]["assumeRoleChain"], Value::Null);
         // No section: the role, from the default credentials.
         let logs = config(&access, "log-archive");
         assert_eq!(logs["spec"]["credentials"]["secretRef"]["key"], "default");
-        assert_eq!(logs["spec"]["assumeRoleChain"], json!([{ "roleARN": "arn:aws:iam::222222222222:role/HopsReadOnly" }]));
-        assert!(access.by_role.contains(&"log-archive (222222222222)".to_string()));
+        assert_eq!(
+            logs["spec"]["assumeRoleChain"],
+            json!([{ "roleARN": "arn:aws:iam::222222222222:role/HopsReadOnly" }])
+        );
+        assert!(access
+            .by_role
+            .contains(&"log-archive (222222222222)".to_string()));
         // And each account is recorded with how the providers reach it.
-        assert_eq!(access.accounts["111111111111"], "its own credentials, [default]");
-        assert_eq!(access.accounts["444444444444"], "its own credentials, [444444444444]");
-        assert_eq!(access.accounts["222222222222"], "role `HopsReadOnly`, assumed from [default]");
-        assert!(!access.by_role.iter().any(|account| account.starts_with("network ")));
+        assert_eq!(
+            access.accounts["111111111111"],
+            "its own credentials, [default]"
+        );
+        assert_eq!(
+            access.accounts["444444444444"],
+            "its own credentials, [444444444444]"
+        );
+        assert_eq!(
+            access.accounts["222222222222"],
+            "role `HopsReadOnly`, assumed from [default]"
+        );
+        assert!(!access
+            .by_role
+            .iter()
+            .any(|account| account.starts_with("network ")));
 
         // The Secret comes first and holds every section.
         let secret = &access.objects[0];
-        assert_eq!((secret["kind"].as_str(), secret["metadata"]["name"].as_str()), (Some("Secret"), Some(SECRET)));
+        assert_eq!(
+            (secret["kind"].as_str(), secret["metadata"]["name"].as_str()),
+            (Some("Secret"), Some(SECRET))
+        );
         assert_eq!(secret["stringData"].as_object().unwrap().len(), 2);
         // Every provider config a generated XR names is written.
         for (_, manifest) in &scan.manifests {
@@ -1196,25 +1709,55 @@ mod tests {
         write(&["000000000000"]);
         let starts = dir.join("check-starts.json");
         let error = start(&cluster, &output(), &file, None, &starts, 100).unwrap_err();
-        assert!(error.contains("credentials for none of the accounts"), "{error}");
-        assert!(cluster.applied.lock().unwrap().is_empty() && cluster.deleted.lock().unwrap().is_empty());
+        assert!(
+            error.contains("credentials for none of the accounts"),
+            "{error}"
+        );
+        assert!(
+            cluster.applied.lock().unwrap().is_empty()
+                && cluster.deleted.lock().unwrap().is_empty()
+        );
         assert!(!starts.exists(), "nothing was started, nothing is recorded");
 
         write(&["444444444444"]);
-        assert_eq!(start(&cluster, &output(), &file, None, &starts, 200), Ok(()));
+        assert_eq!(
+            start(&cluster, &output(), &file, None, &starts, 200),
+            Ok(())
+        );
         // What the mutation check will look for: the key id and the account, and no secret.
         let recorded = fs::read_to_string(&starts).unwrap();
-        assert_eq!(crate::commands::scan::cluster::mutations::starts(&starts).unwrap(), [Started {
-            at: 200,
-            access_keys: vec![AccessKey { id: "AKIAMADEUP444444444444".to_string(), given: "to `start` as [444444444444]".to_string() }],
-            accounts: BTreeMap::from([("444444444444".to_string(), "its own credentials, [444444444444]".to_string())]),
-            roles: Vec::new(),
-        }]);
-        assert!(!recorded.contains("made-up-secret") && !recorded.contains("made-up-token"), "{recorded}");
+        assert_eq!(
+            crate::commands::scan::cluster::mutations::starts(&starts).unwrap(),
+            [Started {
+                at: 200,
+                access_keys: vec![AccessKey {
+                    id: "AKIAMADEUP444444444444".to_string(),
+                    given: "to `start` as [444444444444]".to_string()
+                }],
+                accounts: BTreeMap::from([(
+                    "444444444444".to_string(),
+                    "its own credentials, [444444444444]".to_string()
+                )]),
+                roles: Vec::new(),
+            }]
+        );
+        assert!(
+            !recorded.contains("made-up-secret") && !recorded.contains("made-up-token"),
+            "{recorded}"
+        );
         let deleted = cluster.deleted.lock().unwrap().clone();
-        assert!(deleted.contains(&"ProviderConfig/default/default".to_string()), "{deleted:?}");
-        assert!(deleted.contains(&"Secret/default/hops-scan-check-aws".to_string()), "{deleted:?}");
-        assert!(!deleted.contains(&"ProviderConfig/default/network".to_string()), "{deleted:?}");
+        assert!(
+            deleted.contains(&"ProviderConfig/default/default".to_string()),
+            "{deleted:?}"
+        );
+        assert!(
+            deleted.contains(&"Secret/default/hops-scan-check-aws".to_string()),
+            "{deleted:?}"
+        );
+        assert!(
+            !deleted.contains(&"ProviderConfig/default/network".to_string()),
+            "{deleted:?}"
+        );
 
         // One that is still going cannot be written again.
         write(&["default", "444444444444"]);
@@ -1223,7 +1766,10 @@ mod tests {
         going["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
         cluster.objects.push(going);
         let error = start(&cluster, &output(), &file, None, &starts, 300).unwrap_err();
-        assert!(error.starts_with("provider configs default are being deleted"), "{error}");
+        assert!(
+            error.starts_with("provider configs default are being deleted"),
+            "{error}"
+        );
         assert!(cluster.applied.lock().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1242,15 +1788,26 @@ mod tests {
         let applied = cluster.applied.lock().unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0]["metadata"]["name"], AWS_RUNTIME);
-        assert_eq!(applied[0]["spec"]["deploymentTemplate"]["spec"]["replicas"], 0);
-        assert_eq!(*cluster.deleted.lock().unwrap(), ["Secret/default/hops-scan-check-aws", "Secret/network/hops-scan-check-aws"]);
+        assert_eq!(
+            applied[0]["spec"]["deploymentTemplate"]["spec"]["replicas"],
+            0
+        );
+        assert_eq!(
+            *cluster.deleted.lock().unwrap(),
+            [
+                "Secret/default/hops-scan-check-aws",
+                "Secret/network/hops-scan-check-aws"
+            ]
+        );
     }
 
     /// A cluster behind the real kubectl wrapper that holds the credentials
     /// Secret in `default`, with every provider stopped. `answer` decides
     /// first, given the call and whether the Secret is there; what it leaves
     /// is answered as a cluster would.
-    fn holding_the_secret(mut answer: impl FnMut(&str, &mut bool) -> Option<Result<String, String>> + 'static) -> (Kubectl, Rc<Asked>) {
+    fn holding_the_secret(
+        mut answer: impl FnMut(&str, &mut bool) -> Option<Result<String, String>> + 'static,
+    ) -> (Kubectl, Rc<Asked>) {
         let mut there = true;
         scripted(move |call| {
             if let Some(answered) = answer(call, &mut there) {
@@ -1260,7 +1817,9 @@ mod tests {
                 there = false;
             }
             let items = match call {
-                "get Namespace -o json --all-namespaces" => json!([{ "metadata": { "name": "default" } }]),
+                "get Namespace -o json --all-namespaces" => {
+                    json!([{ "metadata": { "name": "default" } }])
+                }
                 LIST_SECRETS if there => json!([
                     { "metadata": { "name": SECRET, "namespace": "default" } },
                     { "metadata": { "name": "crossplane-root-ca", "namespace": "crossplane-system" } },
@@ -1271,11 +1830,17 @@ mod tests {
         })
     }
 
-    const DELETE_SECRET: &str = "delete Secret hops-scan-check-aws --namespace default --ignore-not-found --wait=false";
+    const DELETE_SECRET: &str =
+        "delete Secret hops-scan-check-aws --namespace default --ignore-not-found --wait=false";
     const LIST_SECRETS: &str = "get Secret -o json --all-namespaces";
 
     fn count(asked: &Asked, call: &str) -> usize {
-        asked.calls.borrow().iter().filter(|asked| *asked == call).count()
+        asked
+            .calls
+            .borrow()
+            .iter()
+            .filter(|asked| *asked == call)
+            .count()
     }
 
     #[test]
@@ -1292,25 +1857,39 @@ mod tests {
             });
             assert_eq!(stop(&cluster), Ok(()), "landed: {landed}");
             assert_eq!(count(&asked, DELETE_SECRET), 2);
-            assert_eq!(asked.calls.borrow().last().unwrap(), LIST_SECRETS, "it is looked for after the last delete");
+            assert_eq!(
+                asked.calls.borrow().last().unwrap(),
+                LIST_SECRETS,
+                "it is looked for after the last delete"
+            );
         }
     }
 
     #[test]
     fn stop_fails_unless_the_secret_was_looked_for_and_is_gone() {
         // kubectl says it is deleted, and it is not.
-        let (cluster, _) = holding_the_secret(|call, _| (call == DELETE_SECRET).then(|| Ok(String::new())));
+        let (cluster, _) =
+            holding_the_secret(|call, _| (call == DELETE_SECRET).then(|| Ok(String::new())));
         assert_eq!(stop(&cluster), Err("THE CREDENTIALS SECRET hops-scan-check-aws IS STILL IN THE CLUSTER, in namespace default".to_string()));
 
         // Deleted, and then nobody answers the question whether it is gone.
-        let (cluster, _) = holding_the_secret(|call, _| (call == LIST_SECRETS).then(|| Err(RESET.to_string())));
+        let (cluster, _) =
+            holding_the_secret(|call, _| (call == LIST_SECRETS).then(|| Err(RESET.to_string())));
         let error = stop(&cluster).unwrap_err();
         assert!(error.starts_with("THE CREDENTIALS SECRET hops-scan-check-aws MAY STILL BE IN THE CLUSTER: could not look for it: ") && error.contains("no answer from the API server"), "{error}");
 
         // It was never asked to go: the namespaces could not be read.
-        let (cluster, _) = holding_the_secret(|call, _| call.starts_with("get Namespace").then(|| Err(RESET.to_string())));
+        let (cluster, _) = holding_the_secret(|call, _| {
+            call.starts_with("get Namespace")
+                .then(|| Err(RESET.to_string()))
+        });
         let error = stop(&cluster).unwrap_err();
-        assert!(error.contains("IS STILL IN THE CLUSTER, in namespace default; could not list the namespaces: "), "{error}");
+        assert!(
+            error.contains(
+                "IS STILL IN THE CLUSTER, in namespace default; could not list the namespaces: "
+            ),
+            "{error}"
+        );
 
         // No answer to any delete, but the last one landed: it is gone.
         let (cluster, _) = holding_the_secret(|call, there| {
@@ -1327,20 +1906,45 @@ mod tests {
         // Nobody answers anything.
         let (cluster, asked) = holding_the_secret(|_, _| Some(Err(RESET.to_string())));
         let error = stop(&cluster).unwrap_err();
-        assert!(error.starts_with("the providers may still be running: "), "{error}");
-        assert!(error.contains("\nTHE CREDENTIALS SECRET hops-scan-check-aws MAY STILL BE IN THE CLUSTER"), "{error}");
-        assert!(count(&asked, LIST_SECRETS) > 1, "the Secret is looked for all the same");
+        assert!(
+            error.starts_with("the providers may still be running: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "\nTHE CREDENTIALS SECRET hops-scan-check-aws MAY STILL BE IN THE CLUSTER"
+            ),
+            "{error}"
+        );
+        assert!(
+            count(&asked, LIST_SECRETS) > 1,
+            "the Secret is looked for all the same"
+        );
 
         // The runtime could not be written; the Secret still goes.
-        let (cluster, asked) = holding_the_secret(|call, _| call.starts_with("apply").then(|| Err("Error from server (Forbidden): no".to_string())));
-        assert_eq!(stop(&cluster), Err("the providers may still be running: Error from server (Forbidden): no".to_string()));
-        assert_eq!((count(&asked, DELETE_SECRET), count(&asked, LIST_SECRETS)), (1, 1));
+        let (cluster, asked) = holding_the_secret(|call, _| {
+            call.starts_with("apply")
+                .then(|| Err("Error from server (Forbidden): no".to_string()))
+        });
+        assert_eq!(
+            stop(&cluster),
+            Err(
+                "the providers may still be running: Error from server (Forbidden): no".to_string()
+            )
+        );
+        assert_eq!(
+            (count(&asked, DELETE_SECRET), count(&asked, LIST_SECRETS)),
+            (1, 1)
+        );
     }
 
     #[test]
     fn keys_that_do_not_expire_are_named_by_section() {
         let text = "[default]\naws_access_key_id = a\naws_secret_access_key = b\naws_session_token=c\n[444444444444]\naws_access_key_id = a\naws_secret_access_key = aws_session_token\n[555555555555]\naws_access_key_id = a\naws_secret_access_key = b\naws_session_token =\n";
-        assert_eq!(lasting(&credential_sections(text).unwrap()), ["444444444444", "555555555555"]);
+        assert_eq!(
+            lasting(&credential_sections(text).unwrap()),
+            ["444444444444", "555555555555"]
+        );
     }
 
     #[test]
@@ -1348,20 +1952,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hops-scan-check-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("credentials");
-        fs::write(&file, "[default]\naws_access_key_id = AKIAMADEUP\naws_secret_access_key = made-up-secret\n").unwrap();
+        fs::write(
+            &file,
+            "[default]\naws_access_key_id = AKIAMADEUP\naws_secret_access_key = made-up-secret\n",
+        )
+        .unwrap();
         let starts = dir.join("check-starts.json");
         let told = "The credentials Secret may be in the cluster and the providers may be running: run `hops scan check stop`, or delete the cluster";
         // Each write in turn is never answered: the Secret, a provider
         // config, the runtime that starts the providers.
-        for refused in [format!("Secret/{SECRET}"), "ProviderConfig/default".to_string(), format!("DeploymentRuntimeConfig/{AWS_RUNTIME}")] {
-            let cluster = MemoryCluster { refuses: BTreeMap::from([(refused.clone(), RESET.to_string())]), ..MemoryCluster::default() };
+        for refused in [
+            format!("Secret/{SECRET}"),
+            "ProviderConfig/default".to_string(),
+            format!("DeploymentRuntimeConfig/{AWS_RUNTIME}"),
+        ] {
+            let cluster = MemoryCluster {
+                refuses: BTreeMap::from([(refused.clone(), RESET.to_string())]),
+                ..MemoryCluster::default()
+            };
             let error = start(&cluster, &output(), &file, None, &starts, 100).unwrap_err();
-            assert!(error.contains(RESET) && error.ends_with(told), "{refused}: {error}");
+            assert!(
+                error.contains(RESET) && error.ends_with(told),
+                "{refused}: {error}"
+            );
             assert!(!error.contains("made-up-secret"), "{error}");
         }
         // Before the first write there is nothing to stop.
-        let cluster = MemoryCluster { unreadable: BTreeMap::from([("ProviderConfig".to_string(), Unread::Failed(RESET.to_string()))]), ..MemoryCluster::default() };
-        assert_eq!(start(&cluster, &output(), &file, None, &starts, 100), Err(RESET.to_string()));
+        let cluster = MemoryCluster {
+            unreadable: BTreeMap::from([(
+                "ProviderConfig".to_string(),
+                Unread::Failed(RESET.to_string()),
+            )]),
+            ..MemoryCluster::default()
+        };
+        assert_eq!(
+            start(&cluster, &output(), &file, None, &starts, 100),
+            Err(RESET.to_string())
+        );
         assert!(cluster.applied.lock().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1378,26 +2005,65 @@ mod tests {
             Ok(json!({ "items": [{ "metadata": { "name": "p" }, "status": { "conditions": [{ "type": "Installed", "status": "True" }] } }] }).to_string())
         });
         let names = ["p".to_string()];
-        assert_eq!(wait("providers to install", Duration::ZERO, || not_true(&cluster, "pkg.crossplane.io/v1", "Provider", &names, "Installed")), Ok(()));
+        assert_eq!(
+            wait("providers to install", Duration::ZERO, || not_true(
+                &cluster,
+                "pkg.crossplane.io/v1",
+                "Provider",
+                &names,
+                "Installed"
+            )),
+            Ok(())
+        );
         assert_eq!(asked.calls.borrow().len(), 3);
 
-        let kinds = BTreeSet::from([("ec2.aws.m.upbound.io/v1beta1".to_string(), "VPC".to_string())]);
-        let unreadable = |unread: Unread| MemoryCluster { unreadable: BTreeMap::from([("VPC".to_string(), unread)]), ..MemoryCluster::default() };
-        assert_eq!(not_served(&MemoryCluster::default(), &kinds), Ok(Vec::new()));
+        let kinds = BTreeSet::from([(
+            "ec2.aws.m.upbound.io/v1beta1".to_string(),
+            "VPC".to_string(),
+        )]);
+        let unreadable = |unread: Unread| MemoryCluster {
+            unreadable: BTreeMap::from([("VPC".to_string(), unread)]),
+            ..MemoryCluster::default()
+        };
+        assert_eq!(
+            not_served(&MemoryCluster::default(), &kinds),
+            Ok(Vec::new())
+        );
         // Not there yet: waited for. Not known: neither served nor waited for.
-        assert_eq!(not_served(&unreadable(Unread::NotServed("no such kind".to_string())), &kinds), Ok(vec!["VPC.ec2.aws.m.upbound.io".to_string()]));
-        assert_eq!(not_served(&unreadable(Unread::Failed(RESET.to_string())), &kinds), Err(RESET.to_string()));
+        assert_eq!(
+            not_served(
+                &unreadable(Unread::NotServed("no such kind".to_string())),
+                &kinds
+            ),
+            Ok(vec!["VPC.ec2.aws.m.upbound.io".to_string()])
+        );
+        assert_eq!(
+            not_served(&unreadable(Unread::Failed(RESET.to_string())), &kinds),
+            Err(RESET.to_string())
+        );
     }
 
     #[test]
     fn an_account_with_no_way_in_is_named_and_gets_no_provider_config() {
         let scan = output();
         let access = access(&scan, &sections(&["default"]), None).unwrap();
-        assert!(access.unreachable.contains(&"network (444444444444)".to_string()), "{:?}", access.unreachable);
-        assert!(!access.objects.iter().any(|object| object["metadata"]["name"] == "network"));
+        assert!(
+            access
+                .unreachable
+                .contains(&"network (444444444444)".to_string()),
+            "{:?}",
+            access.unreachable
+        );
+        assert!(!access
+            .objects
+            .iter()
+            .any(|object| object["metadata"]["name"] == "network"));
         config(&access, "default");
 
-        assert_eq!(access_error(&scan, &sections(&[])), "the credentials file has no section with credentials in it");
+        assert_eq!(
+            access_error(&scan, &sections(&[])),
+            "the credentials file has no section with credentials in it"
+        );
     }
 
     #[test]
@@ -1412,16 +2078,38 @@ mod tests {
             .filter_map(|object| object["metadata"]["name"].as_str())
             .collect();
         assert_eq!(written, ["network"]);
-        assert_eq!(config(&access, "network")["spec"]["credentials"]["secretRef"]["key"], "444444444444");
+        assert_eq!(
+            config(&access, "network")["spec"]["credentials"]["secretRef"]["key"],
+            "444444444444"
+        );
         assert_eq!(access.without_default, ["default"]);
         assert_eq!(access.accounts.keys().collect::<Vec<_>>(), ["444444444444"]);
         assert_eq!(access.by_role, Vec::<String>::new());
-        assert!(access.unreachable.contains(&"log-archive (222222222222)".to_string()), "{:?}", access.unreachable);
+        assert!(
+            access
+                .unreachable
+                .contains(&"log-archive (222222222222)".to_string()),
+            "{:?}",
+            access.unreachable
+        );
         // Every one of those is removed if an earlier run left it.
-        assert!(access.absent.contains(&("default".to_string(), "default".to_string())));
-        assert!(access.absent.contains(&("default".to_string(), "log-archive".to_string())));
-        assert!(!access.absent.contains(&("default".to_string(), "network".to_string())));
-        assert_eq!(access.objects[0]["stringData"].as_object().unwrap().keys().collect::<Vec<_>>(), ["444444444444"]);
+        assert!(access
+            .absent
+            .contains(&("default".to_string(), "default".to_string())));
+        assert!(access
+            .absent
+            .contains(&("default".to_string(), "log-archive".to_string())));
+        assert!(!access
+            .absent
+            .contains(&("default".to_string(), "network".to_string())));
+        assert_eq!(
+            access.objects[0]["stringData"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["444444444444"]
+        );
     }
 
     fn access_error(scan: &ScanOutput, sections: &BTreeMap<String, String>) -> String {

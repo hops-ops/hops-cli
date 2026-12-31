@@ -36,7 +36,11 @@ pub fn demo(aws: &mut MemoryAws) {
     // One organization trail, owned by the management account, seen by all.
     let trail = trail(MANAGEMENT, "acme-organization", true);
     aws.answer(
-        calls::trail_status(MANAGEMENT, "us-east-1", trail["TrailARN"].as_str().unwrap_or_default()),
+        calls::trail_status(
+            MANAGEMENT,
+            "us-east-1",
+            trail["TrailARN"].as_str().unwrap_or_default(),
+        ),
         json!({ "IsLogging": true, "LatestDeliveryTime": "2026-12-01T08:00:00+00:00" }),
     );
     for account in ACCOUNTS {
@@ -48,9 +52,18 @@ pub fn demo(aws: &mut MemoryAws) {
 
     // Management: the root user keeps its password, with MFA. One
     // break-glass IAM user with MFA. Passwords may be reused too soon.
-    aws.answer(calls::account_summary(MANAGEMENT), account_summary(true, false, true));
-    aws.answer(calls::password_policy(MANAGEMENT), password_policy(14, Some(5)));
-    aws.answer(calls::users(MANAGEMENT), users(MANAGEMENT, &["break-glass"]));
+    aws.answer(
+        calls::account_summary(MANAGEMENT),
+        account_summary(true, false, true),
+    );
+    aws.answer(
+        calls::password_policy(MANAGEMENT),
+        password_policy(14, Some(5)),
+    );
+    aws.answer(
+        calls::users(MANAGEMENT),
+        users(MANAGEMENT, &["break-glass"]),
+    );
     aws.answer(
         calls::login_profile(MANAGEMENT, "break-glass"),
         json!({ "LoginProfile": {
@@ -67,7 +80,10 @@ pub fn demo(aws: &mut MemoryAws) {
             "EnableDate": "2023-04-01T12:35:00+00:00",
         }]}),
     );
-    aws.answer(calls::access_keys(MANAGEMENT, "break-glass"), json!({ "AccessKeyMetadata": [] }));
+    aws.answer(
+        calls::access_keys(MANAGEMENT, "break-glass"),
+        json!({ "AccessKeyMetadata": [] }),
+    );
 
     // Audit holds the organization's Access Analyzer in both regions.
     for region in DEMO_REGIONS {
@@ -100,7 +116,10 @@ pub fn demo(aws: &mut MemoryAws) {
 
     // Dev: nobody set a baseline. Two IAM users: a pipeline with an old key
     // and a person who signs in without MFA.
-    aws.answer(calls::account_summary(DEV), account_summary(false, false, true));
+    aws.answer(
+        calls::account_summary(DEV),
+        account_summary(false, false, true),
+    );
     aws.fail(
         calls::password_policy(DEV),
         "NoSuchEntity",
@@ -129,8 +148,14 @@ pub fn demo(aws: &mut MemoryAws) {
             "PasswordResetRequired": false,
         }}),
     );
-    aws.answer(calls::mfa_devices(DEV, "alice"), json!({ "MFADevices": [] }));
-    aws.answer(calls::access_keys(DEV, "alice"), json!({ "AccessKeyMetadata": [] }));
+    aws.answer(
+        calls::mfa_devices(DEV, "alice"),
+        json!({ "MFADevices": [] }),
+    );
+    aws.answer(
+        calls::access_keys(DEV, "alice"),
+        json!({ "AccessKeyMetadata": [] }),
+    );
     for (region, group, vpc) in [
         ("us-east-1", "sg-0dev0default0use1", "vpc-0dev0default0use1"),
         ("eu-west-1", "sg-0dev0default0euw1", "vpc-0dev0default0euw1"),
@@ -139,17 +164,26 @@ pub fn demo(aws: &mut MemoryAws) {
             calls::default_security_groups(DEV, region),
             json!({ "SecurityGroups": [default_security_group(DEV, group, vpc, true)] }),
         );
-        aws.answer(calls::default_vpcs(DEV, region), json!({ "Vpcs": [default_vpc(DEV, vpc)] }));
+        aws.answer(
+            calls::default_vpcs(DEV, region),
+            json!({ "Vpcs": [default_vpc(DEV, vpc)] }),
+        );
         aws.answer(
             calls::ebs_encryption(DEV, region),
             json!({ "EbsEncryptionByDefault": false, "SseType": "sse-ebs" }),
         );
-        aws.answer(calls::metadata_defaults(DEV, region), json!({ "AccountLevel": {} }));
+        aws.answer(
+            calls::metadata_defaults(DEV, region),
+            json!({ "AccountLevel": {} }),
+        );
     }
 
     // Sandbox: the root user has access keys and no MFA, S3 public access was
     // never blocked, and the detective services are half on.
-    aws.answer(calls::account_summary(SANDBOX), account_summary(false, true, true));
+    aws.answer(
+        calls::account_summary(SANDBOX),
+        account_summary(false, true, true),
+    );
     aws.fail(
         calls::public_access_block(SANDBOX, DEMO_REGIONS[0]),
         "NoSuchPublicAccessBlockConfiguration",
@@ -175,7 +209,10 @@ pub fn demo(aws: &mut MemoryAws) {
         calls::recorder_status(SANDBOX, "eu-west-1"),
         json!({ "ConfigurationRecordersStatus": [] }),
     );
-    aws.answer(calls::detectors(SANDBOX, "eu-west-1"), json!({ "DetectorIds": [] }));
+    aws.answer(
+        calls::detectors(SANDBOX, "eu-west-1"),
+        json!({ "DetectorIds": [] }),
+    );
 
     // Legacy App: the role the scan gets there may read IAM and EC2 but not
     // the security services. Those checks are unknown, not failed.
@@ -193,8 +230,14 @@ pub fn demo(aws: &mut MemoryAws) {
         for (call, action) in [
             (calls::detectors(LEGACY, region), "guardduty:ListDetectors"),
             (calls::hub(LEGACY, region), "securityhub:DescribeHub"),
-            (calls::recorder_status(LEGACY, region), "config:DescribeConfigurationRecorderStatus"),
-            (calls::analyzers(LEGACY, region), "access-analyzer:ListAnalyzers"),
+            (
+                calls::recorder_status(LEGACY, region),
+                "config:DescribeConfigurationRecorderStatus",
+            ),
+            (
+                calls::analyzers(LEGACY, region),
+                "access-analyzer:ListAnalyzers",
+            ),
         ] {
             aws.fail(call, "AccessDeniedException", &denied(action));
         }
@@ -212,8 +255,14 @@ fn denied(action: &str) -> String {
 /// IAM users, every detective service on, no default VPC. `trails` is what
 /// `describe-trails` lists; the caller answers `get-trail-status` for it.
 pub(super) fn tidy_account(aws: &mut MemoryAws, account: &str, regions: &[&str], trails: Value) {
-    aws.answer(calls::account_summary(account), account_summary(false, false, false));
-    aws.answer(calls::password_policy(account), password_policy(14, Some(24)));
+    aws.answer(
+        calls::account_summary(account),
+        account_summary(false, false, false),
+    );
+    aws.answer(
+        calls::password_policy(account),
+        password_policy(14, Some(24)),
+    );
     aws.answer(calls::users(account), json!({ "Users": [] }));
     if let Some(home) = regions.first() {
         aws.answer(
@@ -229,7 +278,10 @@ pub(super) fn tidy_account(aws: &mut MemoryAws, account: &str, regions: &[&str],
     }
     for region in regions {
         let detector = "12abc34d567e8fa901bc2d34e56789f0";
-        aws.answer(calls::detectors(account, region), json!({ "DetectorIds": [detector] }));
+        aws.answer(
+            calls::detectors(account, region),
+            json!({ "DetectorIds": [detector] }),
+        );
         aws.answer(
             calls::detector(account, region, detector),
             json!({
@@ -259,7 +311,10 @@ pub(super) fn tidy_account(aws: &mut MemoryAws, account: &str, regions: &[&str],
                 "lastStatusChangeTime": "2026-12-01T08:00:00+00:00",
             }]}),
         );
-        aws.answer(calls::analyzers(account, region), json!({ "analyzers": [] }));
+        aws.answer(
+            calls::analyzers(account, region),
+            json!({ "analyzers": [] }),
+        );
         aws.answer(
             calls::ebs_encryption(account, region),
             json!({ "EbsEncryptionByDefault": true, "SseType": "sse-ebs" }),
@@ -268,7 +323,10 @@ pub(super) fn tidy_account(aws: &mut MemoryAws, account: &str, regions: &[&str],
             calls::metadata_defaults(account, region),
             json!({ "AccountLevel": { "HttpTokens": "required", "ManagedBy": "account" } }),
         );
-        aws.answer(calls::default_security_groups(account, region), json!({ "SecurityGroups": [] }));
+        aws.answer(
+            calls::default_security_groups(account, region),
+            json!({ "SecurityGroups": [] }),
+        );
     }
 }
 
