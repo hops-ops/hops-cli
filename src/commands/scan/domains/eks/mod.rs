@@ -73,7 +73,10 @@
 //!   is imported with have no ledger entry of their own: they belong to the
 //!   queue, the key and the rule, as a policy attachment belongs to its role.
 //!   The other aliases and targets of these have one each.
-//! - Security groups and log groups are in no count: no Hops package has one.
+//! - The ingress rules of the security group EKS makes for a cluster are read,
+//!   because `AutoEKSCluster` renders those. The group itself, its egress
+//!   rules, every other security group and log groups are in no count: no
+//!   Hops package has one.
 //! - The compositions hard-code the `aws` partition in the ARNs they write,
 //!   so a cluster in another partition is a misfit.
 //! - Tags: a manifest states the whole tag map of each resource it imports,
@@ -106,7 +109,7 @@ pub use demo::demo;
 pub(crate) use demo::demo_with_edge_cases;
 pub use map::map;
 pub(crate) use map::{
-    addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
+    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource, key_resource, nodegroup_resource,
     policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource,
 };
 
@@ -150,6 +153,7 @@ pub const OPERATIONS: &[(&str, &str)] = &[
     ("events", "describe-rule"),
     ("events", "list-targets-by-rule"),
     ("events", "list-tags-for-resource"),
+    ("ec2", "describe-security-group-rules"),
 ];
 
 type Tags = BTreeMap<String, String>;
@@ -194,6 +198,8 @@ pub struct Cluster {
     pub subnet_ids: Vec<String>,
     /// The security group EKS made for the cluster.
     pub cluster_security_group_id: String,
+    /// What it lets in, by id.
+    pub ingress_rules: Vec<IngressRule>,
     /// `None` when the answer did not say; never assumed.
     pub endpoint_public_access: Option<bool>,
     pub endpoint_private_access: Option<bool>,
@@ -345,6 +351,18 @@ pub struct AccessPolicy {
     /// `cluster` or `namespace`.
     pub scope: String,
     pub namespaces: Vec<String>,
+}
+
+/// An ingress rule of a cluster's security group.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngressRule {
+    pub id: String,
+    /// What it lets in, under the names and in the types the provider gives
+    /// them: `ipProtocol`, one of four sources, and what else it has. Ports
+    /// that say "all" (-1) are left out, as the provider reads them.
+    pub settings: Value,
+    pub tags: Tags,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -201,13 +201,14 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
     assert_eq!(run.inventory.policies.len(), 6);
     assert_eq!(run.inventory.queues.len(), 1);
     assert_eq!(run.inventory.rules.len(), 5);
-    // 92 adopted, 4 out of scope, and 17 that no manifest can import as they
+    assert_eq!(run.count("ec2:security-group-rule"), 13);
+    // 96 adopted, 11 out of scope, and 19 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| !entry.resource.kind.starts_with("organizations:");
     let adopted = |entry: &&crate::commands::scan::core::Entry| matches!(entry.disposition, Disposition::Adopted { .. });
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 113);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 92);
+    assert_eq!(entries.iter().filter(own).count(), 126);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 96);
     let mut misfits: Vec<&str> = entries
         .iter()
         .filter(own)
@@ -235,6 +236,8 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "arn:aws:kms:us-east-1:555555555555:key/7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d",
             "default/Karpenter-tools-ScheduledChangeRule-Q1W8/audit",
             "lt-0d3v9pu0000000001",
+            &rule_of("777777777777/eu-west-1/data", 2),
+            &rule_of("666666666666/us-east-1/storefront", 3),
         ]
     );
     for entry in &run.out.ledger.entries {
@@ -341,6 +344,20 @@ fn an_auto_mode_cluster_becomes_an_observe_only_autoekscluster() {
                         }],
                     },
                 ],
+                // The one of the three in its security group that is neither
+                // EKS's nor a load balancer's.
+                "securityGroupRules": {
+                    "enabled": true,
+                    "ingress": [{
+                        "externalName": rule_of("666666666666/us-east-1/storefront", 2),
+                        "description": "API server from the VPN",
+                        "ipProtocol": "tcp",
+                        "fromPort": 443,
+                        "toPort": 443,
+                        "cidrIpv4": "10.250.0.0/16",
+                        "forProvider": { "tags": tags("storefront-sg-rule-0") },
+                    }],
+                },
                 // Inside the cluster, so not visible to a scan and not asked for.
                 "clusterAuth": { "enabled": false },
                 "nodeConfig": { "enabled": false },
@@ -1254,8 +1271,87 @@ fn the_test_baselines_fit() {
     }
     assert!(run.spec(&cluster_path("auto")).get("oidc").is_none());
     // Two clusters, their four roles, the Auto Mode cluster's tagging policy
-    // and key, and two node access entries.
-    assert_eq!(run.out.ledger.counts(), (10, 0, 0));
+    // and key, and two node access entries. Out of scope: the rule EKS made in
+    // the security group of each.
+    assert_eq!(run.out.ledger.counts(), (10, 0, 2));
+}
+
+/// What else than the cluster itself a cluster's security group lets in is
+/// stated rule by rule, each value where the template can write it.
+#[test]
+fn ingress_rules_of_the_cluster_are_imported_unless_a_controller_makes_them() {
+    let rules = |parts: &mut Parts| {
+        let mut ping = ingress(8, ("CidrIpv4", json!("10.0.0.0/8")), Some("Ping"));
+        (ping["IpProtocol"], ping["ToPort"]) = (json!("icmp"), json!(-1));
+        let mut every_port = ingress(0, ("CidrIpv6", json!("::/0")), Some("Replies: every port #1"));
+        (every_port["IpProtocol"], every_port["ToPort"]) = (json!("50"), json!(65535));
+        let own = json!({ "GroupId": "sg-1", "UserId": ACCOUNT });
+        let theirs = json!({ "GroupId": "sg-2", "UserId": "999999999999" });
+        let mut nodes = ingress(-1, ("ReferencedGroupInfo", own), None);
+        nodes["IpProtocol"] = json!("-1");
+        let mut offices = ingress(443, ("PrefixListId", json!("pl-1")), Some("Offices"));
+        offices["Tags"] = json!([{ "Key": "team", "Value": "a" }, { "Key": "aws:x", "Value": "y" }]);
+        parts.ingress = vec![ping, every_port, nodes, ingress(22, ("ReferencedGroupInfo", theirs), None), offices, balancer_ingress(ACCOUNT)];
+        let mut service = ingress(80, ("CidrIpv4", json!("0.0.0.0/0")), Some("kubernetes.io/rule/nlb/client=a1b2"));
+        service["ToPort"] = json!(80);
+        parts.ingress.push(service);
+    };
+    let id = |cluster: &str, number: usize| rule_of(&format!("{ACCOUNT}/{REGION}/{cluster}"), number);
+    let run = run(|fake| {
+        auto(fake, REGION, "auto", |_, parts| rules(parts));
+        standard(fake, REGION, "app", |_, parts| rules(parts));
+        standard(fake, REGION, "old", |cluster, parts| {
+            cluster["accessConfig"]["authenticationMode"] = Value::Null;
+            rules(parts);
+        });
+    });
+    run.clean();
+    // The first two are EKS's: the cluster itself, and all of the way out,
+    // which is no ingress rule.
+    assert_eq!(
+        run.spec(&cluster_path("auto"))["securityGroupRules"],
+        json!({
+            "enabled": true,
+            "ingress": [
+                { "externalName": id("auto", 2), "description": "Ping", "ipProtocol": "icmp", "fromPort": 8, "cidrIpv4": "10.0.0.0/8", "forProvider": { "tags": {} } },
+                {
+                    "externalName": id("auto", 3),
+                    "description": "",
+                    "ipProtocol": "50",
+                    "toPort": 65535,
+                    "cidrIpv6": "::/0",
+                    "forProvider": { "description": "Replies: every port #1", "ipProtocol": "50", "fromPort": 0, "tags": {} },
+                },
+                { "externalName": id("auto", 4), "description": "", "ipProtocol": "-1", "referencedSecurityGroupId": "sg-1", "forProvider": { "ipProtocol": "-1", "tags": {} } },
+                { "externalName": id("auto", 5), "description": "", "ipProtocol": "tcp", "fromPort": 22, "toPort": 22, "referencedSecurityGroupId": "999999999999/sg-2", "forProvider": { "tags": {} } },
+                { "externalName": id("auto", 6), "description": "Offices", "ipProtocol": "tcp", "fromPort": 443, "toPort": 443, "forProvider": { "prefixListId": "pl-1", "tags": { "team": "a" } } },
+            ],
+        })
+    );
+    let kind = "ec2:security-group-rule";
+    assert_eq!(adopted(run.state(kind, &id("auto", 3))), ("AutoEKSCluster/auto", "spec.securityGroupRules.ingress[1]"));
+    for (cluster, number) in [("auto", 7), ("auto", 8), ("app", 7), ("app", 8)] {
+        let reason = run.misfit(kind, &id(cluster, number));
+        assert!(reason.starts_with("the load balancer controller of the cluster made it (its description is "), "{reason}");
+    }
+    assert!(run.spec(&cluster_path("app")).get("securityGroupRules").is_none());
+    for number in 2..7 {
+        assert!(run.misfit(kind, &id("app", number)).starts_with("EKSCluster has no field and no template for an ingress rule"));
+        assert_eq!(run.misfit(kind, &id("old", number)), "its cluster old does not fit EKSCluster");
+    }
+    for cluster in ["auto", "app", "old"] {
+        assert!(matches!(run.state(kind, &id(cluster, 0)), Disposition::OutOfScope { reason } if reason.starts_with("EKS makes this rule with the cluster")));
+    }
+    assert_eq!(run.count(kind), 3 * 8);
+    all_accounted_for(&run);
+
+    // Rules that could not be read are reported, and the file says nothing of them.
+    let group = run.inventory.clusters[0].cluster_security_group_id.clone();
+    let call = AwsCall::new("ec2", "describe-security-group-rules").account(ACCOUNT).region(REGION).arg("--filters", &format!("Name=group-id,Values={group}"));
+    let denied = run_with(|fake| auto(fake, REGION, &run.inventory.clusters[0].name, |_, parts| rules(parts)), |aws| aws.fail(call, "UnauthorizedOperation", "no"));
+    assert_eq!((denied.unread.len(), denied.count(kind)), (1, 0));
+    assert_eq!(denied.inventory.clusters[0].unread, ["ingress rules"]);
+    assert!(denied.spec(&denied.paths()[0].clone()).get("securityGroupRules").is_none());
 }
 
 fn policy_call(operation: &str, name: &str) -> AwsCall {
@@ -1536,6 +1632,7 @@ fn answers_with_missing_or_odd_keys_do_not_panic() {
                 entries: vec![(json!({ "principalArn": "arn:aws:iam::123456789012:user/x" }), vec![json!({})])],
                 associations: vec![json!({ "associationId": "a-1" })],
                 profiles: vec![json!({ "fargateProfileName": "fp", "status": "ACTIVE", "selectors": {}, "subnets": "none" })],
+                ingress: vec![json!({ "FromPort": "all", "ReferencedGroupInfo": [], "Tags": {} })],
             },
         );
     });
@@ -1559,7 +1656,7 @@ fn answers_with_missing_or_odd_keys_do_not_panic() {
     assert!(run.out.manifests.is_empty());
     assert!(run.misfit("eks:fargate-profile", "odd/fp").contains("its cluster odd does not fit"));
     // 2 clusters, and odd's node group, add-on, access entry, association and
-    // Fargate profile.
+    // Fargate profile. Neither says which security group is its own.
     assert_eq!(run.out.ledger.entries.len(), 7);
 }
 
@@ -1574,7 +1671,8 @@ fn a_cluster_that_is_not_running_is_out_of_scope_with_its_parts() {
     });
     run.clean();
     assert!(run.out.manifests.is_empty());
-    assert_eq!(run.out.ledger.counts(), (0, 0, 6));
+    // The rule of its security group that EKS made is out of scope anyway.
+    assert_eq!(run.out.ledger.counts(), (0, 0, 7));
     assert!(matches!(
         run.state("eks:nodegroup", "app/ng"),
         Disposition::OutOfScope { reason } if reason == "its cluster app is not running"
@@ -1596,8 +1694,8 @@ fn a_cluster_outside_the_foundation_is_a_misfit_with_everything_in_it() {
     let run = collect_and_map(&aws, &[REGION], Some("000000000000"));
     run.clean();
     assert!(run.out.manifests.is_empty());
-    assert_eq!(run.out.ledger.counts(), (0, 8, 0));
-    for entry in &run.out.ledger.entries {
+    assert_eq!(run.out.ledger.counts(), (0, 8, 1));
+    for entry in run.out.ledger.entries.iter().filter(|entry| entry.resource.kind != "ec2:security-group-rule") {
         assert!(reason(&entry.disposition).contains("not one of the Foundation's accounts"));
     }
 }
@@ -1794,9 +1892,10 @@ fn what_hops_did_not_make_is_stated_as_it_is() {
     );
     // Nothing is said once for every resource.
     assert!(spec.get("tags").is_none() && spec.get("permissionsBoundary").is_none());
-    // The cluster, its two roles and the access entry; and the policy that is
-    // the node role's boundary, which nothing imports.
-    assert_eq!(run.out.ledger.counts(), (4, 1, 0));
+    // The cluster, its two roles and the access entry; the policy that is
+    // the node role's boundary, which nothing imports; and the ingress rule
+    // that EKS made.
+    assert_eq!(run.out.ledger.counts(), (4, 1, 1));
     assert!(run.misfit("iam:policy", "boundary").starts_with("it is the permissions boundary of the role app-node, whose manifest does not render it"));
 }
 
@@ -4892,7 +4991,7 @@ fn only_registered_operations_are_called_each_in_its_account_and_region() {
     let calls = recording.calls.lock().unwrap();
     let mine: Vec<&AwsCall> = calls
         .iter()
-        .filter(|call| ["eks", "iam", "kms", "sqs", "events"].contains(&call.service.as_str()))
+        .filter(|call| ["eks", "iam", "kms", "sqs", "events", "ec2"].contains(&call.service.as_str()))
         .collect();
     let mut used = std::collections::BTreeSet::new();
     for call in &mine {

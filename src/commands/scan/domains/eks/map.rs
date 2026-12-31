@@ -129,6 +129,15 @@
 //!
 //! `AutoEKSCluster` renders none of this: a queue and its rules are misfits.
 //!
+//! # What the cluster's security group lets in
+//! `AutoEKSCluster` renders ingress rules of the security group EKS makes for
+//! a cluster (`85-security-group-rules:12`); each one there is an entry of
+//! `spec.securityGroupRules.ingress`. `EKSCluster` has no template for one, so
+//! there it is a misfit. Two sorts are neither the package's nor anybody's
+//! to state: the rule by which EKS lets the cluster reach itself, which is
+//! out of scope as the roles AWS makes are, and those that a load balancer
+//! controller in the cluster makes and removes, which are misfits.
+//!
 //! # The roles of service accounts
 //! A role that a service account gets through the cluster's OIDC provider is
 //! imported by an `IRSA` (`irsa/100-role:3`) when its trust policy is for one
@@ -182,7 +191,7 @@
 
 use super::collect::key_arn_parts;
 use super::{
-    aws_made, role_name, AccessEntry, AccessPolicy, Addon, Cluster, FargateProfile, Inventory, Key, NodeGroup, OidcProvider,
+    aws_made, role_name, AccessEntry, AccessPolicy, Addon, Cluster, FargateProfile, IngressRule, Inventory, Key, NodeGroup, OidcProvider,
     PodIdentityAssociation, Policy, Queue, Reference, Role, Rule, Tags, Target,
 };
 use crate::commands::scan::core::{observe_only, Manifest, MapCtx, Names, Resource};
@@ -487,6 +496,34 @@ fn profile_slug(profile: &FargateProfile) -> String {
     profile.name.replace('_', "-").to_ascii_lowercase()
 }
 
+/// How the descriptions start of the ingress rules a controller in the
+/// cluster makes and removes by itself: the AWS Load Balancer Controller, in
+/// Auto Mode too (`pkg/networking/networking_manager.go:28` of
+/// kubernetes-sigs/aws-load-balancer-controller), and the one in Kubernetes
+/// (`pkg/providers/v1/aws_loadbalancer.go:71` of
+/// kubernetes/cloud-provider-aws).
+const CONTROLLER_RULES: [&str; 2] = ["elbv2.k8s.aws/", "kubernetes.io/rule/nlb/"];
+
+/// An entry of AutoEKSCluster's `spec.securityGroupRules.ingress`. Its
+/// template (`85-security-group-rules:12`) writes the values unquoted, no
+/// port 0 and no prefix list: what it cannot write as it is goes into
+/// `forProvider`.
+fn ingress_import(rule: &IngressRule) -> Value {
+    let mut import = json!({ "externalName": rule.id });
+    let mut stated = json!({ "tags": stated_tags(&rule.tags) });
+    for (field, value) in rule.settings.as_object().into_iter().flatten() {
+        let written = value.as_str().map_or(value != 0, plain) && field != "prefixListId";
+        (if written { &mut import } else { &mut stated })[field] = value.clone();
+    }
+    // The XRD requires these two, whatever `forProvider` says.
+    if import["description"].is_null() {
+        import["description"] = json!("");
+    }
+    import["ipProtocol"] = rule.settings["ipProtocol"].clone();
+    import["forProvider"] = stated;
+    import
+}
+
 /// What an import states for a rule and for its target that sends to
 /// `queue`, or why it cannot be stated.
 fn rule_import<'r>(rule: &'r Rule, queue: &Queue) -> Result<(Value, &'r Target), String> {
@@ -598,6 +635,11 @@ pub(crate) fn nodegroup_resource(cluster: &Cluster, nodegroup: &NodeGroup) -> Re
 pub(crate) fn profile_resource(cluster: &Cluster, profile: &FargateProfile) -> Resource {
     let name = format!("{}/{}", cluster.name, profile.name);
     child("eks:fargate-profile", &profile.arn, &name, cluster)
+}
+
+/// By the name of its cluster: a rule has none, and often no description.
+pub(crate) fn ingress_resource(cluster: &Cluster, rule: &IngressRule) -> Resource {
+    child("ec2:security-group-rule", &rule.id, &cluster.name, cluster)
 }
 
 pub(crate) fn queue_resource(queue: &Queue) -> Resource {
@@ -835,6 +877,14 @@ impl<'a, 'o> Mapper<'a, 'o> {
         let (kind, label) = manifest_of(cluster);
         let resource = cluster_resource(cluster);
 
+        for rule in &cluster.ingress_rules {
+            let from = |field: &str, value: &str| rule.settings[field] == value;
+            if from("ipProtocol", "-1") && from("referencedSecurityGroupId", &cluster.cluster_security_group_id) {
+                let reason = "EKS makes this rule with the cluster, so that its nodes and control plane reach each other, and puts it back when it is gone";
+                self.leave(ingress_resource(cluster, rule), true, reason);
+            }
+        }
+
         let Some(provider_config) = self.out.provider_config_for(&cluster.account) else {
             let reason = "its AWS account is not one of the Foundation's accounts, so no generated manifest can reach it";
             self.out.ledger.misfit(resource, reason);
@@ -914,14 +964,17 @@ impl<'a, 'o> Mapper<'a, 'o> {
         }
     }
 
-    /// Leaves out the add-ons, access entries and Fargate profiles, which only
-    /// a cluster XR could have imported.
+    /// Leaves out the add-ons, access entries, ingress rules and Fargate
+    /// profiles, which only a cluster XR could have imported.
     fn leave_parts(&mut self, cluster: &Cluster, out_of_scope: bool, reason: &str) {
         for addon in &cluster.addons {
             self.leave(addon_resource(cluster, addon), out_of_scope, reason);
         }
         for entry in &cluster.access_entries {
             self.leave(entry_resource(cluster, entry), out_of_scope, reason);
+        }
+        for rule in cluster.ingress_rules.iter().filter(|rule| !self.accounted.contains(&rule.id)).collect::<Vec<_>>() {
+            self.leave(ingress_resource(cluster, rule), out_of_scope, reason);
         }
         // One that is not active is left out already.
         for profile in cluster.fargate_profiles.iter().filter(|profile| !self.accounted.contains(&profile.arn)).collect::<Vec<_>>() {
@@ -1511,6 +1564,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             spec.insert("nodeConfig".to_string(), off);
         }
         let mut plan = Plan { spec, adopted, rejected, unowned, ..Plan::default() };
+        self.ingress(cluster, auto, &mut plan);
         let profiles = cluster.fargate_profiles.iter().filter(|profile| profile.status == "ACTIVE");
         if auto {
             for profile in profiles {
@@ -1532,6 +1586,30 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.karpenter(cluster, provider.is_some(), &mut used, &mut plan);
         }
         Ok(plan)
+    }
+
+    /// `spec.securityGroupRules` for what else than the cluster itself its
+    /// security group lets in.
+    fn ingress(&self, cluster: &Cluster, auto: bool, plan: &mut Plan) {
+        let mut ingress = Vec::new();
+        // EKS's own is left out already.
+        for rule in cluster.ingress_rules.iter().filter(|rule| !self.accounted.contains(&rule.id)) {
+            let resource = ingress_resource(cluster, rule);
+            let description = rule.settings["description"].as_str().unwrap_or_default();
+            if CONTROLLER_RULES.iter().any(|marker| description.starts_with(marker)) {
+                let reason = format!("the load balancer controller of the cluster made it (its description is {description}) and removes it with the last load balancer that needs it; a manifest that has it would put it back");
+                plan.rejected.push((resource, reason));
+            } else if auto {
+                plan.adopted.push((resource, format!("spec.securityGroupRules.ingress[{}]", ingress.len())));
+                ingress.push(ingress_import(rule));
+            } else {
+                let reason = "EKSCluster has no field and no template for an ingress rule of the cluster's security group; AutoEKSCluster has both (auto-eks-cluster functions/render/85-security-group-rules.yaml.gotmpl:12)";
+                plan.rejected.push((resource, reason.to_string()));
+            }
+        }
+        if !ingress.is_empty() {
+            plan.spec.insert("securityGroupRules".to_string(), json!({ "enabled": true, "ingress": ingress }));
+        }
     }
 
     /// `spec.fargate` for the active profiles of a cluster.

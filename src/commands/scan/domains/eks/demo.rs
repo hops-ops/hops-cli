@@ -38,6 +38,9 @@ pub(super) struct Parts {
     pub entries: Vec<(Value, Vec<Value>)>,
     pub associations: Vec<Value>,
     pub profiles: Vec<Value>,
+    /// What its security group lets in, next to the cluster itself: see
+    /// [`ingress`].
+    pub ingress: Vec<Value>,
 }
 
 /// Writes answers into a `MemoryAws` with the calls `collect` makes.
@@ -79,6 +82,31 @@ impl<'a> Fake<'a> {
         cluster["arn"] = json!(arn);
         self.aws
             .answer(eks("describe-cluster").arg("--name", &name), json!({ "cluster": cluster }));
+
+        let group = &cluster["resourcesVpcConfig"]["clusterSecurityGroupId"];
+        let mut rules = vec![
+            json!({ "IpProtocol": "-1", "FromPort": -1, "ToPort": -1, "ReferencedGroupInfo": { "GroupId": group, "UserId": account } }),
+            json!({ "IsEgress": true, "IpProtocol": "-1", "FromPort": -1, "ToPort": -1, "CidrIpv4": "0.0.0.0/0" }),
+        ];
+        rules.extend(parts.ingress);
+        for (number, rule) in rules.iter_mut().enumerate() {
+            for (key, value) in [
+                ("SecurityGroupRuleId", json!(rule_of(&format!("{account}/{region}/{name}"), number))),
+                ("GroupId", group.clone()),
+                ("GroupOwnerId", json!(account)),
+                ("IsEgress", json!(false)),
+                ("Tags", json!([])),
+            ] {
+                if rule[key].is_null() {
+                    rule[key] = value;
+                }
+            }
+        }
+        self.aws.answer(
+            call("ec2", "describe-security-group-rules", account, Some(region))
+                .arg("--filters", &format!("Name=group-id,Values={}", group.as_str().unwrap_or_default())),
+            json!({ "SecurityGroupRules": rules }),
+        );
 
         self.aws.answer(
             of_cluster("list-nodegroups"),
@@ -594,6 +622,31 @@ pub(super) fn cluster(account: &str, region: &str, name: &str, role: &str) -> Va
     })
 }
 
+/// An ingress rule as `describe-security-group-rules` returns it, but for the
+/// ids: TCP to `port` from `source`, a key of the answer and its value.
+pub(super) fn ingress(port: i64, source: (&str, Value), description: Option<&str>) -> Value {
+    let mut rule = json!({ "IpProtocol": "tcp", "FromPort": port, "ToPort": port });
+    rule[source.0] = source.1;
+    if let Some(description) = description {
+        rule["Description"] = json!(description);
+    }
+    rule
+}
+
+/// The id of a rule of the security group of `cluster`, given with its
+/// account and region. 0 and 1 are the ones EKS makes.
+pub(super) fn rule_of(cluster: &str, number: usize) -> String {
+    format!("sgr-{number:02}{}", made_up_id(cluster, 6)[..15].to_lowercase())
+}
+
+/// One the AWS Load Balancer Controller keeps for a load balancer.
+pub(super) fn balancer_ingress(account: &str) -> Value {
+    let group = json!({ "GroupId": "sg-0ba1a4ce0ba1a4ce0", "UserId": account });
+    let mut rule = ingress(8080, ("ReferencedGroupInfo", group), Some("elbv2.k8s.aws/targetGroupBinding=shared"));
+    rule["ToPort"] = json!(8443);
+    rule
+}
+
 /// 32 hex digits that depend only on `name` and `salt`.
 fn made_up_id(name: &str, salt: u8) -> String {
     let hash = name
@@ -1005,6 +1058,16 @@ fn edge_auto(fake: &mut Fake) {
         }),
     );
 
+    // What the template of a rule cannot write by itself: a port 0, a
+    // protocol that is a number, a prefix list, a description with a colon.
+    let mut ping = ingress(8, ("CidrIpv4", json!("10.0.0.0/8")), Some("Ping"));
+    (ping["IpProtocol"], ping["ToPort"]) = (json!("icmp"), json!(-1));
+    let mut every_port = ingress(0, ("CidrIpv6", json!("2600:1f14:abc:de00::/56")), Some("Replies: every port #1"));
+    (every_port["IpProtocol"], every_port["ToPort"]) = (json!("udp"), json!(65535));
+    let mut everything = ingress(-1, ("CidrIpv6", json!("::/0")), Some("true"));
+    everything["IpProtocol"] = json!("-1");
+    let mut offices = ingress(443, ("PrefixListId", json!("pl-0f0f0f0f0f0f0f0f0")), Some("Offices"));
+    offices["Tags"] = tag_list(&owner);
     fake.cluster(
         account,
         region,
@@ -1022,6 +1085,7 @@ fn edge_auto(fake: &mut Fake) {
                 "ledger",
                 &format!("arn:aws:iam::{account}:role/apps/ledger-pods"),
             )],
+            ingress: vec![ping, every_port, everything, offices],
             ..Parts::default()
         },
     );
@@ -1388,6 +1452,9 @@ fn storefront(fake: &mut Fake) {
     checkout["targetRoleArn"] = json!(role_arn("777777777777", "orders-reader"));
     checkout["externalId"] = json!("us-east-1/666666666666/storefront/a-0storefront1checkout");
     checkout["tags"] = json!({ "team": "storefront" });
+    // The first Hops made, the second the load balancers of Auto Mode.
+    let mut vpn = ingress(443, ("CidrIpv4", json!("10.250.0.0/16")), Some("API server from the VPN"));
+    vpn["Tags"] = tag_list(&tags("storefront-sg-rule-0"));
     fake.cluster(
         account,
         region,
@@ -1404,6 +1471,7 @@ fn storefront(fake: &mut Fake) {
                 ),
             ],
             associations: vec![checkout],
+            ingress: vec![vpn, balancer_ingress(account)],
             ..Parts::default()
         },
     );
@@ -1589,6 +1657,7 @@ fn data(fake: &mut Fake) {
                 ),
             ],
             associations: vec![observability, cni_pods],
+            ingress: vec![ingress(443, ("CidrIpv4", json!("10.20.0.0/14")), Some("Private API from the other accounts"))],
             ..Parts::default()
         },
     );
@@ -1615,11 +1684,17 @@ fn shop(fake: &mut Fake) {
         json!({}),
     );
     people(fake, account, "staging-admin");
+    let runners = json!({ "GroupId": "sg-0c1c1c1c1c1c1c1c1", "UserId": "555555555555", "VpcPeeringConnectionId": "pcx-0a1b2c3d4e5f60718" });
     fake.cluster(
         account,
         region,
         cluster,
         Parts {
+            ingress: vec![
+                ingress(443, ("ReferencedGroupInfo", runners), None),
+                ingress(443, ("CidrIpv6", json!("2600:1f14:abc:de00::/56")), Some("Office, IPv6")),
+                ingress(443, ("PrefixListId", json!("pl-0f0f0f0f0f0f0f0f0")), Some("Offices")),
+            ],
             entries: vec![
                 entry(&node_role, "EC2", &[], &[("AmazonEKSAutoNodePolicy", "cluster", &[])]),
                 entry(

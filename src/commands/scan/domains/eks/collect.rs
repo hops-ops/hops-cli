@@ -9,7 +9,7 @@
 
 use super::{
     aws_made, role_name, role_path, AccessEntry, AccessPolicy, Addon, AutoMode, Cluster, Encryption, FargateProfile,
-    FargateSelector, InlinePolicy, Inventory, Karpenter, Key, LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation,
+    FargateSelector, IngressRule, InlinePolicy, Inventory, Karpenter, Key, LaunchTemplate, NodeGroup, OidcProvider, PodIdentityAssociation,
     Policy, Queue, RemoteAccess, Role, Rule, Scaling, Tags, Taint, Target, SPOT_ROLE,
 };
 use crate::commands::scan::aws::{AwsCall, AwsError};
@@ -247,6 +247,38 @@ fn enabled(block: &Value) -> Option<bool> {
     block.is_object().then(|| block["enabled"] == true)
 }
 
+/// As the provider reads it (`Read` and `flattenReferencedSecurityGroup`,
+/// `internal/service/ec2/vpc_security_group_ingress_rule.go:247-269` and
+/// `:420` of upbound/terraform-provider-aws at 582d6d5ef287).
+fn ingress_rule(live: &Value, account: &str) -> IngressRule {
+    let mut settings = Map::new();
+    for (field, key) in [
+        ("cidrIpv4", "CidrIpv4"),
+        ("cidrIpv6", "CidrIpv6"),
+        ("description", "Description"),
+        ("ipProtocol", "IpProtocol"),
+        ("prefixListId", "PrefixListId"),
+    ] {
+        settings.extend(some_text(live, key).map(|text| (field.to_string(), json!(text))));
+    }
+    for (field, key) in [("fromPort", "FromPort"), ("toPort", "ToPort")] {
+        settings.extend(live[key].as_i64().filter(|port| *port != -1).map(|port| (field.to_string(), json!(port))));
+    }
+    let source = &live["ReferencedGroupInfo"];
+    settings.extend(some_text(source, "GroupId").map(|group| {
+        let group = match some_text(source, "UserId").filter(|owner| owner != account) {
+            Some(owner) => format!("{owner}/{group}"),
+            None => group,
+        };
+        ("referencedSecurityGroupId".to_string(), json!(group))
+    }));
+    IngressRule {
+        id: text(live, "SecurityGroupRuleId"),
+        settings: Value::Object(settings),
+        tags: tag_list(&live["Tags"]),
+    }
+}
+
 fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster> {
     let eks = |operation: &str| call("eks", operation, account, Some(region));
     let of_cluster = |operation: &str| eks(operation).arg("--cluster-name", name);
@@ -431,6 +463,22 @@ fn cluster(ctx: &Ctx, account: &str, region: &str, name: &str) -> Option<Cluster
         })
     }) {
         unread.insert("Fargate profiles");
+    }
+
+    let group = &cluster.cluster_security_group_id;
+    if !group.is_empty() {
+        let rules = call("ec2", "describe-security-group-rules", account, Some(region))
+            .arg("--filters", &format!("Name=group-id,Values={group}"));
+        match list(ctx, rules, "SecurityGroupRules") {
+            Some(rules) => {
+                cluster.ingress_rules =
+                    rules.iter().filter(|rule| rule["IsEgress"] == false).map(|rule| ingress_rule(rule, account)).collect();
+                cluster.ingress_rules.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+            None => {
+                unread.insert("ingress rules");
+            }
+        }
     }
 
     cluster.arn = arn;

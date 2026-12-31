@@ -35,6 +35,7 @@
 //! | `ServiceLinkedRole.iam` | role ARN | `config.IdentifierFromProvider` (1781) |
 //! | `Queue.sqs`, `QueuePolicy.sqs` | queue URL | `config.IdentifierFromProvider` (2922, 2925) |
 //! | `Rule.cloudwatchevents` | rule name | `FormattedIdentifierUserDefinedNameLast("name", "/", "event_bus_name")` (883) |
+//! | `SecurityGroupIngressRule.ec2` | rule id (`sgr-...`) | `identifierFromProviderWithDefaultStub("sgr-stub")` (204) |
 //! | `Target.cloudwatchevents` | `<event bus>/<rule>/<target id>` | `FormattedIdentifierFromProvider("/", "event_bus_name", "rule", "target_id")` (885) |
 //!
 //! # Kinds without a ledger kind of their own
@@ -50,9 +51,8 @@
 //! - `ClusterAuth.eks`: not an AWS resource. A generated spec states
 //!   `clusterAuth.enabled: false`, so neither it nor the provider configs
 //!   and Kubernetes objects that hang off it are rendered.
-//! - `SecurityGroupIngressRule.ec2`, `LaunchTemplate.ec2`: rendered only for
-//!   extra security group rules or a custom launch template, neither of which
-//!   a generated spec switches on, and not read.
+//! - `LaunchTemplate.ec2`: rendered only for a custom launch template, which
+//!   a generated spec does not switch on, and not read.
 //!
 //! # What the provider reports and the scan cannot know
 //! AWS returns no value for these, so none is synthesized: the cluster's
@@ -173,7 +173,7 @@
 
 use super::{account_of, Kind, Live};
 use crate::commands::scan::domains::eks::{
-    addon_resource, association_resource, cluster_resource, entry_resource, key_resource, nodegroup_resource,
+    addon_resource, association_resource, cluster_resource, entry_resource, ingress_resource, key_resource, nodegroup_resource,
     policy_resource, profile_resource, provider_resource, queue_resource, role_resource, rule_resource, Cluster,
     FargateProfile, Key, NodeGroup, PodIdentityAssociation, Queue, Role, Rule,
 };
@@ -185,6 +185,7 @@ const IAM: &str = "iam.aws.m.upbound.io";
 const KMS: &str = "kms.aws.m.upbound.io";
 const SQS: &str = "sqs.aws.m.upbound.io";
 const EVENTS: &str = "cloudwatchevents.aws.m.upbound.io";
+const EC2: &str = "ec2.aws.m.upbound.io";
 
 pub(super) const KINDS: &[Kind] = &[
     Kind {
@@ -364,6 +365,25 @@ pub(super) const KINDS: &[Kind] = &[
         // Any other change than of the tags replaces the profile.
         sets: &["selector", "selector.labels", "subnetIds", "unstated:selector.labels", "unstated:subnetIds"],
         live: fargate_profile,
+    },
+    Kind {
+        group: EC2,
+        kind: "SecurityGroupIngressRule",
+        ledger: "ec2:security-group-rule",
+        // Optional and not computed, each of them
+        // (`internal/service/ec2/vpc_security_group_ingress_rule.go:167-231`).
+        // A port the rule has as -1 is not observed (`:258-269`), and one left
+        // out says so; 0 is a port.
+        sets: &[
+            "unstated:cidrIpv4",
+            "unstated:cidrIpv6",
+            "unstated:description",
+            "unstated:fromPort=-1|",
+            "unstated:prefixListId",
+            "unstated:referencedSecurityGroupId",
+            "unstated:toPort=-1|",
+        ],
+        live: ingress_rule,
     },
     Kind {
         group: IAM,
@@ -735,6 +755,33 @@ fn addon(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option
         })),
         unread,
     })
+}
+
+fn ingress_rule(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
+    let region = parameter(rendered, "region");
+    let found = inventory
+        .eks
+        .clusters
+        .iter()
+        .filter(|cluster| region.is_none_or(|region| cluster.region == region))
+        .filter_map(|cluster| {
+            let rule = cluster.ingress_rules.iter().find(|rule| rule.id == external_name)?;
+            Some((cluster.account.as_str(), (cluster, rule)))
+        })
+        .collect();
+    let (cluster, rule) = reached(inventory, rendered, found)?;
+    let mut observed = json!({
+        "id": rule.id,
+        "securityGroupRuleId": rule.id,
+        "arn": format!("arn:aws:ec2:{}:{}:security-group-rule/{}", cluster.region, cluster.account, rule.id),
+        "region": cluster.region,
+        "securityGroupId": cluster.cluster_security_group_id,
+        "tags": rule.tags,
+    });
+    for (field, value) in rule.settings.as_object().into_iter().flatten() {
+        observed[field] = value.clone();
+    }
+    Some(Live { resource: ingress_resource(cluster, rule), at_provider: observed, unread: &[] })
 }
 
 fn access_entry(inventory: &Inventory, external_name: &str, rendered: &Value) -> Option<Live> {
@@ -1136,6 +1183,9 @@ mod tests {
                     find(access_policy_association(inventory, &id, &here), format!("access policy {id}"));
                 }
             }
+            for rule in &cluster.ingress_rules {
+                find(ingress_rule(inventory, &rule.id, &here), format!("ingress rule {}", rule.id));
+            }
             for group in &cluster.nodegroups {
                 let of_cluster = rendered_with(&cluster.region, &config, json!({ "clusterName": name }));
                 find(node_group(inventory, &group.name, &of_cluster), format!("node group {name}/{}", group.name));
@@ -1208,7 +1258,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 92);
+        assert_eq!(adopted, 96);
     }
 
     #[test]
@@ -2433,7 +2483,7 @@ mod tests {
             assert_eq!(resource.status, Status::AdoptedExact, "{name}: {} {:?}", resource.detail, resource.differences);
             assert_eq!(resource.management_policies, ["Observe"], "{name}");
             let live = resource.live.as_ref().unwrap_or_else(|| panic!("{name} imports nothing"));
-            let known = ["eks:", "iam:", "kms:key", "sqs:queue", "events:rule"];
+            let known = ["eks:", "iam:", "kms:key", "sqs:queue", "events:rule", "ec2:security-group-rule"];
             assert!(known.iter().any(|kind| live.kind.starts_with(kind)), "{name}");
             let listed: Vec<&str> = resource
                 .write_only
@@ -2470,9 +2520,11 @@ mod tests {
         // groups, three of them with their own role, and the role and policy
         // of an add-on. Two clusters have no node role, two a key that is not
         // theirs, two no tagging policy, one no IRSA for its EBS CSI driver:
-        // none of those is rendered. A workload has a role and a policy. One has two Fargate profiles with a role
-        // and its attachment and access entry; one has Karpenter: its role and
-        // policy, its queue with a policy and five rules, and EC2 Spot's role.
+        // none of those is rendered. A workload has a role and a policy. One
+        // cluster has two Fargate profiles with a role and its attachment and
+        // access entry; one has Karpenter: its role and policy, its queue with
+        // a policy and five rules, and EC2 Spot's role. The security groups of
+        // two let in more than the cluster.
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
@@ -2494,6 +2546,7 @@ mod tests {
             ("Rule", 5),
             ("Target", 5),
             ("ServiceLinkedRole", 1),
+            ("SecurityGroupIngressRule", 4),
         ];
         for (kind, expected) in rendered {
             assert_eq!(count(kind), expected, "{kind}");
@@ -2558,8 +2611,9 @@ mod tests {
         let resources = all_right(&report);
         let under_edge = |xr: &str| resources.iter().filter(|resource| resource.owner.contains(xr)).count();
         // Cluster, key and alias, two roles with eight attachments, the
-        // tagging policy, the node access entry and its two policies.
-        assert_eq!(under_edge("AutoEKSCluster/checkout"), 17);
+        // tagging policy, the node access entry and its two policies, four
+        // ingress rules.
+        assert_eq!(under_edge("AutoEKSCluster/checkout"), 21);
         // Cluster, two roles with four attachments, the CNI policy, two
         // access entries and one add-on; two Fargate profiles, each with its
         // role and the one attachment.
@@ -2610,6 +2664,12 @@ mod tests {
         }
         found.sort_by_key(|(owner, kind, name, ..)| (*owner, *kind, *name));
         found
+    }
+
+    /// The ingress rules of a cluster's security group, EKS's own first.
+    fn ingress_ids(result: &crate::commands::scan::ScanResult, cluster: &str) -> Vec<String> {
+        let cluster = result.inventory.eks.clusters.iter().find(|of| of.name == cluster).unwrap();
+        cluster.ingress_rules.iter().map(|rule| rule.id.clone()).collect()
     }
 
     /// What the ledger calls adopted and no rendered resource imports.
@@ -2701,10 +2761,15 @@ mod tests {
                 ("EKSCluster/legacy", "RolePolicyAttachment", attached[2].as_str(), Status::WouldCreate, vec![]),
             ]
         );
-        // The `shop` cluster and its access entries wait for the key.
+        // The `shop` cluster, its access entries and its ingress rules wait
+        // for the key.
+        let ingress = ingress_ids(&result, "shop");
         assert_eq!(
             missing(&report),
             [
+                ("ec2:security-group-rule", ingress[1].as_str()),
+                ("ec2:security-group-rule", ingress[2].as_str()),
+                ("ec2:security-group-rule", ingress[3].as_str()),
                 ("eks:access-entry", "arn:aws:eks:us-east-1:777777777777:access-entry/edge/role/777777777777/edge-nodes"),
                 ("eks:access-entry", "arn:aws:eks:us-east-1:888888888888:access-entry/shop/role/888888888888/AmazonEKSAutoNodeRole"),
                 ("eks:access-entry", "arn:aws:eks:us-east-1:888888888888:access-entry/shop/role/888888888888/staging-admin"),
@@ -2714,6 +2779,72 @@ mod tests {
                 ("iam:role", "arn:aws:iam::777777777777:role/edge-nodes"),
                 ("kms:key", "arn:aws:kms:us-east-1:666666666666:key/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"),
             ]
+        );
+    }
+
+    // The same for ingress rules.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_an_ingress_rule_is_never_exact() {
+        let mut result = edge_cases();
+        let (shop, checkout, storefront) =
+            (ingress_ids(&result, "shop"), ingress_ids(&result, "checkout"), ingress_ids(&result, "storefront"));
+        let mut spec_of = |name: &str, wrong: &dyn Fn(&mut Value)| {
+            mistake(&mut result, name, |spec| wrong(&mut spec["securityGroupRules"]["ingress"]));
+        };
+        let remove = |value: &mut Value, key: &str| assert!(value.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        spec_of("shop", &|ingress| {
+            // The group as if it were the account's own, a description that
+            // is not said, and nothing to import.
+            ingress[0]["referencedSecurityGroupId"] = json!("sg-0c1c1c1c1c1c1c1c1");
+            ingress[1]["description"] = json!("");
+            remove(&mut ingress[2], "externalName");
+        });
+        spec_of("checkout", &|ingress| {
+            // ICMP type 8 of every code as of code 0; no first port, which is
+            // 0; a protocol for all of them; another source than there is.
+            ingress[0]["forProvider"]["toPort"] = json!(0);
+            remove(&mut ingress[1]["forProvider"], "fromPort");
+            ingress[2]["forProvider"]["ipProtocol"] = json!("tcp");
+            remove(&mut ingress[3]["forProvider"], "prefixListId");
+            ingress[3]["cidrIpv4"] = json!("0.0.0.0/0");
+            ingress[3]["forProvider"]["tags"] = json!({});
+        });
+        // The rule that EKS made, and one that is not there.
+        spec_of("storefront", &|ingress| {
+            ingress[0]["externalName"] = json!(storefront[0]);
+            ingress.as_array_mut().unwrap().push(json!({ "externalName": "sgr-0f", "description": "x", "ipProtocol": "tcp" }));
+        });
+
+        let report = plan_of(&result, &XRS);
+        let (auto, kind) = (|name: &str| format!("AutoEKSCluster/{name}"), "SecurityGroupIngressRule");
+        let differs = Status::AdoptedWithDifferences;
+        let hops = ["tags[hops.ops.com.ai/autoekscluster]", "tags[hops.ops.com.ai/managed]"];
+        let everything = [
+            &["cidrIpv4", "description", "fromPort", "ipProtocol", "referencedSecurityGroupId", "tags.Name", "tags.team"][..],
+            &hops,
+            &["toPort"],
+        ]
+        .concat();
+        let mut expected = vec![
+            (auto("checkout"), checkout[1].as_str(), differs, vec!["toPort"]),
+            (auto("checkout"), checkout[2].as_str(), differs, vec!["fromPort"]),
+            (auto("checkout"), checkout[3].as_str(), differs, vec!["ipProtocol"]),
+            (auto("checkout"), checkout[4].as_str(), differs, vec!["cidrIpv4", "prefixListId", "tags.owner"]),
+            (auto("shop"), "unknown", Status::WouldNotFind, vec![]),
+            (auto("shop"), shop[1].as_str(), differs, vec!["referencedSecurityGroupId"]),
+            (auto("shop"), shop[2].as_str(), differs, vec!["description"]),
+            (auto("storefront"), storefront[0].as_str(), differs, everything),
+            (auto("storefront"), "sgr-0f", Status::WouldCreate, vec![]),
+        ];
+        expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let found = not_exact(&report);
+        assert!(found.iter().all(|(_, of, ..)| *of == kind), "{found:?}");
+        let found: Vec<_> = found.into_iter().map(|(xr, _, name, status, paths)| (xr.to_string(), name, status, paths)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(
+            missing(&report),
+            [("ec2:security-group-rule", storefront[1].as_str()), ("ec2:security-group-rule", shop[3].as_str())]
         );
     }
 

@@ -157,6 +157,7 @@ const TABLE: &[Row] = &[
     },
     is("aws_eks_pod_identity_association", "eks:pod-identity-association", &["{association_arn}"]),
     is("aws_eks_fargate_profile", "eks:fargate-profile", &["{arn}"]),
+    is("aws_vpc_security_group_ingress_rule", "ec2:security-group-rule", &["{id}"]),
     is("aws_iam_role", "iam:role", &["{arn}"]),
     is("aws_iam_service_linked_role", "iam:role", &["{arn}"]),
     // The attachment has its role's name, not its ARN.
@@ -1524,6 +1525,7 @@ mod tests {
             ("aws_iam_service_linked_role", json!({ "id": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "arn": "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot", "name": "AWSServiceRoleForEC2Spot", "aws_service_name": "spot.amazonaws.com" }), "iam:role", "arn:aws:iam::222222222222:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot".into()),
             ("aws_sqs_queue", json!({ "id": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "url": "https://sqs.us-east-1.amazonaws.com/222222222222/prod", "name": "prod", "arn": "arn:aws:sqs:us-east-1:222222222222:prod" }), "sqs:queue", "arn:aws:sqs:us-east-1:222222222222:prod".into()),
             ("aws_cloudwatch_event_rule", json!({ "id": "prod-spot", "name": "prod-spot", "event_bus_name": "default", "arn": "arn:aws:events:us-east-1:222222222222:rule/prod-spot" }), "events:rule", "arn:aws:events:us-east-1:222222222222:rule/prod-spot".into()),
+            ("aws_vpc_security_group_ingress_rule", json!({ "id": "sgr-0a1", "security_group_rule_id": "sgr-0a1", "security_group_id": "sg-0a1", "ip_protocol": "tcp" }), "ec2:security-group-rule", "sgr-0a1".into()),
             ("aws_iam_role", json!({ "id": "prod-cluster", "name": "prod-cluster", "arn": role, "unique_id": "AROAEXAMPLE" }), "iam:role", role.into()),
             ("aws_iam_policy", json!({ "id": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "arn": "arn:aws:iam::222222222222:policy/prod-ebs-csi", "name": "prod-ebs-csi", "policy": "{}" }), "iam:policy", "arn:aws:iam::222222222222:policy/prod-ebs-csi".into()),
             ("aws_iam_openid_connect_provider", json!({ "id": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD", "arn": "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD" }), "iam:oidc-provider", "arn:aws:iam::222222222222:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABCD".into()),
