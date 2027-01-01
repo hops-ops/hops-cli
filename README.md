@@ -549,10 +549,14 @@ says more about this, and about how to move a file from observe-only to managed.
 - A scan is a snapshot. An organization changes while it is read and afterwards, and none of
   that is in the files.
 - The files use fields that, when this was written, only unreleased versions of the
-  Foundation, Identity Center, Network and ECRRegistryCache packages had. A control plane
-  with older packages drops or ignores such fields. Scan with `--plan` and the packages of
-  your control plane: the generated README then names the fields. Do not apply files that
-  the packages do not fit.
+  Foundation, Identity Center, Network, ECRRegistryCache and EKS packages (PodIdentity and
+  IRSA among them) had. A control plane with older packages drops or ignores such fields.
+  Scan with `--plan` and the packages of your control plane: the generated README then names
+  the fields. Do not apply files that the packages do not fit.
+- An IAM role that several EKS pod identity associations share fits when all of them are in
+  one cluster: one `PodIdentity` holds the role and every service account. It does not fit,
+  and neither do its associations, when they are in more than one cluster or when an add-on
+  owns one of them.
 - Some things are in no count at all, neither adopted nor "did not fit":
   - services the scan does not read, such as S3 buckets
   - security groups other than the ingress rules of a cluster's own group, and log groups

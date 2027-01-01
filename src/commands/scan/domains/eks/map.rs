@@ -41,7 +41,7 @@
 //! A cluster XR renders these AWS resources unless the spec switches them
 //! off. Each must exist, or importing would create it. Template lines are
 //! those of the packages at eks-cluster 0997b4d, auto-eks-cluster 78d8402,
-//! irsa 00404ac, eks-node-group 48a80c7 and pod-identity e96b002
+//! irsa 00404ac, eks-node-group 48a80c7 and pod-identity faaf178
 //! (`functions/render/`):
 //!
 //! | rendered | `EKSCluster` | `AutoEKSCluster` |
@@ -186,8 +186,15 @@
 //! `EKSNodeGroup` always refers to its role by ARN (`nodeRole.create: false`,
 //! which renders the role without attachments) and imports the role as well
 //! when nothing else owns it; it refers to a launch template as the live node
-//! group does and does not import the template. A `PodIdentity` always
-//! imports its role.
+//! group does and does not import the template.
+//!
+//! A `PodIdentity` always imports its role, and with it every association of
+//! the cluster that has the role: the first by namespace and service account
+//! as `serviceAccount`, the others in `additionalServiceAccounts`
+//! (`pod-identity/005-state-podidentity:68`). It names one cluster, and it
+//! owns the role: a role with associations in several clusters, or with one
+//! that an add-on owns, is a misfit with all of them, since what is left out
+//! would lose the role when the `PodIdentity` goes.
 
 use super::collect::key_arn_parts;
 use super::{
@@ -349,6 +356,22 @@ fn role_stated(role: &Role) -> Option<Map<String, Value>> {
         stated.insert("permissionsBoundary".to_string(), json!(boundary));
     }
     Some(stated)
+}
+
+/// `{externalName, forProvider}` for a pod identity association. PodIdentity
+/// writes none of these fields, so each that the association has is stated.
+fn association_import(association: &PodIdentityAssociation) -> Value {
+    let mut own = json!({ "tags": stated_tags(&association.tags) });
+    if association.disable_session_tags {
+        own["disableSessionTags"] = json!(true);
+    }
+    if let Some(policy) = &association.policy {
+        own["policy"] = json!(policy);
+    }
+    if let Some(target) = &association.target_role_arn {
+        own["targetRoleArn"] = json!(target);
+    }
+    json!({ "externalName": association.id, "forProvider": own })
 }
 
 /// `{externalName, forProvider}` for a role, or why it cannot be written.
@@ -848,8 +871,9 @@ struct Mapper<'a, 'o> {
     queues: BTreeMap<&'a str, &'a Queue>,
     /// (account, issuer without scheme) -> provider
     providers: BTreeMap<(&'a str, &'a str), &'a OidcProvider>,
-    /// Role ARN -> number of pod identity associations that use it.
-    role_uses: BTreeMap<&'a str, usize>,
+    /// Role ARN -> the pod identity associations that use it, with the
+    /// cluster of each.
+    role_users: BTreeMap<&'a str, Vec<(&'a Cluster, &'a PodIdentityAssociation)>>,
     /// Ids of resources that already have a ledger entry. A role, key or
     /// provider can be referred to from several places but is owned once.
     accounted: BTreeSet<String>,
@@ -885,13 +909,14 @@ struct Mapper<'a, 'o> {
 
 impl<'a, 'o> Mapper<'a, 'o> {
     fn new(eks: &'a Inventory, out: &'o mut MapCtx) -> Self {
-        let mut role_uses: BTreeMap<&str, usize> = BTreeMap::new();
-        for association in eks
-            .clusters
-            .iter()
-            .flat_map(|cluster| &cluster.pod_identities)
-        {
-            *role_uses.entry(association.role_arn.as_str()).or_default() += 1;
+        let mut role_users: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        for cluster in &eks.clusters {
+            for association in &cluster.pod_identities {
+                role_users
+                    .entry(association.role_arn.as_str())
+                    .or_default()
+                    .push((cluster, association));
+            }
         }
         let mut key_uses: BTreeMap<&str, usize> = BTreeMap::new();
         for cluster in &eks.clusters {
@@ -939,7 +964,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 .iter()
                 .map(|provider| ((provider.account.as_str(), provider.url.as_str()), provider))
                 .collect(),
-            role_uses,
+            role_users,
             accounted: BTreeSet::new(),
             cluster_names: BTreeSet::new(),
             role_names: eks
@@ -1138,7 +1163,11 @@ impl<'a, 'o> Mapper<'a, 'o> {
             self.node_group(cluster, nodegroup, label, cluster_type, &provider_config);
         }
         for association in &cluster.pod_identities {
-            self.pod_identity(cluster, association, label, &provider_config);
+            // One that shares its role is accounted for with the first that
+            // has it.
+            if !self.accounted.contains(&association.arn) {
+                self.pod_identity(cluster, association, label, &provider_config);
+            }
         }
     }
 
@@ -2928,6 +2957,27 @@ impl<'a, 'o> Mapper<'a, 'o> {
         self.manifest(path, "EKSNodeGroup", &name, spec);
     }
 
+    /// Leaves out associations that one PodIdentity would have stated, and
+    /// their role unless something else accounts for it.
+    fn leave_pod_identity(
+        &mut self,
+        cluster: &Cluster,
+        associations: &[&PodIdentityAssociation],
+        role: Option<&Role>,
+        reason: &str,
+    ) {
+        if let Some(role) = role.filter(|role| !self.accounted.contains(&role.arn)) {
+            let because =
+                format!("the pod identity association that uses it does not fit: {reason}");
+            self.leave(role_resource(role), false, &because);
+        }
+        for association in associations {
+            self.leave(association_resource(cluster, association), false, reason);
+        }
+    }
+
+    /// Imports `association` and its role, together with every other
+    /// association of the cluster that has the role.
     fn pod_identity(
         &mut self,
         cluster: &Cluster,
@@ -2935,37 +2985,59 @@ impl<'a, 'o> Mapper<'a, 'o> {
         cluster_label: &str,
         provider_config: &str,
     ) {
-        let resource = association_resource(cluster, association);
         if let Some(owner) = &association.owner_arn {
+            let resource = association_resource(cluster, association);
             let reason = format!("it belongs to {owner}, which creates and removes it");
             self.leave(resource, true, &reason);
             return;
         }
-        let role = self.role(&cluster.account, &association.role_arn);
-        let uses = self
-            .role_uses
+        // What one PodIdentity can state together: the associations of this
+        // cluster that have the role and are nobody else's.
+        let users = self
+            .role_users
             .get(association.role_arn.as_str())
-            .copied()
-            .unwrap_or(0);
+            .cloned()
+            .unwrap_or_default();
+        let mut associations: Vec<&PodIdentityAssociation> = users
+            .iter()
+            .filter(|(of, one)| of.arn == cluster.arn && one.owner_arn.is_none())
+            .map(|(_, one)| *one)
+            .collect();
+        associations.sort_by_key(|one| (&one.namespace, &one.service_account));
+        let whose = |one: &PodIdentityAssociation| match associations.len() {
+            1 => "its".to_string(),
+            _ => format!(
+                "of the {} associations that share its role, {}'s",
+                associations.len(),
+                one.id
+            ),
+        };
+        let clusters: BTreeSet<String> = users
+            .iter()
+            .map(|(of, _)| format!("{} in {}", of.name, of.region))
+            .collect();
+        let owner = users.iter().find_map(|(_, one)| one.owner_arn.as_deref());
+
+        let role = self.role(&cluster.account, &association.role_arn);
         let misfit = match role {
             _ if !safe_name(&cluster.name) => Some(format!(
                 "its cluster's name \"{}\" is not a lowercase Kubernetes name, and PodIdentity names the objects it creates after the cluster",
                 cluster.name
             )),
-            _ if association.namespace.is_empty() || association.service_account.is_empty() => {
-                Some("its namespace or service account could not be read".to_string())
-            }
-            _ if !(plain(&association.namespace) && plain(&association.service_account)) => Some(
-                "its namespace or service account reads as a number or keyword in YAML, where PodIdentity writes it unquoted (pod-identity functions/render/200-pod-identity-association.yaml.gotmpl:33 and :39)"
-                    .to_string(),
-            ),
             None => Some(format!(
                 "its role {} could not be read, or belongs to another account",
                 or_none(&association.role_arn)
             )),
-            Some(role) if uses > 1 => Some(format!(
-                "its role {} serves {uses} pod identity associations; PodIdentity renders a Role of its own for each (pod-identity functions/render/100-iam-role.yaml.gotmpl:8), and two manifests would then own one role",
-                role.name
+            Some(role) if owner.is_some() => Some(format!(
+                "its role {} is also given out by an association that belongs to {}; a PodIdentity owns its role and removes it once the associations it states are gone (pod-identity functions/render/200-pod-identity-association.yaml.gotmpl:49), and it cannot state one that something else creates and removes",
+                role.name,
+                owner.unwrap_or_default()
+            )),
+            Some(role) if clusters.len() > 1 => Some(format!(
+                "its role {} serves pod identity associations of {} clusters ({}); a PodIdentity states those of one cluster (spec.clusterName), and two manifests would then own one role",
+                role.name,
+                clusters.len(),
+                clusters.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
             )),
             Some(role) if self.accounted.contains(&role.arn) => Some(format!(
                 "its role {} is also used by a cluster or node group, which owns it",
@@ -2975,21 +3047,32 @@ impl<'a, 'o> Mapper<'a, 'o> {
                 "the name of its role {} reads as a number or keyword in YAML, where PodIdentity writes it unquoted (pod-identity functions/render/100-iam-role.yaml.gotmpl:14)",
                 role.name
             )),
-            Some(role) => role_import(role).err(),
+            Some(role) => associations
+                .iter()
+                .find_map(|one| {
+                    if one.namespace.is_empty() || one.service_account.is_empty() {
+                        Some(format!("{} namespace or service account could not be read", whose(one)))
+                    } else if !(plain(&one.namespace) && plain(&one.service_account)) {
+                        Some(format!(
+                            "{} namespace or service account reads as a number or keyword in YAML, where PodIdentity writes it unquoted (pod-identity functions/render/200-pod-identity-association.yaml.gotmpl:33 and :39)",
+                            whose(one)
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| role_import(role).err()),
         };
         let role = match (misfit, role) {
             (None, Some(role)) => role,
             (misfit, role) => {
                 let reason = misfit.unwrap_or_default();
-                if let Some(role) = role.filter(|role| !self.accounted.contains(&role.arn)) {
-                    let because =
-                        format!("the pod identity association that uses it does not fit: {reason}");
-                    self.leave(role_resource(role), false, &because);
-                }
-                self.leave(resource, false, &reason);
+                self.leave_pod_identity(cluster, &associations, role, &reason);
                 return;
             }
         };
+        // `associations` has `association` in it, so there is a first.
+        let (association, others) = (associations[0], &associations[1..]);
 
         // The manifest is named after the role's Hops tag when it has one.
         // The Role resource is named <cluster>-<manifest>
@@ -3010,10 +3093,7 @@ impl<'a, 'o> Mapper<'a, 'o> {
             let reason = format!(
                 "PodIdentity would name its Role resource {role_resource_name}, and {reason}"
             );
-            let because =
-                format!("the pod identity association that uses it does not fit: {reason}");
-            self.leave(role_resource(role), false, &because);
-            self.leave(resource, false, &reason);
+            self.leave_pod_identity(cluster, &associations, Some(role), &reason);
             return;
         }
         let xr = format!("PodIdentity/{name}");
@@ -3031,21 +3111,20 @@ impl<'a, 'o> Mapper<'a, 'o> {
             json!({ "name": association.service_account, "namespace": association.namespace }),
         );
         let mut stated = role_stated(role).unwrap_or_default();
-        // The template writes none of these on the association.
-        let mut own = json!({ "tags": stated_tags(&association.tags) });
-        if association.disable_session_tags {
-            own["disableSessionTags"] = json!(true);
+        spec.insert("association".to_string(), association_import(association));
+        if !others.is_empty() {
+            let others: Vec<Value> = others
+                .iter()
+                .map(|one| {
+                    json!({
+                        "name": one.service_account,
+                        "namespace": one.namespace,
+                        "association": association_import(one),
+                    })
+                })
+                .collect();
+            spec.insert("additionalServiceAccounts".to_string(), json!(others));
         }
-        if let Some(policy) = &association.policy {
-            own["policy"] = json!(policy);
-        }
-        if let Some(target) = &association.target_role_arn {
-            own["targetRoleArn"] = json!(target);
-        }
-        spec.insert(
-            "association".to_string(),
-            json!({ "externalName": association.id, "forProvider": own }),
-        );
         // Both lists are exclusive in the composition, so they are written
         // only when the scan read them in full; left out, nothing is managed.
         if let Some(attached) = role
@@ -3076,7 +3155,16 @@ impl<'a, 'o> Mapper<'a, 'o> {
         );
 
         self.accounted.insert(role.arn.clone());
-        self.out.ledger.adopted(resource, &xr, "spec.association");
+        for (position, one) in associations.iter().enumerate() {
+            let path = match position {
+                0 => "spec.association".to_string(),
+                _ => format!("spec.additionalServiceAccounts[{}]", position - 1),
+            };
+            self.accounted.insert(one.arn.clone());
+            self.out
+                .ledger
+                .adopted(association_resource(cluster, one), &xr, &path);
+        }
         self.out
             .ledger
             .adopted(role_resource(role), &xr, "spec.role");

@@ -209,6 +209,7 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "clusters/data-prod/eu-west-1/data/irsas/reports.exporter.yaml",
             "clusters/data-prod/eu-west-1/data/node-groups/Spot_Batch.yaml",
             "clusters/data-prod/eu-west-1/data/node-groups/workers.yaml",
+            "clusters/data-prod/eu-west-1/data/pod-identities/exports.exporter.yaml",
             "clusters/dev/eu-west-1/dev.yaml",
             "clusters/dev/eu-west-1/dev/node-groups/general.yaml",
             "clusters/dev/eu-west-1/dev/node-groups/gpu.yaml",
@@ -222,32 +223,33 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "clusters/shared-services/us-east-1/tools/node-groups/main.yaml",
             "clusters/storefront-prod/us-east-1/storefront.yaml",
             "clusters/storefront-prod/us-east-1/storefront/pod-identities/storefront.checkout.yaml",
+            "clusters/storefront-staging/eu-west-1/preview.yaml",
             "clusters/storefront-staging/us-east-1/shop.yaml",
         ]
     );
 
-    assert_eq!(run.count("eks:cluster"), 7);
+    assert_eq!(run.count("eks:cluster"), 8);
     assert_eq!(run.count("eks:nodegroup"), 6);
     assert_eq!(run.count("eks:addon"), 16);
-    assert_eq!(run.count("eks:access-entry"), 17);
-    assert_eq!(run.count("eks:pod-identity-association"), 3);
+    assert_eq!(run.count("eks:access-entry"), 18);
+    assert_eq!(run.count("eks:pod-identity-association"), 8);
     assert_eq!(run.count("eks:fargate-profile"), 3);
     assert_eq!(run.count("sqs:queue"), 1);
     assert_eq!(run.count("events:rule"), 5);
     // Three of the roles and a key are only known by ARN.
-    assert_eq!(run.count("iam:role"), 39);
+    assert_eq!(run.count("iam:role"), 43);
     assert_eq!(run.count("iam:policy"), 6);
     assert_eq!(run.count("kms:key"), 4);
     assert_eq!(run.count("ec2:launch-template"), 1);
     assert_eq!(run.count("iam:oidc-provider"), 3);
     // Everything read is in the ledger: nothing dropped, nothing twice.
-    assert_eq!(run.inventory.clusters.len(), 7);
-    assert_eq!(run.inventory.roles.len(), 36);
+    assert_eq!(run.inventory.clusters.len(), 8);
+    assert_eq!(run.inventory.roles.len(), 40);
     assert_eq!(run.inventory.policies.len(), 6);
     assert_eq!(run.inventory.queues.len(), 1);
     assert_eq!(run.inventory.rules.len(), 5);
-    assert_eq!(run.count("ec2:security-group-rule"), 13);
-    // 96 adopted, 11 out of scope, and 19 that no manifest can import as they
+    assert_eq!(run.count("ec2:security-group-rule"), 14);
+    // 104 adopted, 12 out of scope, and 22 that no manifest can import as they
     // are, though the cluster that uses them is.
     let own = |entry: &&crate::commands::scan::core::Entry| {
         !entry.resource.kind.starts_with("organizations:")
@@ -256,8 +258,8 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
         matches!(entry.disposition, Disposition::Adopted { .. })
     };
     let entries = &run.out.ledger.entries;
-    assert_eq!(entries.iter().filter(own).count(), 126);
-    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 96);
+    assert_eq!(entries.iter().filter(own).count(), 138);
+    assert_eq!(entries.iter().filter(own).filter(adopted).count(), 104);
     let mut misfits: Vec<&str> = entries
         .iter()
         .filter(own)
@@ -269,6 +271,8 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
         misfits,
         [
             "arn:aws:eks:eu-west-1:121212121212:fargateprofile/lab/experiments/7ec9d2f4-demo",
+            "arn:aws:eks:eu-west-1:888888888888:podidentityassociation/preview/a-0preview1secrets",
+            "arn:aws:eks:us-east-1:888888888888:podidentityassociation/shop/a-0shop1secrets",
             "arn:aws:iam::121212121212:role/lab-admin",
             "arn:aws:iam::121212121212:role/lab-fargate-pods",
             "arn:aws:iam::555555555555:role/KarpenterNodeRole-tools",
@@ -280,6 +284,7 @@ fn demo_is_read_completely_and_every_resource_is_accounted_for_once() {
             "arn:aws:iam::777777777777:role/orders-reader",
             "arn:aws:iam::777777777777:role/platform-admin",
             "arn:aws:iam::888888888888:role/staging-admin",
+            "arn:aws:iam::888888888888:role/staging-external-secrets",
             "arn:aws:kms:eu-west-1:555555555555:key/0b9a8c7d-6e5f-4d3c-8b2a-1f0e9d8c7b6a",
             "arn:aws:kms:eu-west-1:777777777777:alias/data-platform",
             "arn:aws:kms:us-east-1:555555555555:key/7d1c2b3a-4f5e-4a6b-9c8d-2e3f4a5b6c7d",
@@ -1298,7 +1303,7 @@ fn a_recorded_demo_replays_to_the_same_result() {
             .collect()
     };
     assert_eq!(documents(&replayed), documents(&live));
-    assert_eq!(documents(&live).len(), 18);
+    assert_eq!(documents(&live).len(), 20);
 }
 
 /// A recording made before the scan asked for a key's rotation has no answer
@@ -6887,8 +6892,6 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
     let run = run(|fake| {
         standard(fake, REGION, "app", |_, parts| {
             parts.associations = vec![
-                association("a-1", "team", "one", &role_arn(ACCOUNT, "shared")),
-                association("a-2", "team", "two", &role_arn(ACCOUNT, "shared")),
                 association(
                     "a-3",
                     "team",
@@ -6908,7 +6911,6 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
                 association("a-9", "team", "taken", &role_arn(ACCOUNT, "taken")),
             ];
         });
-        pod_role(fake, "shared", "shared", &[]);
         pod_role(fake, "numeric", "numeric", &[]);
         // Made by the PodIdentity "fine", under a name that is not a
         // Kubernetes name, with a permissions boundary.
@@ -6942,17 +6944,6 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
             &format!("app/team/{service_account}"),
         )
     };
-    for service_account in ["one", "two"] {
-        let reason = misfit(service_account);
-        assert!(
-            reason.contains("its role shared serves 2 pod identity associations"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("pod-identity functions/render/100-iam-role.yaml.gotmpl:8"),
-            "{reason}"
-        );
-    }
     assert!(misfit("elsewhere").contains("belongs to another account"));
     assert!(misfit("node").contains("also used by a cluster or node group"));
     assert_eq!(
@@ -6971,9 +6962,6 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
         "{numeric}"
     );
     // Each role is accounted for once, with the reason of its association.
-    assert!(run
-        .misfit("iam:role", "shared")
-        .contains("serves 2 pod identity associations"));
     assert!(run.misfit("iam:role", "taken").contains("does not fit"));
     assert_eq!(
         adopted(run.state("iam:role", "app-node")).0,
@@ -7032,6 +7020,163 @@ fn pod_identities_the_package_cannot_express_are_misfits() {
         .starts_with("fine-"));
     assert_eq!(adopted(run.state("iam:role", "same-name")).1, "spec.role");
     assert_eq!(run.out.manifests.len(), 4);
+}
+
+/// The associations of one cluster that share a role are one PodIdentity: the
+/// first by namespace and service account is its `serviceAccount`, whatever
+/// the order of their ids, and each states what is its own.
+#[test]
+fn a_role_several_associations_of_a_cluster_share_is_one_podidentity() {
+    let run = demo_run();
+    let document =
+        run.document("clusters/data-prod/eu-west-1/data/pod-identities/exports.exporter.yaml");
+    assert_eq!(
+        document,
+        &json!({
+            "apiVersion": "aws.hops.ops.com.ai/v1alpha1",
+            "kind": "PodIdentity",
+            "metadata": { "name": "data-exports-exporter", "namespace": "default" },
+            "spec": {
+                "managementPolicies": ["Observe"],
+                "providerConfigRef": { "name": "data-prod", "kind": "ProviderConfig" },
+                "region": "eu-west-1",
+                "clusterName": "data",
+                "serviceAccount": { "name": "exporter", "namespace": "exports" },
+                "association": {
+                    "externalName": "a-0data6exporter",
+                    "forProvider": { "tags": {} },
+                },
+                "additionalServiceAccounts": [
+                    {
+                        "name": "importer",
+                        "namespace": "exports",
+                        "association": {
+                            "externalName": "a-0data5importer",
+                            // Without the tag that is AWS's own.
+                            "forProvider": { "tags": { "team": "data" }, "disableSessionTags": true },
+                        },
+                    },
+                    {
+                        "name": "scheduler",
+                        "namespace": "exports",
+                        "association": {
+                            "externalName": "a-0data4scheduler",
+                            "forProvider": {
+                                "tags": {},
+                                "disableSessionTags": true,
+                                "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"*\"}]}",
+                            },
+                        },
+                    },
+                ],
+                "role": {
+                    "externalName": "data-exports",
+                    "forProvider": stated_role(pod_identity_trust(), json!({ "team": "data" })),
+                },
+                "managedPolicyArns": ["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"],
+            },
+        })
+    );
+    let xr = "PodIdentity/data-exports-exporter";
+    for (kind, name, path) in [
+        ("iam:role", "data-exports", "spec.role"),
+        (
+            "eks:pod-identity-association",
+            "data/exports/exporter",
+            "spec.association",
+        ),
+        (
+            "eks:pod-identity-association",
+            "data/exports/importer",
+            "spec.additionalServiceAccounts[0]",
+        ),
+        (
+            "eks:pod-identity-association",
+            "data/exports/scheduler",
+            "spec.additionalServiceAccounts[1]",
+        ),
+    ] {
+        assert_eq!(adopted(run.state(kind, name)), (xr, path), "{name}");
+    }
+}
+
+/// What one PodIdentity cannot state together stays out as a whole: no
+/// association of the role is imported without the others.
+#[test]
+fn a_role_shared_beyond_one_podidentity_is_a_misfit() {
+    let shared = |id: &str, account: &str, role: &str| {
+        association(id, "team", account, &role_arn(ACCOUNT, role))
+    };
+    let run = run(|fake| {
+        standard(fake, REGION, "app", |_, parts| {
+            let mut owned = shared("a-1", "driver", "with-addon");
+            owned["ownerArn"] = json!(format!("arn:aws:eks:{REGION}:{ACCOUNT}:addon/app/driver/1"));
+            parts.associations = vec![
+                owned,
+                shared("a-2", "by-hand", "with-addon"),
+                shared("a-3", "here", "two-clusters"),
+                shared("a-4", "here-too", "two-clusters"),
+                shared("a-5", "fine", "keyword"),
+                shared("a-6", "on", "keyword"),
+                shared("a-7", "one", "app-node"),
+                shared("a-8", "two", "app-node"),
+                shared("a-9", "one-taken", "taken"),
+                shared("a-10", "two-taken", "taken"),
+            ];
+        });
+        standard(fake, OTHER_REGION, "other", |_, parts| {
+            parts.associations = vec![shared("a-11", "there", "two-clusters")];
+        });
+        for role in ["with-addon", "two-clusters", "keyword"] {
+            pod_role(fake, role, role, &[]);
+        }
+        // Its Role would be named app-node, as the cluster's node role is.
+        pod_role(fake, "taken", "node", &[]);
+    });
+    run.clean();
+    // Two clusters and nothing else.
+    assert_eq!(run.out.manifests.len(), 2, "{:?}", run.paths());
+
+    let two_clusters = format!("its role two-clusters serves pod identity associations of 2 clusters (app in {REGION}, other in {OTHER_REGION}); a PodIdentity states those of one cluster (spec.clusterName), and two manifests would then own one role");
+    let keyword = "of the 2 associations that share its role, a-6's namespace or service account reads as a number or keyword in YAML";
+    let addon = format!("its role with-addon is also given out by an association that belongs to arn:aws:eks:{REGION}:{ACCOUNT}:addon/app/driver/1; ");
+    for (names, role, expected) in [
+        (vec!["app/team/by-hand"], "with-addon", addon.as_str()),
+        (
+            vec!["app/team/here", "app/team/here-too", "other/team/there"],
+            "two-clusters",
+            two_clusters.as_str(),
+        ),
+        (vec!["app/team/fine", "app/team/on"], "keyword", keyword),
+        (
+            vec!["app/team/one-taken", "app/team/two-taken"],
+            "taken",
+            "PodIdentity would name its Role resource app-node, and",
+        ),
+    ] {
+        for name in names {
+            let reason = run.misfit("eks:pod-identity-association", name);
+            assert!(reason.starts_with(expected), "{name}: {reason}");
+        }
+        let reason = run.misfit("iam:role", role);
+        assert!(reason.contains(expected), "{role}: {reason}");
+    }
+    // The cluster has its node role, and the associations stay out.
+    for name in ["app/team/one", "app/team/two"] {
+        let reason = run.misfit("eks:pod-identity-association", name);
+        assert!(
+            reason.contains("also used by a cluster or node group"),
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        adopted(run.state("iam:role", "app-node")).0,
+        "EKSCluster/app"
+    );
+    // The add-on's own is the add-on's business, shared or not.
+    assert!(
+        matches!(run.state("eks:pod-identity-association", "app/team/driver"), Disposition::OutOfScope { reason } if reason.contains("addon/app/driver"))
+    );
 }
 
 #[test]

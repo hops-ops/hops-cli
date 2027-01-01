@@ -1469,7 +1469,7 @@ mod tests {
                 adopted += 1;
             }
         }
-        assert_eq!(adopted, 96);
+        assert_eq!(adopted, 104);
     }
 
     #[test]
@@ -3526,10 +3526,11 @@ mod tests {
                 .filter(|resource| resource.kind == kind)
                 .count()
         };
-        // Seven clusters with everything they own, a pod identity, six node
-        // groups, three of them with their own role, and the role and policy
-        // of an add-on. Two clusters have no node role, two a key that is not
-        // theirs, two no tagging policy, one no IRSA for its EBS CSI driver:
+        // Eight clusters with everything they own, two pod identities, one of
+        // them of three service accounts, six node groups, three of them with
+        // their own role, and the role and policy of an add-on. Two clusters
+        // have no node role, two a key that is not theirs, three no tagging
+        // policy, one no IRSA for its EBS CSI driver:
         // none of those is rendered. A workload has a role and a policy. One
         // cluster has two Fargate profiles with a role and its attachment and
         // access entry; one has Karpenter: its role and policy, its queue with
@@ -3538,18 +3539,18 @@ mod tests {
         // No ClusterAuth, and so no provider config for the cluster itself:
         // the specs switch it off.
         let rendered = [
-            ("Cluster", 7),
-            ("Role", 25),
+            ("Cluster", 8),
+            ("Role", 28),
             ("Policy", 6),
-            ("RolePolicyAttachment", 38),
+            ("RolePolicyAttachment", 45),
             ("Key", 2),
             ("Alias", 2),
             ("OpenIDConnectProvider", 3),
             ("Addon", 16),
-            ("AccessEntry", 17),
-            ("AccessPolicyAssociation", 8),
+            ("AccessEntry", 18),
+            ("AccessPolicyAssociation", 9),
             ("NodeGroup", 6),
-            ("PodIdentityAssociation", 1),
+            ("PodIdentityAssociation", 4),
             ("FargateProfile", 2),
             ("Queue", 1),
             ("QueuePolicy", 1),
@@ -3665,11 +3666,20 @@ mod tests {
         name: &str,
         wrong: impl Fn(&mut Value),
     ) {
+        let kinds = ["EKSCluster", "AutoEKSCluster", "EKSNodeGroup", "IRSA"];
+        mistake_in(result, &kinds, name, wrong);
+    }
+
+    /// The same for a manifest of one of `kinds`: a pod identity can have the
+    /// name of a cluster.
+    fn mistake_in(
+        result: &mut crate::commands::scan::ScanResult,
+        kinds: &[&str],
+        name: &str,
+        wrong: impl Fn(&mut Value),
+    ) {
         let manifests = result.manifests.iter_mut().filter(|manifest| {
-            matches!(
-                manifest.document["kind"].as_str(),
-                Some("EKSCluster" | "AutoEKSCluster" | "EKSNodeGroup" | "IRSA")
-            )
+            kinds.contains(&manifest.document["kind"].as_str().unwrap_or_default())
         });
         let mut named = manifests.filter(|manifest| manifest.document["metadata"]["name"] == name);
         let spec = &mut named
@@ -4512,6 +4522,89 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    // The same for the associations next to the first of a role that several
+    // service accounts share: an id nobody has, another service account, and
+    // the id of another association of the same role.
+    #[test]
+    #[ignore = "needs crossplane, Docker and the Hops packages"]
+    fn a_wrong_import_of_one_of_several_associations_of_a_role_is_never_exact() {
+        let xr = "PodIdentity/data-exports-exporter";
+        let association = |id: &str| {
+            format!("arn:aws:eks:eu-west-1:777777777777:podidentityassociation/data/{id}")
+        };
+        let mut result = demo();
+        let report = plan_of(&result, &["PodIdentity"]);
+        assert_eq!(not_exact(&report), []);
+        let owned = |report: &crate::commands::scan::verify::testing::PlanReport| {
+            rendered_for(report)
+                .into_iter()
+                .filter(|resource| resource.owner == xr)
+                .count()
+        };
+        // The role once, and its three associations.
+        assert_eq!(owned(&report), 4);
+
+        mistake_in(
+            &mut result,
+            &["PodIdentity"],
+            "data-exports-exporter",
+            |spec| {
+                let others = &mut spec["additionalServiceAccounts"];
+                others[0]["association"]["externalName"] = json!("a-0data9nobody");
+                others[1]["name"] = json!("planner");
+            },
+        );
+        let report = plan_of(&result, &["PodIdentity"]);
+        assert_eq!(
+            not_exact(&report),
+            [
+                (
+                    xr,
+                    "PodIdentityAssociation",
+                    "a-0data4scheduler",
+                    Status::AdoptedWithDifferences,
+                    vec!["serviceAccount"]
+                ),
+                (
+                    xr,
+                    "PodIdentityAssociation",
+                    "a-0data9nobody",
+                    Status::WouldCreate,
+                    vec![]
+                ),
+            ]
+        );
+        let lost = association("a-0data5importer");
+        let missed = missing(&report);
+        assert!(
+            missed.contains(&("eks:pod-identity-association", lost.as_str())),
+            "{missed:?}"
+        );
+
+        mistake_in(
+            &mut result,
+            &["PodIdentity"],
+            "data-exports-exporter",
+            |spec| {
+                let others = &mut spec["additionalServiceAccounts"];
+                others[0]["association"]["externalName"] = json!("a-0data4scheduler");
+                others[1]["name"] = json!("scheduler");
+            },
+        );
+        let report = plan_of(&result, &["PodIdentity"]);
+        let found = not_exact(&report);
+        assert!(
+            found.iter().any(
+                |(_, kind, name, status, differs)| *kind == "PodIdentityAssociation"
+                    && *name == "a-0data4scheduler"
+                    && *status == Status::AdoptedWithDifferences
+                    && differs.contains(&"serviceAccount")
+            ),
+            "{found:?}"
+        );
+        assert!(missing(&report).contains(&("eks:pod-identity-association", lost.as_str())));
     }
 
     // The same for the role of an add-on.

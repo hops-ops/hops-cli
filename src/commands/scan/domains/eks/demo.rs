@@ -1170,6 +1170,7 @@ fn clusters(fake: &mut Fake) {
     storefront(fake);
     data(fake);
     shop(fake);
+    preview(fake);
     dev(fake);
     legacy(fake);
     tools(fake);
@@ -1875,7 +1876,8 @@ fn storefront(fake: &mut Fake) {
 
 /// Data Prod, eu-west-1: a standard private cluster Hops created, with two
 /// managed node groups and six add-ons, one of which EKSCluster has no field
-/// for and takes by name. One workload has a role for its service account.
+/// for and takes by name. One workload has a role for its service account,
+/// and three service accounts of another share one through pod identity.
 /// Fits, but for a role that is for many of them.
 fn data(fake: &mut Fake) {
     let (account, region, name) = ("777777777777", "eu-west-1", "data");
@@ -2071,6 +2073,30 @@ fn data(fake: &mut Fake) {
         json!({}),
     );
     people(fake, account, "platform-admin");
+    // One role for the three service accounts of the exports, each with an
+    // association that somebody made in its own way.
+    let exports = |id: &str, service_account: &str| {
+        association(
+            id,
+            "exports",
+            service_account,
+            &role_arn(account, "data-exports"),
+        )
+    };
+    let mut scheduler = exports("a-0data4scheduler", "scheduler");
+    scheduler["disableSessionTags"] = json!(true);
+    scheduler["policy"] = json!("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"*\"}]}");
+    let mut importer = exports("a-0data5importer", "importer");
+    importer["disableSessionTags"] = json!(true);
+    importer["tags"] = json!({ "team": "data", "aws:cloudformation:stack-name": "exports" });
+    let exporter = exports("a-0data6exporter", "exporter");
+    fake.role(
+        account,
+        "data-exports",
+        pod_identity_trust(),
+        &[aws_policy("AmazonS3ReadOnlyAccess")],
+        role_tags(&[("team".to_string(), "data".to_string())]),
+    );
 
     fake.cluster(
         account,
@@ -2103,7 +2129,7 @@ fn data(fake: &mut Fake) {
                     &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
                 ),
             ],
-            associations: vec![observability, cni_pods],
+            associations: vec![observability, cni_pods, scheduler, importer, exporter],
             ingress: vec![ingress(
                 443,
                 ("CidrIpv4", json!("10.20.0.0/14")),
@@ -2116,7 +2142,8 @@ fn data(fake: &mut Fake) {
 
 /// Storefront Staging, us-east-1: an Auto Mode cluster made in the console.
 /// It has no KMS key of its own and no customer managed policy on its
-/// cluster role; the import switches both off. Fits.
+/// cluster role; the import switches both off. Fits, but for the role that
+/// `preview` uses too.
 fn shop(fake: &mut Fake) {
     let (account, region, name) = ("888888888888", "us-east-1", "shop");
     let node_role = role_arn(account, "AmazonEKSAutoNodeRole");
@@ -2141,6 +2168,14 @@ fn shop(fake: &mut Fake) {
         json!({}),
     );
     people(fake, account, "staging-admin");
+    // For the External Secrets of every cluster of the account.
+    fake.role(
+        account,
+        "staging-external-secrets",
+        pod_identity_trust(),
+        &[aws_policy("AmazonSSMReadOnlyAccess")],
+        json!({}),
+    );
     let runners = json!({ "GroupId": "sg-0c1c1c1c1c1c1c1c1", "UserId": "555555555555", "VpcPeeringConnectionId": "pcx-0a1b2c3d4e5f60718" });
     fake.cluster(
         account,
@@ -2174,6 +2209,59 @@ fn shop(fake: &mut Fake) {
                     &[("AmazonEKSClusterAdminPolicy", "cluster", &[])],
                 ),
             ],
+            associations: vec![association(
+                "a-0shop1secrets",
+                "external-secrets",
+                "external-secrets",
+                &role_arn(account, "staging-external-secrets"),
+            )],
+            ..Parts::default()
+        },
+    );
+}
+
+/// Storefront Staging, eu-west-1: a second Auto Mode cluster made in the
+/// console. Its External Secrets have the role `shop`'s have. Fits, but for
+/// that role.
+fn preview(fake: &mut Fake) {
+    let (account, region, name) = ("888888888888", "eu-west-1", "preview");
+    let node_role = role_arn(account, "preview-nodes");
+    let mut cluster = cluster(account, region, name, "preview-cluster");
+    auto_mode(&mut cluster, &node_role, &["general-purpose", "system"]);
+    fake.role(
+        account,
+        "preview-cluster",
+        cluster_trust(),
+        &auto_cluster_policies(),
+        json!({}),
+    );
+    fake.role(
+        account,
+        "preview-nodes",
+        node_trust(),
+        &[
+            aws_policy("AmazonEC2ContainerRegistryPullOnly"),
+            aws_policy("AmazonEKSWorkerNodeMinimalPolicy"),
+        ],
+        json!({}),
+    );
+    fake.cluster(
+        account,
+        region,
+        cluster,
+        Parts {
+            entries: vec![entry(
+                &node_role,
+                "EC2",
+                &[],
+                &[("AmazonEKSAutoNodePolicy", "cluster", &[])],
+            )],
+            associations: vec![association(
+                "a-0preview1secrets",
+                "external-secrets",
+                "external-secrets",
+                &role_arn(account, "staging-external-secrets"),
+            )],
             ..Parts::default()
         },
     );

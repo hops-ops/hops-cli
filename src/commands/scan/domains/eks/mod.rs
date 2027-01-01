@@ -11,7 +11,8 @@
 //! - Fargate profiles, and Karpenter's interruption queue, EventBridge rules
 //!   and EC2 Spot service-linked role -> the cluster's `EKSCluster`;
 //!   `AutoEKSCluster` renders neither
-//! - a pod identity association and its role -> `PodIdentity` (`pod-identity`)
+//! - a role and the pod identity associations of one cluster that have it ->
+//!   `PodIdentity` (`pod-identity`)
 //! - the IAM role any one service account assumes through the cluster's OIDC
 //!   provider, be it an add-on's, Karpenter's or a workload's -> `IRSA`
 //!   (`irsa`), with a policy of the account's own that it has; `EKSCluster`

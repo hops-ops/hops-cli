@@ -315,10 +315,14 @@ before it goes.
 
 - **A scan is a snapshot.** Changes made in AWS during or after the scan are not in it.
 - **Unreleased packages.** The files use fields that, when this was written, only
-  unreleased versions of the Foundation, Identity Center, Network and ECRRegistryCache
-  packages have. Scan with `--plan` against the packages of your control plane; the
-  generated README then names every field a package does not define. Do not apply files
-  a package does not fit.
+  unreleased versions of the Foundation, Identity Center, Network, ECRRegistryCache and
+  EKS packages (PodIdentity and IRSA among them) have. Scan with `--plan` against the
+  packages of your control plane; the generated README then names every field a package
+  does not define. Do not apply files a package does not fit.
+- **Shared pod identity roles.** A role that several associations of one cluster share is
+  one `PodIdentity`: the first service account is `serviceAccount`, the others are
+  `additionalServiceAccounts`. A role with associations in more than one cluster, or with
+  one that an add-on owns, does not fit, and neither do its associations.
 - **In no count at all:**
   - services the scan does not read, such as S3 buckets
   - security groups other than the ingress rules of a cluster's own group, and log groups
