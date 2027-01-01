@@ -28,6 +28,8 @@ enum Commands {
     Provider(commands::provider::ProviderArgs),
     /// Manage validation helpers for Crossplane projects
     Validate(commands::validate::ValidateArgs),
+    /// Read an existing AWS organization and write observe-only Hops manifests for it
+    Scan(commands::scan::ScanCli),
     /// Manage XR lifecycle and cross-control-plane migration workflows
     Xr(commands::xr::XrArgs),
     /// Install AI agent skills and configuration (Claude Code, Codex)
@@ -65,6 +67,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some(Commands::Validate(validate_args)) => {
             commands::validate::run(validate_args)?;
+        }
+        Some(Commands::Scan(scan_args)) => {
+            commands::scan::run_cli(scan_args)?;
         }
         Some(Commands::Xr(xr_args)) => {
             commands::xr::run(xr_args)?;

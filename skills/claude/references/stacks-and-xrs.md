@@ -36,7 +36,7 @@ Group: `aws.hops.ops.com.ai`. These manage AWS resources directly.
 | `Organization` | `aws-organization` | AWS Organizations with OUs, accounts, delegated admins |
 | `Account` | `aws-account` | AWS account within an organization |
 | `IdentityCenter` | `aws-identity-center` | SSO users, permission sets, account assignments |
-| `PodIdentity` | `aws-pod-identity` | IAM role + EKS Pod Identity association |
+| `PodIdentity` | `aws-pod-identity` | IAM role + EKS Pod Identity associations of one or more service accounts of a cluster |
 | `IRSA` | `aws-irsa` | IAM role + EKS Pod Identity (alias) |
 | `ActionsConnector` | `aws-actions-connector` | GitHub Actions → AWS OIDC trust |
 | `RAMShare` | `aws-ram-share` | Cross-account resource sharing |

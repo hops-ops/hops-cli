@@ -10,6 +10,7 @@ const SKILL_MD: &str = include_str!("../../../skills/claude/SKILL.md");
 const REF_CONFIG_INSTALL: &str =
     include_str!("../../../skills/claude/references/config-install.md");
 const REF_XR_WORKFLOW: &str = include_str!("../../../skills/claude/references/xr-workflow.md");
+const REF_SCAN: &str = include_str!("../../../skills/claude/references/scan.md");
 const REF_SECRETS: &str = include_str!("../../../skills/claude/references/secrets.md");
 const REF_LOCAL_SETUP: &str = include_str!("../../../skills/claude/references/local-setup.md");
 const REF_STACKS_AND_XRS: &str =
@@ -40,6 +41,7 @@ pub fn run(args: &CodexArgs) -> Result<(), Box<dyn Error>> {
             ".agents/skills/hops/references/xr-workflow.md",
             REF_XR_WORKFLOW,
         ),
+        (".agents/skills/hops/references/scan.md", REF_SCAN),
         (".agents/skills/hops/references/secrets.md", REF_SECRETS),
         (
             ".agents/skills/hops/references/local-setup.md",
@@ -76,5 +78,11 @@ mod tests {
     fn bundles_the_focused_import_skill() {
         assert!(IMPORT_SKILL_MD.contains("name: hops-import"));
         assert!(IMPORT_SKILL_MD.contains("`--dry-run`"));
+    }
+
+    #[test]
+    fn links_the_scan_reference() {
+        assert!(SKILL_MD.contains("(references/scan.md)"));
+        assert!(REF_SCAN.contains("hops scan --demo"));
     }
 }

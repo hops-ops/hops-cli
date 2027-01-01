@@ -4,11 +4,12 @@
 
 ## Overview
 
-This tool supports four related workflows:
+This tool supports five related workflows:
 
 - Importing existing application repositories into the Hops GitOps delivery contract
 - Local cluster setup on colima or kind
 - Configuration package install/uninstall against the connected cluster
+- Scanning an existing AWS organization into observe-only manifests and a report
 - XR observe/manage/adopt/orphan and cross-control-plane migration workflows
 
 For local development, it can also:
@@ -56,7 +57,7 @@ See "Releases" for available versions and changenotes.
 - `kubectl`
 - `helm`
 - `up` (Upbound CLI, used by `up project build`)
-- `aws` CLI v2 (used by `local aws` to export profile credentials)
+- `aws` CLI v2 (used by `local aws` to export profile credentials, and by `scan` for every read)
 
 Note: `hops-cli local install` installs the selected backend (`colima` or `kind`) through Homebrew.
 
@@ -81,6 +82,7 @@ hops local --help
 hops config --help
 hops secrets --help
 hops validate --help
+hops scan --help
 hops xr --help
 hops ai --help
 ```
@@ -183,6 +185,392 @@ importer-owned files cause the command to stop before writing anything; use
 Promotions authenticate with a GitHub App. The application repository must
 receive the Actions secrets `GH_APP_ID` and `GH_APP_KEY`, and that App must be
 installed with write access to the selected staging and preview repositories.
+
+## Scan an existing AWS organization
+
+`hops scan` reads an existing AWS organization and writes Hops manifests
+(Crossplane composite resources, XRs) that import what it found, together with a
+report. Every manifest is observe-only: its `managementPolicies` is `[Observe]`.
+The command changes nothing in AWS, and it applies nothing to a cluster.
+
+Try it on the built-in made-up organization first. This needs no AWS access:
+
+```bash
+hops scan --demo --name acme --output acme-demo
+```
+
+Open `acme-demo/report/report.md`. It says what was adopted, what did not fit and
+why, and what could not be read. `acme-demo/README.md` is written for whoever
+commits and applies the files.
+
+What is read, by the name `--only` uses for it:
+
+| Part | What is read | Written as |
+|---|---|---|
+| always | The organization, its units, accounts, policies and delegated administrators | `Foundation` |
+| `identity_center` | IAM Identity Center users, groups, memberships, permission sets and account assignments | `Foundation` |
+| `ipam` | IPAMs with their scopes, pools and CIDRs, and RAM resource shares | `Foundation` or `IPAM` |
+| `network` | VPCs, subnets, route tables, gateways, elastic IPs, flow logs, VPC endpoints and transit gateway attachments | `Foundation` or `Network` |
+| `eks` | EKS clusters, node groups, Fargate profiles, add-ons, access entries and pod identities, with the IAM roles and KMS keys they use | `EKSCluster`, `AutoEKSCluster`, `EKSNodeGroup`, `PodIdentity`, `IRSA` |
+| `ecr` | Pull-through cache rules, repository creation templates and the registry scanning configuration | `ECRRegistryCache` |
+| `security` | Account and organization settings for the security score | nothing |
+
+### How reading only is enforced
+
+The scan runs the `aws` CLI. Before each call, `src/commands/scan/aws.rs` checks
+the operation and refuses it, without starting a process, unless all of this holds:
+
+- its name starts with `describe-`, `list-`, `get-`, `batch-get-` or `search-`, or it
+  is `cloudtrail lookup-events`;
+- it is not on a list of denied operations: ones that are named like reads but return
+  secrets, credentials or stored data;
+- a part of the scan has registered it.
+
+99 operations pass this check. That is the number of distinct entries in the
+`OPERATIONS` lists under `src/commands/scan/`, and every report prints it. One of
+them, `cloudtrail lookup-events`, is used only by `hops scan check mutations`.
+
+The denied list means that the scan never reads:
+
+- secret values in Secrets Manager, or parameter values in SSM Parameter Store
+- objects in S3, messages in SQS queues, or the code of Lambda functions
+- login tokens for ECR and EKS, session tokens from STS, or the SSH public keys of IAM
+  users
+
+One call is outside the check: `sts assume-role`, which the scan makes to enter member
+accounts with `--member-role`. It changes nothing in AWS, and it passes the AWS-managed
+`ReadOnlyAccess` policy as session policy, so that the session is read-only even when
+the role is an administrator. Credentials given with `--profile` or `--account-profile`
+are not capped in this way. The check of the operation applies to them all the same.
+
+### What access it needs
+
+Run the scan with credentials for the organization's **management account**. A member
+account that is a delegated administrator of the organization works too; the management
+account is then entered like any other, so it needs the member role or a profile. From
+any other member account AWS does not list the organization's accounts: the scan stops,
+writes nothing, and says which account to use. An AWS account that is in no organization
+can be scanned by itself.
+
+The scan looks into every active account. It enters an account through the first of
+these that applies:
+
+1. the AWS CLI profile given for it with `--account-profile`
+2. the scan's own credentials, for the account they belong to
+3. the role named by `--member-role`
+
+`--member-role` takes a role name, not an ARN. A role of that name has to exist in each
+member account and trust the identity that scans. The generated Foundation names the
+same role as the one the control plane will use later, or `OrganizationAccountAccessRole`
+when the scan was given none.
+
+An account that cannot be entered does not stop the scan. The failed reads are listed in
+the report under "Could not read", what is in the account is in none of the counts, and
+its security checks are undecided. The same goes for any single read that AWS refuses.
+The scan stops only when AWS does not say who the caller is, or when a member account may
+not list the organization's accounts.
+
+### Scan for real
+
+```bash
+# 1) Read AWS, and keep every answer in acme-recording
+hops scan \
+  --profile acme-management \
+  --member-role AcmeReadOnly \
+  --region us-east-1 --region eu-west-1 \
+  --name acme \
+  --output acme-org \
+  --record acme-recording
+
+# 2) Scan the recording instead of AWS, for example with another flag added
+hops scan --replay acme-recording --output acme-org-replayed
+```
+
+Notes:
+
+- `--output` and `--record` have to be empty or not exist, and `--record` cannot be inside
+  `--output`. This is checked before anything is read. A scan that stopped with an error can
+  leave files in `--record`: delete them, or name another directory.
+- A recording keeps the flags it was made with, in `scan-flags.json`. A replay takes
+  `--region`, `--only`, `--name`, `--namespace` and `--provider-config` from there when they
+  are left out, and always the member role. A `--region` or `--only` that differs from the
+  recording's is refused; another name, namespace or provider config is used as given.
+- A recording from before `scan-flags.json` replays too, and the scan says that it is one.
+  Give it the same `--region` and `--only` flags as the scan that made it. Without its
+  `--region` flags, the replay finds no regional resources.
+- A recording holds every AWS answer: account e-mail addresses, Identity Center users,
+  policies. Keep it out of Git. The credentials of assumed roles are not in it.
+
+### Flags
+
+| Flag | Default | What it is for |
+|---|---|---|
+| `--output <DIR>` | `hops-scan` | Directory to write into; must be empty or not exist |
+| `--profile <PROFILE>` | what the `aws` CLI picks | AWS CLI profile for the management account |
+| `--region <REGION>` | every region enabled in each account | Region to scan for regional resources; repeatable |
+| `--member-role <ROLE>` | none | Role to assume in member accounts, capped at `ReadOnlyAccess` |
+| `--account-profile <ACCOUNT_ID=PROFILE>` | none | AWS CLI profile for one member account; repeatable |
+| `--record <DIR>` | none | Also save every AWS answer to this directory, which must be empty or not exist |
+| `--replay <DIR>` | none | Read the answers from such a directory instead of AWS, with the flags it was recorded with |
+| `--demo` | off | Scan the built-in made-up organization. Its regions are fixed: `--region` is ignored |
+| `--only <PART>` | every part | Scan only this part; repeatable. The names are in the table above. The report and the generated README say which parts were left out |
+| `--concurrency <N>` | `8` | How many AWS reads to keep in flight at once, 1 to 64 |
+| `--name <NAME>` | `foundation` | Name of the generated Foundation, and of its file |
+| `--namespace <NAMESPACE>` | `default` | Namespace of the generated manifests |
+| `--provider-config <NAME>` | `default` | AWS ProviderConfig the generated Foundation uses |
+| `--plan` | off | Run the plan check after the scan |
+| `--packages-dir <DIR>` | none | Directory with one checkout per Hops package, for `--plan` |
+| `--package <DIR>` | none | One package checkout that replaces the one under `--packages-dir` for the kinds it defines; repeatable, for `--plan` |
+| `--terraform-state <FILE>` | none | Terraform state that manages some of what is scanned; repeatable |
+| `--pricing <FILE>` | none | Rates for the price at the end of the report |
+
+`--demo` and `--replay` cannot be combined with each other, nor with `--profile`,
+`--member-role`, `--account-profile` or `--record`.
+
+### What it writes
+
+```text
+acme-org/
+  README.md                 what was adopted, what to install, the order to apply in
+  .gitignore                leaves out report/
+  foundation/acme.yaml      the organization and what else the Foundation holds
+  ipams/                    IPAMs that are not in the Foundation
+  networks/                 VPCs that are not in the Foundation
+  clusters/                 EKS clusters, with their node groups, pod identities and IRSA roles
+  registry-caches/          ECR pull-through caches
+  report/
+    report.md               start here
+    report.json             the same, for programs
+    inventory.json          everything that was read
+    plan.md                 with --plan
+    leave-terraform.md      with --terraform-state
+    pricing.example.yaml    without --pricing
+```
+
+The last four directories before `report/` are grouped by account and region, and are
+only there when something is in them.
+
+`report/` is git-ignored because it names the identity that scanned, holds everything
+that was read whether adopted or not, carries the time of the scan, and is written anew
+by every scan. Leave it where it is all the same: `hops scan check` reads it.
+
+Every resource the scan saw is in one of three states:
+
+- **Adopted**: an observe-only import of it is in one of the files.
+- **Did not fit**: it is of a kind Hops models, but it is in none of the files. The
+  report gives the reason.
+- **Out of scope**: it was left alone on purpose, for example because AWS made it and
+  nobody can change it. The report gives the reason.
+
+The percentage in the report is adopted / (adopted + did not fit). What is out of scope,
+and what could not be read, is in neither number. After a scan with `--only` it is a
+percentage of the parts scanned, and says so.
+
+Adopted means that an import was written. It does not mean that the import is exact. That
+is what the plan check is for.
+
+### Check the plan
+
+`--plan` renders the generated files after the scan, with the Hops packages, and compares
+every rendered import with what the scan read. It works on a recording too, so AWS does
+not have to be read again:
+
+```bash
+hops scan \
+  --replay acme-recording \
+  --output acme-plan \
+  --plan --packages-dir ~/hops-packages
+```
+
+It needs:
+
+- a running Docker daemon that has, or can pull, the images of the composition functions
+- the `crossplane` CLI (v2.5.1 works; one that is too old is refused)
+- the Hops packages: `--packages-dir` with one checkout per package, `--package` for
+  single ones, or both. Nothing is fetched, so check out the versions your control plane
+  has.
+
+A missing tool or package directory is reported before the scan starts.
+
+A resource counts as **proven** when every rendered resource that imports it is
+observe-only, finds the live resource, and would change nothing on it if it were managed.
+The proven percentage is proven / (adopted + did not fit). Whatever the check cannot
+establish counts as not proven. The result is in `report/plan.md`; the command succeeds
+whatever the result is.
+
+With `--plan`, the generated README also lists the packages, providers and functions that
+the files need, and every field a file sets that a package does not define. Without it,
+that section says "Not verified".
+
+The plan check does not prove:
+
+- anything about other versions of the packages than the ones it was given
+- that the AWS providers behave as assumed: it goes by rules taken from one provider
+  version, and asks no cluster
+- anything about what the packages create outside AWS, such as Helm releases. It lists
+  those and does not judge them.
+
+### Check on a throwaway cluster
+
+`scripts/scan-check.sh` in this repository applies the files to a kind cluster of its own,
+lets the AWS providers observe, and then asks CloudTrail whether anything was written. It
+needs `kind`, `helm`, `kubectl`, `docker` and `hops` on `PATH` (or `HOPS=<binary>`).
+
+```bash
+CHECK="$PWD/acme-check.kubeconfig"   # an absolute path, to a file of its own
+
+# 1) Make the cluster, with every provider stopped. Reaches no AWS.
+scripts/scan-check.sh up --kubeconfig "$CHECK" --output acme-org \
+  --suffix acme --packages-dir ~/hops-packages
+
+# 2) Apply the files and look at what they compose. Reaches no AWS.
+scripts/scan-check.sh offline --kubeconfig "$CHECK" --output acme-org
+
+# 3) Give the providers credentials, let them observe, stop them, ask CloudTrail
+scripts/scan-check.sh run --kubeconfig "$CHECK" --output acme-org \
+  --credentials acme-read-only.ini --member-role AcmeReadOnly \
+  --region us-east-1 --region eu-west-1 \
+  -- --profile acme-management
+
+# 4) Delete the cluster and its kubeconfig
+scripts/scan-check.sh down --kubeconfig "$CHECK"
+```
+
+The steps are also commands, in this order: `hops scan check install`, `apply`, `start`
+(from here the cluster reads AWS), `cluster`, `stop` and `mutations`. They add their
+results to `report/`: `apply.md`, `cluster.md` and `mutations.md`.
+
+**It only touches its own cluster.** `hops scan check` refuses a context whose name does
+not start with `kind-hops-scan-check`, the default kubeconfig, and an API server that is
+not on this machine.
+
+**Give it read-only credentials that expire.** `--credentials` names an AWS credentials
+file. `[default]` is for the management account. A section named after an account id is for
+that account:
+
+```ini
+[default]
+aws_access_key_id = ...
+aws_secret_access_key = ...
+aws_session_token = ...
+
+[222222222222]
+aws_access_key_id = ...
+aws_secret_access_key = ...
+aws_session_token = ...
+```
+
+Accounts without a section are entered through `--member-role`, assumed from `[default]`.
+The providers cannot cap that session as the scan does: it has everything the role allows.
+Name a role that is read-only itself.
+
+**What the results mean.**
+
+- `offline` runs no provider, so nothing is observed and its figure is 0. It shows what the
+  files compose, and whether all of it is observe-only.
+- `cluster` fails when an AWS resource is not observe-only, or when the cluster could not
+  be read. It does not fail when a resource differs from what is live: read
+  `report/cluster.md`.
+- `mutations` looks for writes in CloudTrail, in every scanned account, and fails when the
+  scan or the check made one. It also fails when it could not read an account and region
+  in full, so it needs a way into the member accounts. The script passes it the
+  `--member-role` you give; the flags after `--` are for it alone, for example `--profile`,
+  `--account-profile`, or another `--member-role` for it to use instead. Writes by another
+  Crossplane or Terraform are listed and not counted.
+- `mutations` looks in the region of global services and in every region that has a scanned
+  resource. Name the other regions you scanned with `--region`.
+- CloudTrail can take about 15 minutes to hold an event. The script waits for that. By hand,
+  pass `--wait` to `hops scan check mutations`; read too early, the check fails.
+- `run` asks about the time since `run` began. To cover the scan too, pass the time the scan
+  began with `--since 2026-01-31T09:00:00Z`.
+
+If Docker stops in the middle of `run`, the cluster comes back with the credentials in it
+when Docker does. Run `down` as soon as Docker is back. How much memory Docker needs with
+every AWS provider running has not been measured.
+
+### Leave Terraform
+
+When Terraform manages some of what is scanned, give the scan its state:
+
+```bash
+terraform state pull > network.tfstate
+
+hops scan \
+  --replay acme-recording \
+  --output acme-terraform \
+  --terraform-state network.tfstate
+```
+
+The scan reads a state file (format 4, written by Terraform 0.12 and later and by
+OpenTofu), or what `terraform show -json` prints. It runs no Terraform and contacts no
+backend. State can hold secrets in plain text. The scan keeps only what identifies a
+resource, such as ids, ARNs, names and Terraform addresses, and its errors do not quote
+values.
+
+`report/leave-terraform.md` then says, for each state file:
+
+- which resources the generated files take over
+- the steps that make Terraform forget those without destroying them: `removed` blocks for
+  Terraform and OpenTofu 1.7 and later, or `terraform state rm` commands
+- what stays in Terraform, and why
+
+Nothing in it has been run. Without `--plan`, "taken over" only means that an import was
+written. Scan with `--plan` before you use the steps: then only proven resources are handed
+over.
+
+### Security score and price
+
+The report has a security score, from settings such as root MFA, the password policy,
+CloudTrail and GuardDuty. It is passed / (passed + failed), with one result per check and
+account. A check that could not be decided is in neither number. Where a check belongs to a
+control of the CIS AWS Foundations Benchmark v3.0.0 or of AWS Security Hub, the report names
+it. The score has no effect on the manifests.
+
+The report ends with what a move to managed mode is counted in: accounts, networks,
+clusters and so on. With `--pricing <FILE>` it also states a fixed price, which is a base
+fee plus each count times its rate. Without the flag the price is not set, and the scan
+writes `report/pricing.example.yaml` as a template to fill in.
+
+### Scan again
+
+The files carry no date. The same organization, scanned again with the same flags and the
+same version of `hops`, gives the same files byte for byte unless something in AWS changed;
+only `report/` differs. So a new scan is a diff: scan into an empty directory, replace the
+committed files with the result, remove the files the new scan no longer writes, and
+`git diff` shows what changed in AWS.
+
+A VPC can move between the Foundation and a file of its own under `networks/`. Take both
+changes together, and make sure that everything in the old place is `[Observe]` before you
+remove it: removing an XR that is allowed to delete can delete the VPC. The generated README
+says more about this, and about how to move a file from observe-only to managed.
+
+### Limits
+
+- A scan is a snapshot. An organization changes while it is read and afterwards, and none of
+  that is in the files.
+- The files use fields that, when this was written, only unreleased versions of the
+  Foundation, Identity Center, Network, ECRRegistryCache and EKS packages (PodIdentity and
+  IRSA among them) had. A control plane with older packages drops or ignores such fields.
+  Scan with `--plan` and the packages of your control plane: the generated README then names
+  the fields. Do not apply files that the packages do not fit.
+- An IAM role that several EKS pod identity associations share fits when all of them are in
+  one cluster: one `PodIdentity` holds the role and every service account. It does not fit,
+  and neither do its associations, when they are in more than one cluster or when an add-on
+  owns one of them.
+- Some things are in no count at all, neither adopted nor "did not fit":
+  - services the scan does not read, such as S3 buckets
+  - security groups other than the ingress rules of a cluster's own group, and log groups
+  - IAM roles for service accounts of a cluster the scan did not read, or in another
+    account than the cluster
+  - access control attributes, applications and trusted token issuers of Identity Center
+  - what lives inside a cluster, such as NodePools, Helm releases and StorageClasses
+  - regions and accounts that were not scanned, and whatever a failed read would have shown
+- Without `--region`, the regions are looked up in `us-east-1`. That works only in AWS's
+  commercial partition; name the regions in GovCloud and China. An EKS cluster there does
+  not fit in any case.
+- The files hold data about people: account e-mail addresses, Identity Center users, and
+  whatever is in tags and names. The generated README lists where. Search the files before
+  you share the repository.
 
 ## Local GitOps workbench
 
@@ -571,6 +959,8 @@ ownership from names alone.
   - Initialize secrets config, encrypt and decrypt local secrets, and sync repo-managed secrets to AWS Secrets Manager, GitHub repository secrets, or Vault KV.
 - `validate`
   - Generate configuration manifests from Upbound-format XRD projects for validation workflows.
+- `scan`
+  - Read an existing AWS organization and write observe-only Hops manifests for it, with a report. Changes nothing in AWS.
 - `xr`
   - Observe existing XR-backed infrastructure and render adoption, management, or orphaning manifests.
 
@@ -1240,6 +1630,14 @@ Notes:
   - Reads `<PATH>/upbound.yaml` and writes `<APIS_PATH>/configuration.yaml`
   - Auto-detects `--api-path` via `apis/*/definition.yaml` when omitted
   - Ensures `apis/**/configuration.yaml` is present in `<PATH>/.gitignore` (unless `--no-gitignore-update`)
+- `scan [--profile <PROFILE>] [--member-role <ROLE>] [--region <REGION>]... [--output <DIR>]`
+  - Reads an existing AWS organization from its management account and writes observe-only manifests and a report
+  - `--demo` scans a built-in made-up organization; `--record <DIR>` and `--replay <DIR>` save and reuse the AWS answers
+  - Every flag is listed under [Scan an existing AWS organization](#scan-an-existing-aws-organization)
+- `scan check <install|apply|start|cluster|stop|mutations>`
+  - Applies a scan's output to a disposable kind cluster, checks what it adopts, and asks CloudTrail for writes
+  - Refuses a context whose name does not start with `kind-hops-scan-check`
+  - `scripts/scan-check.sh` makes the cluster and runs the steps in order
 - `xr observe --kind <KIND> --name <NAME> --namespace <NAMESPACE> --aws-region <REGION>`
   - Generates an observe-only XR manifest for an existing resource
   - Loads the live XR from the cluster when present

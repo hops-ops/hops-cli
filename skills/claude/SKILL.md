@@ -4,6 +4,7 @@ description: |
   Hops CLI and Crossplane platform toolkit. Use when working with hops commands,
   Crossplane configuration packages, provider install (local source or published),
   local control plane / gitops workbench, XR lifecycle (observe/adopt/manage),
+  scanning an existing AWS organization into observe-only manifests (`hops scan`),
   secrets (SOPS + AWS SM), or iterating on stacks from source with
   `hops config install --path` / `hops provider install --path` and `--gitops`.
 ---
@@ -22,6 +23,7 @@ control planes, configuration packages, providers, secrets, and live infrastruct
 | `hops provider` | Install/patch Providers (published **or** source + SemVer-safe tags + gitops) |
 | `hops secrets` | SOPS encrypt/decrypt, sync to AWS Secrets Manager or GitHub |
 | `hops vars` | Declarative non-secret config (e.g. GitHub Actions repo variables) |
+| `hops scan` | Read an existing AWS organization, write observe-only manifests and a report |
 | `hops xr` | Observe/adopt/manage/orphan existing infrastructure |
 | `hops validate` | Generate configuration manifests for validation |
 
@@ -33,6 +35,7 @@ For detailed reference on each area, see the bundled references:
 - [Config install modes and gitops](references/config-install.md)
 - [Local workbench (gitops Cluster / Environment)](references/local-workbench.md)
 - [Local control plane setup](references/local-setup.md)
+- [Scan an existing AWS organization](references/scan.md)
 - [XR observe → adopt → manage workflow](references/xr-workflow.md)
 - [Secrets management](references/secrets.md)
 - [Vars management (declarative GH Actions variables)](references/vars.md)
